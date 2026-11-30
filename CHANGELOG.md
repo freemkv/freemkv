@@ -1,5 +1,11 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- The computer no longer goes to sleep while a disc is ripping, recovering or remuxing, like HandBrake (#115). Idle sleep only: the display can still turn off. Linux uses logind (`systemd-inhibit`/`elogind-inhibit`), macOS `caffeinate`, Windows the system power request; released as soon as the rip ends, or if freemkv quits. (CLI and app: all platforms)
+
 ## [1.8.11] — 2026-11-21
 
 ### Added
