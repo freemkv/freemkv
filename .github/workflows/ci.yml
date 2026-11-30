@@ -84,7 +84,7 @@ jobs:
       # tests/media_gate.py reads TOML with tomllib (Python 3.11+).
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
-      - run: pip install --quiet pyyaml
+      - run: pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r tests/ci-requirements.txt
       - run: python3 -m unittest discover -s tests -p 'test_media*.py' -v
       # The GUI gate's driver and disc fixture (the gui-gate job).
       - run: python3 -m unittest discover -s tests -p 'test_gui*.py' -v
@@ -433,7 +433,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@cargo-deny
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        with:
+          tool: cargo-deny
       # Run from the repo dir so the generated .cargo/config.toml path patches apply.
       - run: cargo deny --all-features check advisories bans licenses sources
         working-directory: freemkv

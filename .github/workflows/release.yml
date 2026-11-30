@@ -226,7 +226,7 @@ jobs:
         run: ditto -c -k --keepParent target/freemkv.app "$RUNNER_TEMP/${{ matrix.asset }}-app.zip"
       - name: Upload the rehearsal app
         if: github.event_name == 'push' && github.ref_type == 'branch'
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ matrix.asset }}-app
           path: ${{ runner.temp }}/${{ matrix.asset }}-app.zip

@@ -99,7 +99,7 @@ jobs:
             [ -f "$f.sha256" ] && sha256sum -c "$f.sha256"
           done
           ls -l
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: debs, path: debs/*.deb, if-no-files-found: error, retention-days: 7 }
 
   build:
@@ -110,7 +110,7 @@ jobs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: debs, path: debs }
       - name: Convert
         run: |
@@ -155,7 +155,7 @@ jobs:
             add '{"name": "fedora-40-aarch64", "runner": "ubuntu-24.04-arm", "image": "fedora:40", "arch": "aarch64", "pm": "dnf", "app": true}'
           fi
           echo "legs=$legs" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: rpm-package, path: rpms, if-no-files-found: error, retention-days: 90 }
 
   install:
@@ -168,7 +168,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.image }}
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: rpm-package, path: rpms }
       - name: CLI package installs, is static and runs
         shell: bash
@@ -230,7 +230,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: rpm-package, path: rpm-package }
       - name: Attach the installed and validated packages to the release
         env:

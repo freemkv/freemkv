@@ -30,3 +30,14 @@ updates:
       - '*'
   ignore:
   - dependency-name: dtolnay/rust-toolchain
+# Refreshes the digest-pinned base images in docker/Dockerfile.
+- package-ecosystem: docker
+  directory: /docker
+  target-branch: dev
+  schedule:
+    interval: monthly
+  open-pull-requests-limit: 5
+  groups:
+    all:
+      patterns:
+      - '*'

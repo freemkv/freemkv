@@ -19,7 +19,7 @@ ARG TARGETARCH
 # amd64 and arm64 build natively in the official Rust image (CI builds arm64 on
 # an arm64 runner). Must be >= Cargo.toml's `rust-version` (1.98.1). An older
 # image fails resolution outright with an MSRV error.
-FROM rust:1.98.1-alpine AS build-native
+FROM rust:1.98.1-alpine@sha256:7cc1c22d77d9432f7fe012a70e6d3e555af54c2a6832700ed7d553f1769ae89f AS build-native
 # musl-dev + gcc + make + cmake for mimalloc-sys C build; git for the sibling
 # clones of a SIBLING_REF build.
 RUN apk add --no-cache musl-dev gcc make cmake git
@@ -64,7 +64,7 @@ FROM build-${TARGETARCH} AS builder
 # symlinks from an alpine image so the FROM scratch final has a working
 # shell for operator triage and a working in-container NFS mount.
 # Maintenance: verify via `ldd /sbin/mount.nfs4` after any alpine bump.
-FROM alpine:3.20 AS harvest
+FROM alpine:3.20@sha256:d9e853e87e55526f6b2917df91a2115c36dd7c696a35be12163d44e6e2a4b6bc AS harvest
 RUN apk add --no-cache nfs-utils busybox-static \
  && mkdir -p /out/sbin /out/lib /out/usr/lib /out/bin /out/etc \
  && cp /sbin/mount.nfs4              /out/sbin/ \

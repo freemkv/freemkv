@@ -1,0 +1,3 @@
+# PyYAML for the media and GUI gate unit tests (ci.yml), installed with
+# `pip install --require-hashes`. ci.yml runs them on Python 3.12, ubuntu-24.04 x86_64.
+pyyaml==6.0.4 --hash=sha256:93bfb2459195406a518e2f487a9bbf01df240175f31e06f5a252ac6734c7bbf0

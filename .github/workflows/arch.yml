@@ -100,7 +100,7 @@ jobs:
             [ -f "$f.sha256" ] && sha256sum -c "$f.sha256"
           done
           ls -l
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: debs, path: debs/*.deb, if-no-files-found: error, retention-days: 7 }
 
   build:
@@ -109,7 +109,7 @@ jobs:
     container: archlinux:latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: debs, path: debs }
       - name: Convert
         run: |
@@ -139,7 +139,7 @@ jobs:
             gpg --batch --pinentry-mode loopback --local-user "$fpr" --detach-sign --no-armor -o "$p.sig" "$p"
             gpg --verify "$p.sig" "$p"
           done
-      - uses: actions/upload-artifact@v7.0.2
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: arch-package, path: out, if-no-files-found: error, retention-days: 90 }
 
   # No hosted Arch Linux ARM runner: the aarch64/armv7h packages are built and
@@ -149,7 +149,7 @@ jobs:
     runs-on: ubuntu-24.04
     container: archlinux:latest
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: arch-package, path: pkgs }
       - name: CLI package installs, is static and runs
         run: |
@@ -199,7 +199,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8.0.2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: arch-package, path: arch-package }
       - name: Attach the installed and validated packages to the release
         env:
