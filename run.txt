@@ -1,0 +1,5 @@
+repo=freemkv/freemkv
+branch=dev
+sha=155677fc7eff57895aefa096202d76ff5e26c1a5
+date=2026-11-30 09:42 UTC
+run=https://github.com/freemkv/freemkv/actions/runs/46391047596
