@@ -1,6 +1,7 @@
 [![Sponsor](https://img.shields.io/badge/Sponsor-%E2%9D%A4-ea4aaa?logo=github-sponsors)](https://github.com/sponsors/MattJackson)
 [![Website](https://img.shields.io/badge/website-freemkv.org-2ea44f)](https://freemkv.org)
 [![Discord](https://img.shields.io/badge/Discord-join%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/yu7xMGTyek)
+[![Translation status](https://hosted.weblate.org/widget/freemkv/svg-badge.svg)](https://hosted.weblate.org/engage/freemkv/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![CI](https://github.com/freemkv/freemkv/actions/workflows/ci.yml/badge.svg)](https://github.com/freemkv/freemkv/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/freemkv/freemkv?label=latest&color=brightgreen)](https://github.com/freemkv/freemkv/releases/latest)
@@ -362,6 +363,10 @@ Keys are never written to logs.
 ## Multi-language
 
 All output, including errors, status and labels, follows your locale. freemkv ships with 29 translations: Catalan, Czech, Danish, Dutch, English, Finnish, French, German, Greek, Hungarian, Indonesian, Italian, Japanese, Korean, Norwegian, Polish, Portuguese (European and Brazilian), Romanian, Russian, Simplified and Traditional Chinese, Slovak, Spanish (European and Latin American), Swedish, Turkish, Ukrainian, and Vietnamese. The catalogs live in [freemkv-i18n](https://github.com/freemkv/freemkv-i18n), which explains how to add a language.
+
+Translations are managed on [Weblate](https://hosted.weblate.org/engage/freemkv/): fix or finish a language in your browser, no code or git needed, and Weblate opens a pull request with your changes.
+
+[![Translation status](https://hosted.weblate.org/widget/freemkv/multi-auto.svg)](https://hosted.weblate.org/engage/freemkv/)
 
 ## Building from Source
 
