@@ -10,7 +10,7 @@
 
 - **VC-1 Blu-rays play in sync at their full frame rate** (libfreemkv): a VC-1 title ripped to MKV played out of sync and at a very low frame rate (#123). Matroska stores VC-1 in a compatibility mode whose timestamps players read in decode order; freemkv wrote them in display order. They are now written in decode order, as MakeMKV and mkvmerge write them, and remuxing such an MKV reads them back correctly. Seeking in VC-1 also lands on more keyframes. (CLI, app, server)
 - **Snap: updating the keydb works after the snap updates (#120).** A snap keeps each version's files in a separate folder (`~/snap/freemkv/<revision>`). The keydb path and output folder were saved with the old version's folder in them, which the app may no longer write to after an update, so "Update keydb" failed with "Permission denied" until a reinstall. Saved paths are now moved to the current version's folder when the app starts; a path you chose outside the snap folder is unchanged. (app only: the snap packages the desktop app)
-- The locked cookie is 0.18.3 and url 2.5.9, for RUSTSEC-2026-0594 and -0592. (CLI, app, server)
+- The locked cookie is 0.18.3, url 2.5.9 and serde_json 1.0.157, for RUSTSEC-2026-0594, -0592, -0649, -0650 and -0659. (CLI, app, server)
 
 ### Changed
 
