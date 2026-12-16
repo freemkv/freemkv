@@ -100,6 +100,22 @@ mod xdg {
     }
 }
 
+/// Snap packaging. Under strict confinement `HOME` is the per-revision user-data dir
+/// `~/snap/<name>/<revision>` (`$SNAP_USER_DATA`). snapd copies it to the next revision on
+/// a refresh and later deletes the old one, and the sandbox only lets the snap write to
+/// its current revision (or `common`). A path saved under one revision therefore stops
+/// working after a refresh (freemkv#120).
+pub(crate) mod snap {
+    use std::path::Path;
+
+    /// `path` moved onto `user_data` (`$SNAP_USER_DATA`) when it lies under another
+    /// revision's user-data dir of the same snap. Not implemented yet: never moves.
+    pub fn rebase(path: &str, user_data: Option<&Path>) -> Option<String> {
+        let _ = (path, user_data);
+        None
+    }
+}
+
 #[cfg(unix)]
 mod imp {
     use std::path::PathBuf;
@@ -249,3 +265,7 @@ mod tests;
 #[cfg(all(test, unix))]
 #[path = "platform_xdg_tests.rs"]
 mod xdg_tests;
+
+#[cfg(all(test, unix))]
+#[path = "platform_snap_tests.rs"]
+mod snap_tests;

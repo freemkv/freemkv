@@ -487,6 +487,12 @@ impl Settings {
     // Snap enum-valued and path fields back to defaults when unusable so the popup and engine
     // always have a value to select/match on.
     fn normalize(&mut self) {
+        let snap_user_data = std::env::var_os("SNAP_USER_DATA").map(PathBuf::from);
+        self.normalize_in(snap_user_data.as_deref());
+    }
+
+    // `normalize` with the snap's current user-data dir (`$SNAP_USER_DATA`) passed in.
+    fn normalize_in(&mut self, snap_user_data: Option<&std::path::Path>) {
         let d = Settings::default();
         // The canonical values come from the same table the dropdowns are built from, so
         // an added option can never be snapped back to the default on the next launch.
@@ -533,6 +539,14 @@ impl Settings {
         // real path in Application Support).
         if self.keydb_path.trim().is_empty() {
             self.keydb_path = d.keydb_path.clone();
+        }
+        // A path saved under an earlier snap revision points at a dir the sandbox no
+        // longer lets us write, and snapd deletes it in time (freemkv#120). The data was
+        // copied to the current revision on refresh, so follow it there.
+        for path in [&mut self.dest_dir, &mut self.keydb_path] {
+            if let Some(moved) = crate::platform::snap::rebase(path, snap_user_data) {
+                *path = moved;
+            }
         }
     }
 
