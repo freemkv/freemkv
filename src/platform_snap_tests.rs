@@ -1,7 +1,7 @@
 use super::snap::rebase;
 use std::path::Path;
 
-const CURRENT: &str = "/home/a/snap/freemkv/19";
+const CURRENT: &str = "/srv/u/snap/freemkv/19";
 
 fn moved(path: &str) -> Option<String> {
     rebase(path, Some(Path::new(CURRENT)))
@@ -11,16 +11,16 @@ fn moved(path: &str) -> Option<String> {
 #[test]
 fn a_path_under_an_earlier_revision_moves_to_the_current_one() {
     assert_eq!(
-        moved("/home/a/snap/freemkv/12/.local/share/freemkv/keydb.cfg").as_deref(),
-        Some("/home/a/snap/freemkv/19/.local/share/freemkv/keydb.cfg")
+        moved("/srv/u/snap/freemkv/12/data/freemkv/keydb.cfg").as_deref(),
+        Some("/srv/u/snap/freemkv/19/data/freemkv/keydb.cfg")
     );
     assert_eq!(
-        moved("/home/a/snap/freemkv/12/Videos").as_deref(),
-        Some("/home/a/snap/freemkv/19/Videos")
+        moved("/srv/u/snap/freemkv/12/Videos").as_deref(),
+        Some("/srv/u/snap/freemkv/19/Videos")
     );
     assert_eq!(
-        moved("/home/a/snap/freemkv/x2").as_deref(),
-        Some("/home/a/snap/freemkv/19"),
+        moved("/srv/u/snap/freemkv/x2").as_deref(),
+        Some("/srv/u/snap/freemkv/19"),
         "a local-install revision dir itself"
     );
 }
@@ -28,11 +28,11 @@ fn a_path_under_an_earlier_revision_moves_to_the_current_one() {
 #[test]
 fn paths_outside_another_revision_are_left_alone() {
     for path in [
-        "/home/a/snap/freemkv/19/.local/share/freemkv/keydb.cfg",
-        "/home/a/snap/freemkv/common/keydb.cfg",
-        "/home/a/snap/freemkv/current/keydb.cfg",
-        "/home/a/snap/otherapp/12/keydb.cfg",
-        "/home/a/Videos",
+        "/srv/u/snap/freemkv/19/data/freemkv/keydb.cfg",
+        "/srv/u/snap/freemkv/common/keydb.cfg",
+        "/srv/u/snap/freemkv/current/keydb.cfg",
+        "/srv/u/snap/otherapp/12/keydb.cfg",
+        "/srv/u/Videos",
         "/media/disk/rips",
         "",
     ] {
@@ -42,7 +42,7 @@ fn paths_outside_another_revision_are_left_alone() {
 
 #[test]
 fn outside_a_snap_nothing_moves() {
-    let path = "/home/a/snap/freemkv/12/keydb.cfg";
+    let path = "/srv/u/snap/freemkv/12/keydb.cfg";
     assert_eq!(rebase(path, None), None);
     assert_eq!(rebase(path, Some(Path::new("relative/19"))), None);
 }
