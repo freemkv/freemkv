@@ -4,8 +4,8 @@ use libfreemkv::disc::DiscRegion;
 #[test]
 fn unlocker_display_reports_only_the_successful_match() {
     assert_eq!(
-        super::matched_unlocker(&[("freemkv", false), ("LD", true), ("AACS", false)]),
-        Some("LD")
+        super::matched_unlocker(&[("freemkv", true), ("AACS", false)]),
+        Some("freemkv")
     );
     assert_eq!(super::matched_unlocker(&[("freemkv", false)]), None);
 }
@@ -14,8 +14,14 @@ fn unlocker_display_reports_only_the_successful_match() {
 #[test]
 fn the_unlocker_line_comes_from_the_catalog() {
     strings::set_locale("en");
-    assert_eq!(super::unlocker_line(&[("LD", true)]), "Unlocker: LD");
-    assert_eq!(super::unlocker_line(&[("LD", false)]), "Unlocker: none");
+    assert_eq!(
+        super::unlocker_line(&[("freemkv", true)]),
+        "Unlocker: freemkv"
+    );
+    assert_eq!(
+        super::unlocker_line(&[("freemkv", false)]),
+        "Unlocker: none"
+    );
     // The keys it asks for are the catalog's, so a locale translates the line.
     for key in ["disc.unlocker", "disc.unlocker_none"] {
         assert_ne!(strings::get(key), key, "{key} is not in the catalog");
