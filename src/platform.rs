@@ -106,13 +106,35 @@ mod xdg {
 /// its current revision (or `common`). A path saved under one revision therefore stops
 /// working after a refresh (freemkv#120).
 pub(crate) mod snap {
-    use std::path::Path;
+    use std::path::{Component, Path};
 
     /// `path` moved onto `user_data` (`$SNAP_USER_DATA`) when it lies under another
-    /// revision's user-data dir of the same snap. Not implemented yet: never moves.
+    /// revision's user-data dir of the same snap. `None` when it does not: the current
+    /// revision, `common`, anywhere else, or `user_data` unset.
     pub fn rebase(path: &str, user_data: Option<&Path>) -> Option<String> {
-        let _ = (path, user_data);
-        None
+        let user_data = user_data.filter(|p| p.is_absolute())?;
+        let snap_root = user_data.parent()?;
+        let current = user_data.file_name()?;
+        let mut rest = Path::new(path).strip_prefix(snap_root).ok()?.components();
+        let Some(Component::Normal(revision)) = rest.next() else {
+            return None;
+        };
+        if revision == current || !is_revision(revision.to_str()?) {
+            return None;
+        }
+        let rest = rest.as_path();
+        let moved = if rest.as_os_str().is_empty() {
+            user_data.to_path_buf()
+        } else {
+            user_data.join(rest)
+        };
+        Some(moved.to_string_lossy().into_owned())
+    }
+
+    // A revision dir: a store revision (`12`) or a locally installed one (`x3`).
+    fn is_revision(name: &str) -> bool {
+        let digits = name.strip_prefix('x').unwrap_or(name);
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
     }
 }
 

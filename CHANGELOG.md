@@ -6,6 +6,10 @@
 
 - The computer no longer goes to sleep while a disc is ripping, recovering or remuxing, like HandBrake (#115). Idle sleep only: the display can still turn off. Linux uses logind (`systemd-inhibit`/`elogind-inhibit`), macOS `caffeinate`, Windows the system power request; released as soon as the rip ends, or if freemkv quits. (CLI and app: all platforms)
 
+### Fixed
+
+- **Snap: updating the keydb works after the snap updates (#120).** A snap keeps each version's files in a separate folder (`~/snap/freemkv/<revision>`). The keydb path and output folder were saved with the old version's folder in them, which the app may no longer write to after an update, so "Update keydb" failed with "Permission denied" until a reinstall. Saved paths are now moved to the current version's folder when the app starts; a path you chose outside the snap folder is unchanged. (App: Linux snap)
+
 ## [1.8.11] — 2026-11-21
 
 ### Added
