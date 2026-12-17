@@ -957,16 +957,18 @@ define_class!(
 
         #[unsafe(method(onHomeOpen:))]
         fn on_home_open(&self, sender: Option<&AnyObject>) {
-            let Some(sender) = sender else { return };
-            let button: &NSButton = unsafe { &*(sender as *const AnyObject as *const NSButton) };
+            let Some(button) = sender.and_then(|s| s.downcast_ref::<NSButton>()) else {
+                return;
+            };
             let source = self.ivars().app.borrow().home_drive_source(button.tag() as usize);
             if let Some(source) = source { self.step(|a| a.open(&source)); }
         }
 
         #[unsafe(method(onHomePreferred:))]
         fn on_home_preferred(&self, sender: Option<&AnyObject>) {
-            let Some(sender) = sender else { return };
-            let button: &NSButton = unsafe { &*(sender as *const AnyObject as *const NSButton) };
+            let Some(button) = sender.and_then(|s| s.downcast_ref::<NSButton>()) else {
+                return;
+            };
             self.step(|a| a.prefer_home_drive(button.tag() as usize));
         }
 

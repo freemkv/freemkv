@@ -66,13 +66,23 @@ impl From<&Link> for Wire {
     }
 }
 
+/// The ISO's size and modification time, distinguishing missing/non-file (`Ok(None)`)
+/// from transient stat I/O errors (`Err(e)`).
+pub(crate) fn probe_iso_stamp(iso: &Path) -> std::io::Result<Option<Stamp>> {
+    match std::fs::metadata(iso) {
+        Ok(meta) if meta.is_file() => Ok(Some(Stamp {
+            size: meta.len(),
+            modified: meta.modified()?,
+        })),
+        Ok(_) => Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 /// The ISO's size and modification time, following a symlinked ISO as the scan does.
 pub(crate) fn iso_stamp(iso: &Path) -> Option<Stamp> {
-    let meta = std::fs::metadata(iso).ok().filter(|m| m.is_file())?;
-    Some(Stamp {
-        size: meta.len(),
-        modified: meta.modified().ok()?,
-    })
+    probe_iso_stamp(iso).ok().flatten()
 }
 
 /// MKV path to the ISO it was ripped from. Missing or unreadable reads as empty.

@@ -247,7 +247,7 @@ fn fmt_err_str(s: &str) -> String {
                 let sector = data.split_whitespace().next().unwrap_or(data);
                 strings::fmt(&key, &[("detail", sector)])
             } else {
-                strings::fmt(&key, &[("detail", data)])
+                strings::fmt(&key, &[("detail", data), ("path", data)])
             };
             return format!("{code_part} {localized}");
         }
@@ -1436,7 +1436,11 @@ fn source_stem(sources: Option<&[String]>, indices: &[usize], idx: usize) -> Opt
     };
     let stem = stem_of(idx)?;
     let clash = indices.iter().any(|&other| {
-        other != idx && stem_of(other).is_some_and(|s| s.eq_ignore_ascii_case(&stem))
+        other != idx
+            && match stem_of(other) {
+                Some(s) => s.eq_ignore_ascii_case(&stem),
+                None => format!("t{}", other + 1).eq_ignore_ascii_case(&stem),
+            }
     });
     (!clash).then_some(stem)
 }
@@ -2495,8 +2499,12 @@ pub(crate) fn layer_break_file(
     let layer_break = map.layer_break?;
     let name = iso.file_name()?.to_str()?;
     let side = iso.with_extension("dvd");
-    // An image itself named `*.dvd` would be overwritten.
-    if side == iso {
+    // An image itself named `*.dvd` (any case, for case-insensitive filesystems) would be overwritten.
+    if side == iso
+        || iso
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("dvd"))
+    {
         return None;
     }
     Some((side, libfreemkv::imgburn_dvd_descriptor(layer_break, name)))

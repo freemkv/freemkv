@@ -146,21 +146,17 @@ fn log_patch_failure(device: &str, user_halt: &AtomicBool, pass: u32, e: &libfre
         );
 
         // Provide actionable guidance based on error type
-        if e.code() == 4000 && e.is_scsi_transport_failure() {
+        if e.is_scsi_transport_failure() {
             crate::server::log::device_log(
                 device,
                 "ACTION_REQUIRED: Transport failure detected — USB bridge crashed. Eject disc and power-cycle drive before retrying.",
             );
-        } else if e.code() >= 6000
-            && e.scsi_sense()
-                .map(|s| s.is_hardware_error())
-                .unwrap_or(false)
-        {
+        } else if e.scsi_sense().is_some_and(|s| s.is_hardware_error()) {
             crate::server::log::device_log(
                 device,
                 "ACTION_REQUIRED: Drive hardware error detected — drive may be failing. Consider replacing optical drive.",
             );
-        } else if e.code() == 4000 && e.scsi_sense().map(|s| s.asc == 0x20).unwrap_or(false) {
+        } else if e.scsi_sense().is_some_and(|s| s.asc == 0x20) {
             crate::server::log::device_log(
                 device,
                 "ACTION_REQUIRED: ILLEGAL REQUEST (ASC=0x20) — drive firmware wedged. Power-cycle USB drive to clear state.",

@@ -1453,12 +1453,12 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
     let mut probe_fail = ProbeFailTracker::default();
     let mut device_first_seen: std::collections::HashMap<String, std::time::Instant> =
         std::collections::HashMap::new();
+    let initial_seen = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(60))
+        .unwrap_or_else(std::time::Instant::now);
     for d in &initial_drives {
         let key = device_key(&d.path);
-        device_first_seen.insert(
-            key,
-            std::time::Instant::now() - std::time::Duration::from_secs(60),
-        );
+        device_first_seen.insert(key, initial_seen);
     }
 
     tracing::info!(
@@ -5462,11 +5462,7 @@ pub fn eject_drive(device_path: &str) -> Result<(), libfreemkv::Error> {
     }
     let second = match freemkv_engine::drive::open(std::path::Path::new(device_path)) {
         Ok(drive) => libfreemkv::DiscSession::from_drive(drive).finish(libfreemkv::Finish::Eject),
-        Err(e) => {
-            crate::server::log::device_log(dev, &format!("eject skipped — drive open failed: {e}"));
-            tracing::warn!(device = %dev, error = %e, "eject skipped — drive open failed");
-            return Err(e);
-        }
+        Err(e) => Err(e),
     };
     let verdict = eject_verdict(first_failed, second);
     if let Err(e) = &verdict {

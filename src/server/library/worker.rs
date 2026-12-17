@@ -430,6 +430,14 @@ fn planning_source_stamp(iso: &Path) -> std::io::Result<crate::server::util::Sta
     super::links::iso_stamp(iso).ok_or_else(source_review)
 }
 
+// True only when the ISO is proven missing or replaced, never on transient stat I/O errors.
+fn source_stamp_changed(iso: &Path, expected: Option<crate::server::util::Stamp>) -> bool {
+    let Some(expected) = expected else {
+        return true;
+    };
+    matches!(super::links::probe_iso_stamp(iso), Ok(actual) if actual != Some(expected))
+}
+
 fn check_source_stamp(
     iso: &Path,
     expected: Option<crate::server::util::Stamp>,
@@ -1115,16 +1123,19 @@ fn remux_planned_with_scan(
         }
         if !sink.lib.queue.begin_output(job.id, &output.id) {
             // Done before; its link may not have been written. Never vouch for the file there now.
-            if !landed_by_this_job(&sink.lib.config_dir, &job.iso, &targets[ordinal])
-                && let Err(e) = super::links::record_frozen_output(
-                    &sink.lib.config_dir,
-                    &targets[ordinal],
-                    &job.iso,
-                    None,
-                    episode,
-                    output_source,
-                )
-            {
+            if !landed_by_this_job_for(
+                &sink.lib.config_dir,
+                &job.iso,
+                output_source,
+                &targets[ordinal],
+            ) && let Err(e) = super::links::record_frozen_output(
+                &sink.lib.config_dir,
+                &targets[ordinal],
+                &job.iso,
+                None,
+                episode,
+                output_source,
+            ) {
                 return Ending::Failed(links_not_saved(&targets[ordinal], &e));
             }
             continue;
@@ -1219,7 +1230,7 @@ fn remux_planned_with_scan(
                 if sink.landing_source_changed()
                     || (staged.is_none()
                         && deliver::kept_of(&e).is_some()
-                        && check_source_stamp(&job.iso, job.source_stamp).is_err()) =>
+                        && source_stamp_changed(&job.iso, job.source_stamp)) =>
             {
                 if let Err(error) = keep_unproven_staged(sink, job.id, &output.id, &e) {
                     sink.lib
@@ -1429,13 +1440,23 @@ fn landed_before(progress: &super::queue::OutputProgress, target: &Path) -> bool
 // True when links.json maps `target` to the job's ISO with the file there now: an earlier
 // run of this job landed it after the owned files were captured.
 fn landed_by_this_job(config_dir: &Path, iso: &Path, target: &Path) -> bool {
+    landed_by_this_job_for(config_dir, iso, None, target)
+}
+
+fn landed_by_this_job_for(
+    config_dir: &Path,
+    iso: &Path,
+    frozen_source: Option<crate::server::util::Stamp>,
+    target: &Path,
+) -> bool {
     let Some(link) = super::links::entries(config_dir).remove(target) else {
         return false;
     };
     link.iso == iso
-        && link
-            .iso_stamp
-            .is_none_or(|then| Some(then) == super::links::iso_stamp(iso))
+        && link.iso_stamp.is_none_or(|then| match frozen_source {
+            Some(frozen) => then == frozen,
+            None => Some(then) == super::links::iso_stamp(iso),
+        })
         && link.stamp.is_some()
         && matches!(super::owned::present(target), Ok(super::owned::Present::File(s)) if Some(s) == link.stamp)
 }

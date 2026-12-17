@@ -1431,9 +1431,21 @@ fn resume_remux_within<S>(
             ..Default::default()
         }];
     }
+    let whole_iso_plan = saved_whole_iso || super::output_is_iso_image(&cfg_read.output_format);
     if let Some(saved) = saved_state.filter(|s| s.replan_required) {
-        let outputs = if saved_whole_iso {
-            plan_outputs.clone()
+        let outputs = if whole_iso_plan {
+            if plan_outputs.is_empty() {
+                vec![staging::Output {
+                    filename: iso_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    ..Default::default()
+                }]
+            } else {
+                plan_outputs.clone()
+            }
         } else {
             let title = if saved.title.is_empty() {
                 &display_name
@@ -1483,7 +1495,7 @@ fn resume_remux_within<S>(
             reset_status_after_ripping(device, "idle", &display_name, "", "", Some(e.to_string()));
             return;
         }
-        if !saved_whole_iso {
+        if !whole_iso_plan {
             remove_superseded_outputs(
                 device,
                 &staging_dir,
@@ -2272,102 +2284,114 @@ fn resume_remux_within<S>(
     if is_fanout && !is_network {
         // The engine's episode loop: a failed episode is dropped (its partial file deleted)
         // and the rest still deliver; a Stop ends it.
+        struct DeviceHaltSink<'a>(&'a str);
+        impl freemkv_engine::Sink for DeviceHaltSink<'_> {
+            fn should_cancel(&self) -> bool {
+                super::device_halt(self.0).is_some_and(|h| h.is_cancelled())
+            }
+        }
+        let ep_sink = DeviceHaltSink(device);
         let episodes: Vec<usize> = (1..plan_outputs.len()).collect();
-        let episodes_outcome =
-            freemkv_engine::run_episodes(&episodes, &freemkv_engine::NoopSink, |i| {
-                let extra = &plan_outputs[i];
-                let ep_output_path = format!("{staging_str}/{}", extra.filename);
-                // Best-effort delete of any partial/undurable output for this episode,
-                // so a failed episode is never left on disk for the mover to file.
-                let drop_partial = |reason: &str| {
-                    let _ = std::fs::remove_file(&ep_output_path);
-                    crate::server::log::device_log(
-                        device,
-                        &format!(
-                            "TV episode E{:02} {reason} — dropped (best-guess auto)",
-                            extra.episode.unwrap_or(0)
-                        ),
-                    );
-                };
-                let Some(ep_title) = disc.titles.get(extra.title_index).cloned() else {
-                    drop_partial(&format!(
-                        "title index {} not present on the disc",
-                        extra.title_index
-                    ));
-                    return Err(std::io::Error::other("title not on the disc").into());
-                };
-                let ep_bps: f64 = freemkv_engine::title_bytes_per_sec(&ep_title);
-                let ep_dest_url = resume_destination(&cfg_read, &ep_output_path);
-                let ep_inputs = super::mux::MuxInputs {
+        let episodes_outcome = freemkv_engine::run_episodes(&episodes, &ep_sink, |i| {
+            let extra = &plan_outputs[i];
+            let ep_output_path = format!("{staging_str}/{}", extra.filename);
+            // Best-effort delete of any partial/undurable output for this episode,
+            // so a failed episode is never left on disk for the mover to file.
+            let drop_partial = |reason: &str| {
+                let _ = std::fs::remove_file(&ep_output_path);
+                crate::server::log::device_log(
                     device,
-                    display_name: display_name.clone(),
-                    disc_format: disc_format.clone(),
-                    tmdb_title: tmdb_title.clone(),
-                    tmdb_year,
-                    tmdb_poster: tmdb_poster.clone(),
-                    tmdb_overview: tmdb_overview.clone(),
-                    duration: crate::server::util::format_duration_hm(ep_title.duration_secs),
-                    codecs: state_codecs.clone(),
-                    filename: extra.filename.clone(),
-                    total_bytes,
-                    title_bytes_per_sec: ep_bps,
-                    total_passes: cfg_read.max_retries.saturating_add(2),
-                    bytes_total_disc: disc.capacity_bytes,
-                    max_retries: cfg_read.max_retries,
-                    bytes_unreadable_at_mux: map.stats().bytes_unreadable,
-                    dest_url: ep_dest_url,
-                    batch,
-                    staging_disc_dir: staging_dir.clone(),
-                    // Extra episodes share the disc's captured ISO; per-title sweep
-                    // damage isn't separately tracked (auto/best-guess).
-                    sweep_damage: super::mux::SweepDamageSnapshot::default(),
-                };
-                let ep_src = super::mux::IsoMuxSource {
-                    image: &image,
-                    title_index: extra.title_index,
-                };
-                let ep_atomics = super::mux::MuxAtomics {
-                    latest_bytes_read: Arc::new(AtomicU64::new(0)),
-                    rip_last_lba: Arc::new(AtomicU64::new(0)),
-                    rip_current_batch: Arc::new(AtomicU16::new(batch)),
-                    wd_last_frame: Arc::new(AtomicU64::new(crate::server::util::epoch_secs())),
-                    wd_bytes: Arc::new(AtomicU64::new(0)),
-                    input_errors: Arc::new(AtomicU32::new(0)),
-                };
-                match super::mux::mux_iso(ep_inputs, ep_src, ep_atomics) {
-                    Ok(o) if o.output_opened && o.completed => {
-                        // Durability gate, same standard as the primary output: only
-                        // an episode that fsync'd to stable storage is delivered. A
-                        // possibly-truncated episode to the mover.
-                        if staging::fsync_output_file(std::path::Path::new(&ep_output_path)) {
-                            delivered.push(extra.clone());
-                            crate::server::log::device_log(
-                                device,
-                                &format!(
-                                    "TV episode E{:02} muxed → {}",
-                                    extra.episode.unwrap_or(0),
-                                    extra.filename
-                                ),
-                            );
-                            Ok(())
-                        } else {
-                            drop_partial("output not durable (fsync failed)");
-                            Err(std::io::Error::other("output not durable").into())
-                        }
-                    }
-                    Ok(_) => {
-                        drop_partial("did not complete muxing");
-                        Err(std::io::Error::other("did not complete muxing").into())
-                    }
-                    Err(e) => {
-                        drop_partial(&format!("mux failed ({e})"));
-                        Err(e.into())
+                    &format!(
+                        "TV episode E{:02} {reason} — dropped (best-guess auto)",
+                        extra.episode.unwrap_or(0)
+                    ),
+                );
+            };
+            let Some(ep_title) = disc.titles.get(extra.title_index).cloned() else {
+                drop_partial(&format!(
+                    "title index {} not present on the disc",
+                    extra.title_index
+                ));
+                return Err(std::io::Error::other("title not on the disc").into());
+            };
+            let ep_bps: f64 = freemkv_engine::title_bytes_per_sec(&ep_title);
+            let ep_dest_url = resume_destination(&cfg_read, &ep_output_path);
+            let ep_inputs = super::mux::MuxInputs {
+                device,
+                display_name: display_name.clone(),
+                disc_format: disc_format.clone(),
+                tmdb_title: tmdb_title.clone(),
+                tmdb_year,
+                tmdb_poster: tmdb_poster.clone(),
+                tmdb_overview: tmdb_overview.clone(),
+                duration: crate::server::util::format_duration_hm(ep_title.duration_secs),
+                codecs: state_codecs.clone(),
+                filename: extra.filename.clone(),
+                total_bytes,
+                title_bytes_per_sec: ep_bps,
+                total_passes: cfg_read.max_retries.saturating_add(2),
+                bytes_total_disc: disc.capacity_bytes,
+                max_retries: cfg_read.max_retries,
+                bytes_unreadable_at_mux: map.stats().bytes_unreadable,
+                dest_url: ep_dest_url,
+                batch,
+                staging_disc_dir: staging_dir.clone(),
+                // Extra episodes share the disc's captured ISO; per-title sweep
+                // damage isn't separately tracked (auto/best-guess).
+                sweep_damage: super::mux::SweepDamageSnapshot::default(),
+            };
+            let ep_src = super::mux::IsoMuxSource {
+                image: &image,
+                title_index: extra.title_index,
+            };
+            let ep_atomics = super::mux::MuxAtomics {
+                latest_bytes_read: Arc::new(AtomicU64::new(0)),
+                rip_last_lba: Arc::new(AtomicU64::new(0)),
+                rip_current_batch: Arc::new(AtomicU16::new(batch)),
+                wd_last_frame: Arc::new(AtomicU64::new(crate::server::util::epoch_secs())),
+                wd_bytes: Arc::new(AtomicU64::new(0)),
+                input_errors: Arc::new(AtomicU32::new(0)),
+            };
+            match super::mux::mux_iso(ep_inputs, ep_src, ep_atomics) {
+                Ok(o) if o.output_opened && o.completed => {
+                    // Durability gate, same standard as the primary output: only
+                    // an episode that fsync'd to stable storage is delivered. A
+                    // possibly-truncated episode to the mover.
+                    if staging::fsync_output_file(std::path::Path::new(&ep_output_path)) {
+                        delivered.push(extra.clone());
+                        crate::server::log::device_log(
+                            device,
+                            &format!(
+                                "TV episode E{:02} muxed → {}",
+                                extra.episode.unwrap_or(0),
+                                extra.filename
+                            ),
+                        );
+                        Ok(())
+                    } else {
+                        drop_partial("output not durable (fsync failed)");
+                        Err(std::io::Error::other("output not durable").into())
                     }
                 }
-            });
+                Ok(_) => {
+                    if super::device_halt(device).is_some_and(|h| h.is_cancelled()) {
+                        let _ = std::fs::remove_file(&ep_output_path);
+                        return Err(std::io::Error::from(libfreemkv::Error::Halted).into());
+                    }
+                    drop_partial("did not complete muxing");
+                    Err(std::io::Error::other("did not complete muxing").into())
+                }
+                Err(e) => {
+                    drop_partial(&format!("mux failed ({e})"));
+                    Err(e.into())
+                }
+            }
+        });
         // A Stop is not a dropped episode: nothing is handed off and staging stays
         // intact for the next resume, as for a Stop during the primary mux.
-        if matches!(episodes_outcome, freemkv_engine::RipOutcome::Halted) {
+        if matches!(episodes_outcome, freemkv_engine::RipOutcome::Halted)
+            || super::device_halt(device).is_some_and(|h| h.is_cancelled())
+        {
             crate::server::log::device_log(
                 device,
                 "Auto-resume mux stopped by user; staging preserved.",

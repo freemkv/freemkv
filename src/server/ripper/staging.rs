@@ -652,7 +652,8 @@ fn metadata_changes_plan(st: &DiscState, metadata: &UserMetadata) -> bool {
     // An unknown detected type already reads as Movie; a TV plan also names its season.
     let resolved = MediaMetadata::resolve(&metadata.as_media(), None, &st.labels());
     let tv = metadata.media_type.is_tv();
-    st.media_type != metadata.media_type
+    let current_kind = st.resolved_media().kind.unwrap_or(st.media_type);
+    current_kind != metadata.media_type
         || (tv && st.tmdb_id != metadata.tmdb_id)
         || (tv && (st.season != resolved.season || st.disc_number != resolved.disc))
         || st.episode_start != metadata.episode_start
@@ -674,7 +675,12 @@ fn apply_user_metadata(st: &mut DiscState) {
             st.state = StagingState::Done;
         }
     }
-    if st.replan_required && matches!(st.state, StagingState::Done | StagingState::Completed) {
+    if st.replan_required
+        && matches!(
+            st.state,
+            StagingState::Done | StagingState::Completed | StagingState::Review
+        )
+    {
         st.state = StagingState::Ripped;
     }
 }
@@ -2939,7 +2945,10 @@ fn reset_capture_with(
     };
     let keep = !verified_identity.is_empty()
         || old.as_ref().is_some_and(|s| {
-            !s.disc_identity.is_empty() || s.user_metadata.is_some() || !s.title.is_empty()
+            !s.disc_identity.is_empty()
+                || s.user_metadata.is_some()
+                || s.title_pick.is_some()
+                || !s.title.is_empty()
         });
     let old = old.unwrap_or_else(|| DiscState::new(StagingState::Stopped));
     if !verified_identity.is_empty()
@@ -3024,7 +3033,10 @@ fn finish_interrupted_reset_owned(dir: &Path) -> io::Result<bool> {
         StateRead::Valid(st) if st.reset_in_progress => *st,
         _ => return Ok(false),
     };
-    let keep = !st.disc_identity.is_empty() || st.user_metadata.is_some() || !st.title.is_empty();
+    let keep = !st.disc_identity.is_empty()
+        || st.user_metadata.is_some()
+        || st.title_pick.is_some()
+        || !st.title.is_empty();
     complete_reset(dir, st, keep)?;
     Ok(true)
 }

@@ -3734,11 +3734,20 @@ impl App {
     // Only the Linux ready screen offers a per-drive Eject; the other shells leave this unused.
     #[allow(dead_code)]
     pub fn eject_home_drive(&mut self, index: usize) -> Vec<Effect> {
-        if !self.source.is_empty() || self.running() || self.opening() || self.ejecting.is_some() {
+        if !self.source.is_empty()
+            || self.running()
+            || self.opening()
+            || self.probe.is_some()
+            || self.ejecting.is_some()
+        {
             return vec![Effect::Redraw];
         }
         match self.home_drive_source(index) {
-            Some(source) => self.eject_source(source),
+            Some(source) => {
+                self.home_generation = self.home_generation.wrapping_add(1);
+                self.home_discovery = None;
+                self.eject_source(source)
+            }
             None => Vec::new(),
         }
     }
@@ -5217,6 +5226,7 @@ impl DiscDetails {
     pub fn operator(&self, label: &str) -> freemkv_engine::metadata::MediaMetadata {
         let number = |s: &str| s.trim().parse::<u16>().ok();
         let name = self.name.trim();
+        let is_movie = self.kind == Some(freemkv_engine::metadata::MediaKind::Movie);
         freemkv_engine::metadata::MediaMetadata {
             title: if name == label.trim() {
                 String::new()
@@ -5225,9 +5235,13 @@ impl DiscDetails {
             },
             year: number(&self.year).unwrap_or(0),
             tmdb_id: 0,
-            season: number(&self.season),
-            disc: number(&self.disc).filter(|n| *n > 0),
-            episode_start: number(&self.first_episode).filter(|n| *n > 0),
+            season: (!is_movie).then(|| number(&self.season)).flatten(),
+            disc: (!is_movie)
+                .then(|| number(&self.disc).filter(|n| *n > 0))
+                .flatten(),
+            episode_start: (!is_movie)
+                .then(|| number(&self.first_episode).filter(|n| *n > 0))
+                .flatten(),
             kind: self.kind,
         }
     }
@@ -5235,6 +5249,7 @@ impl DiscDetails {
     /// The first number field holding something that is not a number it allows: Year and
     /// Season may be 0, Disc and First episode may not. `(field, text)`.
     pub fn bad_number(&self) -> Option<(DetailField, String)> {
+        let is_movie = self.kind == Some(freemkv_engine::metadata::MediaKind::Movie);
         [
             (DetailField::Year, true),
             (DetailField::Season, true),
@@ -5242,6 +5257,7 @@ impl DiscDetails {
             (DetailField::FirstEpisode, false),
         ]
         .into_iter()
+        .filter(|(field, _)| !is_movie || *field == DetailField::Year)
         .map(|(field, zero)| (field, self.get(field).trim(), zero))
         .find(|(_, text, zero)| {
             !text.is_empty() && !text.parse::<u16>().is_ok_and(|n| *zero || n > 0)

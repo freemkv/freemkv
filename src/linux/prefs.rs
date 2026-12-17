@@ -410,11 +410,15 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
     });
     prefs.window.add_controller(click);
     // Connected after `populate`, so filling the form is not a language pick.
-    let (me, p) = (shell.clone(), prefs.clone());
+    let (me, p) = (Rc::downgrade(shell), Rc::downgrade(&prefs));
     language.connect_selected_notify(move |_| {
         let (me, p) = (me.clone(), p.clone());
         // Deferred: the rebuild destroys the row whose signal is running.
-        glib::idle_add_local_once(move || p.apply_language(&me));
+        glib::idle_add_local_once(move || {
+            if let (Some(me), Some(p)) = (me.upgrade(), p.upgrade()) {
+                p.apply_language(&me);
+            }
+        });
     });
     let (me, p) = (shell.clone(), prefs.clone());
     window.connect_close_request(move |_| {

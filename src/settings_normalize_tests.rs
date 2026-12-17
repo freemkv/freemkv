@@ -515,9 +515,11 @@ fn debug_shows_the_startup_choice_and_hides_the_secrets() {
 #[test]
 fn paths_saved_under_an_earlier_snap_revision_load_under_the_current_one() {
     let current = std::path::Path::new("/srv/u/snap/freemkv/19");
-    let mut s = Settings::default();
-    s.keydb_path = "/srv/u/snap/freemkv/12/data/freemkv/keydb.cfg".into();
-    s.dest_dir = "/srv/u/snap/freemkv/12/Videos".into();
+    let mut s = Settings {
+        keydb_path: "/srv/u/snap/freemkv/12/data/freemkv/keydb.cfg".into(),
+        dest_dir: "/srv/u/snap/freemkv/12/Videos".into(),
+        ..Default::default()
+    };
     s.normalize_in(Some(current));
     assert_eq!(
         s.keydb_path,
@@ -525,9 +527,11 @@ fn paths_saved_under_an_earlier_snap_revision_load_under_the_current_one() {
     );
     assert_eq!(s.dest_dir, "/srv/u/snap/freemkv/19/Videos");
 
-    let mut s = Settings::default();
-    s.keydb_path = "/srv/u/keys/keydb.cfg".into();
-    s.dest_dir = "/media/disk/rips".into();
+    let mut s = Settings {
+        keydb_path: "/srv/u/keys/keydb.cfg".into(),
+        dest_dir: "/media/disk/rips".into(),
+        ..Default::default()
+    };
     s.normalize_in(Some(current));
     assert_eq!(s.keydb_path, "/srv/u/keys/keydb.cfg");
     assert_eq!(s.dest_dir, "/media/disk/rips");

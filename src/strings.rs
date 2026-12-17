@@ -131,7 +131,13 @@ pub fn presentation_language_unknown(value: &str) -> String {
 pub fn drive_label(d: &libfreemkv::DriveInfo) -> String {
     let printable = |s: &str| -> String {
         s.chars()
-            .map(|c| if c.is_control() { '\u{fffd}' } else { c })
+            .map(|c| {
+                if is_unsafe_display_char(c) {
+                    '\u{fffd}'
+                } else {
+                    c
+                }
+            })
             .collect()
     };
     format!(
@@ -145,7 +151,7 @@ pub fn drive_label(d: &libfreemkv::DriveInfo) -> String {
 /// `"{name}  {label}"` (two spaces): the OS name and model, which tell identical drives apart.
 #[allow(dead_code)]
 pub fn drive_display(d: &libfreemkv::DriveInfo) -> String {
-    format!("{}  {}", d.name(), drive_label(d))
+    format!("{}  {}", sanitize_display(d.name()), drive_label(d))
 }
 
 /// One listing line: [`drive_display`], plus the device path when it differs from the name.
@@ -154,7 +160,7 @@ pub fn drive_list_line(d: &libfreemkv::DriveInfo) -> String {
     if d.name() == d.path {
         drive_display(d)
     } else {
-        format!("{}  {}", drive_display(d), d.path)
+        format!("{}  {}", drive_display(d), sanitize_display(&d.path))
     }
 }
 

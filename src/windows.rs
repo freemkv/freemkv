@@ -64,7 +64,7 @@ const ID_PICK_SUBS: u16 = 1018;
 const ID_DETAILS_KIND: u16 = 1019;
 const ID_DETAILS_EDIT: u16 = 1020;
 /// "Open folder…" on the empty page, beside "Open file or ISO…".
-const ID_OPEN_FOLDER_EMPTY: u16 = 1021;
+const ID_OPEN_FOLDER_EMPTY: u16 = 1025;
 
 // Menu command ids. `cmd_for` maps these to core commands, so the enable/
 // disable rule lives in `ui::blocked_while_running` and cannot disagree with
@@ -4430,6 +4430,9 @@ impl Shell {
         for (l, text) in self.lbl_pick.iter().zip(crate::ui::pick_labels()) {
             let _ = l.hwnd().SetWindowText(&format!("{text}:"));
         }
+        for (l, text) in self.lbl_details.iter().zip(crate::ui::details_labels()) {
+            let _ = l.hwnd().SetWindowText(&format!("{text}:"));
+        }
         let _ = self
             .grp_prog
             .hwnd()
@@ -4455,6 +4458,7 @@ impl Shell {
         self.memo.borrow_mut().formats.clear();
         self.memo.borrow_mut().rows = None;
         self.memo.borrow_mut().pick = None;
+        self.memo.borrow_mut().details = None;
         self.memo.borrow_mut().free_line = None;
         // The rebuilt menu bar starts all-enabled.
         self.memo.borrow_mut().menu_running = None;
