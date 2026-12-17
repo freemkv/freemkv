@@ -638,7 +638,7 @@ fn settings_page(
         let rows = chooser_rows(&root);
         let expected = match page {
             "gui.tab.output" => 2,
-            "gui.tab.selection" => 4,
+            "gui.tab.selection" => 5,
             "gui.tab.advanced" => 2,
             _ => 1,
         };
