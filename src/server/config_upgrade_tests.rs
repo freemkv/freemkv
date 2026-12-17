@@ -38,6 +38,7 @@ fn v1_8_3_settings_load_every_field_unchanged() {
     }
     // Fields v1.8.3 never wrote take their defaults.
     assert_eq!(cfg.presentation_language, "");
+    assert_eq!(cfg.default_audio_language, "");
     assert_eq!(cfg.webhook_urls.len(), 2);
     assert_eq!(
         cfg.webhook_urls[0]

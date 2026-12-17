@@ -32,6 +32,7 @@ fn req(source: &str, out: &std::path::Path, format: &str) -> RipRequest {
         keys: KeyConfig::default(),
         seed: None,
         vid_from: None,
+        default_audio_language: None,
     }
 }
 

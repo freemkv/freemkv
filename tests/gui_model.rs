@@ -1694,6 +1694,7 @@ fn a_failed_run_always_finishes_and_is_reported_as_failed() {
             keys: KeyConfig::default(),
             seed: None,
             vid_from: None,
+            default_audio_language: None,
         },
         state.clone(),
     );

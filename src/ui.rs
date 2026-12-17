@@ -1029,12 +1029,23 @@ pub fn canonical_lang_code(tag: &str) -> Option<String> {
     {
         return Some((*code).to_string());
     }
-    isolang::Language::from_639_1(&lower)
-        .or_else(|| isolang::Language::from_639_3(&lower))
+    let base = lower.split(['-', '_']).next().unwrap_or(&lower);
+    if let Some(code) = match base {
+        "iw" => Some("heb"),
+        "in" => Some("ind"),
+        "ji" => Some("yid"),
+        "jw" => Some("jav"),
+        "mo" => Some("ron"),
+        _ => None,
+    } {
+        return Some(code.to_string());
+    }
+    isolang::Language::from_639_1(base)
+        .or_else(|| isolang::Language::from_639_3(base))
         // 639-2/B bibliographic (`ger`, `fre`, `dut`, …) → its /T form, then resolve.
         // `isolang` only knows /T; without this, e.g. `ger` fell through to the
         // verbatim fallback, adding an unofferable duplicate row instead of ticking German.
-        .or_else(|| bib_to_terminologic(&lower).and_then(isolang::Language::from_639_3))
+        .or_else(|| bib_to_terminologic(base).and_then(isolang::Language::from_639_3))
         // English name, matched case-insensitively: `from_name` is exact-case
         // (`from_name("german")` misses), so a lowercased settings value or a
         // name outside PICKER_LANGUAGES would otherwise fall through.
@@ -1101,6 +1112,11 @@ pub fn valid_presentation_language(tag: &str) -> bool {
 /// Settings row label for the presentation-language field, shared by all shells.
 pub fn presentation_language_label() -> String {
     crate::strings::get_or("gui.set.presentation_language", "Presentation language:")
+}
+
+/// Settings row label for the default output audio language dropdown, shared by all shells.
+pub fn default_audio_language_label() -> String {
+    crate::strings::get("gui.set.default_audio_language")
 }
 
 /// The hint under that field: what a blank box does.
@@ -2049,6 +2065,13 @@ pub fn enum_options(key: &str) -> Vec<(&'static str, String)> {
                 ),
                 _ => (*code, (*endonym).to_string()),
             })
+            .collect(),
+        "default_audio_language" => std::iter::once(("", g("gui.set.default_audio_disc_default")))
+            .chain(
+                PICKER_LANGUAGES
+                    .iter()
+                    .map(|&(code, _)| (code, lang_display_name(code))),
+            )
             .collect(),
         _ => vec![],
     }
@@ -4125,6 +4148,11 @@ impl App {
                 &crate::strings::presentation_language_unknown(&tag),
             );
         }
+        if edited.default_audio_language.trim().is_empty() {
+            edited.default_audio_language.clear();
+        } else if let Some(code) = canonical_lang_code(&edited.default_audio_language) {
+            edited.default_audio_language = code;
+        }
         self.settings = edited.clone();
         edited
     }
@@ -4615,6 +4643,8 @@ impl App {
                 keys: KeyConfig::from_settings(&self.settings),
                 seed: self.seed.clone(),
                 vid_from,
+                default_audio_language: (!self.settings.default_audio_language.trim().is_empty())
+                    .then(|| self.settings.default_audio_language.clone()),
             },
             state,
         );

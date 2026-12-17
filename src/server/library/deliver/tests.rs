@@ -849,6 +849,7 @@ fn a_replace_whose_target_cannot_be_examined_fails_before_muxing() {
         streams: Default::default(),
         target: target.clone(),
         replace: true,
+        default_audio_language: None,
     };
     let muxed = AtomicBool::new(false);
     let result = remux_via_stage(

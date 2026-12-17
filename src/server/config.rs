@@ -174,6 +174,9 @@ pub struct Config {
     /// Content presentation language; empty leaves selection policy unspecified.
     #[serde(default)]
     pub presentation_language: String,
+    /// Default audio language in output MKV files; empty keeps the disc's default.
+    #[serde(default)]
+    pub default_audio_language: String,
     /// Fan a TV disc out to one output per episode (multi-pass rips) from its authored title
     /// evidence; missing proof requires review. Disc N of a season starts at episode
     /// (N-1)×(episodes on the disc)+1, as in 1.8.3, moved to where TMDB's runtimes clearly
@@ -289,6 +292,7 @@ impl std::fmt::Debug for Config {
             .field("min_length_secs", &self.min_length_secs)
             .field("main_feature", &self.main_feature)
             .field("presentation_language", &self.presentation_language)
+            .field("default_audio_language", &self.default_audio_language)
             .field("tv_auto", &self.tv_auto)
             .field("auto_eject", &self.auto_eject)
             .field("on_insert", &self.on_insert)
@@ -356,6 +360,15 @@ impl Config {
     }
     pub fn settings_file(&self) -> String {
         format!("{}/settings.json", self.autorip_dir)
+    }
+    pub(crate) fn resolved_default_audio_language(&self) -> Option<String> {
+        let trimmed = self.default_audio_language.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("und") {
+            return None;
+        }
+        Some(
+            freemkv_engine::canonical_language_code(trimmed).unwrap_or_else(|| trimmed.to_string()),
+        )
     }
 }
 

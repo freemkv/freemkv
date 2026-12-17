@@ -1204,6 +1204,7 @@ fn remux_planned_with_scan(
             streams: freemkv_engine::StreamChoice::default(),
             target: target.clone(),
             replace,
+            default_audio_language: cfg.resolved_default_audio_language(),
         };
         sink.lib.set_running(|running| {
             if let Some(running) = running.as_mut().filter(|r| r.job_id == job.id) {

@@ -964,6 +964,7 @@ fn inputs_for<'a>(device: &'a str, dest: &std::path::Path) -> MuxInputs<'a> {
         batch: 60,
         staging_disc_dir: dest.parent().unwrap().to_path_buf(),
         sweep_damage: SweepDamageSnapshot::default(),
+        default_audio_language: None,
     }
 }
 

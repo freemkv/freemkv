@@ -36,6 +36,8 @@ pub struct Settings {
     /// them starts ticked. Empty (the default) = today's behaviour, every
     /// track ticked.
     pub audio_langs: String,
+    /// Optional default output audio track language (canonical ISO 639-3, or `""` for disc default).
+    pub default_audio_language: String,
     /// Content presentation language; independent of retained audio and UI locale.
     pub presentation_language: String,
     /// Preferred NON-FORCED subtitle languages, same shape as `audio_langs`.
@@ -107,6 +109,7 @@ impl std::fmt::Debug for Settings {
             .field("selection", &self.selection)
             .field("min_title_secs", &self.min_title_secs)
             .field("audio_langs", &self.audio_langs)
+            .field("default_audio_language", &self.default_audio_language)
             .field("presentation_language", &self.presentation_language)
             .field("sub_langs", &self.sub_langs)
             .field("forced_sub_langs", &self.forced_sub_langs)
@@ -158,6 +161,7 @@ impl Default for Settings {
             // Empty = no preference = exactly the pre-1.6.2 behaviour: a
             // ticked title ticks every one of its streams.
             audio_langs: String::new(),
+            default_audio_language: String::new(),
             presentation_language: String::new(),
             sub_langs: String::new(),
             forced_sub_langs: String::new(),
@@ -340,6 +344,7 @@ impl Settings {
             "selection" => self.selection.clone(),
             "min_title_secs" => self.min_title_secs.clone(),
             "audio_langs" => self.audio_langs.clone(),
+            "default_audio_language" => self.default_audio_language.clone(),
             "presentation_language" => self.presentation_language.clone(),
             "sub_langs" => self.sub_langs.clone(),
             "forced_sub_langs" => self.forced_sub_langs.clone(),
@@ -383,6 +388,7 @@ impl Settings {
             "selection" => self.selection = v,
             "min_title_secs" => self.min_title_secs = v,
             "audio_langs" => self.audio_langs = v,
+            "default_audio_language" => self.default_audio_language = v,
             "presentation_language" => self.presentation_language = v,
             "sub_langs" => self.sub_langs = v,
             "forced_sub_langs" => self.forced_sub_langs = v,
@@ -528,6 +534,14 @@ impl Settings {
         if !crate::ui::valid_presentation_language(&self.presentation_language) {
             self.presentation_language.clear();
         }
+        if let Some(code) = crate::ui::canonical_lang_code(&self.default_audio_language) {
+            self.default_audio_language = code;
+        }
+        snap(
+            &mut self.default_audio_language,
+            "default_audio_language",
+            &d.default_audio_language,
+        );
         // A destination that isn't absolute (empty, or a stale "..." placeholder) can't be
         // written to — fall back to the default folder; `~/` is expanded first, as for
         // `keydb_path`. The test is per-OS: `starts_with('/')` reset every Windows path.

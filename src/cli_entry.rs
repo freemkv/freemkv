@@ -442,6 +442,7 @@ pub(crate) const VALUE_FLAGS: &[&str] = &[
     "--title",
     "-a",
     "--audio",
+    "--default-audio-language",
     "--presentation-language",
     "-s",
     "--subtitles",
@@ -828,6 +829,10 @@ fn usage() {
         )
     );
     println!("{}", crate::strings::get("usage.flag.audio"));
+    println!(
+        "{}",
+        crate::strings::get("usage.flag.default_audio_language")
+    );
     println!(
         "{}",
         crate::strings::get_or(

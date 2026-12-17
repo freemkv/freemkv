@@ -352,6 +352,7 @@ fn dev_harness() -> bool {
                 // No Open ran: the rip resolves its own keys, once.
                 seed: None,
                 vid_from: None,
+                default_audio_language: None,
             },
             st.clone(),
         );

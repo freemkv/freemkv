@@ -330,3 +330,25 @@ fn presentation_language_must_be_a_language() {
         "a bad saved value is ignored"
     );
 }
+
+#[test]
+fn default_audio_language_must_be_a_language() {
+    let c = Config::default();
+    for ok in ["", "en", "de", "ger", "German"] {
+        let p = parse_patch(&json!({ "default_audio_language": ok }), &c);
+        assert!(p.is_ok(), "{ok:?} must be accepted");
+    }
+    for bad in ["xx", "en,de", "invalid-language"] {
+        let p = parse_patch(&json!({ "default_audio_language": bad }), &c);
+        assert!(p.is_err(), "{bad:?} must be refused");
+    }
+    let mut c = Config {
+        default_audio_language: "en".into(),
+        ..Config::default()
+    };
+    load_into(&mut c, &json!({"default_audio_language": "xx"}));
+    assert_eq!(
+        c.default_audio_language, "en",
+        "a bad saved value is ignored"
+    );
+}

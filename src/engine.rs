@@ -2478,6 +2478,8 @@ pub struct RipRequest {
     /// The insert-the-disc Retry after E7034 (KU §4.2 Q4): the `disc://` drive holding
     /// the image's disc, scanned with no key call for its Volume ID.
     pub vid_from: Option<String>,
+    /// Optional language tag to mark as the default output audio track (`FlagDefault=1`).
+    pub default_audio_language: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -2933,6 +2935,7 @@ fn mux_opts(req: &RipRequest) -> libfreemkv::MuxOptions {
         // Each title's selection reaches its run through `title_options`.
         selection: libfreemkv::StreamSelection::default(),
         title_index: 0,
+        default_audio_language: req.default_audio_language.clone(),
     }
 }
 
@@ -4584,6 +4587,7 @@ fn title_options(req: &RipRequest, idx: Option<usize>) -> fe::TitleOptions {
         selection: Some(stream_selection_for(req, idx)),
         skip_errors: false,
         batch_sectors: 64,
+        default_audio_language: req.default_audio_language.clone(),
     }
 }
 

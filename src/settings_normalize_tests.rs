@@ -365,6 +365,7 @@ fn every_accessor_key_round_trips_including_the_ones_the_suite_missed() {
         "selection",
         "min_title_secs",
         "audio_langs",
+        "default_audio_language",
         "sub_langs",
         "forced_sub_langs",
         "rip_mode",
@@ -458,6 +459,29 @@ fn normalize_drops_a_presentation_language_that_is_not_a_language() {
         };
         s.normalize();
         assert_eq!(s.presentation_language, kept, "{saved:?}");
+    }
+}
+
+#[test]
+fn normalize_canonicalizes_and_snaps_default_audio_language() {
+    for (saved, expected) in [
+        ("", ""),
+        ("   ", ""),
+        ("de", "deu"),
+        ("ger", "deu"),
+        ("German", "deu"),
+        ("deu", "deu"),
+        ("de-DE", "deu"),
+        ("iw", "heb"),
+        ("xx", ""),
+        ("bogus", ""),
+    ] {
+        let mut s = Settings {
+            default_audio_language: saved.into(),
+            ..Settings::default()
+        };
+        s.normalize();
+        assert_eq!(s.default_audio_language, expected, "{saved:?}");
     }
 }
 

@@ -133,6 +133,7 @@ fn a_mux_that_fails_before_open_prints_no_note() {
         raw: false,
         selection: libfreemkv::StreamSelection::default(),
         title_index: 0,
+        ..Default::default()
     };
     let (res, printed) = capture(|| {
         libfreemkv::mux_url(

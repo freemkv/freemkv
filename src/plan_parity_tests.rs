@@ -29,6 +29,7 @@ fn gui_req(source: &str, keys: KeyConfig, raw: bool, multipass: bool) -> RipRequ
         keys,
         seed: None,
         vid_from: None,
+        default_audio_language: None,
     }
 }
 

@@ -275,6 +275,11 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
         &crate::ui::presentation_language_label(),
     );
     f.langs(&s2, "audio_langs", &g("gui.set.audio_langs"));
+    f.combo(
+        &s2,
+        "default_audio_language",
+        &crate::ui::default_audio_language_label(),
+    );
     f.langs(&s2, "sub_langs", &g("gui.set.sub_langs"));
     f.langs(&s2, "forced_sub_langs", &g("gui.set.forced_sub_langs"));
     f.switch(

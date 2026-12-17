@@ -102,6 +102,30 @@ fn presentation_language_flag_rejects_a_tag_that_is_not_a_language() {
 }
 
 #[test]
+fn default_audio_language_flag_canonicalizes_valid_tags_and_rejects_invalid() {
+    for (raw, want) in [
+        ("de", "deu"),
+        ("ger", "deu"),
+        ("German", "deu"),
+        ("deu", "deu"),
+        ("de-DE", "deu"),
+        ("iw", "heb"),
+    ] {
+        let f = parse_flags(&["--default-audio-language".into(), raw.into()]).unwrap();
+        assert_eq!(f.default_audio_language.as_deref(), Some(want), "{raw}");
+    }
+    for bad in ["xx", "de,en", "all", "none", "ALL", "", "  ", "und"] {
+        let err = parse_flags(&["--default-audio-language".into(), bad.into()]).unwrap_err();
+        assert!(
+            err.contains(&format!("Unknown presentation language \"{bad}\""))
+                && !err.contains("E9083"),
+            "{bad}: {err}"
+        );
+    }
+    assert!(parse_flags(&["--default-audio-language".into()]).is_err());
+}
+
+#[test]
 fn a_dir_source_must_exist_and_be_a_directory() {
     let base = std::env::temp_dir().join(format!("fmkv-dirval-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&base);
@@ -2344,6 +2368,7 @@ fn value_flag_set_matches_parser() {
         "--title",
         "-a",
         "--audio",
+        "--default-audio-language",
         "--presentation-language",
         "-s",
         "--subtitles",
@@ -2703,6 +2728,7 @@ fn cli_plan_equals_the_shared_gui_plan_for_the_same_inputs() {
             },
             seed: None,
             vid_from: None,
+            default_audio_language: None,
         };
         assert_eq!(cli, gui_plan(&req, dest), "{keydb:?} {url:?} {source}");
     }

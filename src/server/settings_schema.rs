@@ -308,6 +308,8 @@ pub static FIELDS: &[Field] = &[
         "Rip only the movie itself, not the extras.").hide_if("output_format", "iso"),
     field("presentation_language", "Presentation language", G::Ripping, Kind::Language, S(""),
         "Prefer the version of the main movie in this language (for example de or en) when the disc has the movie in more than one language, without removing audio tracks. Empty keeps the disc's first title."),
+    field("default_audio_language", "Default output audio", G::Ripping, Kind::Language, S(""),
+        "Default audio language in output MKV files (leave blank to keep the disc's own default)."),
     field("min_length_secs", "Shortest title to rip (seconds)", G::Hidden, Kind::Number { max: MAX_DURATION_SECS }, N(600),
         "Skip titles shorter than this (600 = 10 minutes).").hide_if("output_format", "iso"),
     field("tv_auto", "Rip TV seasons automatically", G::Ripping, Kind::Bool, B(true),

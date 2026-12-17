@@ -2035,6 +2035,7 @@ fn resume_remux_within<S>(
             batch,
             staging_disc_dir: staging_dir.clone(),
             sweep_damage: sweep_damage_for_resume,
+            default_audio_language: cfg_read.resolved_default_audio_language(),
         },
         iso_src,
         super::mux::MuxAtomics {
@@ -2339,6 +2340,7 @@ fn resume_remux_within<S>(
                 // Extra episodes share the disc's captured ISO; per-title sweep
                 // damage isn't separately tracked (auto/best-guess).
                 sweep_damage: super::mux::SweepDamageSnapshot::default(),
+                default_audio_language: cfg_read.resolved_default_audio_language(),
             };
             let ep_src = super::mux::IsoMuxSource {
                 image: &image,

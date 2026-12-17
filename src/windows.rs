@@ -3646,6 +3646,14 @@ impl Prefs {
             "audio_langs",
             r.lang(&g("gui.set.audio_langs"), &st.audio_langs, 240),
         ));
+        combos.push((
+            "default_audio_language",
+            r.combo(
+                "default_audio_language",
+                &crate::ui::default_audio_language_label(),
+                240,
+            ),
+        ));
         langs.push((
             "sub_langs",
             r.lang(&g("gui.set.sub_langs"), &st.sub_langs, 240),

@@ -469,13 +469,19 @@ fn the_tallest_settings_pages_still_fit_the_settings_window() {
         )
     };
 
+    assert!(
+        shell.contains("\"default_audio_language\""),
+        "Selection tab should include the default_audio_language combo"
+    );
+
     for dpi in DPIS {
         let f = form_metrics(dpi);
         let s = Scale::new(dpi);
-        // `Prefs::new` gives the tab control `PREFS_H - 66` of height; the
-        // tab strip and the page's own border take ~28 more before the
-        // first row can be drawn.
-        let page = s.px(PREFS_H) - s.px(66) - s.px(28);
+        // `PREFS_H` is the outer height: non-client chrome takes ~38 px,
+        // `prefs_layout` reserves 56 px for the OK/Cancel row, and the tab
+        // strip + page border take ~30 px.
+        let client_h = s.px(PREFS_H) - s.px(38);
+        let page = prefs_layout(dpi, s.px(PREFS_W), client_h).tab.h - s.px(30);
 
         for name in ["Output", "Selection", "Recovery", "Keys", "Advanced"] {
             let (fields, notes, checks, buttons, gaps) = section(name);

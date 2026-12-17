@@ -55,7 +55,7 @@ pub const LOG_FRAC: f64 = 0.24;
 
 /// Settings window outer size, and About window outer size.
 pub const PREFS_W: i32 = 680;
-pub const PREFS_H: i32 = 520;
+pub const PREFS_H: i32 = 560;
 pub const ABOUT_W: i32 = 420;
 pub const ABOUT_H: i32 = 260;
 

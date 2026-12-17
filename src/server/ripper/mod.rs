@@ -4814,6 +4814,7 @@ fn rip_disc_inner(
         // restart) can bump `.restart_count` before exiting.
         staging_disc_dir: std::path::PathBuf::from(&staging),
         sweep_damage: sweep_damage_snapshot.clone(),
+        default_audio_language: cfg_read.resolved_default_audio_language(),
     };
     let mux_atomics = mux::MuxAtomics {
         latest_bytes_read: latest_bytes_read.clone(),

@@ -4066,10 +4066,12 @@ fn fill_prefs(
         let want = st.get(k);
         let opts = enum_options(k);
         if !opts.is_empty() {
-            // Enum popup: map the stored canonical to its menu index.
-            if let Some(i) = opts.iter().position(|(canon, _)| *canon == want) {
-                p.selectItemAtIndex(i as isize);
-            }
+            // Enum popup: map canonical to menu index; fall back to 0 on mismatch.
+            let i = opts
+                .iter()
+                .position(|(canon, _)| *canon == want)
+                .unwrap_or(0);
+            p.selectItemAtIndex(i as isize);
         } else if k == "container" {
             // Canonical format string; the popup shows the localized label.
             p.selectItemWithTitle(&NSString::from_str(&crate::ui::format_label(&want)));
@@ -4282,6 +4284,12 @@ fn build_prefs(
         &crate::strings::get("gui.set.audio_langs"),
         220.0,
         c,
+    );
+    t.combo(
+        mtm,
+        "default_audio_language",
+        &crate::ui::default_audio_language_label(),
+        220.0,
     );
     t.langs(
         mtm,

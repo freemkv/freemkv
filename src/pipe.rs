@@ -394,6 +394,7 @@ fn parse_error_code(s: &str) -> Option<(&str, &str)> {
 #[derive(Default, Debug)]
 struct ParsedFlags {
     presentation_language: Option<String>,
+    default_audio_language: Option<String>,
     verbose: bool,
     quiet: bool,
     raw: bool,
@@ -580,6 +581,26 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
                     ));
                 }
             },
+            "--default-audio-language" => match args.get(i + 1) {
+                Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
+                    i += 1;
+                    if v.trim().is_empty() || !strings::is_presentation_language(v) {
+                        return Err(render_error(&strings::presentation_language_unknown(v)));
+                    }
+                    f.default_audio_language = Some(
+                        freemkv_engine::canonical_language_code(v).unwrap_or_else(|| v.to_string()),
+                    );
+                }
+                _ => {
+                    return Err(strings::fmt(
+                        "error.flag_needs_value",
+                        &[
+                            ("flag", "--default-audio-language"),
+                            ("example", "--default-audio-language de"),
+                        ],
+                    ));
+                }
+            },
             "-a" | "--audio" => {
                 let flag = &args[i];
                 match args.get(i + 1) {
@@ -714,6 +735,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     let main_pick = MainPick::of(&flags);
     let ParsedFlags {
         presentation_language,
+        default_audio_language,
         verbose,
         quiet,
         raw,
@@ -1014,6 +1036,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
                         &set,
                         raw,
                         &streams,
+                        default_audio_language.as_deref(),
                         multi_title,
                         &out,
                     );
@@ -1048,7 +1071,14 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
                     keys: Some(set.clone()),
                     ..Default::default()
                 };
-                pipe(source, dest_url, &opts, &keys, &out)
+                pipe(
+                    source,
+                    dest_url,
+                    &opts,
+                    &keys,
+                    default_audio_language.as_deref(),
+                    &out,
+                )
             })();
             // A failed title's blank follows its notice, which `CliTitleLoopSink` prints.
             if r.is_ok() {
@@ -1971,6 +2001,7 @@ fn pipe_disc(
     set: &libfreemkv::keys::KeyRing,
     raw: bool,
     streams: &freemkv_engine::StreamChoice,
+    default_audio_language: Option<&str>,
     multi_title: bool,
     out: &Output,
 ) -> Result<(), PipeFail> {
@@ -2027,6 +2058,7 @@ fn pipe_disc(
             selection: Some(selection),
             skip_errors: false,
             batch_sectors: batch,
+            default_audio_language: default_audio_language.map(str::to_string),
         },
         ..cli_title_run(events.clone())
     };
@@ -2150,6 +2182,7 @@ fn pipe(
     dest: &str,
     opts: &libfreemkv::InputOptions,
     keys: &KeyConfig,
+    default_audio_language: Option<&str>,
     out: &Output,
 ) -> Result<(), PipeFail> {
     // Source open, header pump/gate, sink open, metadata short-circuit, frame pump and
@@ -2176,6 +2209,7 @@ fn pipe(
             skip_errors: false,
             // Unused by a URL source (its image highway owns batching).
             batch_sectors: 0,
+            default_audio_language: default_audio_language.map(str::to_string),
         },
         ..cli_title_run(events.clone())
     };

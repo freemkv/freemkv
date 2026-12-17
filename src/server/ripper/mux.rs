@@ -207,6 +207,8 @@ pub(crate) struct MuxInputs<'a> {
     /// damage visibility during the mux phase. Defaults to zero/empty for
     /// direct (single-pass) mode.
     pub(crate) sweep_damage: SweepDamageSnapshot,
+    /// Optional canonical ISO 639-2/T language code for the output MKV's default audio track.
+    pub(crate) default_audio_language: Option<String>,
 }
 
 // Outcome of a mux driver, used by the orchestrator to drive the post-mux history record +
@@ -1262,6 +1264,7 @@ pub(crate) fn mux_iso(
     let mut plan = freemkv_engine::MuxPlan::new(vec![src.title_index]);
     plan.explicit_selection = true;
     plan.mux.batch_sectors = inputs.batch;
+    plan.mux.default_audio_language = inputs.default_audio_language.clone();
 
     crate::server::log::device_log(
         inputs.device,
@@ -1390,6 +1393,7 @@ pub(crate) fn mux_live(
             selection: Some(Default::default()),
             skip_errors: src.skip_errors,
             batch_sectors: inputs.batch,
+            default_audio_language: inputs.default_audio_language.clone(),
         },
         halt: Some(halt_token.clone()),
         events: Some(events.clone()),

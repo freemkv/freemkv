@@ -29,6 +29,7 @@ fn req(iso: &std::path::Path, out: &std::path::Path, titles: Vec<usize>) -> RipR
         keys: KeyConfig::default(),
         seed: None,
         vid_from: None,
+        default_audio_language: None,
     }
 }
 
