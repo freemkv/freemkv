@@ -272,9 +272,10 @@ impl TitleTree {
                     0.38,
                 );
                 cr.set_line_width(1.0);
+                // Draw at the arrow's exact centre so 1x and 2x HiDPI stay symmetric (#108).
                 let segment = |x1: f64, y1: f64, x2: f64, y2: f64| {
-                    cr.move_to(x1.floor() + 0.5, y1);
-                    cr.line_to(x2.floor() + 0.5, y2);
+                    cr.move_to(x1, y1);
+                    cr.line_to(x2, y2);
                 };
                 let depth = depth as usize;
                 for level in 1..depth {
@@ -446,15 +447,14 @@ impl TitleTree {
             pos += 1;
         }
 
-        // Start at the top, then scroll only as far as the core's chosen row needs. GTK 4.10
-        // has no `scroll_to`, and rows are uniform, so the adjustment is exact enough.
+        // Start at the top, then scroll only as far as the core's chosen row needs (#108).
         let first = crate::ui::first_visible_row(rows).unwrap_or(0);
         let n = model.n_items();
         let at = (0..n)
             .find(|&p| shown(p).is_some_and(|(_, i)| i == first))
             .unwrap_or(0) as usize;
         self.widget.vadjustment().set_value(0.0);
-        self.scroll_to.set((at > 0).then_some((at, n as usize)));
+        self.scroll_to.set((n > 0).then_some((at, n as usize)));
         let pending = self.scroll_to.clone();
         // `upper` is only right once the new model is laid out: wait for the
         // next frame's after-paint, then read the latest pending target.
@@ -465,8 +465,12 @@ impl TitleTree {
             let id = clock.connect_after_paint(move |c| {
                 if let Some((at, n)) = pending.take() {
                     let adj = w.vadjustment();
-                    let bottom = adj.upper() * (at + 1) as f64 / n as f64;
-                    adj.set_value((bottom - adj.page_size()).max(0.0));
+                    if at == 0 {
+                        adj.set_value(0.0);
+                    } else {
+                        let bottom = adj.upper() * (at + 1) as f64 / n as f64;
+                        adj.set_value((bottom - adj.page_size()).max(0.0));
+                    }
                 }
                 if let Some(id) = own.take() {
                     c.disconnect(id);

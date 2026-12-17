@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.8.13] — UNRELEASED
+
+### Changed
+
+- **Multi-title progress bar remaining time and weighting (#111):** the lower overall progress bar now displays the estimated remaining duration for the full batch alongside elapsed time, and multi-pass rips allocate 94% of overall progress to disc reading and 6% to MKV conversion (2% per episode on a three-episode rip) so the bar matches actual wait time more closely. (app only: all desktop interfaces)
+- **Disc and movie view starts at the top (#108):** opening a movie or disc now leaves the title tree scrolled to the very top instead of jumping into the middle of the list where the selected title sits. (app only: all desktop interfaces)
+
+### Fixed
+
+- **Linux startup status line visibility (#110):** the `"freemkv X.Y.Z — ready"` startup message is no longer scrolled past an empty trailing newline or lost on initial map of the log pane. (app only: Linux GTK interface)
+- **Linux title-tree vertical connector alignment (#108):** branch connector lines now draw at the expander arrow's exact centre so they stay symmetrically aligned on both 1x and 2x HiDPI displays. (app only: Linux GTK interface)
+
 ## [1.8.12] — 2026-12-18
 
 ### Added

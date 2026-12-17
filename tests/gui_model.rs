@@ -687,41 +687,25 @@ fn a_parent_always_precedes_its_children() {
 // ══ where a freshly-built tree is left standing ════════════════════════════
 
 #[test]
-fn a_rebuilt_tree_opens_on_the_ticked_title_not_the_last_one() {
-    // The bug: the Windows shell opened every title to match the macOS
-    // outline, and each expand scrolled children into view, parking the
-    // user at the bottom of a 97-title Blu-ray. Show the ticked row instead.
+fn a_rebuilt_tree_opens_at_the_top_even_when_a_later_title_is_ticked() {
+    // #108: opening a movie or disc starts at row 0 instead of landing in the middle
+    // of the title list where the ticked feature sits.
     let sc = disc(&[(600.0, 1), (300.0, 1), (5400.0, 1)]);
     let mut app = App::new();
     app.tree = tree(&sc, "Longest title", 0.0);
     app.page = Page::Titles;
     let rows = app.view().title_rows;
 
-    let at = first_visible_row(&rows).expect("a populated tree must nominate a row");
-    assert_eq!(
-        rows[at].depth, 1,
-        "expected a Title row, got {:?}",
-        rows[at]
-    );
-    assert!(
-        at > 0 && at < rows.len() - 1,
-        "fixture must tick a title that is neither first nor last"
-    );
-    assert_eq!(
-        rows[at].desc, "3.  playlist",
-        "opened on a title other than the ticked one"
-    );
+    assert_eq!(first_visible_row(&rows), Some(0), "{rows:?}");
 }
 
 #[test]
 fn every_title_ticked_opens_at_the_top() {
-    // Under "All titles" the first ticked row IS the first title, so the list
-    // starts where it reads: at the top.
     let mut app = App::new();
     app.tree = tree(&two_title_disc(), "All titles", 0.0);
     app.page = Page::Titles;
     let rows = app.view().title_rows;
-    assert_eq!(first_visible_row(&rows), Some(1), "{rows:?}");
+    assert_eq!(first_visible_row(&rows), Some(0), "{rows:?}");
 }
 
 #[test]

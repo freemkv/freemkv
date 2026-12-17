@@ -1556,6 +1556,9 @@ pub struct Prog {
     /// decreasing (MakeMKV's "total" bar). `None` when the run planned no titles;
     /// `Some(0.0)` while a planned size is unknown.
     pub batch_pct: Option<f64>,
+    /// Remaining seconds for the whole batch on the bottom bar (#111). `None` until an
+    /// estimate exists or when a planned title size is unknown.
+    pub batch_eta_secs: Option<u64>,
     pub preparation: TitlePreparation,
     /// The top bar's title as `(position, count)` among the planned titles, 1-based: the
     /// title being read during a staging read, the title being written during a mux.
@@ -1581,15 +1584,14 @@ struct Bars {
     passed: u64,
     /// The title being muxed: index, size, and its fraction done (never decreasing).
     current: Option<(usize, u64, f64)>,
+    /// Observed mux throughput (bytes/s), kept across title boundaries for batch ETA.
+    mux_bps: Option<f64>,
 }
 
-/// A multi-pass run's staging read, as a percentage of the bottom bar (#103); the muxes
-/// share the rest. Reading the titles off the disc is nearly all of the wait: the drive
-/// manages tens of MB/s, while the mux that follows copies the staged image from local
-/// storage several times faster. Weighing the two by bytes alone put the bar at 50% when
-/// the disc was done and the job was almost over; at 85% the bar after episode N of M is
-/// read stands near N/M of the job.
-const READ_SHARE_PCT: f64 = 85.0;
+/// A multi-pass run's staging read, as a percentage of the bottom bar (#103, #111); the
+/// muxes share the rest. Reading off the disc is almost all of the wait, while local
+/// muxing finishes quickly: at 94%, a 3-episode rip gives 2% per episode to conversion.
+const READ_SHARE_PCT: f64 = 94.0;
 
 /// The pre-title read, measured by its first pass; later passes leave it complete.
 #[derive(Default)]
@@ -1734,6 +1736,69 @@ impl Bars {
         Some(pct.min(100.0))
     }
 
+    // Whole-batch ETA while no engine tick is active (title boundaries, end of run).
+    fn idle_batch_eta(&self) -> Option<u64> {
+        if self.sizes.is_empty() || self.sizes.iter().any(|&(_, s)| s == 0) {
+            return None;
+        }
+        let rem = self.planned().saturating_sub(self.passed) as f64;
+        if rem <= 0.0 {
+            return None;
+        }
+        let rate = self.mux_bps.filter(|r| r.is_finite() && *r > 0.0)?;
+        let secs = rem / rate;
+        (secs.is_finite() && secs >= 0.0).then_some(secs.round() as u64)
+    }
+
+    // Whole-batch remaining seconds for the bottom bar (#111): the engine's read ETA
+    // during a staging read, or the current title's ETA plus later titles at mux speed.
+    fn batch_eta_secs(&mut self, p: &fe::Progress) -> Option<u64> {
+        if self.sizes.is_empty() || self.sizes.iter().any(|&(_, s)| s == 0) {
+            return None;
+        }
+        if self.read_slice().is_some() {
+            return p.eta_secs;
+        }
+        if self.read.as_ref().is_some_and(|r| !r.over) {
+            return None;
+        }
+        let Some((_, size, frac)) = self.current else {
+            return self.idle_batch_eta();
+        };
+        let after = self
+            .planned()
+            .saturating_sub(self.passed)
+            .saturating_sub(size) as f64;
+        if after == 0.0 {
+            return p.eta_secs;
+        }
+        let cur_rem = size as f64 * (1.0 - frac);
+        // Avoid integer-rounding spikes as cur_rem -> 0 by caching stable mux rate.
+        let rate = match p.eta_secs {
+            Some(eta) if eta >= 5 && (1.0 - frac) >= 0.05 && cur_rem > 0.0 => {
+                let r = cur_rem / eta as f64;
+                self.mux_bps = Some(r);
+                Some(r)
+            }
+            Some(eta) => self
+                .mux_bps
+                .or_else(|| (p.speed_bps > 0).then_some(p.speed_bps as f64))
+                .or_else(|| {
+                    (eta > 0 && (1.0 - frac) >= 0.05 && cur_rem > 0.0)
+                        .then_some(cur_rem / eta as f64)
+                }),
+            None => self
+                .mux_bps
+                .or_else(|| (p.speed_bps > 0).then_some(p.speed_bps as f64)),
+        }?;
+        if !rate.is_finite() || rate <= 0.0 {
+            return None;
+        }
+        let cur_secs = p.eta_secs.map_or(cur_rem / rate, |e| e as f64);
+        let total = cur_secs + after / rate;
+        (total.is_finite() && total >= 0.0).then_some(total.round() as u64)
+    }
+
     fn publish(&self, prog: &mut Prog) {
         prog.preparation = match &self.read {
             None => TitlePreparation::NotNeeded,
@@ -1846,18 +1911,20 @@ impl RunState {
             p.bytes_done = 0;
             p.bytes_total = 0;
             p.eta_secs = None;
+            p.batch_eta_secs = b.idle_batch_eta();
             p.title_started = Some(std::time::Instant::now());
         });
     }
 
     /// Title `idx` is over, whatever its outcome: the bottom bar counts all of it.
     pub fn title_end(&self, idx: usize) {
-        self.with_bars(|b, _| {
+        self.with_bars(|b, p| {
             if let Some((i, size, _)) = b.current
                 && i == idx
             {
                 b.passed += size;
                 b.current = None;
+                p.batch_eta_secs = b.idle_batch_eta();
             }
         });
     }
@@ -1872,6 +1939,7 @@ impl RunState {
             prog.sectors_bad = p.sectors_bad;
             let was = b.read_slice().map(|s| s.slot);
             b.tick(p);
+            prog.batch_eta_secs = b.batch_eta_secs(p);
             // A staging read shown per title (#103): the top bar's clock restarts with each
             // title, and its ETA is that title's part of the engine's whole-read estimate.
             if let Some(s) = b.read_slice() {

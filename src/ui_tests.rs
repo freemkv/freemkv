@@ -2770,9 +2770,8 @@ fn three_titles_show_the_title_and_the_whole_job_at_each_boundary() {
     b.assert_full_only_at_end();
 }
 
-// #103: multi-pass reads every title before muxing any. The top bar follows one title at a
-// time through that read; the bottom bar gives the read 85% of the job (whatever navigation
-// data it stages alongside) and the muxes the last 15%.
+// #103, #111: multi-pass reads every title before muxing any. The top bar follows one
+// title at a time; the bottom bar gives the read 94% of the job and the muxes the last 6%.
 #[test]
 fn a_staged_three_title_read_shows_one_title_at_a_time() {
     let mut b = Bars::new(&[1000, 1000, 1000]);
@@ -2788,11 +2787,11 @@ fn a_staged_three_title_read_shows_one_title_at_a_time() {
     ] {
         let got = b.tick("sweep", done, 3300);
         assert!(
-            near(got, (top, at / 3000.0 * 85.0)),
+            near(got, (top, at / 3000.0 * 94.0)),
             "read at {done}: {got:?}"
         );
     }
-    for (idx, want) in [(0, 90.0), (1, 95.0), (2, 100.0)] {
+    for (idx, want) in [(0, 96.0), (1, 98.0), (2, 100.0)] {
         let after = b.title(idx, 1000).1;
         assert!((after - want).abs() < 1e-9, "after title {idx}: {after}");
     }
@@ -2800,13 +2799,13 @@ fn a_staged_three_title_read_shows_one_title_at_a_time() {
     b.assert_full_only_at_end();
 }
 
-// #103: the top bar's ETA during a staged read is its title's part of the read's estimate.
+// #103, #111: during a staged read, the top bar gets its title's share of the read ETA
+// while the bottom bar shows the whole-read remaining time.
 #[test]
 fn a_staged_read_gives_the_top_bar_its_titles_share_of_the_eta() {
-    let st = RunState::default();
-    st.plan_titles(vec![(0, 1000), (1, 1000), (2, 1000)]);
-    st.begin_read();
-    st.progress(&freemkv_engine::Progress {
+    let b = Bars::new(&[1000, 1000, 1000]);
+    b.st.begin_read();
+    b.st.progress(&freemkv_engine::Progress {
         pass: "sweep".into(),
         bytes_done: 1500,
         bytes_total: 3000,
@@ -2814,7 +2813,98 @@ fn a_staged_read_gives_the_top_bar_its_titles_share_of_the_eta() {
         ..Default::default()
     });
     // Half of the second title (500 bytes) of the 1500 the read has left: a third.
-    assert_eq!(st.prog.lock().unwrap().eta_secs, Some(100));
+    let p = *b.st.prog.lock().unwrap();
+    assert_eq!(p.eta_secs, Some(100));
+    assert_eq!(p.batch_eta_secs, Some(300));
+    let v = b.app.view();
+    assert!(
+        v.caption_overall.contains("5:00"),
+        "expected overall remaining time in {:?}",
+        v.caption_overall
+    );
+}
+
+// #111: single-pass and multi-pass muxes estimate total remaining time across titles,
+// hold steady near title boundaries, match the last title's ETA, and omit unknown sizes.
+#[test]
+fn multi_title_mux_estimates_remaining_batch_duration() {
+    let b = Bars::new(&[1000, 1000, 1000]);
+    b.st.title_start(0);
+    b.st.progress(&freemkv_engine::Progress {
+        pass: "mux".into(),
+        bytes_done: 500,
+        bytes_total: 1000,
+        eta_secs: Some(100),
+        ..Default::default()
+    });
+    // 500 bytes left in title 0 (100s -> 5 B/s) plus 2000 bytes in titles 1 and 2 (400s).
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(500));
+
+    // Near the end of title 0, cached mux throughput prevents a 1s rounding spike.
+    b.st.progress(&freemkv_engine::Progress {
+        pass: "mux".into(),
+        bytes_done: 990,
+        bytes_total: 1000,
+        eta_secs: Some(1),
+        ..Default::default()
+    });
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(401));
+
+    // Across the boundary into title 1, the cached rate keeps an estimate until convergence.
+    b.st.title_end(0);
+    b.st.title_start(1);
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(400));
+
+    // On the last title, batch ETA equals the engine's ETA for that title.
+    b.st.title_end(1);
+    b.st.title_start(2);
+    b.st.progress(&freemkv_engine::Progress {
+        pass: "mux".into(),
+        bytes_done: 500,
+        bytes_total: 1000,
+        eta_secs: Some(42),
+        ..Default::default()
+    });
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(42));
+    b.st.title_end(2);
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, None);
+}
+
+// #111: patch passes and unknown title sizes omit batch ETA; switching from read to mux
+// never leaks disc-read speed into local mux estimates.
+#[test]
+fn patch_passes_and_unknown_sizes_do_not_fabricate_batch_eta() {
+    let b = Bars::new(&[1000, 1000]);
+    b.st.begin_read();
+    b.st.progress(&freemkv_engine::Progress {
+        pass: "sweep".into(),
+        bytes_done: 1000,
+        bytes_total: 2000,
+        eta_secs: Some(200),
+        ..Default::default()
+    });
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(200));
+    b.st.progress(&freemkv_engine::Progress {
+        pass: "patch-scrape".into(),
+        bytes_done: 10,
+        bytes_total: 64,
+        eta_secs: Some(15),
+        ..Default::default()
+    });
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, None);
+    b.st.title_start(0);
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, None);
+
+    let unknown = Bars::new(&[0, 1000]);
+    unknown.st.title_start(0);
+    unknown.st.progress(&freemkv_engine::Progress {
+        pass: "mux".into(),
+        bytes_done: 500,
+        bytes_total: 1000,
+        eta_secs: Some(50),
+        ..Default::default()
+    });
+    assert_eq!(unknown.st.prog.lock().unwrap().batch_eta_secs, None);
 }
 
 #[test]
@@ -2825,10 +2915,10 @@ fn a_multipass_read_counts_toward_the_bottom_bar_and_never_rewinds_it() {
     for q in 1..=4 {
         b.tick("sweep", 500 * q, 2000);
     }
-    assert_eq!(b.sample(), (100.0, 85.0), "read done: its 85% of the job");
+    assert_eq!(b.sample(), (100.0, 94.0), "read done: its 94% of the job");
     // A patch pass is its own pass on the top bar; the read stays counted below.
-    assert_eq!(b.tick("patch-scrape", 0, 64), (0.0, 85.0));
-    assert_eq!(b.title(0, 1000).1, 92.5);
+    assert_eq!(b.tick("patch-scrape", 0, 64), (0.0, 94.0));
+    assert_eq!(b.title(0, 1000).1, 97.0);
     assert_eq!(b.title(1, 1000).1, 100.0);
     b.assert_overall_monotonic();
     b.assert_full_only_at_end();
@@ -2839,10 +2929,10 @@ fn preparing_three_titles_is_labelled_as_a_read_before_the_first_mkv() {
     let mut b = Bars::new(&[1000, 1000, 1000]);
     b.st.begin_read();
     // 48% of the read is into the second title's share: the top bar is that title's 44%,
-    // and the bottom bar 48% of the read's 85%.
+    // and the bottom bar 48% of the read's 94%.
     let (top, overall) = b.tick("sweep", 1440, 3000);
     assert!(
-        (top - 44.0).abs() < 1e-9 && (overall - 40.8).abs() < 1e-9,
+        (top - 44.0).abs() < 1e-9 && (overall - 45.12).abs() < 1e-9,
         "{top} {overall}"
     );
     let reading = b.app.view();
@@ -2863,7 +2953,7 @@ fn preparing_three_titles_is_labelled_as_a_read_before_the_first_mkv() {
     );
     b.tick("sweep", 3000, 3000);
     b.st.title_start(0);
-    assert_eq!(b.sample(), (0.0, 85.0));
+    assert_eq!(b.sample(), (0.0, 94.0));
     assert_eq!(
         b.app.view().saving_current,
         crate::strings::fmt_or(
@@ -2973,7 +3063,7 @@ fn title_progress_matrix_covers_all_offered_sinks_and_recovery_pass_counts() {
                         .into_iter()
                         .take(passes - 1)
                     {
-                        assert_eq!(b.tick(pass, 0, 100), (0.0, 85.0));
+                        assert_eq!(b.tick(pass, 0, 100), (0.0, 94.0));
                         b.tick(pass, 50, 100);
                         b.tick(pass, 100, 100);
                     }

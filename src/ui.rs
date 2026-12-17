@@ -2146,16 +2146,12 @@ pub fn starts_collapsed(r: &Row) -> bool {
     r.type_s == "Chapters"
 }
 
-/// Which row a freshly-rebuilt tree should leave sitting at the top.
+/// Which row a freshly-rebuilt tree should leave sitting at the top (#108).
 ///
-/// Not simply "row 0": under the default "Automatic" the ticked titles can be
-/// anywhere in the disc's order, and the first of them is the point of the screen.
-/// So it is the first TICKED row, which under "All titles" is row 0 anyway.
-/// Nothing ticked (an empty disc, or a preset that selected nothing) falls back to the first row.
+/// Always row 0 when the tree has rows, so opening a movie or disc starts at the very top
+/// instead of landing in the middle of the title list.
 pub fn first_visible_row(rows: &[Row]) -> Option<usize> {
-    rows.iter()
-        .position(|r| matches!(r.check, Some(Check::On) | Some(Check::Mixed)))
-        .or(if rows.is_empty() { None } else { Some(0) })
+    (!rows.is_empty()).then_some(0)
 }
 
 // ── output naming ─────────────────────────────────────────────────────────
@@ -5034,7 +5030,7 @@ impl App {
             bar_current: pct,
             bar_overall: overall,
             caption_current: bar_caption(pct, title_elapsed, p.eta_secs),
-            caption_overall: bar_caption(overall, elapsed, None),
+            caption_overall: bar_caption(overall, elapsed, p.batch_eta_secs),
             // Only title jobs plan a batch. An ISO/folder backup is one operation,
             // even when several titles were checked before choosing that output.
             show_overall_bar: self.run_titles > 1 && p.batch_pct.is_some(),

@@ -47,6 +47,7 @@ pub(super) struct MainView {
     pub(super) pick_bar: PickBar,
     details_bar: DetailsBar,
     pub(super) tree: TitleTree,
+    titles_scroll: gtk::ScrolledWindow,
     empty: adw::StatusPage,
     open_disc: gtk::Button,
     /// The ready screen's "Drives" list and the rows it holds, one per drive.
@@ -67,8 +68,8 @@ pub(super) struct MainView {
     cap_all: gtk::Label,
     bar_all: gtk::ProgressBar,
     result: adw::StatusPage,
-    log_scroll: gtk::ScrolledWindow,
-    log_view: gtk::TextView,
+    pub(super) log_scroll: gtk::ScrolledWindow,
+    pub(super) log_view: gtk::TextView,
     log_end: gtk::TextMark,
     tags: [gtk::TextTag; 3],
     /// On the process-wide StyleManager, so it must go with this view.
@@ -389,6 +390,16 @@ pub(super) fn build(shell: &Rc<Shell>) -> Rc<MainView> {
         .build();
     card(&log_scroll);
     log_scroll.set_margin_top(8);
+    // Keep a single-line launch log visible at the top once the view maps (#110).
+    let weak_scroll = log_scroll.downgrade();
+    log_view.connect_map(move |tv| {
+        if tv.buffer().line_count() <= 1 {
+            if let Some(scroll) = weak_scroll.upgrade() {
+                scroll.vadjustment().set_value(0.0);
+            }
+            tv.queue_draw();
+        }
+    });
 
     // The page over the log. Unmoved, the paned keeps the log at its own height and gives
     // the page the rest; a drag sets the split, and "Hide log" hides the log's side.
@@ -418,6 +429,7 @@ pub(super) fn build(shell: &Rc<Shell>) -> Rc<MainView> {
         drives,
         drive_rows: std::cell::RefCell::default(),
         tree,
+        titles_scroll,
         out_entry,
         out_hint,
         fmt_drop,
@@ -498,6 +510,7 @@ impl MainView {
         let sig = glue::rows_sig(&v.title_rows);
         if memo.rows != Some(sig) {
             self.tree.rebuild(&v.title_rows);
+            self.titles_scroll.vadjustment().set_value(0.0);
             memo.rows = Some(sig);
         } else {
             self.tree.sync_checks(&v.title_rows);
@@ -629,11 +642,11 @@ impl MainView {
         let buf = self.log_view.buffer();
         for l in lines {
             let mut end = buf.end_iter();
-            buf.insert_with_tags(
-                &mut end,
-                &format!("{}\n", l.text),
-                &[&self.tags[tag_index(l.kind)]],
-            );
+            // Separate lines without a trailing newline so a 1-line log has no blank row.
+            if buf.char_count() > 0 {
+                buf.insert(&mut end, "\n");
+            }
+            buf.insert_with_tags(&mut end, &l.text, &[&self.tags[tag_index(l.kind)]]);
         }
     }
 
@@ -661,9 +674,20 @@ impl MainView {
             }
         }
         memo.log = now;
-        let tv = self.log_view.clone();
-        let mark = self.log_end.clone();
-        glib::idle_add_local_once(move || tv.scroll_to_mark(&mark, 0.0, false, 0.0, 1.0));
+        self.log_view.queue_draw();
+        if log.len() <= 1 {
+            self.log_scroll.vadjustment().set_value(0.0);
+            let scroll = self.log_scroll.clone();
+            let tv = self.log_view.clone();
+            glib::idle_add_local_once(move || {
+                scroll.vadjustment().set_value(0.0);
+                tv.queue_draw();
+            });
+        } else {
+            let tv = self.log_view.clone();
+            let mark = self.log_end.clone();
+            glib::idle_add_local_once(move || tv.scroll_to_mark(&mark, 0.0, false, 0.0, 1.0));
+        }
     }
 }
 

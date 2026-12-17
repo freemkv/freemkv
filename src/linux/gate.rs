@@ -116,17 +116,28 @@ fn within(values: &[f32], slack: f32) -> bool {
 fn home_page(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, done: Box<dyn FnOnce()>) {
     let drives = crate::gui_gate::fake_drives();
     let want = drives.len();
-    let (page, log_hidden) = {
+    let want_ready = crate::ui::ready_line();
+    let (page, log_hidden, saved_log, saved_log_first) = {
         let a = shell.app.borrow();
-        (a.page, a.log_hidden)
+        (
+            a.page,
+            a.log_hidden,
+            std::sync::Arc::clone(&a.log),
+            a.log_first,
+        )
     };
-    // The ready screen with its log, as it opens.
+    // The ready screen with its single-line launch log, as it opens (#110).
     if log_hidden {
         shell.act(Cmd::ToggleLog);
     }
     shell.app_mut(|a| {
         a.page = Page::Empty;
         a.home_drives = drives;
+        a.log = std::sync::Arc::new(vec![crate::ui::LogLine {
+            kind: crate::ui::LogKind::Result,
+            text: want_ready.clone(),
+        }]);
+        a.log_first = saved_log_first + 1;
     });
     let me = shell.clone();
     glib::timeout_add_local_once(SETTLE, move || {
@@ -137,6 +148,43 @@ fn home_page(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, done: Box<dyn
                 .filter(|w| w.is::<adw::ActionRow>() && w.is_mapped())
                 .count()
         });
+        let (ready_ok, ready_detail) = me.main.borrow().as_ref().map_or_else(
+            || (false, "no main view".to_string()),
+            |main| {
+                let buf = main.log_view.buffer();
+                let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
+                let scroll = main.log_scroll.vadjustment().value();
+                let (w, h) = (main.log_view.width(), main.log_view.height());
+                let mapped = main.log_view.is_mapped();
+                let inked = capture(main.log_view.upcast_ref()).is_some_and(|(cw, ch, px)| {
+                    has_ink(
+                        &px,
+                        cw,
+                        ch,
+                        false,
+                        Region {
+                            x: 0,
+                            y: 0,
+                            w: cw,
+                            h: ch,
+                        },
+                    )
+                });
+                let ok = text.as_str() == want_ready
+                    && scroll == 0.0
+                    && mapped
+                    && w > 0
+                    && h > 0
+                    && inked;
+                (
+                    ok,
+                    format!(
+                        "text={:?} scroll={scroll:.1} size={w}x{h} mapped={mapped} inked={inked}",
+                        text.as_str()
+                    ),
+                )
+            },
+        );
         {
             let mut gate = g.borrow_mut();
             gate.check(
@@ -144,12 +192,15 @@ fn home_page(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, done: Box<dyn
                 rows == want,
                 format!("{rows} drive rows for {want} drives"),
             );
+            gate.check("home-ready-line-visible", ready_ok, ready_detail);
             page_buttons_visible(&me, "home", &mut gate);
             save(&win, &format!("{dir}/home-drives.png"), &mut gate);
         }
         me.app_mut(|a| {
             a.page = page;
             a.home_drives.clear();
+            a.log = saved_log;
+            a.log_first = saved_log_first + 2;
         });
         if log_hidden {
             me.act(Cmd::ToggleLog);

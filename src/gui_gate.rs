@@ -179,6 +179,7 @@ pub fn show_rip(app: &mut App, rip: Rip) {
         p.title_pct = 42.0;
         p.title_started = None;
         p.batch_pct = multi.then_some(57.0);
+        p.batch_eta_secs = multi.then_some(2262);
         p.position = match rip {
             Rip::Single => None,
             Rip::Reading => Some((1, 3)),
