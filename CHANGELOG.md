@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.8.12] — UNRELEASED
+## [1.8.12] — 2026-12-18
 
 ### Added
 
