@@ -9,6 +9,7 @@
 
 ### Fixed
 
+- **Pioneer drives in USB-SATA enclosures:** Pioneer Renesas runtime unlock now performs all low-RAM callback pointer writes via dynamically verified 512-byte read-modify-write transfers instead of 4-byte `WRITE BUFFER` writes, preventing USB-SATA bridges that reject non-512-byte Data-Out transfers from hanging and disconnecting during disc scan. (CLI, app, server)
 - **Linux startup status line visibility (#110):** the `"freemkv X.Y.Z — ready"` startup message is no longer scrolled past an empty trailing newline or lost on initial map of the log pane. (app only: Linux GTK interface)
 - **Linux title-tree vertical connector alignment (#108):** branch connector lines now draw at the expander arrow's exact centre so they stay symmetrically aligned on both 1x and 2x HiDPI displays. (app only: Linux GTK interface)
 
