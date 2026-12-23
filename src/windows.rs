@@ -1632,21 +1632,20 @@ impl Shell {
 
     /// Repaint the Notes that changed, in place: each row's own, or the one `notes` puts over it.
     fn sync_tree_notes(&self, rows: &[Row], notes: &std::collections::HashMap<usize, String>) {
+        let mut cols = self.cols.borrow_mut();
+        let Some(at) = cols.columns.iter().position(|c| c.id == "notes") else {
+            return;
+        };
         let mut changed = false;
-        {
-            let mut cols = self.cols.borrow_mut();
-            let Some(at) = cols.columns.iter().position(|c| c.id == "notes") else {
-                return;
-            };
-            for r in rows {
-                let want = notes.get(&r.index).unwrap_or(&r.notes);
-                let cell = cols.cells.get_mut(&r.index).and_then(|c| c.get_mut(at));
-                if let Some(cell) = cell.filter(|c| *c != want) {
-                    cell.clone_from(want);
-                    changed = true;
-                }
+        for r in rows {
+            let want = notes.get(&r.index).unwrap_or(&r.notes);
+            let cell = cols.cells.get_mut(&r.index).and_then(|c| c.get_mut(at));
+            if let Some(cell) = cell.filter(|c| *c != want) {
+                cell.clone_from(want);
+                changed = true;
             }
         }
+        drop(cols);
         if changed {
             let _ = self.tree.hwnd().InvalidateRect(None, true);
         }
@@ -4829,12 +4828,20 @@ impl Shell {
                     .collect::<Vec<_>>()
             ),
         );
-        let cells = &self.cols.borrow().cells;
+        // Copied out: the checks below render, which may update the cells.
+        let cells = self.cols.borrow().cells.clone();
+        let shown = |r: &Row| {
+            let mut r = r.clone();
+            if let Some(notes) = v.title_notes.get(&r.index) {
+                r.notes.clone_from(notes);
+            }
+            row_cells(&r, &columns)
+        };
         check(
             "widget-tree-cells-match-the-core",
             v.title_rows
                 .iter()
-                .all(|r| cells.get(&r.index) == Some(&row_cells(r, &columns))),
+                .all(|r| cells.get(&r.index) == Some(&shown(r))),
             format!("{} rows carry cells", cells.len()),
         );
 
