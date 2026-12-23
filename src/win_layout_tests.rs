@@ -743,3 +743,56 @@ fn the_details_row_fits_the_minimum_window_at_every_dpi() {
         assert!(l.tree.h >= s.px(40), "dpi {dpi}");
     }
 }
+
+/// The TMDB match stays inside the details area at every DPI, the texts move over for a
+/// poster, and with no disc open it takes nothing.
+#[test]
+fn the_tmdb_match_fits_under_the_details_line() {
+    for dpi in DPIS {
+        let s = Scale::new(dpi);
+        let (w, h) = min_size(dpi);
+        let st = MainState {
+            details_labels: Some([40, 32, 32, 48, 32, 90].map(|v| s.px(v))),
+            ..titles(0)
+        };
+        let main = main_layout(dpi, w, h, st);
+        let area = main.details_match;
+        assert!(area.y >= main.details[0].1.y + main.details[0].1.h);
+        assert!(area.y + area.h <= main.pick_titles.y);
+        let plain = match_row(dpi, area, s.px(140), false);
+        let with = match_row(dpi, area, s.px(140), true);
+        assert!(with.status.x >= with.poster.x + with.poster.w);
+        assert!(plain.status.x < with.status.x);
+        for r in [with.btn, with.poster, with.status, with.saves_as] {
+            assert!(
+                r.y >= area.y && r.y + r.h <= area.y + area.h,
+                "{dpi}: {r:?}"
+            );
+            assert!(r.x + r.w <= area.x + area.w, "{dpi}: {r:?}");
+        }
+        assert!(with.saves_as.y >= with.status.y + with.status.h);
+    }
+    let hidden = main_layout(96, W, H, titles(0));
+    assert_eq!(hidden.details_match, Rect::default());
+    let none = match_row(96, hidden.details_match, 140, true);
+    assert_eq!(none, MatchRects::default());
+}
+
+/// The search window's rows stack without overlap over the TMDB notice, inside the window.
+#[test]
+fn the_tmdb_search_window_holds_every_result() {
+    for dpi in DPIS {
+        let l = search_window(dpi, 8);
+        assert_eq!(l.rows.len(), 8);
+        for (a, b) in l.rows.iter().zip(&l.rows[1..]) {
+            assert!(a.poster.y + a.poster.h <= b.poster.y, "dpi {dpi}");
+            assert!(a.overview.y + a.overview.h <= b.heading.y, "dpi {dpi}");
+        }
+        let last = l.rows[7];
+        assert!(last.poster.y + last.poster.h <= l.credit.y, "dpi {dpi}");
+        assert!(l.credit.y + l.credit.h <= l.size.1, "dpi {dpi}");
+        assert!(last.heading.x + last.heading.w <= last.choose.x);
+        assert!(last.choose.x + last.choose.w <= l.size.0);
+        assert!(l.note.y + l.note.h <= l.rows[0].poster.y);
+    }
+}

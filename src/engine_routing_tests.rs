@@ -2,11 +2,11 @@ use super::{
     DiscPlan, KeyConfig, OutKind, RipRequest, RunState, TitleIdentity, TvNamingRequest, UiSink,
     damage_note, demux_needs_subdirs, disc_device, disc_raw_copy, episode_file_leaf, fe,
     image_or_dir_scheme, image_title_run, is_disc_source, is_stream_source, iso_recovery_result,
-    library_path, make_parent, mux_opts, out_kind, recovery_plan, recovery_produced_no_data,
-    recovery_raw, run_disc_scanning, run_stream, should_delete_staging_iso, source_scheme,
-    staging_not_kept_note, stream_selection_for, title_dest, title_options, title_plan,
-    tv_names_from_roster, tv_names_if_free, tv_naming_plan, verify_selection_identity,
-    verify_title_identity, whole_image_gate,
+    library_path, make_parent, mux_opts, out_kind, planned_files, recovery_plan,
+    recovery_produced_no_data, recovery_raw, run_disc_scanning, run_stream,
+    should_delete_staging_iso, source_scheme, staging_not_kept_note, stream_selection_for,
+    title_basename, title_dest, title_options, title_plan, tv_names_from_roster, tv_names_if_free,
+    tv_naming_plan, verify_selection_identity, verify_title_identity, whole_image_gate,
 };
 use std::sync::Arc;
 
@@ -1779,10 +1779,10 @@ fn plan(
     r.titles = titles.to_vec();
     r.title_ids = disc.titles.iter().map(TitleIdentity::of).collect();
     r.tv_naming = Some(TvNamingRequest {
-        api_key: String::new(),
         roster: roster.to_vec(),
         operator,
         organize,
+        ..Default::default()
     });
     let state = Arc::new(RunState::default());
     tv_naming_plan(&r, &disc, label, &UiSink(state))
@@ -1829,9 +1829,15 @@ fn episodes_are_named_from_the_disc_details_without_tmdb() {
         kind: Some(freemkv_engine::metadata::MediaKind::Movie),
         ..tv_meta("Show")
     };
-    assert!(plan(&dir, "SHOW_S2", movie, &[0, 1], &[0, 1], false).is_empty());
-    // A roster none of whose titles is ripped names nothing.
-    assert!(plan(&dir, "SHOW", tv_meta("Show"), &[0, 1], &[2], false).is_empty());
+    let names = plan(&dir, "SHOW_S2", movie, &[0, 1], &[0, 1], false);
+    assert_eq!(
+        named(&names, 0),
+        "Show_t1",
+        "a typed name fills the template"
+    );
+    // A roster none of whose titles is ripped names no episode.
+    let names = plan(&dir, "SHOW", tv_meta("Show"), &[0, 1], &[2], false);
+    assert_eq!((names.len(), named(&names, 2)), (1, "Show_t3"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1871,7 +1877,8 @@ fn an_episode_under_a_legacy_or_other_name_is_taken() {
         let dir = scratch_dir("legacy");
         std::fs::write(dir.join(existing), "old").unwrap();
         let names = plan(&dir, "SHOW", tv_meta("Show"), &[0, 1], &[0, 1], false);
-        assert!(names.is_empty(), "{existing}: {names:?}");
+        assert_eq!(named(&names, 0), "Show_t1", "{existing}");
+        assert_eq!(named(&names, 1), "Show_t2", "{existing}");
         let _ = std::fs::remove_dir_all(&dir);
     }
     // Another format, or another episode, is no duplicate.
@@ -1912,7 +1919,7 @@ fn the_library_layout_is_opt_in() {
     // On: TV under Show (Year)/Season NN, every other ripped title beside it.
     let tv = plan(&dir, "SHOW", show.clone(), &[0, 1], &[0, 1, 3], true);
     assert_eq!(named(&tv, 0), "Show (2004)/Season 02/Show S02E01");
-    assert_eq!(named(&tv, 3), "Show (2004)/Season 02/SHOW_t4");
+    assert_eq!(named(&tv, 3), "Show (2004)/Season 02/Show_t4");
     // A movie alone is its folder's file; several keep their names in it. With no name
     // typed and no TMDB, the label names the folder.
     let film = freemkv_engine::metadata::MediaMetadata {
@@ -1924,7 +1931,7 @@ fn the_library_layout_is_opt_in() {
     let one = plan(&dir, "FILM", film.clone(), &[], &[0], true);
     assert_eq!(named(&one, 0), "Film (1999)/Film (1999)");
     let two = plan(&dir, "FILM", film, &[], &[0, 2], true);
-    assert_eq!(named(&two, 2), "Film (1999)/FILM_t3");
+    assert_eq!(named(&two, 2), "Film (1999)/Film_t3");
     let label = plan(&dir, "ネコ", Default::default(), &[], &[0], true);
     assert_eq!(named(&label, 0), "ネコ/ネコ");
     assert!(plan(&dir, "FILM", Default::default(), &[], &[0], false).is_empty());
@@ -1977,12 +1984,12 @@ fn an_organized_episode_already_on_disk_keeps_the_library_folders() {
         let names = plan(&dir, "SHOW", show_2004_s2(), &[0, 1], &[0, 1], true);
         assert_eq!(
             named(&names, 0),
-            "Show (2004)/Season 02/SHOW_t1",
+            "Show (2004)/Season 02/Show_t1",
             "{existing}"
         );
         assert_eq!(
             named(&names, 1),
-            "Show (2004)/Season 02/SHOW_t2",
+            "Show (2004)/Season 02/Show_t2",
             "{existing}"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -2003,9 +2010,10 @@ fn an_episode_range_overflow_falls_back_to_the_template() {
     let dir = scratch_dir("overflow");
     let mut show = show_2004_s2();
     show.episode_start = Some(u16::MAX);
-    assert!(plan(&dir, "SHOW", show.clone(), &[0, 1], &[0, 1], false).is_empty());
+    let names = plan(&dir, "SHOW", show.clone(), &[0, 1], &[0, 1], false);
+    assert_eq!(named(&names, 0), "Show_t1");
     let names = plan(&dir, "SHOW", show.clone(), &[0, 1], &[0, 1], true);
-    assert_eq!(named(&names, 0), "Show (2004)/Season 02/SHOW_t1");
+    assert_eq!(named(&names, 0), "Show (2004)/Season 02/Show_t1");
     // The last supported number still names: a one-episode roster at E65535.
     let names = plan(&dir, "SHOW", show, &[0], &[0], false);
     assert_eq!(named(&names, 0), "Show S02E65535");
@@ -2031,10 +2039,11 @@ fn a_roster_from_another_scan_names_no_episodes() {
     };
     let state = Arc::new(RunState::default());
     r.tv_naming = Some(naming(false));
-    assert!(tv_naming_plan(&r, &disc, "SHOW", &UiSink(state.clone())).is_empty());
+    let names = tv_naming_plan(&r, &disc, "SHOW", &UiSink(state.clone()));
+    assert_eq!(named(&names, 1), "Show_t2");
     r.tv_naming = Some(naming(true));
     let names = tv_naming_plan(&r, &disc, "SHOW", &UiSink(state));
-    assert_eq!(named(&names, 1), "Show/Season 01/SHOW_t2");
+    assert_eq!(named(&names, 1), "Show/Season 01/Show_t2");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2081,5 +2090,102 @@ fn naming_applies_to_file_output_only() {
     });
     let state = Arc::new(RunState::default());
     assert!(tv_naming_plan(&r, &disc, "SHOW", &UiSink(state)).is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tmdb_entry(
+    title: &str,
+    year: u16,
+    kind: freemkv_engine::metadata::MediaKind,
+) -> freemkv_engine::metadata::tmdb::TmdbResult {
+    freemkv_engine::metadata::tmdb::TmdbResult {
+        title: title.into(),
+        year,
+        poster_url: String::new(),
+        overview: String::new(),
+        media_type: kind,
+        tmdb_id: 7,
+    }
+}
+
+// A movie takes its typed or matched name with the library layout off too, and `{year}`
+// fills from either.
+#[test]
+fn the_template_takes_the_typed_or_matched_name_and_year() {
+    use freemkv_engine::metadata::{MediaKind, MediaMetadata};
+    let format = "Selected titles → MKV";
+    let files = |naming: &TvNamingRequest, template: &str, titles: &[usize]| {
+        planned_files(Some(naming), format, template, "HEAT_UE", titles).files
+    };
+    let mut naming = TvNamingRequest {
+        found: Some(tmdb_entry("Heat", 1995, MediaKind::Movie)),
+        ..Default::default()
+    };
+    assert_eq!(files(&naming, "{title}_t{n}", &[0]), ["Heat_t1.mkv"]);
+    assert_eq!(
+        files(&naming, "{title} ({year}) {n}", &[0, 2]),
+        ["Heat (1995) 1.mkv", "Heat (1995) 3.mkv"]
+    );
+    // What the operator typed outranks the match.
+    naming.operator = MediaMetadata {
+        title: "Heat: Director's Cut".into(),
+        year: 1996,
+        ..Default::default()
+    };
+    assert_eq!(
+        files(&naming, "{title} ({year})", &[0]),
+        ["Heat_ Director's Cut (1996)_t1.mkv"]
+    );
+    // Neither: the label, and an unknown year leaves no empty brackets behind.
+    let none = TvNamingRequest::default();
+    assert_eq!(
+        files(&none, "{title} ({year})_t{n}", &[0]),
+        ["HEAT_UE_t1.mkv"]
+    );
+    assert_eq!(title_basename("{year} {title} [{year}]", "X", 2), "X_t2");
+    // A whole-disc or per-track output is no file per title.
+    let whole = planned_files(Some(&naming), "Whole disc → ISO image", "", "HEAT_UE", &[0]);
+    assert!(whole.files.is_empty());
+}
+
+// The match shown on the disc page is what the rip uses: with no key there is no second
+// lookup, and its episode list names the season it was fetched for only.
+#[test]
+fn a_match_from_the_disc_page_names_the_rip_without_asking_tmdb() {
+    use freemkv_engine::metadata::MediaKind;
+    use freemkv_engine::metadata::tmdb::Episode;
+    let dir = scratch_dir("found");
+    let disc = disc_of(4);
+    let mut r = req();
+    r.dest_dir = dir.to_string_lossy().into_owned();
+    r.titles = vec![0, 1];
+    r.title_ids = disc.titles.iter().map(TitleIdentity::of).collect();
+    let pilot = Episode {
+        number: 1,
+        name: "Pilot".into(),
+        runtime_min: 0,
+    };
+    let mut naming = TvNamingRequest {
+        found: Some(tmdb_entry("Show", 2004, MediaKind::Tv)),
+        episodes: Some((1, vec![pilot])),
+        roster: vec![0, 1],
+        ..Default::default()
+    };
+    r.tv_naming = Some(naming.clone());
+    let state = Arc::new(RunState::default());
+    let names = tv_naming_plan(&r, &disc, "DISC", &UiSink(state.clone()));
+    assert_eq!(named(&names, 0), "Show S01E01 - Pilot");
+    assert_eq!(named(&names, 1), "Show S01E02");
+    let lines = state.lines.lock().unwrap().join("\n");
+    assert!(lines.contains("Naming from TMDB: Show (2004)"), "{lines}");
+    // The preview says the same, and marks the episodes.
+    let shown = planned_files(r.tv_naming.as_ref(), &r.format, "", "DISC", &r.titles);
+    assert_eq!(shown.files, ["Show S01E01 - Pilot.mkv", "Show S01E02.mkv"]);
+    assert_eq!(shown.episodes[&0], "S01E01 · Pilot");
+    assert_eq!(shown.episodes[&1], "S01E02");
+    // Another season: its own numbers, none of season 1's names.
+    naming.operator.season = Some(2);
+    let shown = planned_files(Some(&naming), &r.format, "", "DISC", &r.titles);
+    assert_eq!(shown.files[0], "Show S02E01.mkv");
     let _ = std::fs::remove_dir_all(&dir);
 }

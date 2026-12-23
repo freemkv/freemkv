@@ -23,6 +23,9 @@ use crate::ui::{App, Check, Cmd, Effect, LogKind, LogLine, Page, Row, View};
 
 use crate::win_layout as lay;
 
+#[path = "win_tmdb.rs"]
+mod tmdb;
+
 /// Poll interval for a running job, in milliseconds. Matches the macOS timer.
 const TICK_MS: u32 = 200;
 const TIMER_TICK: usize = 1;
@@ -671,6 +674,8 @@ struct Shell {
     lbl_details: Vec<gui::Label>,
     edit_details: Vec<(crate::ui::DetailField, gui::Edit)>,
     cmb_details_kind: gui::ComboBox,
+    /// Under the details line: the TMDB match and the file name.
+    match_row: tmdb::MatchRow,
     lbl_out: gui::Label,
     cmb_format: gui::ComboBox,
     edit_out: gui::Edit,
@@ -706,6 +711,7 @@ struct Shell {
     /// shell's build-on-first-open is not available here.
     prefs: Prefs,
     about: About,
+    tmdb: tmdb::SearchWindow,
 
     memo: Rc<RefCell<Memo>>,
     /// Recent rip-finished toasts, kept so each one's click handler outlives
@@ -1186,6 +1192,8 @@ impl Shell {
 
         let prefs = Prefs::new(&wnd, &settings);
         let about = About::new(&wnd, &settings);
+        let tmdb = tmdb::SearchWindow::new(&wnd);
+        let match_row = tmdb::MatchRow::new(&wnd, s);
 
         Self {
             wnd,
@@ -1211,6 +1219,7 @@ impl Shell {
             lbl_details,
             edit_details,
             cmb_details_kind,
+            match_row,
             lbl_out,
             cmb_format,
             edit_out,
@@ -1235,6 +1244,7 @@ impl Shell {
             log,
             prefs,
             about,
+            tmdb,
             memo: Rc::new(RefCell::new(Memo::default())),
             toasts: Rc::new(RefCell::new(Vec::new())),
         }
@@ -1453,6 +1463,7 @@ impl Shell {
                 }
             }
         }
+        self.match_row.relayout(dpi, l.details_match, &self.wnd);
         put(&self.btn_eject, l.btn_eject);
         let (head, tree) = lay::split_tree_header(l.tree, dpi);
         put(&self.tree_head, head);
@@ -1617,6 +1628,28 @@ impl Shell {
             };
         }
         let _ = self.tree.hwnd().InvalidateRect(None, true);
+    }
+
+    /// Repaint the Notes that changed, in place: each row's own, or the one `notes` puts over it.
+    fn sync_tree_notes(&self, rows: &[Row], notes: &std::collections::HashMap<usize, String>) {
+        let mut changed = false;
+        {
+            let mut cols = self.cols.borrow_mut();
+            let Some(at) = cols.columns.iter().position(|c| c.id == "notes") else {
+                return;
+            };
+            for r in rows {
+                let want = notes.get(&r.index).unwrap_or(&r.notes);
+                let cell = cols.cells.get_mut(&r.index).and_then(|c| c.get_mut(at));
+                if let Some(cell) = cell.filter(|c| *c != want) {
+                    cell.clone_from(want);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            let _ = self.tree.hwnd().InvalidateRect(None, true);
+        }
     }
 
     /// Refresh only the tick states, leaving the rows (and the user's expansion
@@ -2016,6 +2049,7 @@ impl Shell {
             show(c, detailing);
         }
         show(&self.cmb_details_kind, detailing);
+        self.match_row.show(detailing);
         for c in [&self.lbl_out, &self.lbl_free] {
             show(c, p == Page::Titles);
         }
@@ -2068,6 +2102,9 @@ impl Shell {
             self.sync_tree_states(&v.title_rows);
         }
 
+        self.sync_tree_notes(&v.title_rows, &v.title_notes);
+        self.tmdb.render(v.search.as_ref());
+
         // ── selection bar: refilled only when its choices or the disc's languages change ──
         if self.memo.borrow().pick != v.pick {
             self.fill_pick_bar(v.pick.as_ref());
@@ -2076,6 +2113,7 @@ impl Shell {
         // ── details row: likewise; a box is written only when the core holds other text ──
         if self.memo.borrow().details != v.details {
             self.fill_details(v.details.as_ref());
+            self.match_row.fill(v.details.as_ref(), &self.wnd);
             self.memo.borrow_mut().details = v.details.clone();
         }
 
@@ -2590,6 +2628,11 @@ impl Shell {
                     let st = self.app.borrow().settings.clone();
                     self.about.show(&st);
                 }
+                Effect::ShowTmdbSearch => {
+                    let search = self.app.borrow().view().search;
+                    self.tmdb
+                        .show(&search.map_or_else(String::new, |s| s.query));
+                }
                 Effect::StartTicking => {
                     Self::report_timer_failure(&self.wnd, TIMER_TICK, TICK_MS);
                 }
@@ -3089,6 +3132,8 @@ impl Shell {
 
         self.prefs.events(self);
         self.about.events(self);
+        self.match_row.events(self);
+        self.tmdb.events(self);
     }
 
     // Choose an output format from the dropdown's visible text, resolved
@@ -3522,6 +3567,7 @@ struct Prefs {
     lbl_keydb: gui::Label,
     btn_keydb: gui::Button,
     btn_test: gui::Button,
+    btn_test_tmdb: gui::Button,
     btn_browse_dest: gui::Button,
     btn_browse_keydb: gui::Button,
     btn_ok: gui::Button,
@@ -3607,6 +3653,9 @@ impl Prefs {
             "tmdb_api_key",
             r.field_secure(&g("gui.set.tmdb_api_key"), &st.tmdb_api_key, 320),
         ));
+        let tmdb = crate::ui::tmdb_labels();
+        checks.push(("tmdb_auto", r.check(&tmdb.auto)));
+        let btn_test_tmdb = r.button(&tmdb.test, 170);
 
         r.gap();
         combos.push((
@@ -3785,6 +3834,7 @@ impl Prefs {
             lbl_keydb,
             btn_keydb,
             btn_test,
+            btn_test_tmdb,
             btn_browse_dest,
             btn_browse_keydb,
             btn_ok,
@@ -3989,6 +4039,7 @@ impl Prefs {
 
 #[derive(Clone)]
 struct About {
+    lbl_credit: gui::Label,
     wnd: gui::WindowModeless,
     btn_site: gui::Button,
     btn_close: gui::Button,
@@ -4110,7 +4161,18 @@ impl About {
                 ..Default::default()
             },
         );
+        // The notice TMDB asks for, beside Close.
+        let lbl_credit = gui::Label::new(
+            &wnd,
+            gui::LabelOpts {
+                text: &crate::ui::tmdb_labels().credit,
+                position: (s.px(20), wh - s.px(86)),
+                size: (ww - s.px(150), s.px(34)),
+                ..Default::default()
+            },
+        );
         About {
+            lbl_credit,
             wnd,
             btn_site,
             btn_close,
@@ -4136,6 +4198,7 @@ impl About {
             let _ = l.hwnd().SetWindowText(v);
         }
         let _ = self.btn_close.hwnd().SetWindowText(&g("gui.btn.close"));
+        let _ = (self.lbl_credit.hwnd()).SetWindowText(&crate::ui::tmdb_labels().credit);
     }
 
     fn show(&self, st: &crate::settings::Settings) {
@@ -4267,6 +4330,12 @@ impl Prefs {
         // not the saved ones, so they work before OK is pressed.
         let me = self.clone();
         let sh = shell.clone();
+        self.btn_test_tmdb.on().bn_clicked(move || {
+            sh.act(Cmd::TestTmdb(me.field_value("tmdb_api_key")));
+            Ok(())
+        });
+        let me = self.clone();
+        let sh = shell.clone();
         self.btn_test.on().bn_clicked(move || {
             sh.act(Cmd::TestKeyserver(me.field_value("keyserver_url")));
             Ok(())
@@ -4381,6 +4450,7 @@ impl Prefs {
             .btn_test
             .hwnd()
             .SetWindowText(&g("gui.set.test_connection"));
+        let _ = (self.btn_test_tmdb.hwnd()).SetWindowText(&crate::ui::tmdb_labels().test);
         self.fit_combos();
     }
 }
@@ -4476,6 +4546,8 @@ impl Shell {
         // re-texts it.
         let st = self.app.borrow().settings.clone();
         self.about.relocalize(&st);
+        self.match_row.relocalize();
+        self.tmdb.relocalize();
         self.render();
     }
 }

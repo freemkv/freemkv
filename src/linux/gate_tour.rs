@@ -208,6 +208,16 @@ pub(super) fn start(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>) {
         nothing,
     ));
 
+    shots.push_back(shot(
+        "tmdb-search",
+        move |s| {
+            disc_page(s, present, true);
+            s.act(Cmd::SearchTmdb);
+        },
+        |_| toplevel::<adw::Window>().map(|w| w.upcast()),
+        close_toplevels,
+    ));
+
     // ── the menu's submenus, and what they open ──
     for group in crate::ui::menu_layout(false) {
         let name = match group.id {

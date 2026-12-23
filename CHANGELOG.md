@@ -2,8 +2,15 @@
 
 ## [1.8.13] — UNRELEASED
 
+### Added
+
+- **TMDB matching on the disc page:** with a TMDB API key set, a disc is looked up when it opens and again after its Name or Year is edited, and the page shows the match with its poster, that there is no sure match, or why TMDB did not answer (key rejected, offline, too many requests). **Search TMDB…** lists up to eight results; using one sets Name, Year and Kind. The rip uses the match shown instead of searching again. An automatic match only names files and never changes which titles are ticked. Settings has a switch to look discs up only on request, and a key test. (app only: all desktop interfaces)
+- **File names before the rip:** the disc page shows what the ticked titles will be saved as, and each episode title's Notes shows its number and TMDB name. (app only: all desktop interfaces)
+- `{year}` in the filename template, from the Year box or the TMDB match; with no year known it drops out together with its brackets. (app only: the desktop's Settings)
+
 ### Changed
 
+- **Name and Year name every file:** an edited Name now fills `{title}` in the filename template with "Organize into Movies/TV folders" off too, and for a title that is not an episode inside those folders. It was used only for episodes and folder names, so an edited movie name was ignored. (app only: all desktop interfaces)
 - **Multi-title progress bar remaining time and weighting (#111):** the lower overall progress bar now displays the estimated remaining duration for the full batch alongside elapsed time, and multi-pass rips allocate 94% of overall progress to disc reading and 6% to MKV conversion (2% per episode on a three-episode rip) so the bar matches actual wait time more closely. (app only: all desktop interfaces)
 - **Disc and movie view starts at the top (#108):** opening a movie or disc now leaves the title tree scrolled to the very top instead of jumping into the middle of the list where the selected title sits. (app only: all desktop interfaces)
 

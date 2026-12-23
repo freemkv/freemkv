@@ -4745,7 +4745,7 @@ fn scan_of(titles: &[libfreemkv::DiscTitle], label: &str) -> Scanned {
 
 // Samurai Champloo Vol. 1: 4 × ~23-min episodes in TT_SRPT order 3, 1, 4, 2 (scan order by
 // length), no play-all and no authored roster, and short extras.
-fn samurai(label: &str) -> Scanned {
+pub(super) fn samurai(label: &str) -> Scanned {
     let mut titles = vec![
         dvd_title(3, 24.0, 30_000),
         dvd_title(1, 23.7, 10_000),
@@ -4758,7 +4758,7 @@ fn samurai(label: &str) -> Scanned {
     scan_of(&titles, label)
 }
 
-fn opened(sc: Scanned) -> App {
+pub(super) fn opened(sc: Scanned) -> App {
     let mut app = App::new();
     app.settings.selection = AUTOMATIC.into();
     app.settings.min_title_secs = "120".into();

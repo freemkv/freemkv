@@ -14,6 +14,7 @@ mod gate_tour;
 mod main_view;
 mod pick_bar;
 mod prefs;
+mod tmdb_search;
 mod tree;
 
 use gtk4 as gtk;
@@ -73,6 +74,8 @@ pub(crate) struct Shell {
     /// writes emit are not mistaken for the user.
     painting: Cell<bool>,
     prefs: RefCell<Option<Rc<prefs::Prefs>>>,
+    /// The TMDB search window while it is open.
+    tmdb: RefCell<Option<Rc<tmdb_search::TmdbSearch>>>,
 }
 
 fn build_ui(gapp: &adw::Application) {
@@ -115,6 +118,7 @@ fn build_ui(gapp: &adw::Application) {
         finding_drives: Cell::new(false),
         painting: Cell::new(false),
         prefs: RefCell::new(None),
+        tmdb: RefCell::new(None),
     });
 
     shell.install_actions();
@@ -273,6 +277,15 @@ impl Shell {
         if let Some(p) = self.prefs.borrow().as_ref() {
             p.paint_keydb(v.keydb_note.as_deref(), v.keydb_busy);
             p.paint_keyserver(self.app.borrow().keyserver_verdict());
+            p.paint_tmdb_key(self.app.borrow().tmdb_key_verdict());
+        }
+        let search = self.tmdb.borrow().clone();
+        if let Some(w) = search {
+            match &v.search {
+                Some(s) => w.render(self, s),
+                // A result was used, or the disc went: the core closed the search.
+                None => w.close(),
+            }
         }
         for (action, gate) in self.actions.borrow().iter() {
             action.set_enabled(glue::action_enabled(gate.clone(), running, opening));
@@ -328,6 +341,7 @@ impl Shell {
                 }
                 Effect::ShowSettings(st) => prefs::show(self, &st, None),
                 Effect::ShowAbout => self.show_about(),
+                Effect::ShowTmdbSearch => tmdb_search::show(self),
                 Effect::StartTicking => self.start_tick(),
                 Effect::StopTicking => {
                     if let Some(id) = self.tick.borrow_mut().take() {
@@ -481,12 +495,13 @@ impl Shell {
         let g = crate::strings::get;
         let keys = self.app.borrow().settings.keydb_status();
         let comments = format!(
-            "{} libfreemkv {}\n{} MIT\n{} {}",
+            "{} libfreemkv {}\n{} MIT\n{} {}\n{}",
             g("gui.about.engine"),
             libfreemkv::VERSION_LABEL,
             g("gui.about.licence"),
             g("gui.about.keys"),
             keys,
+            crate::ui::tmdb_labels().credit,
         );
         let about = adw::AboutWindow::builder()
             .transient_for(&self.window)

@@ -1,5 +1,6 @@
-//! The disc page's controls over the title tree: the details line (Name, Year, and for TV
-//! Season, Disc and First episode, from `DetailsView`), and one row of four equal choosers,
+//! The disc page's controls over the title tree: the details (Name, Year, and for TV
+//! Season, Disc and First episode, then the TMDB match and the file name, from
+//! `DetailsView`), and one row of four equal choosers,
 //! Kind, Titles, Audio and Subtitles (Kind from `DetailsView`, the rest from `PickView`).
 //! Each chooser opens a popover below its own column, leaving the tree where it is. A choice
 //! only reports WHICH entry was picked, or what was typed; what it means, and the re-ticked
@@ -10,7 +11,8 @@ use gtk4::prelude::*;
 
 use super::Shell;
 use super::chooser::{self, Choice};
-use crate::ui::{DetailField, DetailsView, PickEntry, PickView};
+use super::tmdb_search;
+use crate::ui::{DetailField, DetailsView, PickEntry, PickView, Poster};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
@@ -265,13 +267,38 @@ fn labelled(label: &str, entry: &gtk::Entry) -> gtk::Box {
     b
 }
 
-/// The disc details line: Name and Year, then Season, Disc and First episode while the
-/// effective kind is TV.
+/// The square the match's poster is fitted into, in points.
+const POSTER: i32 = 56;
+
+/// The disc details: one line of Name and Year, then Season, Disc and First episode while the
+/// effective kind is TV; under it the TMDB match, its poster, the search button and the name
+/// the rip will be saved under.
 pub(super) struct DetailsBar {
     pub widget: gtk::Box,
     entries: Vec<(DetailField, gtk::Entry)>,
     /// Season, Disc and First episode, each with its label: shown only for TV.
     tv_fields: Vec<gtk::Box>,
+    poster: gtk::Image,
+    /// The poster shown, so it is decoded once.
+    poster_shown: RefCell<Option<Poster>>,
+    tmdb: gtk::Label,
+    saves_as: gtk::Label,
+}
+
+// A one-line text that gives way to the window's width; its tooltip has all of it.
+fn status_line() -> gtk::Label {
+    let l = gtk::Label::new(None);
+    l.set_xalign(0.0);
+    l.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
+    l
+}
+
+fn set_status(l: &gtk::Label, text: &str, tooltip: &str) {
+    if l.text() != text {
+        l.set_text(text);
+    }
+    l.set_tooltip_text((!tooltip.is_empty()).then_some(tooltip));
+    l.set_visible(!text.is_empty());
 }
 
 impl DetailsBar {
@@ -298,25 +325,50 @@ impl DetailsBar {
             entry(DetailField::Disc, 3),
             entry(DetailField::FirstEpisode, 4),
         ];
-        let widget = gtk::Box::new(gtk::Orientation::Horizontal, 18);
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 18);
         let name_field = labelled(&name, &entries[0].1);
         name_field.set_hexpand(true);
         entries[0].1.set_hexpand(true);
-        widget.append(&name_field);
-        widget.append(&labelled(&year, &entries[1].1));
+        line.append(&name_field);
+        line.append(&labelled(&year, &entries[1].1));
         let tv_fields = vec![
             labelled(&season, &entries[2].1),
             labelled(&disc, &entries[3].1),
             labelled(&first, &entries[4].1),
         ];
         for f in &tv_fields {
-            widget.append(f);
+            line.append(f);
         }
+
+        let poster = tmdb_search::poster_image(POSTER);
+        let search = gtk::Button::with_label(&crate::ui::tmdb_labels().open);
+        search.set_valign(gtk::Align::Center);
+        let me = shell.clone();
+        search.connect_clicked(move |_| me.act(crate::ui::Cmd::SearchTmdb));
+        let (tmdb, saves_as) = (status_line(), status_line());
+        saves_as.add_css_class("dim-label");
+        let texts = gtk::Box::new(gtk::Orientation::Vertical, 2);
+        texts.set_valign(gtk::Align::Center);
+        texts.set_hexpand(true);
+        texts.append(&tmdb);
+        texts.append(&saves_as);
+        let match_line = gtk::Box::new(gtk::Orientation::Horizontal, 12);
+        match_line.append(&poster);
+        match_line.append(&search);
+        match_line.append(&texts);
+
+        let widget = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        widget.append(&line);
+        widget.append(&match_line);
         widget.set_visible(false);
         DetailsBar {
             widget,
             entries,
             tv_fields,
+            poster,
+            poster_shown: RefCell::default(),
+            tmdb,
+            saves_as,
         }
     }
 
@@ -333,6 +385,12 @@ impl DetailsBar {
         }
         for f in &self.tv_fields {
             f.set_visible(v.tv);
+        }
+        set_status(&self.tmdb, &v.tmdb, &v.tmdb);
+        set_status(&self.saves_as, &v.saves_as, &v.files);
+        if *self.poster_shown.borrow() != v.poster {
+            tmdb_search::show_poster(&self.poster, v.poster.as_ref());
+            self.poster_shown.replace(v.poster.clone());
         }
     }
 }

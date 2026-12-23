@@ -11,6 +11,10 @@
 use crate::engine::{Scanned, TitleStreams};
 use std::cell::RefCell;
 
+#[path = "ui_tmdb.rs"]
+mod tmdb_match;
+pub use tmdb_match::{Poster, SEARCH_RESULTS, SearchRow, SearchView, TmdbLabels, tmdb_labels};
+
 // ── the title tree ────────────────────────────────────────────────────────
 
 /// A row in the title tree. Owned here so both shells render identical text.
@@ -1640,6 +1644,7 @@ pub fn blocked_while_running(cmd: &Cmd) -> bool {
             | Cmd::CommitSettings(_)
             | Cmd::UpdateKeydb { .. }
             | Cmd::TestKeyserver(_)
+            | Cmd::TestTmdb(_)
             // Showing/clearing the log is VIEW state that touches nothing the rip
             // reads, so blocking it bought no safety — it just disabled the log
             // during the one time (mid-rip) someone actually wants to watch it.
@@ -1683,6 +1688,10 @@ pub enum Cmd {
     },
     /// Settings ▸ Keys "Test", with the form's live key-service URL.
     TestKeyserver(String),
+    /// Settings ▸ Output "Test TMDB key", with the form's live key.
+    TestTmdb(String),
+    /// The disc page's "Search TMDB…".
+    SearchTmdb,
 }
 
 /// Whether closing must first ask about the rip in flight. The latch keeps it
@@ -2290,6 +2299,8 @@ pub enum Effect {
     /// Ask "a rip is in progress — Stop & Quit?". "Stop & Quit" calls
     /// [`App::confirm_quit`] and closes again; anything else keeps ripping.
     ConfirmQuit,
+    /// Present the TMDB search window ([`View::search`]).
+    ShowTmdbSearch,
     /// Present the about window.
     ShowAbout,
     /// Redraw: state changed.
@@ -2587,6 +2598,8 @@ pub struct App {
     keyserver_check: Option<std::sync::mpsc::Receiver<(LogKind, String)>>,
     /// The full key-service URL check the worker runs — a seam so tests never resolve DNS.
     keyserver_fn: fn(&str) -> Result<(), String>,
+    /// Matching the open disc on TMDB.
+    tmdb: tmdb_match::Matcher,
     home_discovery: Option<(u64, bool, std::sync::mpsc::Receiver<Vec<HomeDrive>>)>,
     home_generation: u64,
     home_fn: fn() -> Vec<HomeDrive>,
@@ -3030,6 +3043,7 @@ impl App {
             keyserver_verdict: None,
             keyserver_check: None,
             keyserver_fn: KEYSERVER_CHECK,
+            tmdb: Default::default(),
             home_discovery: None,
             home_generation: 0,
             home_fn: HOME_DISCOVERY,
@@ -3224,6 +3238,8 @@ impl App {
             Cmd::CommitSettings(edited) => self.commit_form(*edited),
             Cmd::UpdateKeydb { url, path } => self.update_keydb(url, path),
             Cmd::TestKeyserver(url) => self.test_keyserver(&url),
+            Cmd::TestTmdb(key) => self.test_tmdb_key(&key),
+            Cmd::SearchTmdb => self.open_tmdb_search(),
             Cmd::About => vec![Effect::ShowAbout],
             Cmd::Docs => vec![Effect::OpenUrl("https://freemkv.org/docs".into())],
             Cmd::CheckUpdates => {
@@ -3325,6 +3341,10 @@ impl App {
             return vec![Effect::Redraw];
         }
         let mut fx = self.save_settings(true);
+        self.tmdb_settings_changed(&prior);
+        if self.tmdb.busy() {
+            fx.push(Effect::StartTicking);
+        }
         fx.push(Effect::Redraw);
         fx
     }
@@ -3724,6 +3744,7 @@ impl App {
     fn clear_source(&mut self) {
         self.tree = Tree::default();
         self.details = DiscDetails::default();
+        self.tmdb.forget_source();
         self.source.clear();
         self.disc_present = None;
         self.disc_label.clear();
@@ -4031,7 +4052,7 @@ impl App {
             return Vec::new();
         }
         *slot = value.to_string();
-        vec![Effect::Redraw]
+        self.tmdb_edited(field)
     }
 
     /// The Kind chooser's Auto / Movie / TV: its index in [`DetailsView::kinds`]. Re-ticks
@@ -4045,10 +4066,16 @@ impl App {
             return vec![Effect::Redraw];
         }
         self.details.kind = kind;
-        self.repick()
+        let mut fx = self.repick();
+        // The other kind may put a match in force, whose episode names are not here yet.
+        self.tmdb_follow();
+        if self.tmdb.busy() {
+            fx.push(Effect::StartTicking);
+        }
+        fx
     }
 
-    fn details_view(&self) -> Option<DetailsView> {
+    fn details_view(&self, files: &[String]) -> Option<DetailsView> {
         let sc = self.pick_scan.as_ref()?;
         if sc.title_count == 0 || is_container(&self.source) {
             return None;
@@ -4061,7 +4088,23 @@ impl App {
             }
             _ => crate::strings::get_or("gui.details.auto", "Auto"),
         };
+        let (tmdb, poster) = self.tmdb_line();
+        let saves_as = match files {
+            [] => String::new(),
+            [file] => {
+                crate::strings::fmt_or("gui.details.saves_as", "Saves as {file}", &[("file", file)])
+            }
+            [file, more @ ..] => crate::strings::fmt_or(
+                "gui.details.saves_as_more",
+                "Saves as {file} and {n} more",
+                &[("file", file), ("n", &more.len().to_string())],
+            ),
+        };
         Some(DetailsView {
+            tmdb,
+            poster,
+            saves_as,
+            files: files.join("\n"),
             name: d.name.clone(),
             year: d.year.clone(),
             season: d.season.clone(),
@@ -4074,7 +4117,8 @@ impl App {
             ],
             kind_index: DETAIL_KINDS.iter().position(|k| *k == d.kind).unwrap_or(0),
             numbering: resolved != Some(freemkv_engine::metadata::MediaKind::Movie),
-            tv: resolved == Some(freemkv_engine::metadata::MediaKind::Tv),
+            tv: resolved == Some(freemkv_engine::metadata::MediaKind::Tv)
+                || (resolved.is_none() && self.tmdb_says_tv()),
         })
     }
 
@@ -4322,6 +4366,7 @@ impl App {
                 self.source = path.to_string();
                 self.page = Page::Titles;
                 self.selected_row = None;
+                self.tmdb_opened();
                 if container {
                     self.say(
                         LogKind::Result,
@@ -4363,7 +4408,10 @@ impl App {
                 }
             }
         }
-        vec![Effect::Redraw]
+        match self.tmdb.busy() {
+            true => vec![Effect::Redraw, Effect::StartTicking],
+            false => vec![Effect::Redraw],
+        }
     }
 
     fn say_preflight(&mut self, verdict: Result<Vec<String>, String>) {
@@ -4579,14 +4627,25 @@ impl App {
         self.run_started = Some(std::time::Instant::now());
         self.run_dest = self.output_dir.clone();
         // Name the file the way the engine will, so the row matches reality.
-        let out_file = output_file_name(
-            &self.source,
-            &self.output_dir,
+        let tv_naming = self.naming_request(&titles);
+        let planned = crate::engine::planned_files(
+            tv_naming.as_ref(),
             &self.effective_format(),
-            titles.first().copied(),
             &self.settings.filename_template,
             &self.disc_label,
+            &titles,
         );
+        let out_file = match planned.files.first() {
+            Some(file) => format!("{}/{file}", self.output_dir),
+            None => output_file_name(
+                &self.source,
+                &self.output_dir,
+                &self.effective_format(),
+                titles.first().copied(),
+                &self.settings.filename_template,
+                &self.disc_label,
+            ),
+        };
         let scanned = scanned_source_bytes(
             &self.effective_format(),
             &titles,
@@ -4606,7 +4665,6 @@ impl App {
         let typed_passes: u32 = self.settings.max_passes.trim().parse().unwrap_or(0);
         let multipass = wants_multipass(&self.settings.rip_mode, typed_passes);
         let max_passes = effective_max_passes(&self.settings.rip_mode, typed_passes);
-        let tv_naming = self.naming_request(&titles);
         crate::engine::start_rip(
             RipRequest {
                 source: self.source.clone(),
@@ -4675,13 +4733,18 @@ impl App {
             ),
             None => Vec::new(),
         };
-        let organize = self.settings.organize_library;
-        (!roster.is_empty() || organize).then(|| crate::engine::TvNamingRequest {
-            api_key: self.settings.tmdb_api_key.trim().to_string(),
+        let mut naming = crate::engine::TvNamingRequest {
             roster,
             operator: self.details.operator(&self.disc_label),
-            organize,
-        })
+            organize: self.settings.organize_library,
+            ..Default::default()
+        };
+        self.tmdb_naming(&mut naming);
+        let applies = !naming.roster.is_empty()
+            || naming.organize
+            || naming.names_the_disc()
+            || !naming.api_key.is_empty();
+        applies.then_some(naming)
     }
 
     // Collect the launch probe's result if it has finished. Runs on the UI
@@ -4754,6 +4817,7 @@ impl App {
         probe_fx.extend(self.poll_update());
         probe_fx.extend(self.poll_keydb());
         probe_fx.extend(self.poll_keyserver());
+        probe_fx.extend(self.poll_tmdb());
         probe_fx.extend(self.poll_recheck());
         probe_fx.extend(self.poll_save());
         probe_fx.extend(self.poll_presence());
@@ -4889,6 +4953,7 @@ impl App {
             || self.update_check.is_some()
             || self.keydb.is_some()
             || self.keyserver_check.is_some()
+            || self.tmdb.busy()
             || self.saving.is_some()
             || self.recheck.is_some()
     }
@@ -5005,8 +5070,11 @@ impl App {
             .run
             .as_ref()
             .is_some_and(|st| st.cancel.load(Ordering::Relaxed));
+        let planned = self.planned_files();
         View {
             page: self.page,
+            title_notes: self.title_notes(&planned),
+            search: self.search_view(),
             disc_present: self.disc_present.or_else(|| {
                 self.home_drives
                     .iter()
@@ -5022,7 +5090,7 @@ impl App {
             startup_mode: self.settings.startup_mode.clone(),
             title_rows: self.rows(),
             pick: self.pick_view(),
-            details: self.details_view(),
+            details: self.details_view(&planned.files),
             info: self
                 .info
                 .as_ref()
@@ -5100,6 +5168,23 @@ impl App {
             keydb_note: self.keydb_note.clone(),
             keydb_busy: self.keydb.is_some(),
         }
+    }
+
+    // Each episode title's Notes: what it will be saved as, then what the scan says.
+    fn title_notes(
+        &self,
+        planned: &crate::engine::PlannedFiles,
+    ) -> std::collections::HashMap<usize, String> {
+        (self.tree.arena.iter().enumerate())
+            .filter(|(_, n)| n.type_s == "Title" && *n.checked.borrow())
+            .filter_map(|(i, n)| {
+                let episode = planned.episodes.get(&n.title_idx)?;
+                Some(match n.notes.is_empty() {
+                    true => (i, episode.clone()),
+                    false => (i, format!("{episode} · {}", n.notes)),
+                })
+            })
+            .collect()
     }
 
     fn rows(&self) -> Vec<Row> {
@@ -5206,6 +5291,11 @@ const DETAIL_KINDS: [Option<freemkv_engine::metadata::MediaKind>; 3] = [
 ];
 
 impl DiscDetails {
+    // `kind`'s place in the Kind chooser.
+    fn kind_index_of(kind: freemkv_engine::metadata::MediaKind) -> usize {
+        (DETAIL_KINDS.iter().position(|k| *k == Some(kind))).unwrap_or(0)
+    }
+
     /// A newly opened source's details: its label as the name, nothing else.
     pub fn for_label(label: &str) -> Self {
         DiscDetails {
@@ -5329,9 +5419,20 @@ pub struct DetailsView {
     pub kind_index: usize,
     /// Season, Disc and First episode apply: the kind is not Movie.
     pub numbering: bool,
-    /// The effective kind is TV (chosen, or Auto on a label that names a season): a shell
-    /// that shows Season, Disc and First episode only for TV reads this.
+    /// The effective kind is TV (chosen, or Auto on a label that names a season or a disc
+    /// TMDB knows as a series): a shell that shows Season, Disc and First episode only for
+    /// TV reads this.
     pub tv: bool,
+    /// Where the TMDB match stands: matched, searching, not sure, or why TMDB did not
+    /// answer. Empty with no key and nothing picked.
+    pub tmdb: String,
+    /// The matched entry's poster, once it is here.
+    pub poster: Option<Poster>,
+    /// "Saves as Heat_t1.mkv", or with "and 3 more"; empty when no title is ticked or the
+    /// output is not one file per title.
+    pub saves_as: String,
+    /// Every file of `saves_as`, one per line, for its tooltip.
+    pub files: String,
 }
 
 impl DetailsView {
@@ -5743,6 +5844,12 @@ pub struct View {
     /// `None` means the launch probe has not answered yet.
     pub disc_present: Option<bool>,
     pub title_rows: Vec<Row>,
+    /// The Notes cells that differ from `title_rows`, by row index: a title that will be
+    /// saved as an episode leads with it ("S01E05 · Name"). Apart from the rows because it
+    /// follows typing and ticks, which must not rebuild the tree.
+    pub title_notes: std::collections::HashMap<usize, String>,
+    /// The TMDB search window's content while it is open.
+    pub search: Option<SearchView>,
     /// The selection bar, while a source is open.
     pub pick: Option<PickView>,
     /// The disc details row, while a disc or image with titles is open.

@@ -28,6 +28,10 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
+#[path = "mac_tmdb.rs"]
+mod tmdb;
+use tmdb::MATCH_H;
+
 /// The macOS preferred UI language as a BCP-47 tag ("en-US", "de-DE", "pt-BR",
 /// "zh-Hans-CN"), or None. A Finder-launched `.app` inherits no `LANG`, so the
 /// i18n crate's env-based detection would wrongly fall back to English; this
@@ -54,8 +58,8 @@ const BAR_ROW_Y: f64 = 20.0;
 const BAR_LABEL_Y: f64 = 50.0;
 // The selection bar over the title tree: Titles, Audio and Subtitles choosers on one row.
 const PICK_H: f64 = 30.0;
-/// The disc details row over the selection bar.
-const DETAILS_H: f64 = 30.0;
+/// The disc details over the selection bar: a line of boxes, and the TMDB match under it.
+const DETAILS_H: f64 = 30.0 + MATCH_H;
 // Title-tree row height: room above and below the text, so the rows do not read as cramped.
 const ROW_H: f64 = 22.0;
 /// Rip page is shorter than the tree page; the log takes the slack
@@ -584,6 +588,41 @@ impl TitlesSource {
         }
     }
 
+    // Repaint the Notes that changed, in place: each row's own, or the one `notes` puts over it.
+    fn sync_notes(
+        &self,
+        rows: &[crate::ui::Row],
+        notes: &std::collections::HashMap<usize, String>,
+    ) {
+        let mut changed = std::collections::HashMap::new();
+        for (i, (mine, r)) in (self.ivars().rows.borrow_mut().iter_mut().zip(rows)).enumerate() {
+            let want = notes.get(&i).unwrap_or(&r.notes);
+            if mine.notes != *want {
+                mine.notes.clone_from(want);
+                changed.insert(i, want);
+            }
+        }
+        let Some(ov) = self.ivars().view.borrow().clone() else {
+            return;
+        };
+        let col = ov.columnWithIdentifier(&NSString::from_str("notes"));
+        if changed.is_empty() || col < 0 {
+            return;
+        }
+        for display in 0..ov.numberOfRows() {
+            let item = ov.itemAtRow(display);
+            let Some(text) = self.idx(item.as_deref()).and_then(|i| changed.get(&i)) else {
+                continue;
+            };
+            // Only cells already built: the rest are built from the rows above.
+            let cell = ov.viewAtColumn_row_makeIfNecessary(col, display, false);
+            let label = cell.and_then(|c| c.subviews().iter().next());
+            if let Some(f) = label.as_ref().and_then(|l| l.downcast_ref::<NSTextField>()) {
+                f.setStringValue(&NSString::from_str(text));
+            }
+        }
+    }
+
     /// Take the freshly-decided rows from the core and rebuild the outline.
     fn apply(&self, rows: &[crate::ui::Row]) {
         // The depth → parent walk is the same decision on both shells, so it
@@ -719,6 +758,10 @@ struct Ivars {
     details_fields: RefCell<Vec<(crate::ui::DetailField, Retained<NSTextField>)>>,
     details_kind: RefCell<Option<Retained<NSPopUpButton>>>,
     details_shown: RefCell<Option<crate::ui::DetailsView>>,
+    /// Under the details boxes: the TMDB match and the file name.
+    match_row: RefCell<Option<tmdb::MatchRow>>,
+    /// The TMDB search window while it is open.
+    win_tmdb: RefCell<Option<std::rc::Rc<tmdb::SearchWindow>>>,
     tabs: RefCell<Option<Retained<objc2_app_kit::NSTabView>>>,
     page_main: RefCell<Option<Retained<NSView>>>,
     page_prog: RefCell<Option<Retained<NSView>>>,
@@ -1114,6 +1157,29 @@ define_class!(
         fn on_close_about(&self, _s: Option<&AnyObject>) {
             if let Some(w) = self.ivars().win_about.borrow().as_ref() {
                 w.close();
+            }
+        }
+
+        #[unsafe(method(onTestTmdb:))]
+        fn on_test_tmdb(&self, _s: Option<&AnyObject>) {
+            self.act(crate::ui::Cmd::TestTmdb(self.pref_value("tmdb_api_key")));
+        }
+
+        #[unsafe(method(onSearchTmdb:))]
+        fn on_search_tmdb(&self, _s: Option<&AnyObject>) {
+            self.act(crate::ui::Cmd::SearchTmdb);
+        }
+
+        #[unsafe(method(onTmdbFind:))]
+        fn on_tmdb_find(&self, _s: Option<&AnyObject>) {
+            self.find_on_tmdb();
+        }
+
+        #[unsafe(method(onTmdbPick:))]
+        fn on_tmdb_pick(&self, sender: Option<&AnyObject>) {
+            let button = sender.and_then(|s| s.downcast_ref::<NSButton>());
+            if let Some(at) = button.and_then(|b| usize::try_from(b.tag()).ok()) {
+                self.step(|a| a.pick_tmdb(at));
             }
         }
 
@@ -1535,6 +1601,7 @@ impl Controller {
                     w.center();
                     w.makeKeyAndOrderFront(None);
                 }
+                E::ShowTmdbSearch => self.show_tmdb_search(mtm),
                 E::StartTicking => self.start_tick(),
                 E::StopTicking => {
                     if let Some(t) = self.ivars().timer.borrow_mut().take() {
@@ -1712,6 +1779,7 @@ impl Controller {
             } else {
                 src.sync_check_states(&v.title_rows);
             }
+            src.sync_notes(&v.title_rows, &v.title_notes);
             if let Some(tv) = src.ivars().info.borrow().as_ref()
                 && tv.string().to_string() != v.detail
             {
@@ -1733,6 +1801,8 @@ impl Controller {
                 self.relayout_now();
             }
         }
+
+        self.render_tmdb_search(v.search.as_ref());
 
         // output row
         {
@@ -2014,6 +2084,9 @@ impl Controller {
             }
             p.selectItemAtIndex(v.kind_index as isize);
         }
+        if let Some(m) = iv.match_row.borrow().as_ref() {
+            m.fill(v);
+        }
     }
 
     // Fill the selection bar's three choosers from the view; hidden with no source open.
@@ -2153,6 +2226,7 @@ impl Controller {
         // Settings and About are cached, built once and reused on reopen — but
         // in the old language, so drop them; next open rebuilds them fresh.
         *self.ivars().win_prefs.borrow_mut() = None;
+        self.close_tmdb_window();
         if let Some(w) = self.ivars().win_about.borrow_mut().take() {
             w.close();
         }
@@ -2827,6 +2901,14 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
         )
     };
     {
+        // The boxes sit on the top line, the TMDB match under them.
+        let line = { NSView::initWithFrame(NSView::alloc(mtm), r(0.0, MATCH_H, tree_w, 30.0)) };
+        mask(
+            &line,
+            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+        );
+        details_row.addSubview(&line);
+        *c.ivars().match_row.borrow_mut() = Some(tmdb::MatchRow::new(mtm, &details_row, tree_w, c));
         use crate::ui::DetailField as F;
         let [name, year, kind, season, disc, first] = crate::ui::details_labels();
         let mut x = 0.0;
@@ -2836,7 +2918,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
             let l = text(mtm, &format!("{s}:"), r(*x, 6.0, 40.0, 17.0), false, false);
             l.sizeToFit();
             let lw = l.frame().size.width;
-            details_row.addSubview(&l);
+            line.addSubview(&l);
             *x += lw + 4.0;
         };
         let mut boxes = |s: &str, field: F, w: f64, x: &mut f64| {
@@ -2844,7 +2926,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
             let f = { NSTextField::initWithFrame(NSTextField::alloc(mtm), r(*x, 4.0, w, 22.0)) };
             f.setFont(Some(&NSFont::systemFontOfSize(12.0)));
             unsafe { f.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(c))) };
-            details_row.addSubview(&f);
+            line.addSubview(&f);
             fields.push((field, f));
             *x += w + 14.0;
         };
@@ -2860,7 +2942,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
             );
             l.sizeToFit();
             let lw = l.frame().size.width;
-            details_row.addSubview(&l);
+            line.addSubview(&l);
             x += lw + 4.0;
             let p = {
                 NSPopUpButton::initWithFrame_pullsDown(
@@ -2873,7 +2955,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
                 p.setTarget(Some(c));
                 p.setAction(Some(sel!(onDetailKind:)));
             }
-            details_row.addSubview(&p);
+            line.addSubview(&p);
             x += 150.0 + 18.0;
             *c.ivars().details_kind.borrow_mut() = Some(p);
         }
@@ -4108,7 +4190,7 @@ fn build_prefs(
     // Wide enough that the widest label ("Keep encrypted (raw passthrough) :",
     // "Minimum title length (seconds) :") — and its longer translations — fits
     // the label gutter without clipping, while the controls still have room.
-    let (w, h) = (640.0, 560.0);
+    let (w, h) = (640.0, 600.0);
     let win: Retained<NSWindow> = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -4234,6 +4316,9 @@ fn build_prefs(
         "",
         300.0,
     );
+    let tmdb = crate::ui::tmdb_labels();
+    t.check(mtm, "tmdb_auto", &tmdb.auto, true);
+    t.button(mtm, &tmdb.test, c, sel!(onTestTmdb:), 160.0);
     t.gap();
     t.combo(
         mtm,
@@ -4502,7 +4587,7 @@ fn build_prefs(
 // ── About ─────────────────────────────────────────────────────────────────
 
 fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
-    let (w, h) = (400.0, 250.0);
+    let (w, h) = (400.0, 290.0);
     let win: Retained<NSWindow> = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -4587,6 +4672,16 @@ fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
         }
         y -= 24.0;
     }
+    // The notice TMDB asks for, on two lines beside the button.
+    let credit = text(
+        mtm,
+        &crate::ui::tmdb_labels().credit,
+        r(20.0, 12.0, w - 136.0, 32.0),
+        false,
+        true,
+    );
+    tmdb::wrap(&credit, 2);
+    bd.addSubview(&credit);
     let close = btn(
         mtm,
         &crate::strings::get("gui.btn.close"),

@@ -31,6 +31,7 @@ fn kind(e: &Effect) -> &'static str {
         Effect::ShowSettings(_) => "ShowSettings",
         Effect::ConfirmQuit => "ConfirmQuit",
         Effect::ShowAbout => "ShowAbout",
+        Effect::ShowTmdbSearch => "ShowTmdbSearch",
         Effect::Redraw => "Redraw",
         Effect::StartTicking => "StartTicking",
         Effect::StopTicking => "StopTicking",
@@ -55,7 +56,8 @@ macro_rules! every_cmd {
                     | Cmd::SetFormat(_)
                     | Cmd::CommitSettings(_)
                     | Cmd::UpdateKeydb { .. }
-                    | Cmd::TestKeyserver(_) => {}
+                    | Cmd::TestKeyserver(_)
+                    | Cmd::TestTmdb(_) => {}
                 }
             }
             vec![
@@ -64,6 +66,7 @@ macro_rules! every_cmd {
                 Cmd::CommitSettings(Box::new(app.settings_form().clone())),
                 Cmd::UpdateKeydb { url: String::new(), path: String::new() },
                 Cmd::TestKeyserver(String::new()),
+                Cmd::TestTmdb(String::new()),
             ]
         }
     };
@@ -85,6 +88,7 @@ every_cmd!(
     About,
     Docs,
     CheckUpdates,
+    SearchTmdb,
     Quit,
     QuitRequested,
 );
@@ -107,12 +111,13 @@ fn touches_the_network(cmd: &Cmd) -> bool {
 /// Where each `Cmd` is reached from. Exhaustive, so a new `Cmd` must be placed.
 fn in_menu_bar(cmd: &Cmd) -> bool {
     match cmd {
-        // Main-window controls: the progress-page button and the format dropdown.
-        Cmd::Cancel | Cmd::SetFormat(_) => false,
+        // Main-window controls: Cancel, the format dropdown and the disc page's TMDB search.
+        Cmd::Cancel | Cmd::SetFormat(_) | Cmd::SearchTmdb => false,
         // The Settings window's controls, and the platform's own close request.
         Cmd::CommitSettings(_)
         | Cmd::UpdateKeydb { .. }
         | Cmd::TestKeyserver(_)
+        | Cmd::TestTmdb(_)
         | Cmd::QuitRequested => false,
         Cmd::Open
         | Cmd::OpenFolder
@@ -169,7 +174,9 @@ fn expected_default_kinds(cmd: &Cmd) -> Vec<&'static str> {
         | Cmd::Invert
         | Cmd::ClearLog
         | Cmd::ToggleLog
-        | Cmd::TestKeyserver(_) => vec!["Redraw"],
+        | Cmd::TestKeyserver(_)
+        | Cmd::TestTmdb(_)
+        | Cmd::SearchTmdb => vec!["Redraw"],
     }
 }
 

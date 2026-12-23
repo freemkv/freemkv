@@ -2552,9 +2552,14 @@ pub struct RipRequest {
 
 #[derive(Clone, Default)]
 pub struct TvNamingRequest {
-    /// TMDB key; empty names without TMDB. TMDB only adds episode names, the title and
-    /// year when none was typed, and the kind when the operator left it unknown.
+    /// TMDB key for what the app had no answer to at Start; empty asks TMDB nothing. TMDB
+    /// only adds episode names, the title and year when none was typed, and the kind when
+    /// the operator left it unknown.
     pub api_key: String,
+    /// The TMDB entry the disc page shows as matched: used as is, never looked up again.
+    pub found: Option<freemkv_engine::metadata::tmdb::TmdbResult>,
+    /// `found`'s episodes for the season they were fetched for.
+    pub episodes: Option<(u16, Vec<freemkv_engine::metadata::tmdb::Episode>)>,
     /// The episode titles in episode order; empty: this rip is not episodes.
     pub roster: Vec<usize>,
     /// The disc details row: a typed name (empty when left at the label), year, kind,
@@ -2958,7 +2963,23 @@ fn is_windows_reserved(stem: &str) -> bool {
 /// An empty template falls back to the historical `<label>_t<n>`; a template
 /// with no `{n}` gets `_t<n>` appended so multi-title output can never collide.
 /// Path separators a user might type are neutralized to keep output in-folder.
+/// `{year}` is unknown here and drops out ([`titled_basename`]).
 pub fn title_basename(template: &str, label: &str, n: usize) -> String {
+    titled_basename(template, label, 0, n)
+}
+
+/// [`title_basename`] with `{year}` → the release year. An unknown year (0) takes the
+/// brackets and space around it along: `{title} ({year})` is then just the title.
+fn titled_basename(template: &str, label: &str, year: u16, n: usize) -> String {
+    let mut template = template.to_string();
+    if year == 0 {
+        for gone in [" ({year})", " [{year}]", "({year})", "[{year}]", " {year}"] {
+            template = template.replace(gone, "");
+        }
+        template = template.replace("{year}", "");
+    } else {
+        template = template.replace("{year}", &year.to_string());
+    }
     // Sanitise ONCE, up front, for every branch. The `{title}` substitution
     // below used to be the only sanitised path, leaving the DEFAULT
     // (empty-template) case joining the raw disc label into the output path.
@@ -4360,7 +4381,7 @@ fn tv_naming_plan(
     label: &str,
     sink: &UiSink,
 ) -> std::collections::HashMap<usize, String> {
-    use freemkv_engine::metadata::{MediaKind, MediaMetadata, tmdb};
+    use freemkv_engine::metadata::{MediaKind, tmdb};
     let Some(naming) = req.tv_naming.as_ref() else {
         return std::collections::HashMap::new();
     };
@@ -4373,99 +4394,233 @@ fn tv_naming_plan(
         && naming.roster.iter().all(|&idx| {
             req.title_ids.get(idx) == disc.titles.get(idx).map(TitleIdentity::of).as_ref()
         });
-    if !roster_holds && !naming.organize {
+    let ask = !naming.api_key.trim().is_empty();
+    if !roster_holds && !naming.organize && !ask && !naming.names_the_disc() {
         return std::collections::HashMap::new();
     }
+    let mut naming = naming.clone();
+    if !roster_holds {
+        naming.roster.clear();
+    }
     // TMDB is optional: a confident match adds names, a title, a year and an unknown kind.
-    let typed = naming.operator.title.trim();
-    let query = if typed.is_empty() { label } else { typed };
     let client = tmdb::Client::new(&naming.api_key, sink);
-    let found = (!naming.api_key.trim().is_empty())
-        .then(|| client.lookup(query).ok().flatten())
-        .flatten()
-        .filter(|found| tmdb::is_confident_match(query, &found.title, found.year));
-    if !naming.api_key.trim().is_empty() && found.is_none() {
+    if ask && naming.found.is_none() {
+        let query = match (naming.operator.title.trim(), naming.operator.year) {
+            ("", _) => label.to_string(),
+            (typed, 0) => typed.to_string(),
+            (typed, year) => format!("{typed} ({year})"),
+        };
+        naming.found = client
+            .lookup(&query)
+            .ok()
+            .flatten()
+            .filter(|found| tmdb::is_confident_match(&query, &found.title, found.year));
+        if naming.found.is_none() {
+            fe::Sink::log(
+                sink,
+                fe::Level::Info,
+                "No confident TMDB match; naming from the disc details",
+            );
+        }
+    }
+    if let Some(found) = &naming.found {
         fe::Sink::log(
             sink,
             fe::Level::Info,
-            "No confident TMDB match; naming from the disc details",
+            &format!("Naming from TMDB: {}", tmdb_heading(found)),
+        );
+        let season = naming.meta(label).season.unwrap_or(1);
+        let have = (naming.episodes.as_ref()).is_some_and(|(s, e)| *s == season && !e.is_empty());
+        if ask && !have && found.media_type == MediaKind::Tv && !naming.roster.is_empty() {
+            naming.episodes = Some((season, client.season_episodes(found.tmdb_id, season)));
+        }
+    }
+    let plan = name_titles(
+        &naming,
+        &req.filename_template,
+        label,
+        &req.titles,
+        |names, also| {
+            let names = tv_names_if_free(names, &req.titles, &req.dest_dir, ext, also);
+            if names.is_empty() {
+                fe::Sink::log(
+                    sink,
+                    fe::Level::Warn,
+                    "An episode file with that name already exists; using the filename template",
+                );
+            }
+            names
+        },
+    );
+    if plan.overflow {
+        fe::Sink::log(
+            sink,
+            fe::Level::Warn,
+            "TV episode number exceeds the supported range; using the filename template",
         );
     }
-    let matched = found.as_ref().map(MediaMetadata::from);
-    let mut meta = MediaMetadata::resolve(&naming.operator, matched.as_ref(), &[label]);
-    if meta.title.trim().is_empty() {
-        meta.title = label.to_string();
+    plan.names
+}
+
+impl TvNamingRequest {
+    /// Whether the disc has a better name than its label: typed, matched, or a typed year.
+    pub fn names_the_disc(&self) -> bool {
+        self.found.is_some() || !self.operator.title.trim().is_empty() || self.operator.year > 0
     }
-    let mut names = std::collections::HashMap::new();
-    if roster_holds && meta.kind == Some(MediaKind::Tv) {
+
+    /// What the disc is: the operator's details over the match over the label.
+    pub fn meta(&self, label: &str) -> freemkv_engine::metadata::MediaMetadata {
+        use freemkv_engine::metadata::MediaMetadata;
+        let matched = self.found.as_ref().map(MediaMetadata::from);
+        let mut meta = MediaMetadata::resolve(&self.operator, matched.as_ref(), &[label]);
+        if meta.title.trim().is_empty() {
+            meta.title = label.to_string();
+        }
+        meta
+    }
+}
+
+/// A TMDB entry in one line: `Title (Year)`, or the title alone with no year.
+pub fn tmdb_heading(found: &freemkv_engine::metadata::tmdb::TmdbResult) -> String {
+    let title = crate::strings::sanitize_display(found.title.trim());
+    match found.year {
+        0 => title,
+        year => format!("{title} ({year})"),
+    }
+}
+
+/// What a rip's files are called ([`name_titles`]).
+#[derive(Default)]
+struct NamePlan {
+    /// Each named title's output name below the destination, without extension.
+    names: std::collections::HashMap<usize, String>,
+    /// The roster's `(season, episode, episode name)` per title.
+    episodes: std::collections::HashMap<usize, (u16, u16, String)>,
+    /// The episode numbers run past what is supported, so none was used.
+    overflow: bool,
+}
+
+// The names `naming` gives `titles`, from what it holds: no network. `free` drops episode
+// names that are taken, given them and the other names the same episodes may be under.
+fn name_titles(
+    naming: &TvNamingRequest,
+    template: &str,
+    label: &str,
+    titles: &[usize],
+    free: impl FnOnce(
+        std::collections::HashMap<usize, String>,
+        &[String],
+    ) -> std::collections::HashMap<usize, String>,
+) -> NamePlan {
+    use freemkv_engine::metadata::{MediaKind, episode_numbers, tmdb};
+    let meta = naming.meta(label);
+    let roster = &naming.roster;
+    let mut plan = NamePlan::default();
+    if !roster.is_empty() && meta.kind == Some(MediaKind::Tv) {
         let season = meta.season.unwrap_or(1);
-        match freemkv_engine::metadata::episode_numbers(
-            naming.roster.len(),
-            meta.disc,
-            meta.episode_start,
-        ) {
+        match episode_numbers(roster.len(), meta.disc, meta.episode_start) {
             Ok(first) => {
-                let episodes = match &found {
-                    Some(show) if show.media_type == MediaKind::Tv => {
-                        client.season_episodes(show.tmdb_id, season)
-                    }
-                    _ => Vec::new(),
+                let show = (naming.found.as_ref()).is_some_and(|f| f.media_type == MediaKind::Tv);
+                let episodes = match &naming.episodes {
+                    Some((of, episodes)) if show && *of == season => episodes.as_slice(),
+                    _ => &[],
                 };
-                let leaves =
-                    tv_names_from_roster(&naming.roster, &meta.title, season, first, &episodes);
                 let place = |leaf: String| match naming.organize {
                     true => library_path(&meta, &leaf, false),
                     false => leaf,
                 };
                 // This rip's episodes under any name: numbered only, or the old desktop's.
-                let ticked = |idx: &usize| req.titles.contains(idx);
+                let ticked = |idx: &usize| titles.contains(idx);
                 let mut also: Vec<String> =
-                    tv_names_from_roster(&naming.roster, &meta.title, season, first, &[])
+                    tv_names_from_roster(roster, &meta.title, season, first, &[])
                         .into_iter()
                         .filter(|(idx, _)| ticked(idx))
                         .map(|(_, leaf)| place(leaf))
                         .collect();
-                let legacy = legacy_episode_stems(naming.roster.len(), &meta.title, season, first);
+                let legacy = legacy_episode_stems(roster.len(), &meta.title, season, first);
                 also.extend(
-                    naming
-                        .roster
-                        .iter()
-                        .zip(legacy)
+                    (roster.iter().zip(legacy))
                         .filter(|(idx, _)| ticked(idx))
                         .map(|(_, stem)| stem),
                 );
-                names = leaves
+                let names = tv_names_from_roster(roster, &meta.title, season, first, episodes)
                     .into_iter()
                     .map(|(idx, leaf)| (idx, place(leaf)))
                     .collect();
-                names = tv_names_if_free(names, &req.titles, &req.dest_dir, ext, &also);
-                if names.is_empty() {
-                    fe::Sink::log(
-                        sink,
-                        fe::Level::Warn,
-                        "An episode file with that name already exists; using the filename template",
-                    );
-                }
+                plan.names = free(names, &also);
+                plan.episodes = (roster.iter().copied())
+                    .zip(tmdb::numbered_episode_names(roster.len(), episodes, first))
+                    .map(|(idx, e)| (idx, (season, e.episode, e.name)))
+                    .collect();
             }
-            Err(_) => fe::Sink::log(
-                sink,
-                fe::Level::Warn,
-                "TV episode number exceeds the supported range; using the filename template",
-            ),
+            Err(_) => plan.overflow = true,
         }
     }
-    if naming.organize {
-        // Every other title keeps its template name inside the library folders. A movie
-        // ripped alone is the folder's `Title (Year)` file.
-        let single = req.titles.len() == 1;
-        for &idx in &req.titles {
-            names.entry(idx).or_insert_with(|| {
-                let leaf = title_basename(&req.filename_template, label, idx + 1);
-                library_path(&meta, &leaf, single)
+    // Every other title takes the template, under the disc's better name when it has one,
+    // and inside the library folders with those on. A movie ripped alone is then the
+    // folder's `Title (Year)` file.
+    if naming.organize || naming.names_the_disc() {
+        let single = titles.len() == 1;
+        for &idx in titles {
+            plan.names.entry(idx).or_insert_with(|| {
+                let leaf = titled_basename(template, &meta.title, meta.year, idx + 1);
+                match naming.organize {
+                    true => library_path(&meta, &leaf, single),
+                    false => leaf,
+                }
             });
         }
     }
-    names
+    plan
+}
+
+/// The files a rip of `titles` will write, as far as is known before it runs.
+#[derive(Default)]
+pub struct PlannedFiles {
+    /// Each title's file below the destination, in run order; empty for any output that is
+    /// not one file per title.
+    pub files: Vec<String>,
+    /// Each episode's `S01E05 · Name` (or just `S01E05`) by title index.
+    pub episodes: std::collections::HashMap<usize, String>,
+}
+
+/// Preview the names the rip will use. The disk is not read, so a taken episode name (which
+/// makes the rip fall back to the filename template) is not seen here.
+pub fn planned_files(
+    naming: Option<&TvNamingRequest>,
+    format: &str,
+    template: &str,
+    volume_id: &str,
+    titles: &[usize],
+) -> PlannedFiles {
+    let OutKind::File(ext) = out_kind(format) else {
+        return PlannedFiles::default();
+    };
+    let label = if volume_id.is_empty() {
+        "disc"
+    } else {
+        volume_id
+    };
+    let plan = naming.map_or_else(NamePlan::default, |naming| {
+        name_titles(naming, template, label, titles, |names, _| names)
+    });
+    let file = |idx: &usize| {
+        let base = plan.names.get(idx).cloned();
+        let base = base.unwrap_or_else(|| title_basename(template, label, idx + 1));
+        format!("{base}.{ext}")
+    };
+    let episode = |(idx, (season, number, name)): (usize, (u16, u16, String))| {
+        let name = crate::strings::sanitize_display(name.trim());
+        let code = format!("S{season:02}E{number:02}");
+        match name.is_empty() {
+            true => (idx, code),
+            false => (idx, format!("{code} · {name}")),
+        }
+    };
+    PlannedFiles {
+        files: titles.iter().map(file).collect(),
+        episodes: plan.episodes.into_iter().map(episode).collect(),
+    }
 }
 
 /// The delivered episode name: the engine's `Show S01E01 - Name` / `Show S01E01` format

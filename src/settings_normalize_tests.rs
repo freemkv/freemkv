@@ -506,6 +506,7 @@ fn the_library_layout_switch_defaults_off_and_round_trips() {
     let old: Settings = serde_json::from_str(r#"{"dest_dir":"/x","tv_season":"2"}"#).unwrap();
     assert!(!old.organize_library);
     assert!(!Settings::default().get_bool("organize_library"));
+    assert!(old.tmdb_auto, "on for a file from before the setting");
     let mut settings = Settings::default();
     settings.set_bool("organize_library", true);
     let saved = serde_json::to_string(&settings).unwrap();

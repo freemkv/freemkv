@@ -37,9 +37,12 @@ pub const PICK_H: i32 = 30;
 pub const PICK_TITLES_W: i32 = 190;
 pub const PICK_MENU_W: i32 = 170;
 pub const PICK_GAP: i32 = 18;
-/// The disc details row over the selection bar, and its controls' widths in row order:
+/// The disc details over the selection bar, and the controls' widths of its line in row order:
 /// Name, Year, Kind, Season, Disc, First episode.
-pub const DETAILS_H: i32 = 30;
+pub const DETAILS_H: i32 = DETAILS_LINE_H + MATCH_H;
+const DETAILS_LINE_H: i32 = 30;
+/// The TMDB match under the details line: the search button, a small poster, two lines.
+pub const MATCH_H: i32 = 52;
 pub const DETAILS_W: [i32; 6] = [240, 52, 150, 40, 40, 48];
 /// The output area under the tree: the "Output" label, the folder / browse /
 /// format / Run row, and the free-space line under it.
@@ -57,7 +60,7 @@ pub const LOG_FRAC: f64 = 0.24;
 pub const PREFS_W: i32 = 680;
 pub const PREFS_H: i32 = 560;
 pub const ABOUT_W: i32 = 420;
-pub const ABOUT_H: i32 = 260;
+pub const ABOUT_H: i32 = 300;
 
 // ── the scale ─────────────────────────────────────────────────────────────
 
@@ -187,6 +190,8 @@ pub struct MainLayout {
     /// The disc details row, `(label, control)` in [`DETAILS_W`] order; empty rectangles
     /// while it is hidden.
     pub details: [(Rect, Rect); 6],
+    /// The TMDB match under it ([`match_row`]); empty while it is hidden.
+    pub details_match: Rect,
     /// Eject, at the right end of the selection bar.
     pub btn_eject: Rect,
     /// The tree with its header strip, over the full width.
@@ -312,6 +317,15 @@ pub fn main_layout(dpi: u32, cw: i32, ch: i32, st: MainState) -> MainLayout {
         }
         None => 0,
     };
+    let details_match = match details_h {
+        0 => Rect::default(),
+        _ => Rect::new(
+            pad,
+            top_y + s.px(DETAILS_LINE_H),
+            cw - pad * 2,
+            s.px(MATCH_H),
+        ),
+    };
     // The selection bar: label, chooser, gap, for each of the three.
     let pick_y = top_y + details_h;
     let mut x = pad;
@@ -428,6 +442,7 @@ pub fn main_layout(dpi: u32, cw: i32, ch: i32, st: MainState) -> MainLayout {
         pick_subs,
         pick_banner,
         details,
+        details_match,
         btn_eject,
         tree,
         lbl_out,
@@ -720,6 +735,96 @@ pub fn home_reselect(
         .or((!after.is_empty()).then_some(0))
 }
 
+// ── the TMDB match and its search window ──────────────────────────────────
+
+/// The TMDB match under the disc details line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MatchRects {
+    pub btn: Rect,
+    pub poster: Rect,
+    /// Where the match stands, over what the rip saves as; both start after the poster
+    /// when there is one.
+    pub status: Rect,
+    pub saves_as: Rect,
+}
+
+/// Lay the match out in `area`, its button `btn_w` physical pixels wide.
+#[must_use]
+pub fn match_row(dpi: u32, area: Rect, btn_w: i32, poster: bool) -> MatchRects {
+    if area.h == 0 {
+        return MatchRects::default();
+    }
+    let s = Scale::new(dpi);
+    let btn_h = s.px(26);
+    let btn = Rect::new(area.x, area.y + (area.h - btn_h) / 2, btn_w, btn_h);
+    let thumb = Rect::new(
+        btn.x + btn_w + s.px(12),
+        area.y + s.px(2),
+        s.px(32),
+        s.px(MATCH_H - 4),
+    );
+    let x = match poster {
+        true => thumb.x + thumb.w + s.px(10),
+        false => thumb.x,
+    };
+    let w = (area.x + area.w - x).max(0);
+    MatchRects {
+        btn,
+        poster: thumb,
+        status: Rect::new(x, area.y + s.px(8), w, s.px(17)),
+        saves_as: Rect::new(x, area.y + s.px(27), w, s.px(17)),
+    }
+}
+
+/// One result in the TMDB search window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchRowRects {
+    pub poster: Rect,
+    pub heading: Rect,
+    pub overview: Rect,
+    pub choose: Rect,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchRects {
+    /// The window's outer size.
+    pub size: (i32, i32),
+    pub field: Rect,
+    pub find: Rect,
+    pub note: Rect,
+    pub rows: Vec<SearchRowRects>,
+    pub credit: Rect,
+}
+
+/// Lay out the TMDB search window for up to `results` results.
+#[must_use]
+pub fn search_window(dpi: u32, results: usize) -> SearchRects {
+    let s = Scale::new(dpi);
+    // The outer width less the frame, and the height the title bar takes.
+    let (w, chrome) = (664, 40);
+    let (row_h, list_y) = (58, 84);
+    let rect = |x: i32, y: i32, w: i32, h: i32| Rect::new(s.px(x), s.px(y), s.px(w), s.px(h));
+    let rows = (0..results as i32)
+        .map(|i| {
+            let y = list_y + i * row_h;
+            SearchRowRects {
+                poster: rect(12, y, 36, row_h - 4),
+                heading: rect(58, y + 2, w - 58 - 134, 17),
+                overview: rect(58, y + 20, w - 58 - 134, 32),
+                choose: rect(w - 122, y + 14, 110, 26),
+            }
+        })
+        .collect();
+    let end = list_y + results as i32 * row_h;
+    SearchRects {
+        size: (s.px(w + 16), s.px(end + 32 + chrome)),
+        field: rect(12, 12, w - 146, 24),
+        find: rect(w - 122, 11, 110, 26),
+        note: rect(12, 44, w - 24, 34),
+        rows,
+        credit: rect(12, end + 6, w - 24, 17),
+    }
+}
 #[cfg(test)]
 #[path = "win_layout_tests.rs"]
 mod tests;

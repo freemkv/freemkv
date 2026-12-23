@@ -14,6 +14,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 type RowFn = Rc<dyn Fn(usize)>;
+type NoteCells = Rc<RefCell<Vec<glib::WeakRef<gtk::ListItem>>>>;
 
 /// The core's column widths are macOS points; GTK's larger UI font and cell padding need more.
 const WIDTH_SCALE: f64 = 1.2;
@@ -33,6 +34,8 @@ pub(super) struct TitleTree {
     css_display: gtk::gdk::Display,
     selection: gtk::SingleSelection,
     rows: Rc<RefCell<Vec<Row>>>,
+    /// The Notes column's list items, whose text can change without a rebuild.
+    note_cells: NoteCells,
     kids: Rc<RefCell<Vec<Vec<usize>>>>,
     bound: Rc<RefCell<Vec<Bound>>>,
     branches: Rc<RefCell<Vec<Vec<bool>>>>,
@@ -59,9 +62,14 @@ fn paint(cb: &gtk::CheckButton, state: Check) {
 }
 
 // One of the core's columns: its cell text is `Row::cell(id)`, right-aligned when numeric.
-fn text_column(rows: &Rc<RefCell<Vec<Row>>>, col: &crate::ui::Column) -> gtk::ColumnViewColumn {
+fn text_column(
+    rows: &Rc<RefCell<Vec<Row>>>,
+    col: &crate::ui::Column,
+    note_cells: &NoteCells,
+) -> gtk::ColumnViewColumn {
     let (id, xalign) = (col.id, if col.numeric { 1.0 } else { 0.0 });
     let f = gtk::SignalListItemFactory::new();
+    let cells = note_cells.clone();
     f.connect_setup(move |_, li| {
         let Some(li) = li.downcast_ref::<gtk::ListItem>() else {
             return;
@@ -71,6 +79,11 @@ fn text_column(rows: &Rc<RefCell<Vec<Row>>>, col: &crate::ui::Column) -> gtk::Co
         l.set_valign(gtk::Align::Center);
         l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         li.set_child(Some(&l));
+        if id == "notes" {
+            let mut cells = cells.borrow_mut();
+            cells.retain(|c| c.upgrade().is_some());
+            cells.push(li.downgrade());
+        }
     });
     let rows = rows.clone();
     f.connect_bind(move |_, li| {
@@ -136,6 +149,7 @@ impl TitleTree {
         let kids: Rc<RefCell<Vec<Vec<usize>>>> = Rc::default();
         let bound: Rc<RefCell<Vec<Bound>>> = Rc::default();
 
+        let note_cells: NoteCells = Rc::default();
         let branches: Rc<RefCell<Vec<Vec<bool>>>> = Rc::default();
         let selection = gtk::SingleSelection::new(None::<gio::ListModel>);
         selection.set_autoselect(false);
@@ -366,7 +380,7 @@ impl TitleTree {
                 item.set_resizable(true);
                 view.append_column(&item);
             } else {
-                view.append_column(&text_column(&rows, &col));
+                view.append_column(&text_column(&rows, &col, &note_cells));
             }
         }
 
@@ -382,6 +396,7 @@ impl TitleTree {
             css_display,
             selection,
             rows,
+            note_cells,
             kids,
             bound,
             branches,
@@ -479,6 +494,33 @@ impl TitleTree {
             slot.set(Some(id));
             glib::ControlFlow::Break
         });
+    }
+
+    /// Repaint the Notes that changed, in place: each row's own, or the one `notes` puts over it.
+    pub(super) fn sync_notes(
+        &self,
+        rows: &[Row],
+        notes: &std::collections::HashMap<usize, String>,
+    ) {
+        let mut changed = false;
+        for (i, (mine, r)) in self.rows.borrow_mut().iter_mut().zip(rows).enumerate() {
+            let want = notes.get(&i).unwrap_or(&r.notes);
+            if mine.notes != *want {
+                mine.notes.clone_from(want);
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+        let rows = self.rows.borrow();
+        for li in self.note_cells.borrow().iter().filter_map(|c| c.upgrade()) {
+            let label = li.child().and_downcast::<gtk::Label>();
+            if let (Some(row), Some(l)) = (row_index(li.item()).and_then(|i| rows.get(i)), label) {
+                l.set_text(row.cell("notes"));
+                l.set_tooltip_text(Some(row.cell("notes")));
+            }
+        }
     }
 
     /// Ticks only: repaint the bound boxes in place, keeping expansion,

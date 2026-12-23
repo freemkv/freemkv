@@ -515,6 +515,7 @@ impl MainView {
         } else {
             self.tree.sync_checks(&v.title_rows);
         }
+        self.tree.sync_notes(&v.title_rows, &v.title_notes);
         self.pick_bar.render(v.pick.as_ref(), v.details.as_ref());
         self.details_bar.render(v.details.as_ref());
 

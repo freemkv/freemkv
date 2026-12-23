@@ -1,0 +1,255 @@
+use super::super::tests::{opened, samurai};
+use super::*;
+use crate::ui::{App, Effect};
+
+fn entry(title: &str, year: u16, kind: MediaKind, id: u64) -> TmdbResult {
+    TmdbResult {
+        title: title.into(),
+        year,
+        poster_url: format!("https://image.tmdb.org/t/p/w300/{id}.jpg"),
+        overview: format!("About {title}."),
+        media_type: kind,
+        tmdb_id: id,
+    }
+}
+
+// A TMDB with two entries: the film "Heat" and the series "Samurai Champloo".
+fn tmdb(key: &str, ask: &Ask) -> Asked {
+    if key != "KEY" {
+        return Err(Problem::BadKey);
+    }
+    let film = entry("Heat", 1995, MediaKind::Movie, 1);
+    let show = entry("Samurai Champloo", 2004, MediaKind::Tv, 1);
+    Ok(match ask {
+        Ask::Match(q) if q == "HEAT" || q == "Heat (1995)" => Answer::Match(Some(film)),
+        Ask::Match(q) if q.starts_with("SAMURAI") => Answer::Match(Some(show)),
+        Ask::Match(_) => Answer::Match(None),
+        Ask::Search(q) if q == "nothing" => Answer::Search(Vec::new()),
+        Ask::Search(_) => Answer::Search(vec![film, show]),
+        Ask::Season(1, 1) => Answer::Season(vec![Episode {
+            number: 1,
+            name: "Tempestuous Temperaments".into(),
+            runtime_min: 23,
+        }]),
+        Ask::Season(..) => Answer::Season(Vec::new()),
+        Ask::Poster(e) => Answer::Poster(Some(vec![u8::from(e.media_type.is_tv())])),
+        Ask::Key => Answer::KeyAccepted,
+    })
+}
+
+// Tick until every TMDB answer is in.
+fn settle(app: &mut App) {
+    let until = Instant::now() + Duration::from_secs(10);
+    while app.tmdb.busy() {
+        assert!(Instant::now() < until, "TMDB never answered");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+// The disc `label` opened with a working key, its match settled.
+fn matched(label: &str) -> App {
+    let mut app = keyed(label, "KEY");
+    settle(&mut app);
+    app
+}
+
+fn keyed(label: &str, key: &str) -> App {
+    let mut app = opened(samurai(label));
+    app.tmdb.ask = tmdb;
+    app.settings.tmdb_api_key = key.into();
+    app.tmdb_opened();
+    app
+}
+
+fn details(app: &App) -> crate::ui::DetailsView {
+    app.view().details.expect("details row")
+}
+
+#[test]
+fn opening_a_disc_matches_it_and_names_its_file() {
+    let mut app = keyed("HEAT", " KEY ");
+    assert_eq!(details(&app).tmdb, "Searching TMDB…");
+    settle(&mut app);
+    let d = details(&app);
+    assert_eq!(d.tmdb, "Matched on TMDB: Heat (1995) · Movie");
+    assert_eq!(d.poster, Some(Arc::new(vec![0])));
+    assert_eq!(d.saves_as, "Saves as Heat_t1.mkv");
+    assert_eq!((d.name.as_str(), d.year.as_str()), ("HEAT", ""));
+    assert!(app.log.iter().any(|l| l.text == d.tmdb), "logged");
+    // Start takes the match as it stands: no key, so no second lookup.
+    let naming = app.naming_request(&[0]).expect("named");
+    assert_eq!(naming.found.map(|f| f.tmdb_id), Some(1));
+    assert!(naming.api_key.is_empty());
+}
+
+#[test]
+fn without_a_key_or_with_matching_off_nothing_is_asked() {
+    let app = keyed("HEAT", "");
+    assert!(!app.tmdb.busy());
+    assert_eq!(details(&app).tmdb, "");
+    assert_eq!(details(&app).saves_as, "Saves as HEAT_t1.mkv");
+    let mut app = opened(samurai("HEAT"));
+    app.tmdb.ask = tmdb;
+    app.settings.tmdb_api_key = "KEY".into();
+    app.settings.tmdb_auto = false;
+    app.tmdb_opened();
+    app.set_detail(DetailField::Name, "Heat 2");
+    assert!(!app.tmdb.busy());
+    assert_eq!(details(&app).tmdb, "");
+    assert!(app.naming_request(&[0]).unwrap().api_key.is_empty());
+}
+
+// TMDB calling a disc a series names it; which titles are ticked stays the disc's own say.
+#[test]
+fn an_automatic_match_never_changes_the_ticks() {
+    let app = matched("SAMURAI_CHAMPLOO_VOL1");
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
+    let d = details(&app);
+    assert_eq!(
+        d.tmdb,
+        "Matched on TMDB: Samurai Champloo (2004) · TV series"
+    );
+    assert!(d.tv, "Season and Disc are on offer");
+    assert_eq!(d.kind_index, 0, "Kind stays Auto");
+}
+
+#[test]
+fn a_series_shows_its_episode_names_on_the_ticked_titles() {
+    let mut app = matched("SAMURAI_CHAMPLOO_S1");
+    assert_eq!(app.tree.ticked_titles(), vec![1, 3, 0, 2]);
+    let v = app.view();
+    let d = v.details.unwrap();
+    assert_eq!(
+        d.saves_as,
+        "Saves as Samurai Champloo S01E01 - Tempestuous Temperaments.mkv and 3 more"
+    );
+    assert_eq!(d.files.lines().count(), 4);
+    let note = |title: usize| {
+        let at = app.tree.arena.iter().position(|n| n.title_idx == title);
+        v.title_notes[&at.unwrap()].clone()
+    };
+    assert!(note(1).starts_with("S01E01 · Tempestuous Temperaments"));
+    assert!(note(3).starts_with("S01E02"), "{}", note(3));
+    // Another season is fetched, and Start asks once more for one TMDB gave no names for.
+    app.set_detail(DetailField::Season, "2");
+    settle(&mut app);
+    assert_eq!(app.tmdb.episodes.as_ref().map(|e| e.1), Some(2));
+    let naming = app.naming_request(&[1, 3, 0, 2]).unwrap();
+    assert_eq!(naming.api_key, "KEY");
+}
+
+#[test]
+fn an_edited_name_is_looked_up_once_typing_pauses() {
+    let mut app = matched("DISC_1");
+    assert_eq!(
+        details(&app).tmdb,
+        "No sure match on TMDB. Search to pick one."
+    );
+    let fx = app.set_detail(DetailField::Name, "Heat");
+    assert!(fx.contains(&Effect::StartTicking));
+    app.set_detail(DetailField::Year, "1995");
+    assert!(app.tmdb.lookup.is_none(), "typing has not paused");
+    // Start does not wait: the rip asks for itself.
+    assert_eq!(app.naming_request(&[0]).unwrap().api_key, "KEY");
+    settle(&mut app);
+    assert_eq!(details(&app).tmdb, "Matched on TMDB: Heat (1995) · Movie");
+    // The match goes with the name it was for, and comes back with it.
+    app.set_detail(DetailField::Name, "Heat 2");
+    assert!(app.tmdb_entry().is_none());
+    app.set_detail(DetailField::Name, "Heat");
+    assert!(app.tmdb_entry().is_some() && !app.tmdb.busy());
+    // A Kind the operator chose rules out an entry of the other kind.
+    app.set_detail_kind(2);
+    assert!(app.tmdb_entry().is_none());
+}
+
+#[test]
+fn a_result_picked_from_the_search_sets_name_year_and_kind() {
+    let mut app = matched("SAMURAI_CHAMPLOO_VOL1");
+    let fx = app.dispatch(crate::ui::Cmd::SearchTmdb);
+    assert!(fx.contains(&Effect::ShowTmdbSearch));
+    assert_eq!(
+        app.view().search.unwrap().query,
+        tmdb::clean_title("SAMURAI_CHAMPLOO_VOL1")
+    );
+    settle(&mut app);
+    let search = app.view().search.unwrap();
+    assert_eq!(search.note, "");
+    assert_eq!(search.results.len(), 2);
+    assert_eq!(
+        search.results[1].heading,
+        "Samurai Champloo (2004) · TV series"
+    );
+    assert_eq!(search.results[1].overview, "About Samurai Champloo.");
+    // The film and the series share TMDB's number 1 and still have their own posters.
+    assert_eq!(search.results[0].poster, Some(Arc::new(vec![0])));
+    assert_eq!(search.results[1].poster, Some(Arc::new(vec![1])));
+    app.pick_tmdb(1);
+    assert!(app.view().search.is_none(), "the window is done");
+    let d = details(&app);
+    assert_eq!(
+        (d.name.as_str(), d.year.as_str(), d.kind_index),
+        ("Samurai Champloo", "2004", 2)
+    );
+    assert_eq!(app.tree.ticked_titles(), vec![1, 3, 0, 2], "Kind re-ticks");
+    assert!(d.tmdb.starts_with("Matched on TMDB: Samurai Champloo"));
+    // Another name drops the pick.
+    app.set_detail(DetailField::Name, "Something Else");
+    assert!(app.tmdb_entry().is_none());
+}
+
+#[test]
+fn a_search_says_why_it_shows_nothing() {
+    let note = |app: &App| app.view().search.unwrap().note;
+    let mut app = keyed("DISC_1", "");
+    app.dispatch(crate::ui::Cmd::SearchTmdb);
+    assert!(note(&app).contains("Add a TMDB API key"), "{}", note(&app));
+    let mut app = matched("DISC_1");
+    app.dispatch(crate::ui::Cmd::SearchTmdb);
+    app.search_tmdb("nothing");
+    settle(&mut app);
+    assert!(note(&app).contains("Nothing found"), "{}", note(&app));
+    app.settings.tmdb_api_key = "WRONG".into();
+    app.search_tmdb("heat");
+    settle(&mut app);
+    assert!(note(&app).contains("rejected the API key"));
+    app.close_tmdb_search();
+    assert!(
+        app.search_tmdb("heat").is_empty(),
+        "a closed window is done"
+    );
+}
+
+#[test]
+fn a_failed_lookup_says_so_on_the_page_and_in_the_log() {
+    let mut app = keyed("HEAT", "WRONG");
+    settle(&mut app);
+    let line = details(&app).tmdb;
+    assert!(line.contains("rejected the API key"), "{line}");
+    assert!(app.log.iter().any(|l| l.text == line));
+    // A corrected key looks the disc up again; closing forgets it.
+    let prior = app.settings.clone();
+    app.settings.tmdb_api_key = "KEY".into();
+    app.tmdb_settings_changed(&prior);
+    settle(&mut app);
+    assert!(app.tmdb_entry().is_some());
+    app.dispatch(crate::ui::Cmd::Close);
+    assert!(app.tmdb.looked_up.is_none());
+}
+
+#[test]
+fn the_settings_test_reports_the_live_key() {
+    let mut app = App::new();
+    app.tmdb.ask = tmdb;
+    for (key, want) in [
+        ("KEY", "accepted the API key"),
+        ("WRONG", "rejected the API key"),
+        (" ", "No TMDB API key set"),
+    ] {
+        app.dispatch(crate::ui::Cmd::TestTmdb(key.into()));
+        settle(&mut app);
+        let verdict = app.tmdb_key_verdict().expect("a verdict");
+        assert!(verdict.contains(want), "{key:?}: {verdict}");
+    }
+}

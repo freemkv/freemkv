@@ -13,6 +13,9 @@ pub struct Settings {
     pub filename_template: String,
     /// Optional metadata service credential; never required for reading or selection.
     pub tmdb_api_key: String,
+    /// Look a disc up on TMDB when it opens or its name is edited. Needs the key; off, TMDB
+    /// is asked only from the search window.
+    pub tmdb_auto: bool,
     /// Put each title's file under `Title (Year)/` or `Show (Year)/Season NN/` in the
     /// destination instead of directly in it. Opt-in; off keeps the flat folder.
     pub organize_library: bool,
@@ -100,6 +103,7 @@ impl std::fmt::Debug for Settings {
                     "<redacted>"
                 },
             )
+            .field("tmdb_auto", &self.tmdb_auto)
             .field("organize_library", &self.organize_library)
             .field("startup_mode", &self.startup_mode)
             .field("preferred_drive", &self.preferred_drive)
@@ -148,6 +152,7 @@ impl Default for Settings {
             container: "Selected titles → MKV".into(),
             filename_template: "{title}_t{n}".into(),
             tmdb_api_key: String::new(),
+            tmdb_auto: true,
             organize_library: false,
             startup_mode: "Show drives".into(),
             preferred_drive: String::new(),
@@ -373,6 +378,7 @@ impl Settings {
             "force" => self.force,
             "persist_stream_preferences" => self.persist_stream_preferences,
             "organize_library" => self.organize_library,
+            "tmdb_auto" => self.tmdb_auto,
             _ => false,
         }
     }
@@ -417,6 +423,7 @@ impl Settings {
             "force" => self.force = v,
             "persist_stream_preferences" => self.persist_stream_preferences = v,
             "organize_library" => self.organize_library = v,
+            "tmdb_auto" => self.tmdb_auto = v,
             _ => {}
         }
     }

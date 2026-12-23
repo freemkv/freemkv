@@ -87,6 +87,8 @@ pub(super) struct Prefs {
     keydb_row: adw::ActionRow,
     /// Test was pressed: the key-service verdict is toasted when it lands.
     awaiting_verdict: Cell<bool>,
+    /// Likewise for the TMDB key test.
+    awaiting_tmdb: Cell<bool>,
 }
 
 /// Collects rows while the pages are built, so the form can be read back by
@@ -245,9 +247,24 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
             "Organize into Movies/TV folders",
         ),
     );
-    f.secret(&o1, "tmdb_api_key", &g("gui.set.tmdb_api_key"));
     f.combo(&o1, "startup_mode", &g("gui.set.startup_mode"));
     f.entry(&o1, "preferred_drive", &g("gui.set.preferred_drive"));
+    // TMDB gets its own section: key, matching switch, key test, and the notice it asks for.
+    let tmdb = crate::ui::tmdb_labels();
+    let o3 = adw::PreferencesGroup::builder()
+        .title("TMDB")
+        .description(glib::markup_escape_text(&tmdb.credit))
+        .build();
+    f.secret(&o3, "tmdb_api_key", &g("gui.set.tmdb_api_key"));
+    f.switch(&o3, "tmdb_auto", &tmdb.auto);
+    let tmdb_row = adw::ActionRow::builder()
+        .title(&tmdb.test)
+        .activatable(true)
+        .build();
+    tmdb_row.add_suffix(&gtk::Image::from_icon_name(
+        "network-transmit-receive-symbolic",
+    ));
+    o3.add(&tmdb_row);
     let o2 = group("gui.set.group_after_rip", None);
     f.switch(&o2, "keep_iso", &g("gui.set.keep_iso"));
     f.switch(&o2, "auto_eject", &g("gui.set.auto_eject"));
@@ -259,7 +276,11 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
             "Notify when a rip finishes",
         ),
     );
-    window.add(&page("gui.tab.output", "folder-videos-symbolic", &[o1, o2]));
+    window.add(&page(
+        "gui.tab.output",
+        "folder-videos-symbolic",
+        &[o1, o2, o3],
+    ));
 
     // ── Selection
     let s1 = group("gui.set.group_titles", Some(&g("gui.set.min_length_note")));
@@ -368,6 +389,7 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
         langs: f.langs,
         keydb_row: keydb_row.clone(),
         awaiting_verdict: Cell::new(false),
+        awaiting_tmdb: Cell::new(false),
     });
     prefs.populate(st);
     let v = shell.app.borrow().view();
@@ -380,6 +402,11 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
     keydb_row.connect_activated(move |_| p.update_keydb(&me));
     let (me, p) = (shell.clone(), prefs.clone());
     test_row.connect_activated(move |_| p.test_keyserver(&me));
+    let (me, p) = (shell.clone(), prefs.clone());
+    tmdb_row.connect_activated(move |_| {
+        p.awaiting_tmdb.set(true);
+        me.act(Cmd::TestTmdb(p.field("tmdb_api_key")));
+    });
     // A text field commits on Enter and when focus leaves it, through the
     // same `commit` as closing, which writes only when something changed.
     // Focus also leaves while the window is torn down; that is not an edit.
@@ -537,6 +564,14 @@ impl Prefs {
     pub(super) fn paint_keyserver(&self, verdict: Option<&str>) {
         if let Some(text) = verdict.filter(|_| self.awaiting_verdict.get()) {
             self.awaiting_verdict.set(false);
+            self.toast(text);
+        }
+    }
+
+    /// Toast the verdict of the TMDB key test pressed in this window, once it lands.
+    pub(super) fn paint_tmdb_key(&self, verdict: Option<&str>) {
+        if let Some(text) = verdict.filter(|_| self.awaiting_tmdb.get()) {
+            self.awaiting_tmdb.set(false);
             self.toast(text);
         }
     }
