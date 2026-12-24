@@ -129,7 +129,7 @@ jobs:
           # qa runs "qa <sha>"). 1 = there is none, or more than documentation changed since; 2 = a
           # read failed, which is never "there is none": the caller must refuse.
           docs_base() {
-            local c commits files st=0
+            local c commits files n st=0
             ran_at "$@" || st=$?
             [ "$st" -ne 0 ] || { echo "$2"; return 0; }
             [ "$st" -eq 1 ] || return 2
@@ -140,11 +140,16 @@ jobs:
               st=0; ran_at "$1" "$c" "$3" "$4" || st=$?
               [ "$st" -ne 1 ] || continue
               [ "$st" -eq 0 ] || return 2
-              files=$(gh api "repos/freemkv/$1/compare/$c...$2" -q '.files[].filename') || return 2
-              # GitHub lists at most 300 files, so a full list may leave code out.
-              [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] || return 1
-              st=0; grep -qvE "$DOCS_RE" <<<"$files" || st=$?
-              [ "$st" -eq 1 ] || return 1
+              # The count first, as proof that the list was read. No file at all: the trees are the
+              # same (an edit and its revert). GitHub lists at most 300, so a full list may leave code out.
+              files=$(gh api "repos/freemkv/$1/compare/$c...$2" -q '(.files | length), .files[].filename') || return 2
+              n=${files%%$'\n'*}
+              [[ "$n" =~ ^[0-9]+$ ]] || return 2
+              [ "$n" -lt 300 ] || return 1
+              if [ "$n" -gt 0 ]; then
+                st=0; grep -qvE "$DOCS_RE" <<<"${files#*$'\n'}" || st=$?
+                [ "$st" -eq 1 ] || return 1
+              fi
               echo "$c"; return 0
             done
             return 1
@@ -252,6 +257,24 @@ jobs:
           fi
 
           [ "$fail" = "0" ] || { echo "::error::refusing to promote — fix the above first"; exit 1; }
+
+      # The changelog workflow runs only on a push that changes CHANGELOG.md, so a later push of
+      # another document hides its red run from the check above. The same test runs here, on the
+      # commit to be promoted.
+      - name: Check the CHANGELOG of freemkv's candidate
+        env:
+          GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
+        run: |
+          set -euo pipefail
+          sha=$(awk '$1 == "freemkv" {print $2}' /tmp/shas)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::freemkv: no commit to check"; exit 1; }
+          mkdir -p /tmp/changelog/tests
+          for f in CHANGELOG.md tests/changelog_coverage.rs; do
+            gh api -H 'Accept: application/vnd.github.raw+json' "repos/freemkv/freemkv/contents/$f?ref=$sha" > "/tmp/changelog/$f" \
+              || { echo "::error::freemkv: cannot read $f at ${sha:0:7}"; exit 1; }
+          done
+          CARGO_MANIFEST_DIR=/tmp/changelog rustc --edition 2024 --test /tmp/changelog/tests/changelog_coverage.rs -o /tmp/changelog/check
+          /tmp/changelog/check || { echo "::error::freemkv: the CHANGELOG of ${sha:0:7} fails its check, see above"; exit 1; }
 
       - name: Promote dev → qa, in dependency order
         if: ${{ inputs.dry_run == false }}

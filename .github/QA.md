@@ -3,30 +3,31 @@
 `dev` → **`qa`** → `main`. Every public freemkv repo follows this.
 
 `dev` is for committing often. `ci.yml` runs every check but full-disc media on
-every push — fmt, clippy, unit and release-profile tests on three platforms, CLI
-integration, the GUI gate, key drift — and the package and release rehearsals
+every push — fmt, clippy and unit tests on three platforms, release-profile
+tests, CLI integration, the GUI gate, key drift — and the package and release rehearsals
 run beside it, so a mistake surfaces on dev while it is still cheap to fix.
 
-`qa` is the release candidate. Pushing to it runs all of that again **and**
-`qa.yml`, which is only the full-disc media sign-off: it reuses green evidence
-for the rip-affecting inputs, or stays pending (red) until the one sign-off per
-release, `gh workflow run qa.yml --ref qa -f sign_off=true`, runs the EC2
-matrix. A green `qa` is the claim "this is production worth", and `qa` is
-therefore always a pointer to the last thing that passed everything.
+`qa` is the release candidate: `promote.yml` moves it to a `dev` whose checks are
+green, so `ci.yml` does not run again there. A push to `qa` runs what `dev` did
+not: `hash-matrix.yml`, the Snap and Flatpak builds, and `qa.yml`, which is only
+the full-disc media sign-off. It reuses green evidence for the rip-affecting
+inputs, or stays pending (red) until the one sign-off per release,
+`gh workflow run qa.yml --ref qa -f sign_off=true`, runs the EC2 matrix. A green
+`qa` is the claim "this is production worth".
 
-`main` only ever receives a `qa` that is green. `release.sh` advances it to the
-new tag as its final step.
+`main` only ever receives a `qa` that is green: `release-orchestrate.yml` advances
+it to the release commit after the tags. [RELEASE.md](../RELEASE.md) has the steps.
 
-When `qa` fails: fix on `dev`, get `dev` green, push to `qa` again. Never patch
+When `qa` fails: fix on `dev`, get `dev` green, promote again. Never patch
 `qa` directly — a fix that never passed the fast gate has skipped a step, and
 `dev` stops being the branch that reflects what is being released.
 
 ## Release candidates
 
-Every push to `qa` stamps `v<version>-rc<N>`, N incrementing, before the gates
-run. That answers "which build is on qa, and is it the one I tested?" without
-anyone having to remember. When `main` advances, the plain `v<version>` tag is
-what ships, and the rc history says how many candidates it took.
+Every push to `qa` that starts `qa.yml` stamps `v<version>-rc<N>`, N incrementing.
+That answers "which build is on qa, and is it the one I tested?" without anyone
+having to remember. When `main` advances, the plain `v<version>` tag is what
+ships, and the rc history says how many candidates it took.
 
 The tag is stamped whether the run goes green or red, deliberately — a red
 candidate needs a name more than a green one does. `release.yml` excludes
@@ -43,13 +44,13 @@ question. Current state of each:
 | `precommit.sh` — fmt, clippy | style + lint on the CI toolchain | `ci.yml`, every push |
 | `precommit.sh` — `cargo test` | the unit suite | `ci.yml`, every push |
 | `precommit.sh` — `test --release` | release-profile behaviour | `ci.yml`, every push |
-| `precommit.sh` — Linux cross-clippy | cfg-gated code lints on its own target | `qa.yml`, push to `qa` |
+| `precommit.sh` — Linux cross-clippy | cfg-gated code lints on its own target | `ci.yml`, every push: clippy runs on Linux, macOS and Windows |
 | `tests/cli-integration.sh` | the whole CLI file surface, ffprobe-verified | `ci.yml`, every push |
 | `prerelease.sh` phase 1 (static) | secret scan across public repos | `leak-guard.yml` |
-| `prerelease.sh` phase 2 (gate) | per-crate fmt/clippy/test | `ci.yml` + `qa.yml` |
+| `prerelease.sh` phase 2 (gate) | per-crate fmt/clippy/test | each repository's `ci.yml` |
 | `prerelease.sh` phase 3 (contract) | CLI contract + exit codes | **still manual** |
-| `prerelease.sh` phase 4 (media) | real-media rips end to end | `qa.yml` `cli-matrix`, push to `qa` |
-| `cli-acceptance.sh` | real-ISO acceptance, ~96 checks | `qa.yml` `cli-matrix`, push to `qa` |
+| `prerelease.sh` phase 4 (media) | real-media rips end to end | `qa.yml` `cli-matrix`, on the sign-off |
+| `cli-acceptance.sh` | real-ISO acceptance, ~96 checks | `qa.yml` `cli-matrix`, on the sign-off |
 
 `precommit.sh` stays useful as the *local* fast loop — it is the same gate, run
 before you push rather than after. It is no longer the thing standing between a
@@ -61,13 +62,17 @@ disc images in S3, described under "the real-media gate" below.
 
 ## What runs where, and why
 
+"Every push" below is every push to `dev`, except one that changes only documentation
+(the `paths-ignore` lists), and every pull request.
+
 | check | where | trigger |
 |---|---|---|
-| fmt / clippy / unit tests / leak-guard | GitHub Actions (`ci.yml`) | every push to dev, qa, main + PRs |
-| **release-profile tests, 3 platforms** | GitHub Actions (`ci.yml`) | every push |
-| **Linux cross-target clippy** | GitHub Actions (`qa.yml`) | push to `qa` |
+| fmt / clippy / unit tests, on Linux, macOS and Windows | GitHub Actions (`ci.yml`) | every push |
+| leak, identity and comment guards | GitHub Actions (`leak-guard.yml`, `identity-guard.yml`, `comment-guard.yml`) | every push, documentation included |
+| the CHANGELOG's front-end tags | GitHub Actions (`changelog.yml`, and `promote.yml` for the candidate) | a push that changes the CHANGELOG; every promotion |
+| **release-profile tests**, run on Linux and macOS, built on Windows | GitHub Actions (`ci.yml`) | every push |
 | **CLI integration, end to end** | GitHub Actions (`ci.yml`, `freemkv`) | every push |
-| **cross-platform output parity** | GitHub Actions (`parity.yml`) | push to `qa` + manual |
+| **cross-platform output parity** | GitHub Actions (`hash-matrix.yml`) | push to `qa` + manual |
 | **real-media acceptance, full-size** | ephemeral EC2 (linux) | `qa` sign-off dispatch — see below |
 | **GUI gate** | GitHub Actions (`ci.yml`, linux + windows) | every push |
 | mutation runs (~12k mutants, ~1 h) | EC2, sharded | pre-release only |
@@ -83,14 +88,13 @@ would validate the release candidate against unreleased dev tips, so a green
 result would describe a combination that is not the one shipping — the exact
 mismatch this branch model exists to prevent.
 
-`qa.yml` pins siblings to `qa`. `ci.yml` tracks whichever branch triggered it
-(`github.ref_name == 'qa' && 'qa' || 'dev'`), so it stays correct on both.
+`qa.yml` pins siblings to `qa`. `ci.yml` runs on `dev` and on pull requests, and
+takes them from `dev` (the `checkout-siblings` action picks the branch).
 
 **Consequence: the repos must move to `qa` together.** A crate whose siblings
-have not reached `qa` yet cannot resolve them. Push in dependency order, the
-same order `release.sh` tags in: `freemkv-unlock` → `libfreemkv` →
-`freemkv-keysources` → `freemkv-i18n` → `freemkv-engine` → `bdemu` / `freemkv`
-/ `autorip`.
+have not reached `qa` yet cannot resolve them. `promote.yml` moves them all, in
+the order a release tags them: `freemkv-unlock` → `libfreemkv` →
+`freemkv-keysources` → `freemkv-i18n` → `freemkv-engine` → `bdemu` → `freemkv`.
 
 ## Why release-profile tests are a separate gate
 
@@ -113,18 +117,16 @@ the binary anyone actually ships.
 
 Both produce a red build that looks like a defect and is not one.
 
-## Why the GUI is not in GitHub Actions
+## What the GUI gate covers
 
-GitHub's Windows runners execute as a service account, so a launched window
-lands in session 0 — no visible window station, and UI Automation cannot reach
-it. A GUI test there would pass while asserting against nothing, which is
-worse than no test. macOS runners have the mirror problem: driving AppKit needs
-Accessibility permission that a hosted runner does not grant.
+`ci.yml`'s `gui-gate` starts the Linux app (on a virtual display) and the Windows
+app. The app checks itself over a synthetic Blu-ray folder: the title tree, the
+Settings paths and every dropdown must show whole, in English, German and Arabic,
+at 100% and 150%. It also captures every screen for the `ui-screenshots` gallery.
 
-So the GUI leg needs a self-hosted runner with a real logged-in desktop, or an
-EC2 instance configured with autologon plus a Startup shortcut — that pairing
-is what makes the session interactive, and it is what our conformance harness
-uses.
+It does not click through the app from outside, and there is no macOS leg: on
+macOS the app is linted and its tests run, but no window is opened. Both would
+need a logged-in desktop, which the hosted runners do not give us.
 
 ## The real-media gate
 

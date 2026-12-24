@@ -1409,10 +1409,11 @@ DOCS_RE = re.compile(r'^(\.github/(release-notes|ISSUE_TEMPLATE)/.*|\.github/QA\
 def docs_only(since, head, request=gh_api):
     """True when `head` is ahead of `since` by documentation alone. Such a push to qa starts no qa
     run (qa.yml's paths-ignore), so it supersedes nothing: the run at `since` still tests the code.
-    The compare lists at most 300 files, so a full list may leave code out and is not docs only."""
+    An empty list is the same tree again (an edit and its revert). The compare lists at most 300
+    files, so a full list may leave code out and is not docs only."""
     cmp = request(f'repos/{OWNER}/freemkv/compare/{since}...{head}')
-    files = cmp.get('files') or []
-    return (cmp.get('status') == 'ahead' and 0 < len(files) < 300
+    files = cmp.get('files')
+    return (cmp.get('status') == 'ahead' and isinstance(files, list) and len(files) < 300
             and all(DOCS_RE.fullmatch(f['filename']) for f in files))
 
 

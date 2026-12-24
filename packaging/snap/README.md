@@ -7,11 +7,14 @@ The recipe is [`snap/snapcraft.yaml`](../../snap/snapcraft.yaml). CI is
 
 | Trigger | Build + install + smoke test | GitHub release asset | Snap Store |
 |---------|------------------------------|----------------------|------------|
-| PR or manual run | yes | — | never |
-| `dev` or `qa` push | yes | — | never |
+| PR that changes the snap files, or a manual run | yes | — | never |
+| `qa` push | yes | — | never |
 | `v*` release tag | yes | `freemkv-amd64.snap` + `.sha256` | `stable` |
 
-- The version is `Cargo.toml`'s, plus `+git.<sha>` (dev and PRs) or
+- A push to `dev` does not build the snap. After a change to its recipe, start a
+  run by hand (`gh workflow run snap.yml --ref dev`); otherwise the first build
+  is the one on `qa`.
+- The version is `Cargo.toml`'s, plus `+git.<sha>` (PRs and manual runs) or
   `+qa.<sha>` (qa). A suffix makes the grade `devel`; release tags have none
   and build as `stable`.
 - The GitHub release asset is attached whether or not the store is set up.

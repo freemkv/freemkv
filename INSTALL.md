@@ -39,10 +39,11 @@ hosted 32-bit runner, so armv7 gets the CLI and the server image. The
 macOS app is ad-hoc signed, not notarized (see [macOS](#macos) for the first
 launch).
 
-The CLI binaries are also published under their pre-split names
+The CLI binaries are also still published under their old names
 (`freemkv-x86_64-linux`, `freemkv-aarch64-linux`, `freemkv-x86_64-macos`,
-`freemkv-aarch64-macos`, `freemkv-x86_64-windows.exe`) for one more release, so
-existing download scripts keep working. Switch to the `freemkv-cli-*` names.
+`freemkv-aarch64-macos`, `freemkv-x86_64-windows.exe`), so existing download
+scripts keep working. These names are deprecated and a later release will drop
+them: use the `freemkv-cli-*` names.
 
 ## macOS
 

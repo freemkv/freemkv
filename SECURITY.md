@@ -28,14 +28,36 @@ A short argument for why freemkv is acceptably secure to use, and the evidence
 behind each claim:
 
 - **Claim: freemkv does not expose users to unsafe network content.**
-  Its only network calls are an optional update check and an optional keydb
-  fetch, both made over TLS via `ureq`/`rustls` (which validates certificates by
-  default). The keydb is verified before it is saved. No code is downloaded or
-  executed from the network.
+  It makes a network call only for something you set up or ask for:
+  - **Update check** (app): when you choose it from the menu, GitHub is asked
+    for the newest version.
+  - **Keydb download:** from the address you give, when you ask for it. The
+    server also repeats it once a day. The file is verified before it is saved.
+  - **Key service** (`--key-url`, or the service set in Settings): used when a
+    disc needs a key. It is sent the disc's key files, its label, samples of
+    its encrypted content and, when it is known, its Volume ID, with your token
+    if you set one. Only `https://` addresses are accepted.
+  - **TMDB:** only with an API key set. The disc label or the name you typed
+    goes to `api.themoviedb.org` with that key, and posters come from
+    `image.tmdb.org`. The app looks a disc up by itself when it opens, unless
+    "Look discs up on TMDB when they open" is off; the server looks up the
+    discs it scans and the ISOs it remuxes.
+  - **`freemkv info --share`:** posts your drive's profile to GitHub, and only
+    after you answer yes to its question.
+  - **Server:** webhooks, and other Library servers you connect it to.
+
+  TLS connections go through `ureq`/`rustls`, which validates certificates by
+  default (`info --share` uses the system's `curl`). Answers are treated as
+  untrusted data and their size is limited. No code is downloaded or executed
+  from the network.
 - **Claim: released binaries are what the project built.**
-  Releases are produced by the CI release pipeline and code-signed (macOS
-  Developer ID, hardened runtime) with SHA-256 checksums published alongside, so
-  a tampered download fails signature or checksum verification.
+  Releases are built by the CI release pipeline from the tagged commit, and each
+  download has a SHA-256 checksum beside it that shows a damaged or altered
+  download. The checksum comes from the same place as the file, so it does not
+  protect against someone who can replace both. The macOS builds are
+  not signed with a Developer ID and not notarized; the app has only an ad-hoc
+  signature, which does not say who built it. See [INSTALL.md](INSTALL.md#macos)
+  for the first launch.
 - **Claim: the codebase resists common defects.**
   It is written in Rust (memory safety outside a thin, audited platform-FFI
   layer). Every change must pass `cargo fmt --check`, `cargo clippy

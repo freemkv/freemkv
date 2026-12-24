@@ -251,7 +251,11 @@ fn maybe_attach_tv_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::
         return Ok(());
     }
     let saved = lib.match_store()?.get(&job.iso);
-    let now = saved.as_ref().map(|_| super::links::iso_stamp(&job.iso));
+    // An ISO that cannot be looked at stops here: the match may well be for the disc it is.
+    let now = saved
+        .as_ref()
+        .map(|_| super::links::probe_iso_stamp(&job.iso))
+        .transpose()?;
     let current = saved
         .as_ref()
         .zip(now)
@@ -427,7 +431,7 @@ fn source_review() -> std::io::Error {
 }
 
 fn planning_source_stamp(iso: &Path) -> std::io::Result<crate::server::util::Stamp> {
-    super::links::iso_stamp(iso).ok_or_else(source_review)
+    super::links::probe_iso_stamp(iso)?.ok_or_else(source_review)
 }
 
 // What the source ISO's stamp says now. A missing ISO is changed; one that cannot be looked
@@ -447,13 +451,16 @@ fn source_now(iso: &Path, expected: Option<crate::server::util::Stamp>) -> Sourc
     }
 }
 
+// Refuses a changed source with the review text; a failed look keeps its own error, so that
+// finish() retries the job once the share is back.
 fn check_source_stamp(
     iso: &Path,
     expected: Option<crate::server::util::Stamp>,
 ) -> std::io::Result<()> {
-    match expected {
-        Some(expected) if super::links::iso_stamp(iso) == Some(expected) => Ok(()),
-        _ => Err(source_review()),
+    match source_now(iso, expected) {
+        SourceNow::Same => Ok(()),
+        SourceNow::Changed => Err(source_review()),
+        SourceNow::Unreadable(e) => Err(e),
     }
 }
 
@@ -1054,7 +1061,8 @@ fn remux_planned_with_scan(
     }
     // Validate every output requiring new media before any fresh write. Keep source
     // errors deferred so already verified artifacts in a mixed job can still deliver.
-    let source_current = check_source_stamp(&job.iso, job.source_stamp).is_ok();
+    let source = source_now(&job.iso, job.source_stamp);
+    let source_current = matches!(source, SourceNow::Same);
     let fresh = plan
         .outputs
         .iter()
@@ -1073,6 +1081,11 @@ fn remux_planned_with_scan(
         .any(|o| fresh.contains(&o.id) && o.source_unproven)
     {
         Err(source_review())
+    } else if let SourceNow::Unreadable(e) = source
+        && (job.retire || !fresh.is_empty())
+    {
+        // Also with nothing left to mux: old files are removed only for a source that was seen.
+        Err(e)
     } else if fresh.is_empty() {
         Ok(std::collections::HashMap::new())
     } else {

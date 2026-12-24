@@ -78,7 +78,8 @@ pub(crate) fn capture_with(
     roots: &[PathBuf],
     required: impl Fn(&Path) -> bool,
 ) -> io::Result<Vec<Owned>> {
-    let iso_now = super::links::iso_stamp(iso);
+    // A failed look is an error: every linked file would otherwise read as not ours.
+    let iso_now = super::links::probe_iso_stamp(iso)?;
     let mut owned = Vec::new();
     for (path, link) in links.iter().filter(|(_, l)| l.iso == iso) {
         if !eligible(path, roots) {

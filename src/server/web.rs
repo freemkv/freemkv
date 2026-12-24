@@ -3579,6 +3579,8 @@ fn handle_scan(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &
         },
     );
     let dev_for_register = dev.clone();
+    // Stop finds the scan through this, as it does a rip: without it, it could only wait.
+    ripper::register_halt(&dev_for_register, libfreemkv::Halt::new());
     if let Err(e) = ripper::spawn_rip_thread(&dev_for_register, "scan", move || {
         // Catch the panic, as the rip spawn site and poll loop do — without
         // it a panic in `scan_disc` leaves the claim standing forever
@@ -3600,6 +3602,7 @@ fn handle_scan(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &
                 },
             );
         }
+        ripper::unregister_halt(&dev);
     }) {
         tracing::error!(device = %dev_for_register, error = %e, "failed to spawn scan thread");
         // Roll the device state back to idle so a failed spawn doesn't wedge

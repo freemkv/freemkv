@@ -126,7 +126,7 @@ jobs:
           # qa runs "qa <sha>"). 1 = there is none, or more than documentation changed since; 2 = a
           # read failed, which is never "there is none": the caller must refuse.
           docs_base() {
-            local c commits files st=0
+            local c commits files n st=0
             ran_at "$@" || st=$?
             [ "$st" -ne 0 ] || { echo "$2"; return 0; }
             [ "$st" -eq 1 ] || return 2
@@ -137,11 +137,16 @@ jobs:
               st=0; ran_at "$1" "$c" "$3" "$4" || st=$?
               [ "$st" -ne 1 ] || continue
               [ "$st" -eq 0 ] || return 2
-              files=$(gh api "repos/freemkv/$1/compare/$c...$2" -q '.files[].filename') || return 2
-              # GitHub lists at most 300 files, so a full list may leave code out.
-              [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] || return 1
-              st=0; grep -qvE "$DOCS_RE" <<<"$files" || st=$?
-              [ "$st" -eq 1 ] || return 1
+              # The count first, as proof that the list was read. No file at all: the trees are the
+              # same (an edit and its revert). GitHub lists at most 300, so a full list may leave code out.
+              files=$(gh api "repos/freemkv/$1/compare/$c...$2" -q '(.files | length), .files[].filename') || return 2
+              n=${files%%$'\n'*}
+              [[ "$n" =~ ^[0-9]+$ ]] || return 2
+              [ "$n" -lt 300 ] || return 1
+              if [ "$n" -gt 0 ]; then
+                st=0; grep -qvE "$DOCS_RE" <<<"${files#*$'\n'}" || st=$?
+                [ "$st" -eq 1 ] || return 1
+              fi
               echo "$c"; return 0
             done
             return 1
