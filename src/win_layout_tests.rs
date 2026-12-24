@@ -796,3 +796,25 @@ fn the_tmdb_search_window_holds_every_result() {
         assert!(l.note.y + l.note.h <= l.rows[0].poster.y);
     }
 }
+
+// Two controls of one window with the same ID run each other's handlers, so every ID is
+// allocated in the one table in windows.rs, once.
+#[test]
+fn every_control_id_is_in_the_one_table_and_used_once() {
+    let id = |line: &str| -> Option<(String, u16)> {
+        let (name, value) = line.strip_prefix("const ID")?.split_once(": u16 = ")?;
+        Some((name.to_string(), value.strip_suffix(';')?.parse().ok()?))
+    };
+    let mut ids: Vec<(String, u16)> = include_str!("windows.rs").lines().filter_map(id).collect();
+    assert!(ids.len() > 20, "the table moved: {ids:?}");
+    // The details row's text boxes are numbered on from the first.
+    let edit = ids.iter().find(|(name, _)| name == "_DETAILS_EDIT");
+    let first = edit.expect("the details boxes").1;
+    ids.extend((1..5).map(|k| (format!("_DETAILS_EDIT + {k}"), first + k)));
+    ids.sort_by_key(|&(_, n)| n);
+    for pair in ids.windows(2) {
+        assert_ne!(pair[0].1, pair[1].1, "{pair:?}");
+    }
+    let elsewhere: Vec<_> = include_str!("win_tmdb.rs").lines().filter_map(id).collect();
+    assert!(elsewhere.is_empty(), "outside the table: {elsewhere:?}");
+}

@@ -110,7 +110,7 @@ fn an_automatic_match_never_changes_the_ticks() {
         d.tmdb,
         "Matched on TMDB: Samurai Champloo (2004) · TV series"
     );
-    assert!(d.tv, "Season and Disc are on offer");
+    assert!(d.numbering, "Season and Disc are on offer");
     assert_eq!(d.kind_index, 0, "Kind stays Auto");
 }
 
@@ -252,4 +252,146 @@ fn the_settings_test_reports_the_live_key() {
         let verdict = app.tmdb_key_verdict().expect("a verdict");
         assert!(verdict.contains(want), "{key:?}: {verdict}");
     }
+}
+
+// [`tmdb`] for a key whose season requests are refused as too many.
+fn busy_for_seasons(key: &str, ask: &Ask) -> Asked {
+    match ask {
+        Ask::Season(..) if key == "LIMITED" => Err(Problem::Busy),
+        ask => tmdb("KEY", ask),
+    }
+}
+
+fn commit_key(app: &mut App, key: &str) {
+    let prior = app.settings.clone();
+    app.settings.tmdb_api_key = key.into();
+    app.tmdb_settings_changed(&prior);
+}
+
+// A season TMDB would not serve is no season without episodes: the page and the log say why
+// the names are missing, and a new key asks for them again at once.
+#[test]
+fn a_failed_season_request_is_said_and_asked_again_with_a_new_key() {
+    let mut app = keyed("SAMURAI_CHAMPLOO_S1", "KEY");
+    app.tmdb.ask = busy_for_seasons;
+    app.settings.tmdb_api_key = "LIMITED".into();
+    app.tmdb_opened();
+    settle(&mut app);
+    let d = details(&app);
+    assert!(d.tmdb.starts_with("Matched on TMDB: Samurai"), "{}", d.tmdb);
+    assert!(d.tmdb.contains("too many requests"), "{}", d.tmdb);
+    assert!(app.log.iter().any(|l| l.text.contains("too many requests")));
+    assert!(
+        d.saves_as
+            .starts_with("Saves as Samurai Champloo S01E01.mkv")
+    );
+    commit_key(&mut app, "KEY");
+    settle(&mut app);
+    let d = details(&app);
+    assert!(d.saves_as.contains("Tempestuous"), "{}", d.saves_as);
+    assert!(!d.tmdb.contains("too many requests"), "{}", d.tmdb);
+}
+
+// The answer to a season request made with the key before the last one is not waited for.
+#[test]
+fn a_season_answer_for_the_old_key_is_dropped() {
+    let mut app = matched("SAMURAI_CHAMPLOO_S1");
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.tmdb.episodes = None;
+    app.tmdb.season = Some((1, 1, rx));
+    app.settings.tmdb_api_key = "OLD".into();
+    commit_key(&mut app, "KEY");
+    let _ = tx.send(Err(Problem::BadKey));
+    settle(&mut app);
+    let d = details(&app);
+    assert!(d.saves_as.contains("Tempestuous"), "{}", d.saves_as);
+}
+
+// TMDB text anyone can edit: controls (NUL would end a GTK string), reordering and invisible
+// characters.
+const HOSTILE: &str = "He\u{202e}a\u{200b}t\0\u{7}";
+
+fn hostile(_: &str, ask: &Ask) -> Asked {
+    let mut show = entry(HOSTILE, 1995, MediaKind::Tv, 5);
+    show.overview = HOSTILE.into();
+    Ok(match ask {
+        Ask::Match(_) => Answer::Match(Some(show)),
+        Ask::Search(_) => Answer::Search(vec![show]),
+        Ask::Season(..) => Answer::Season(vec![Episode {
+            number: 1,
+            name: HOSTILE.into(),
+            runtime_min: 0,
+        }]),
+        _ => Answer::Poster(None),
+    })
+}
+
+#[test]
+fn text_from_tmdb_is_cleaned_before_it_reaches_a_box_or_a_file_name() {
+    let mut app = keyed("HEAT_S1", "KEY");
+    app.tmdb.ask = hostile;
+    app.tmdb_opened();
+    settle(&mut app);
+    let file = "Saves as Heat S01E01 - Heat.mkv";
+    let d = details(&app);
+    assert!(d.saves_as.starts_with(file), "{:?}", d.saves_as);
+    let naming = app.naming_request(&app.tree.ticked_titles()).unwrap();
+    assert_eq!(naming.found.map(|f| f.title).as_deref(), Some("Heat"));
+    app.dispatch(crate::ui::Cmd::SearchTmdb);
+    settle(&mut app);
+    assert_eq!(app.view().search.unwrap().results[0].overview, "Heat");
+    app.pick_tmdb(0);
+    settle(&mut app);
+    assert_eq!(details(&app).name, "Heat");
+    assert!(details(&app).saves_as.starts_with(file));
+}
+
+fn offline(_: &str, _: &Ask) -> Asked {
+    Err(Problem::Offline)
+}
+
+// A lookup that failed is no answer: the rip asks for itself.
+#[test]
+fn start_asks_again_after_a_failed_lookup() {
+    let mut app = keyed("HEAT", "KEY");
+    app.tmdb.ask = offline;
+    app.tmdb_opened();
+    settle(&mut app);
+    let key = app.naming_request(&[0]).map(|naming| naming.api_key);
+    assert_eq!(key.as_deref(), Some("KEY"));
+    // An answer, even "nothing sure", is not asked for twice.
+    let app = matched("DISC_1");
+    assert!(app.naming_request(&[0]).is_none());
+}
+
+// The network is back: an edit that ends at the name that failed looks it up again.
+#[test]
+fn an_edit_back_to_the_name_that_failed_looks_it_up_again() {
+    let mut app = keyed("HEAT", "KEY");
+    app.tmdb.ask = offline;
+    app.tmdb_opened();
+    settle(&mut app);
+    app.tmdb.ask = tmdb;
+    app.set_detail(DetailField::Name, "HEATX");
+    app.set_detail(DetailField::Name, "HEAT");
+    let until = Instant::now() + Duration::from_secs(5);
+    while app.tmdb_entry().is_none() {
+        assert!(Instant::now() < until, "never asked again");
+        app.tick();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// TMDB was sure, only of the other kind: say what it found.
+#[test]
+fn a_match_of_the_other_kind_is_named_not_denied() {
+    let mut app = matched("SAMURAI_CHAMPLOO_VOL1");
+    app.set_detail_kind(1);
+    assert!(app.tmdb_entry().is_none(), "it names nothing");
+    let line = details(&app).tmdb;
+    assert!(
+        line.contains("Samurai Champloo (2004) · TV series"),
+        "{line}"
+    );
+    assert!(!line.contains("Matched on TMDB"), "{line}");
 }
