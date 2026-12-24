@@ -470,6 +470,9 @@ class ReleasePreflightTests(GhHarness):
         routes = self.routes()
         key = f"repos/freemkv/freemkv/actions/runs?head_sha={'a' * 40}&per_page=100"
         routes[key]['workflow_runs'] += [dict(green_runs('qa', ('hash-matrix',))[0], id=77)]
+        for r in REPOS:
+            routes[f"repos/freemkv/{r}/commits/{'a' * 40}"] = {
+                'commit': {'message': 'A change'}, 'parents': [{'sha': '0' * 40}], 'files': [{'filename': 'src/lib.rs'}]}
         return routes
 
     MEDIA_REPOS = ('freemkv', 'libfreemkv', 'freemkv-engine', 'freemkv-keysources', 'freemkv-i18n',
@@ -514,6 +517,7 @@ class ReleasePreflightTests(GhHarness):
         routes[f'{at}/git/ref/tags/v1.7.8'] = {'object': {'type': 'tag', 'sha': tag}}
         routes[f'{at}/git/tags/{tag}'] = {'object': {'type': 'commit', 'sha': bump}}
         routes[f'{at}/commits/{bump}'] = {'sha': bump, 'parents': [{'sha': candidate}],
+                                         'commit': {'message': 'v1.7.8: bump version (unified release)'},
                                          'files': [{'filename': f} for f in files]}
         return routes
 
@@ -526,6 +530,42 @@ class ReleasePreflightTests(GhHarness):
             with self.subTest(tagged=count):
                 result = self.media(routes, {r: 'a' * 40 for r in self.MEDIA_REPOS}, version='1.7.8')
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_bump_pushed_without_its_tag_is_gated_by_its_candidate(self):
+        # The run stopped between the two pushes of the last repo it reached.
+        for count in (1, 3, 5, 6, 7):
+            routes = self.media_routes()
+            for repo in self.CASCADE[:count]:
+                self.tag_release(routes, repo)
+            del routes[f'repos/freemkv/{self.CASCADE[count - 1]}/git/ref/tags/v1.7.8']
+            with self.subTest(untagged=self.CASCADE[count - 1]):
+                result = self.media(routes, {r: 'a' * 40 for r in self.MEDIA_REPOS}, version='1.7.8')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f'{self.CASCADE[count - 1]}: v1.7.8 is pushed at bbbbbbb but not tagged', result.stdout)
+
+    def test_an_untagged_bump_is_only_as_good_as_its_candidate(self):
+        at, bump = 'repos/freemkv/libfreemkv', 'b' * 40
+        runs = f"{at}/actions/runs?head_sha={'a' * 40}&per_page=100"
+        red = {'workflow_runs': [dict(r, conclusion='failure') if r['name'] == 'CI' else r
+                                 for r in green_runs('qa')]}
+        good = self.tag_release({}, 'libfreemkv')[f'{at}/commits/{bump}']
+        other = dict(good, commit={'message': 'v1.7.80: bump version'})
+        extra = dict(good, files=good['files'] + [{'filename': 'src/lib.rs'}])
+        cases = {'a red candidate': (runs, red, 'qa aaaaaaa not green (CI)'),
+                 'a candidate without runs': (runs, {'workflow_runs': []}, 'no qa run for aaaaaaa'),
+                 'unreadable candidate runs': (runs, 502, 'cannot read the runs of qa aaaaaaa'),
+                 'another version': (f'{at}/commits/{bump}', other, 'qa bbbbbbb has no run of: CI'),
+                 'more than a bump': (f'{at}/commits/{bump}', extra, 'qa bbbbbbb has no run of: CI'),
+                 'an unreadable bump': (f'{at}/commits/{bump}', 502, 'cannot read tag v1.7.8'),
+                 'an unreadable tag': (f'{at}/git/ref/tags/v1.7.8', 502, 'cannot read tag v1.7.8')}
+        for what, (key, answer, said) in cases.items():
+            routes = self.tag_release(self.media_routes(), 'libfreemkv')
+            del routes[f'{at}/git/ref/tags/v1.7.8']
+            routes[key] = answer
+            with self.subTest(what):
+                result = self.media(routes, {r: 'a' * 40 for r in self.MEDIA_REPOS}, version='1.7.8')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f'::error::libfreemkv: {said}', result.stdout)
 
     def test_a_tagged_docs_only_candidate_resumes_with_the_evidence_of_its_base(self):
         a, e = 'a' * 40, 'e' * 40
@@ -546,7 +586,6 @@ class ReleasePreflightTests(GhHarness):
         light = {'object': {'type': 'commit', 'sha': bump}}
         files = [{'filename': 'Cargo.toml'}, {'filename': 'src/lib.rs'}]
         cases = {
-            'no tag': ('git/ref/tags/v1.7.8', 404, 'has no run of: CI'),
             'a lightweight tag': ('git/ref/tags/v1.7.8', light, 'has no run of: CI'),
             'more than a bump': (f'commits/{bump}', {'parents': parents[:1], 'files': files}, 'has no run of: CI'),
             'a merge': (f'commits/{bump}', {'parents': parents, 'files': files[:1]}, 'has no run of: CI'),
