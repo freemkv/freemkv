@@ -302,6 +302,18 @@ fn without_its_season() -> App {
     app
 }
 
+// The season of a disc may not be on TMDB: that is an answer, not an outage to retry.
+#[test]
+fn a_season_tmdb_does_not_list_has_no_names() {
+    let of = |problem| season_answer(Vec::new(), problem);
+    for problem in [None, Some(Problem::Http(404))] {
+        assert!(matches!(of(problem), Ok(Answer::Season(none)) if none.is_empty()));
+    }
+    for problem in [Problem::Http(500), Problem::Busy, Problem::Offline] {
+        assert_eq!(of(Some(problem)).err(), Some(problem));
+    }
+}
+
 // A failure whose retry was overtaken is not the last word on a season: a new lookup that
 // ends at the same series, or a Kind that rules it out for a while, asks for it again.
 #[test]

@@ -3160,7 +3160,8 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
 
     // A container is a single title. Route to the chosen sink; the whole-disc
     // operations have no meaning for one media file.
-    let (dest_url, target) = match out_kind(&req.format) {
+    let kind = out_kind(&req.format);
+    let own = match kind {
         OutKind::File(scheme) => {
             // A container is one title (n = 1); honor the template with the
             // file's own name as {title}.
@@ -3175,19 +3176,14 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
                      Choose a different output folder."
                     .into());
             }
-            (format!("{scheme}://{out}"), out)
+            base
         }
-        OutKind::Demux(scheme) => {
-            let dir = format!("{}/", req.dest_dir);
-            (
-                format!("{scheme}://{dir}"),
-                format!("{dir} (per-track files)"),
-            )
-        }
+        OutKind::Demux(_) => track_folder(0),
         OutKind::DecryptedFolder | OutKind::IsoImage => {
             return Err("That output is for a disc source — open an ISO or disc to use it.".into());
         }
     };
+    let naming = number_names(req, vec![(0, own)], None, Taken::default(), sink);
 
     if req.explicit_streams {
         state.lines.lock().unwrap_or_else(|e| e.into_inner()).push(
@@ -3201,7 +3197,13 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
     drop(watch);
     log_walk(&trace, sink);
     let found = found.map_err(|e| key_refusal(&e, std::path::Path::new(&req.source), state))?;
-    let plan = title_plan(req, &src_url, &dest_url, 0, req.raw);
+    let mut claim = claim_title(req, kind, &name, 0, false, &naming, state)
+        .map_err(|e| format!("convert failed: {e}"))?;
+    let target = match kind {
+        OutKind::Demux(_) => format!("{} (per-track files)", claim.target),
+        _ => claim.target.clone(),
+    };
+    let plan = title_plan(req, &src_url, &claim.url, 0, req.raw);
     let with = fe::RunWith {
         keys: found,
         // Track selection is not applied to container sources yet (the note above).
@@ -3213,6 +3215,7 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
     };
     let o = stopped_before_output(run_title(&plan, with, sink))
         .map_err(|e| format!("convert failed: {e}"))?;
+    claim.keep();
     if !o.completed {
         // Recovering, like every other `lines` lock in this file. A worker
         // that panicked earlier poisons `lines`, so `unwrap()` here would turn
@@ -3289,22 +3292,17 @@ fn mux_selected_titles(
         // Destination per output kind: a per-title file for the container /
         // metadata / index sinks, or a demux directory (its own per-track
         // naming) for separate track files.
-        let (dest_url, target) = title_dest(req, kind, &label, idx, multi, &naming);
-        if matches!(kind, OutKind::File(_)) {
-            make_parent(&target);
-            *state
-                .output_target
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
-        }
-        let before = output_stamp(&target);
+        let mut claim = claim_title(req, kind, &label, idx, multi, &naming, state)
+            .inspect_err(|e| title_failed(state, idx, e))?;
+        let target = claim.target.clone();
         // Every title reads through the rip's one set (no lookup); an image title is never
         // raw here.
-        let plan = title_plan(req, source_url, &dest_url, idx, false);
+        let plan = title_plan(req, source_url, &claim.url, idx, false);
         let with = image_title_run(set, req, idx);
         let muxed = stopped_before_output(run_title(&plan, with, sink));
         match muxed {
             Ok(o) => {
+                claim.keep();
                 if !o.completed {
                     // Cancelled or truncated: a partial file is on disk. Keep it,
                     // don't count it as a full write, and SAY it's partial —
@@ -3335,17 +3333,9 @@ fn mux_selected_titles(
                 Ok(())
             }
             Err(e) => {
-                state
-                    .lines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(format!("Title {}: {}", idx + 1, explain(error_code(&e))));
-                // A failed per-title FILE mux leaves a 0-byte file behind that
-                // looks like output. Remove it so the folder never shows a broken
-                // result. (Demux writes into a directory — nothing to clean.)
-                if matches!(kind, OutKind::File(_)) {
-                    remove_failed_output(&target, before);
-                }
+                // The claim takes a failed file back as it drops, so the folder never shows
+                // a broken result.
+                title_failed(state, idx, &e);
                 Err(e)
             }
         }
@@ -3862,6 +3852,20 @@ fn recovery_job(source: &str, iso_path: &str, indices: &[usize]) -> fe::Job {
         .with_selection(fe::Selection::Titles(indices.to_vec()))
 }
 
+// `iso_path`, numbered past an image that has no mapfile: a finished copy, which staging would
+// truncate and then delete. One with a mapfile is an unfinished recovery, resumed as before.
+fn free_staging(iso_path: String, disc: &libfreemkv::Disc) -> String {
+    let stem = iso_path.strip_suffix(".iso").unwrap_or(&iso_path);
+    let usable = |path: &String| {
+        let path = std::path::Path::new(path);
+        std::fs::symlink_metadata(path).is_err() || disc.mapfile_for(path).exists()
+    };
+    (1..=u32::MAX)
+        .map(|n| format!("{}.iso", numbered(stem, n)))
+        .find(usable)
+        .unwrap_or_else(|| iso_path.clone())
+}
+
 // Remove the staging ISO and its mapfile sidecar.
 fn remove_staging_iso(iso_path: &str, mapfile: &std::path::Path) {
     let _ = std::fs::remove_file(mapfile);
@@ -4082,6 +4086,11 @@ fn run_disc_scanning(
             .join(format!("{}.iso", sanitize_label(&label)))
             .to_string_lossy()
             .into_owned();
+        // An image already there that no rip left unfinished is not this rip's to stage over.
+        let iso_path = match want_iso {
+            true => iso_path,
+            false => free_staging(iso_path, &disc),
+        };
         // The user picked title NUMBERS against a scan; the re-scanned staged
         // image may list titles differently if damage dropped a playlist, so
         // `scanned_ids` lets the selection re-resolve by identity.
@@ -4226,15 +4235,6 @@ fn run_disc_scanning(
     let partial = std::cell::Cell::new(0usize);
     let outcome = fe::run_titles(&indices, !req.titles.is_empty(), sink, |idx| {
         let _bars = TitleBars::start(state, idx);
-        let (dest_url, target) = title_dest(req, kind, &label, idx, multi, &naming);
-        if matches!(kind, OutKind::File(_)) {
-            make_parent(&target);
-            *state
-                .output_target
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(target.clone());
-        }
-        let before = output_stamp(&target);
 
         // KU §3.3: each title reopens the drive with `open_scan` (no key call) and reads
         // through the rip's one set, after `is_for`. A fresh session per title matches the
@@ -4293,8 +4293,13 @@ fn run_disc_scanning(
                 return Err(e.into());
             }
         }
+        // Only now: everything above can still refuse the title.
+        let mut claim = claim_title(req, kind, &label, idx, multi, &naming, state)
+            .inspect_err(|e| title_failed(state, idx, e))?;
+        let (dest_url, target) = (claim.url.clone(), claim.target.clone());
         match mux_session_title(req, &mut session, idx, &set, &dest_url, sink) {
             Ok(o) => {
+                claim.keep();
                 if !o.completed {
                     // Cancelled or truncated: a partial file is on disk — keep
                     // it, don't count it as a full write, and say it's partial.
@@ -4322,17 +4327,8 @@ fn run_disc_scanning(
                 Ok(())
             }
             Err(e) => {
-                state
-                    .lines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(format!("Title {}: {}", idx + 1, explain(error_code(&e))));
-                // A failed per-title FILE mux leaves a 0-byte file behind that
-                // looks like output; remove it. (Demux writes into a
-                // directory — nothing to clean.)
-                if matches!(kind, OutKind::File(_)) {
-                    remove_failed_output(&target, before);
-                }
+                // As on the image path, the claim takes a failed file back.
+                title_failed(state, idx, &e);
                 Err(e)
             }
         }
@@ -4401,16 +4397,16 @@ fn mux_staged_titles(
             .collect(),
         mux: mux_opts(req),
     };
-    let dest = |idx: usize| {
-        let (url, target) = title_dest(req, kind, label, idx, multi, &naming);
-        if matches!(kind, OutKind::File(_)) {
-            make_parent(&target);
-            *state
-                .output_target
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(target);
+    let claims = Mutex::new(std::collections::HashMap::<usize, Claim>::new());
+    let dest = |idx: usize| match claim_title(req, kind, label, idx, multi, &naming, state) {
+        Ok(claim) => {
+            let url = claim.url.clone();
+            let mut claims = claims.lock().unwrap_or_else(|e| e.into_inner());
+            claims.insert(idx, claim);
+            url
         }
-        url
+        // No new file can be made there: the mux's own open fails the same way and says why.
+        Err(_) => title_dest(req, kind, label, idx, multi, &naming).0,
     };
     // The per-title report `mux_selected_titles` makes, from the engine's title events.
     struct Staged<'a> {
@@ -4420,6 +4416,7 @@ fn mux_staged_titles(
         label: &'a str,
         multi: bool,
         naming: &'a std::collections::HashMap<usize, String>,
+        claims: &'a Mutex<std::collections::HashMap<usize, Claim>>,
         written: AtomicUsize,
         partial: AtomicUsize,
     }
@@ -4438,15 +4435,18 @@ fn mux_staged_titles(
             let fe::Event::TitleDone { idx, result, .. } = e else {
                 return;
             };
-            let target = title_dest(
-                self.req,
-                self.kind,
-                self.label,
-                *idx,
-                self.multi,
-                self.naming,
-            )
-            .1;
+            // Dropped at the end of this event: a title that wrote nothing frees its name.
+            let mut claim = (self.claims.lock().unwrap_or_else(|e| e.into_inner())).remove(idx);
+            let (kind, label, naming) = (self.kind, self.label, self.naming);
+            let target = match &claim {
+                Some(claim) => claim.target.clone(),
+                None => title_dest(self.req, kind, label, *idx, self.multi, naming).1,
+            };
+            if let (Some(claim), Ok(o)) = (&mut claim, result)
+                && (o.completed || o.output_opened)
+            {
+                claim.keep();
+            }
             let mut lines = self.ui.0.lines.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 Ok(o) if o.halted && !o.output_opened => {
@@ -4477,6 +4477,7 @@ fn mux_staged_titles(
         label,
         multi,
         naming: &naming,
+        claims: &claims,
         written: AtomicUsize::new(0),
         partial: AtomicUsize::new(0),
     };
@@ -4555,7 +4556,8 @@ struct AskTmdb<'a> {
 /// Each title's output name below `dest_dir`, without extension: a film's or disc's from
 /// its typed or matched title, a TV roster's episode names, and with "Organize into
 /// Movies/TV folders" every title under its library folders (`/`-separated). A title
-/// missing from the map takes the filename template with the disc label.
+/// missing from the map takes the filename template with the disc label. No name is one that
+/// is already there: see [`number_names`].
 fn naming_plan(
     req: &RipRequest,
     disc: &libfreemkv::Disc,
@@ -4579,12 +4581,306 @@ fn naming_plan_with(
     sink: &UiSink,
     tmdb: &AskTmdb,
 ) -> std::collections::HashMap<usize, String> {
+    // The titles the run resolves to: the ticked ones, or the main film.
+    let titles = match req.titles.is_empty() {
+        true => rip_titles(disc, &fe::Selection::MainMovie).unwrap_or_default(),
+        false => req.titles.clone(),
+    };
+    let plan = plan_names(req, disc, label, &titles, sink, tmdb);
+    let own = |idx: usize| match out_kind(&req.format) {
+        OutKind::File(_) => (plan.names.get(&idx).cloned())
+            .unwrap_or_else(|| title_basename(&req.filename_template, label, idx + 1)),
+        _ => track_folder(idx),
+    };
+    let own: Vec<(usize, String)> = titles.iter().map(|&idx| (idx, own(idx))).collect();
+    let mut names = plan.names;
+    names.extend(number_names(req, own, Some(disc), plan.taken, sink));
+    names
+}
+
+/// Why a run's files are not called what they would be, for the log.
+#[derive(Default)]
+struct Taken {
+    why: Vec<&'static str>,
+    /// What names them instead.
+    using: &'static str,
+}
+
+impl Taken {
+    fn by(&mut self, why: &'static str, using: &'static str) {
+        self.why.push(why);
+        self.using = using;
+    }
+}
+
+// `name` with a run's number, ` (2)` and up; the first try has none.
+fn numbered(name: &str, n: u32) -> String {
+    match n {
+        0 | 1 => name.to_string(),
+        n => format!("{name} ({n})"),
+    }
+}
+
+// The folder a title's tracks go to when there is more than one title.
+fn track_folder(idx: usize) -> String {
+    format!("t{:02}", idx + 1)
+}
+
+/// The last step of naming a run, so that it never replaces a file: when any of its `own`
+/// names is taken, all of them with the first ` (2)`, ` (3)`… that is free for every one.
+/// Empty when they are free as they are. Track files take the number on their folder. Says
+/// once which names the run uses and why, `taken` included.
+fn number_names(
+    req: &RipRequest,
+    own: Vec<(usize, String)>,
+    disc: Option<&libfreemkv::Disc>,
+    mut taken: Taken,
+    sink: &UiSink,
+) -> std::collections::HashMap<usize, String> {
+    let dir = std::path::Path::new(&req.dest_dir);
+    let free = |from: u32, held: &dyn Fn(&str) -> bool| {
+        let fits = |n: &u32| own.iter().all(|(_, name)| !held(&numbered(name, *n)));
+        (from..=u32::MAX).find(fits).unwrap_or(u32::MAX)
+    };
+    let (n, end) = match out_kind(&req.format) {
+        OutKind::File(ext) => {
+            let out = OutDir { dir, ext };
+            let held = |name: &str| out.look(name) == Look::Taken;
+            (free(1, &held), format!(".{ext}"))
+        }
+        OutKind::Demux(_) => {
+            // One title's tracks go straight into the output folder, if none are there.
+            let alone = !demux_needs_subdirs(own.len());
+            let n = match alone && !holds_tracks(dir, disc, own.first().map(|own| own.0)) {
+                true => 1,
+                false => free(1 + u32::from(alone), &|name| folder_in_use(&dir.join(name))),
+            };
+            (n, String::new())
+        }
+        OutKind::DecryptedFolder | OutKind::IsoImage => return Default::default(),
+    };
+    if n > 1 {
+        let why = match taken.why.is_empty() {
+            true => "a file with that name already exists",
+            false => "a file named after the disc label already exists",
+        };
+        taken.by(why, "a number");
+    }
+    let name = own.first().map_or("", |(_, name)| name.as_str());
+    if !taken.why.is_empty() {
+        let more = match own.len() {
+            0 | 1 => String::new(),
+            len => format!(" and {} more", len - 1),
+        };
+        fe::Sink::log(
+            sink,
+            fe::Level::Warn,
+            &format!(
+                "Nothing is replaced: {}. Using {} instead: {}{end}{more}",
+                taken.why.join(", "),
+                taken.using,
+                numbered(name, n)
+            ),
+        );
+    }
+    match n > 1 {
+        true => (own.into_iter())
+            .map(|(idx, name)| (idx, numbered(&name, n)))
+            .collect(),
+        false => Default::default(),
+    }
+}
+
+// Whether a title's track folder has something in it. One that cannot be looked at is left to
+// `Claim`, which never replaces anything.
+fn folder_in_use(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|found| {
+        let empty = |mut inside: std::fs::ReadDir| inside.next().is_none();
+        !found.is_dir() || !std::fs::read_dir(path).is_ok_and(empty)
+    })
+}
+
+// Whether `dir` itself holds track or chapter files the library would name as it does those of
+// `disc`'s title `idx`: `{base} t00 …`, `{base} chapters.xml`. Without a disc the base is not
+// known before the source is opened, so anybody's count.
+fn holds_tracks(
+    dir: &std::path::Path,
+    disc: Option<&libfreemkv::Disc>,
+    idx: Option<usize>,
+) -> bool {
+    let base = |name: &str| {
+        let safe = |c: char| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        };
+        name.chars().map(safe).collect::<String>().to_lowercase() + " "
+    };
+    let bases: Option<Vec<String>> = disc.map(|disc| {
+        let title = idx.and_then(|idx| disc.titles.get(idx));
+        (disc.meta_title.iter())
+            .chain([&disc.volume_id])
+            .chain(title.map(|title| &title.playlist))
+            .map(|name| base(name))
+            .chain([base("title")])
+            .collect()
+    });
+    let numbered_track = |name: &str| {
+        name.match_indices(" t").any(|(at, _)| {
+            let rest = name[at + 2..].trim_start_matches(|c: char| c.is_ascii_digit());
+            name.len() - at - 2 - rest.len() >= 2 && rest.starts_with([' ', '.'])
+        })
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            let ours =
+                (bases.as_ref()).is_none_or(|all| all.iter().any(|base| name.starts_with(base)));
+            ours && (name.ends_with(" chapters.xml") || numbered_track(&name))
+        })
+}
+
+/// A title's output, made just before its mux and never over an existing one: libfreemkv
+/// truncates the file it opens, so it is given an empty one that this run created. Unless
+/// [`keep`](Self::keep) is called, dropping it takes back what it made: a title that wrote
+/// nothing, however it ended, leaves its name free for the next run.
+struct Claim {
+    url: String,
+    target: String,
+    made: Made,
+    kept: bool,
+}
+
+enum Made {
+    File,
+    Folder,
+    /// An empty folder that was there, or the output folder itself.
+    Nothing,
+}
+
+impl Claim {
+    // Claims `target` (`title_dest`'s, with its sink URL) or, if something took the name since
+    // the run was planned, that name with a number of its own.
+    fn new(
+        kind: OutKind,
+        dest_dir: &str,
+        (url, target): (String, String),
+    ) -> std::io::Result<Self> {
+        use std::io::ErrorKind::AlreadyExists;
+        let scheme = match kind {
+            OutKind::File(scheme) | OutKind::Demux(scheme) => scheme,
+            OutKind::DecryptedFolder | OutKind::IsoImage => "",
+        };
+        let file = matches!(kind, OutKind::File(_));
+        if !file && std::path::Path::new(&target) == std::path::Path::new(dest_dir) {
+            let made = Made::Nothing;
+            return Ok(Claim {
+                url,
+                target,
+                made,
+                kept: false,
+            });
+        }
+        make_parent(target.trim_end_matches('/'));
+        let end = match file {
+            true => format!(".{scheme}"),
+            false => "/".to_string(),
+        };
+        let stem = target.strip_suffix(&end).unwrap_or(&target);
+        for n in 1..=u32::MAX {
+            let target = format!("{}{end}", numbered(stem, n));
+            let made = match file {
+                true => std::fs::File::create_new(&target).map(|_| Made::File),
+                false => std::fs::create_dir(&target).map(|()| Made::Folder),
+            };
+            let made = match made {
+                Err(e) if e.kind() == AlreadyExists => {
+                    if file || folder_in_use(std::path::Path::new(&target)) {
+                        continue;
+                    }
+                    Made::Nothing
+                }
+                made => made?,
+            };
+            let url = format!("{scheme}://{target}");
+            return Ok(Claim {
+                url,
+                target,
+                made,
+                kept: false,
+            });
+        }
+        Err(AlreadyExists.into())
+    }
+
+    // The mux wrote something worth keeping here, whole or partial.
+    fn keep(&mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        match self.made {
+            _ if self.kept => {}
+            Made::File => remove_failed_output(&self.target, None),
+            // Only when empty: tracks a failed title did write stay, as they always have.
+            Made::Folder => {
+                let _ = std::fs::remove_dir(&self.target);
+            }
+            Made::Nothing => {}
+        }
+    }
+}
+
+// Title `idx`'s output claimed for its mux, and shown on the progress page.
+fn claim_title(
+    req: &RipRequest,
+    kind: OutKind,
+    label: &str,
+    idx: usize,
+    multi: bool,
+    naming: &std::collections::HashMap<usize, String>,
+    state: &RunState,
+) -> std::io::Result<Claim> {
+    let dest = title_dest(req, kind, label, idx, multi, naming);
+    let claim = Claim::new(kind, &req.dest_dir, dest)?;
+    if matches!(kind, OutKind::File(_)) {
+        *state
+            .output_target
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(claim.target.clone());
+    }
+    Ok(claim)
+}
+
+// Why title `idx` was not written, in the run's log.
+fn title_failed(state: &RunState, idx: usize, e: &std::io::Error) {
+    state
+        .lines
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(format!("Title {}: {}", idx + 1, explain(error_code(e))));
+}
+
+// What names the files of a run of `titles`, before any number: see `naming_plan`.
+fn plan_names(
+    req: &RipRequest,
+    disc: &libfreemkv::Disc,
+    label: &str,
+    titles: &[usize],
+    sink: &UiSink,
+    tmdb: &AskTmdb,
+) -> NamePlan {
     use freemkv_engine::metadata::MediaKind;
     let Some(naming) = req.tv_naming.as_ref() else {
-        return std::collections::HashMap::new();
+        return NamePlan::default();
     };
     let OutKind::File(ext) = out_kind(&req.format) else {
-        return std::collections::HashMap::new();
+        return NamePlan::default();
     };
     // The roster's numbers must still mean the titles the tree showed.
     let roster_holds = !naming.roster.is_empty()
@@ -4594,7 +4890,7 @@ fn naming_plan_with(
         });
     let ask = !naming.api_key.trim().is_empty();
     if !roster_holds && !naming.organize && !ask && !naming.names_the_disc() {
-        return std::collections::HashMap::new();
+        return NamePlan::default();
     }
     let mut naming = naming.clone();
     if !roster_holds {
@@ -4633,21 +4929,7 @@ fn naming_plan_with(
         ext,
     };
     let template = &req.filename_template;
-    let plan = name_titles(&naming, template, label, &req.titles, Some(&out));
-    if plan.episodes_taken {
-        fe::Sink::log(
-            sink,
-            fe::Level::Warn,
-            "An episode file with that name already exists; using the filename template",
-        );
-    }
-    if plan.title_taken {
-        fe::Sink::log(
-            sink,
-            fe::Level::Warn,
-            "A file named after the title already exists; using the disc label in its place",
-        );
-    }
+    let plan = name_titles(&naming, template, label, titles, Some(&out));
     if plan.overflow {
         fe::Sink::log(
             sink,
@@ -4655,7 +4937,7 @@ fn naming_plan_with(
             "TV episode number exceeds the supported range; using the filename template",
         );
     }
-    plan.names
+    plan
 }
 
 impl TvNamingRequest {
@@ -4694,10 +4976,8 @@ struct NamePlan {
     episodes: std::collections::HashMap<usize, (u16, u16, String)>,
     /// The episode numbers run past what is supported, so none was used.
     overflow: bool,
-    /// An episode's file is already there, so no title is named as an episode.
-    episodes_taken: bool,
-    /// A file named from the title would replace another, so the label names them instead.
-    title_taken: bool,
+    /// The better names that would have replaced a file.
+    taken: Taken,
 }
 
 /// Where a rip writes its `{name}.{ext}` files, to see which names are taken.
@@ -4706,12 +4986,42 @@ struct OutDir<'a> {
     ext: &'a str,
 }
 
+#[derive(PartialEq)]
+enum Look {
+    Free,
+    Taken,
+    /// The system would not say: another name is better, if there is one.
+    Unknown,
+}
+
 impl OutDir<'_> {
-    // Anything but a clean "not there" counts as taken: a rip truncates what it opens.
-    fn holds(&self, stem: &str) -> bool {
-        let path = self.dir.join(format!("{stem}.{}", self.ext));
-        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    // The file system answers for its own rules, and names apart only in case are one name
+    // everywhere, as they are on macOS and Windows.
+    fn look(&self, stem: &str) -> Look {
+        let name = format!("{stem}.{}", self.ext);
+        match std::fs::symlink_metadata(self.dir.join(&name)) {
+            Ok(_) => Look::Taken,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Look::Unknown,
+            Err(_) if holds_in_any_case(self.dir, &name) => Look::Taken,
+            Err(_) => Look::Free,
+        }
     }
+}
+
+// Whether `dir` holds `name`, `/`-separated, with any part in another case.
+fn holds_in_any_case(dir: &std::path::Path, name: &str) -> bool {
+    let (part, rest) = match name.split_once('/') {
+        Some((part, rest)) => (part.to_lowercase(), Some(rest)),
+        None => (name.to_lowercase(), None),
+    };
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| {
+            e.file_name().to_string_lossy().to_lowercase() == part
+                && rest.is_none_or(|rest| holds_in_any_case(&e.path(), rest))
+        })
 }
 
 // The names `naming` gives `titles`, from what it holds: no network. With `out`, a run about
@@ -4766,7 +5076,10 @@ fn name_titles(
                     }
                     None => names,
                 };
-                plan.episodes_taken = plan.names.is_empty();
+                if plan.names.is_empty() {
+                    let why = "an episode file with that name already exists";
+                    plan.taken.by(why, "the filename template");
+                }
                 plan.episodes = (roster.iter().copied())
                     .zip(tmdb::numbered_episode_names(roster.len(), episodes, first))
                     .map(|(idx, e)| (idx, (season, e.episode, e.name)))
@@ -4803,12 +5116,18 @@ fn name_titles(
     // Discs of one set share a title, not a label: rather than write over the last disc's
     // files, the whole run goes back to the label.
     let titled = meta.title.trim() != label.trim();
-    let taken = |name: &String| out.is_some_and(|out| out.holds(name));
+    let taken = |name: &String| out.is_some_and(|out| out.look(name) != Look::Free);
+    let clash = "a title's name is also an episode's";
     if titled && (meets_an_episode(&names) || names.values().any(taken)) {
+        let why = match meets_an_episode(&names) {
+            true => clash,
+            false => "a file named after the title already exists",
+        };
         names = from_template(&rest, label, 0, false);
-        plan.title_taken = true;
+        plan.taken.by(why, "the disc label");
     }
     if meets_an_episode(&names) {
+        plan.taken.by(clash, "the disc label for every title");
         // The label spells it too: only the template's own numbers tell every title apart.
         plan.names = from_template(titles, label, 0, false);
         plan.episodes.clear();
@@ -4924,18 +5243,18 @@ fn tv_names_if_free(
     also: &[String],
 ) -> std::collections::HashMap<usize, String> {
     let dest = std::path::Path::new(dest_dir);
-    let exists = |stem: &str| OutDir { dir: dest, ext }.holds(stem);
+    let exists = |stem: &str| OutDir { dir: dest, ext }.look(stem) != Look::Free;
     // Whether `stem`'s folder holds `{leaf} - *.{ext}`.
     let named = |stem: &str| {
         let (dir, leaf) = match stem.rsplit_once('/') {
             Some((dir, leaf)) => (dest.join(dir), leaf),
             None => (dest.to_path_buf(), stem),
         };
-        let (prefix, suffix) = (format!("{leaf} - "), format!(".{ext}"));
+        let (prefix, suffix) = (format!("{leaf} - ").to_lowercase(), format!(".{ext}"));
         std::fs::read_dir(dir).is_ok_and(|entries| {
             entries.flatten().any(|entry| {
                 let name = entry.file_name();
-                let name = name.to_string_lossy();
+                let name = name.to_string_lossy().to_lowercase();
                 name.starts_with(&prefix) && name.ends_with(&suffix)
             })
         })
@@ -5000,10 +5319,10 @@ fn title_dest(
             (format!("{scheme}://{out}"), out)
         }
         OutKind::Demux(scheme) => {
-            let dir = if multi {
-                format!("{}/t{:02}/", req.dest_dir, idx + 1)
-            } else {
-                format!("{}/", req.dest_dir)
+            let dir = match naming.get(&idx) {
+                Some(folder) => format!("{}/{folder}/", req.dest_dir),
+                None if multi => format!("{}/{}/", req.dest_dir, track_folder(idx)),
+                None => format!("{}/", req.dest_dir),
             };
             (format!("{scheme}://{dir}"), dir)
         }

@@ -74,6 +74,15 @@ const ASK: AskFn = if cfg!(test) {
     ask_tmdb
 };
 
+// A season request's answer. Not found is one too: a season TMDB does not list has no
+// episode names, however often it is asked for.
+fn season_answer(episodes: Vec<Episode>, problem: Option<Problem>) -> Asked {
+    match problem {
+        None | Some(Problem::Http(404)) => Ok(Answer::Season(episodes)),
+        Some(problem) => Err(problem),
+    }
+}
+
 fn ask_tmdb(key: &str, ask: &Ask) -> Asked {
     let client = tmdb::Client::new(key, &freemkv_engine::NoopSink);
     // An empty answer is only "nothing found" when no request failed.
@@ -84,7 +93,9 @@ fn ask_tmdb(key: &str, ask: &Ask) -> Asked {
     match ask {
         Ask::Match(query) => crate::engine::tmdb_match(&client, query).map(Answer::Match),
         Ask::Search(query) => answered(Answer::Search(client.search(query, SEARCH_RESULTS))),
-        Ask::Season(id, season) => answered(Answer::Season(client.season_episodes(*id, *season))),
+        Ask::Season(id, season) => {
+            season_answer(client.season_episodes(*id, *season), client.problem())
+        }
         Ask::Poster(result) => Ok(Answer::Poster(tmdb::poster(result))),
         Ask::Key => client.check_key().map(|()| Answer::KeyAccepted),
     }
@@ -461,12 +472,10 @@ impl App {
 
     // Ask again for what TMDB failed to answer, if the disc is still named by it.
     fn tmdb_retry(&mut self) {
-        self.tmdb.retry_at = None;
-        if self.tmdb_failure().is_none() {
-            return;
-        }
-        self.tmdb.season_failed = None;
-        if self.tmdb_entry().is_none() {
+        let failed = self.tmdb_failure().is_some();
+        // The one retry is spent, so a season the Kind rules out now must not stay failed.
+        (self.tmdb.retry_at, self.tmdb.season_failed) = (None, None);
+        if failed && self.tmdb_entry().is_none() {
             self.tmdb_look_up();
         }
     }
@@ -588,6 +597,8 @@ impl App {
             Outcome::Failed(problem) => self.tmdb.failed(*problem),
             _ => {
                 self.tmdb.answered();
+                // That ended the season's retry as well: its match asks for it afresh.
+                self.tmdb.season_failed = None;
                 true
             }
         };

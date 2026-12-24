@@ -3723,7 +3723,9 @@ impl App {
             Ok(path) => path,
             Err(notice) => {
                 self.say(LogKind::Notice, &notice);
-                return vec![Effect::Redraw];
+                let mut fx = self.first_home_listing();
+                fx.push(Effect::Redraw);
+                return fx;
             }
         };
         let path = path.as_str();
@@ -3741,6 +3743,7 @@ impl App {
         self.probe = None;
         self.pending = None;
         let mut fx = self.open_inner(path, false);
+        fx.extend(self.first_home_listing());
         // A failed open may have returned to the ready screen and its drives.
         if self.watching_disc() || self.watching_home() {
             fx.push(Effect::StartTicking);
@@ -3785,8 +3788,19 @@ impl App {
             Ok(path) => self.open_resolved(&path),
             Err(notice) => {
                 self.say(LogKind::Notice, &notice);
-                vec![Effect::Redraw]
+                let mut fx = self.first_home_listing();
+                fx.push(Effect::Redraw);
+                fx
             }
+        }
+    }
+
+    // Started with a source, the app never listed its drives; when that source does not
+    // open, the ready screen it lands on needs them.
+    fn first_home_listing(&mut self) -> Vec<Effect> {
+        match self.home_at.is_none() && self.page == Page::Empty {
+            true => self.discover_home_with_auto(false),
+            false => Vec::new(),
         }
     }
 
@@ -5034,6 +5048,7 @@ impl App {
                         false,
                         opened.preflight,
                     ));
+                    probe_fx.extend(self.first_home_listing());
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.opening = None;

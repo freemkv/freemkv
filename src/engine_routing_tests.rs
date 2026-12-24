@@ -1,13 +1,13 @@
 use super::{
-    AskTmdb, DiscPlan, KeyConfig, OutKind, RipRequest, RunState, TitleIdentity, TvNamingRequest,
-    UiSink, damage_note, demux_needs_subdirs, disc_device, disc_raw_copy, episode_file_leaf, fe,
-    image_or_dir_scheme, image_title_run, is_disc_source, is_stream_source, iso_recovery_result,
-    library_path, make_parent, mux_opts, naming_plan, naming_plan_with, out_kind, planned_files,
-    recovery_plan, recovery_produced_no_data, recovery_raw, run_disc_scanning, run_stream,
-    should_delete_staging_iso, source_scheme, staging_not_kept_note, stream_selection_for,
-    sysfs_optical_nodes, title_basename, title_dest, title_options, title_plan, tmdb_kind_fits,
-    tmdb_query, tv_names_from_roster, tv_names_if_free, verify_selection_identity,
-    verify_title_identity, whole_image_gate,
+    AskTmdb, Claim, DiscPlan, KeyConfig, OutKind, RipRequest, RunState, TitleIdentity,
+    TvNamingRequest, UiSink, damage_note, demux_needs_subdirs, disc_device, disc_raw_copy,
+    episode_file_leaf, fe, image_or_dir_scheme, image_title_run, is_disc_source, is_stream_source,
+    iso_recovery_result, library_path, make_parent, mux_opts, naming_plan, naming_plan_with,
+    out_kind, planned_files, recovery_plan, recovery_produced_no_data, recovery_raw,
+    run_disc_scanning, run_stream, should_delete_staging_iso, source_scheme, staging_not_kept_note,
+    stream_selection_for, sysfs_optical_nodes, title_basename, title_dest, title_options,
+    title_plan, tmdb_kind_fits, tmdb_query, tv_names_from_roster, tv_names_if_free,
+    verify_selection_identity, verify_title_identity, whole_image_gate,
 };
 use std::sync::Arc;
 
@@ -2466,4 +2466,41 @@ fn the_systems_drive_list_names_each_optical_drive_once() {
     let two = sysfs_optical_nodes(&sys).expect("a list");
     assert_eq!(two.len(), 2, "{two:?}");
     let _ = std::fs::remove_dir_all(&sys);
+}
+
+// The name was free when the run was planned and is taken when its title is written: the
+// title still replaces nothing. Without `keep`, what the claim made is gone again.
+#[test]
+fn a_claimed_output_replaces_nothing_and_frees_its_name() {
+    let dir = scratch_dir("claim");
+    let out = dir.to_string_lossy().into_owned();
+    let claim = |kind, name: &str| {
+        let target = format!("{out}/{name}");
+        Claim::new(kind, &out, (String::new(), target)).expect("a claim")
+    };
+    let mkv = OutKind::File("mkv");
+    std::fs::write(dir.join("x.mkv"), "earlier").unwrap();
+    let first = claim(mkv, "x.mkv");
+    assert_eq!(first.target, format!("{out}/x (2).mkv"));
+    assert_eq!(first.url, format!("mkv://{out}/x (2).mkv"));
+    drop(first);
+    assert_eq!(files_in(&dir), ["x.mkv"]);
+    claim(mkv, "x.mkv").keep();
+    assert_eq!(files_in(&dir), ["x (2).mkv", "x.mkv"]);
+    let kept = std::fs::read_to_string(dir.join("x.mkv")).unwrap();
+    assert_eq!(kept, "earlier");
+
+    // A track folder: an empty one is used as it is, and one with tracks in it stays.
+    let tracks = OutKind::Demux("demux");
+    std::fs::create_dir(dir.join("t01")).unwrap();
+    assert_eq!(claim(tracks, "t01/").target, format!("{out}/t01/"));
+    assert!(dir.join("t01").is_dir(), "it was there before");
+    std::fs::write(dir.join("t01/a.ac3"), "earlier").unwrap();
+    drop(claim(tracks, "t01/"));
+    assert!(!dir.join("t01 (2)").exists());
+    let written = claim(tracks, "t01/");
+    std::fs::write(dir.join("t01 (2)/a.ac3"), "tracks").unwrap();
+    drop(written);
+    assert!(dir.join("t01 (2)/a.ac3").exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
