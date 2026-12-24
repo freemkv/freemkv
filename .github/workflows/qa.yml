@@ -302,6 +302,22 @@ jobs:
           set -euo pipefail
           python3 freemkv/tests/media_gate.py checkout --workspace . --revisions "$REVISIONS"
           python3 freemkv/tests/media_gate.py restore --workspace . --plan-directory media-plan
+      # The suite is private and this repository's artifacts are not: the legs get it encrypted, and
+      # the token that can read it stays off their machine.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: freemkv/freemkv-ci
+          ref: ${{ needs.plan-media.outputs.harness }}
+          token: ${{ secrets.ORG_DISPATCH_TOKEN }}
+          persist-credentials: false
+          path: ci
+      - name: Wrap the suite for the legs
+        env:
+          HARNESS_KEY: ${{ secrets.FMKV_HARNESS_KEY }}
+        run: |
+          set -euo pipefail
+          [ -n "$HARNESS_KEY" ]; mkdir media-cli
+          tar -C ci -cz scripts/cli-acceptance.sh | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:HARNESS_KEY -out media-cli/suite.enc
       # Catches the gui feature's crates leaking into the CLI build.
       - name: The CLI build has no UI dependencies
         working-directory: freemkv
@@ -323,7 +339,7 @@ jobs:
         run: cargo build --locked --release --target "$TARGET" --bin freemkv
       - name: The Linux CLI is static
         run: |
-          mkdir media-cli && cp "freemkv/target/$TARGET/release/freemkv" media-cli/
+          cp "freemkv/target/$TARGET/release/freemkv" media-cli/
           if readelf -d media-cli/freemkv | grep -q NEEDED; then
             readelf -d media-cli/freemkv; echo "::error::the Linux CLI is not static"; exit 1
           fi
@@ -358,14 +374,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: freemkv, persist-credentials: false }
-      # A key that can only read this one repository.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: freemkv/freemkv-ci
-          ref: ${{ needs.plan-media.outputs.harness }}
-          ssh-key: ${{ secrets.FMKV_HARNESS_KEY }}
-          persist-credentials: false
-          path: ci
       - name: Tools
         run: |
           set -euo pipefail
@@ -381,6 +389,13 @@ jobs:
         with: { name: media-plan, path: media-plan }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: media-cli, path: media-cli }
+      - name: Unwrap the suite
+        env:
+          HARNESS_KEY: ${{ secrets.FMKV_HARNESS_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir ci
+          openssl enc -d -aes-256-cbc -pbkdf2 -pass env:HARNESS_KEY -in media-cli/suite.enc | tar -C ci -xz
       # The planned pins: the small files are copied and verified, the image is opened in place.
       - name: Fetch the small fixtures and open the disc
         env:

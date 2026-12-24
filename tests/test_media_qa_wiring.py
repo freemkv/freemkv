@@ -111,6 +111,12 @@ class StructureTests(unittest.TestCase):
                     with self.subTest(job=job, name=step['with']['name']):
                         self.assertTrue(step['with'].get('overwrite'))
 
+    def test_no_strong_token_on_our_own_machine(self):
+        text = steps_text(self.jobs['disc'])
+        self.assertNotIn('ORG_DISPATCH_TOKEN', text)
+        self.assertNotIn('_WRITE_', text)
+        self.assertEqual(self.jobs['disc']['permissions'], {'contents': 'read'})
+
     def test_only_history_is_written_to_the_store(self):
         for name, job in self.jobs.items():
             with self.subTest(job=name):
