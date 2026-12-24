@@ -3912,10 +3912,8 @@ fn recovery_job(source: &str, iso_path: &str, indices: &[usize]) -> fe::Job {
 }
 
 // ── Images ── The engine truncates an image it does not resume, and a title rip deletes its
-// staging. So a run writes only an image it makes, or one its mapfile proves it may go on with.
-
-// Whether `map` is of `disc`: the same size, the same disc hash and, where both have one, the
-// same Volume ID. A DVD has neither, so there the size decides.
+// staging: only an image a run makes, or one that by its mapfile is of `disc`, is written. That
+// means the same size and, where there are any (not on a DVD), disc hash and Volume ID.
 fn maps_disc(map: &fe::Mapfile, disc: &libfreemkv::Disc) -> bool {
     let hash = disc.intrinsic_id().map(|hash| {
         let hash = hash.trim().to_ascii_lowercase();
