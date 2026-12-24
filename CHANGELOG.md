@@ -17,6 +17,11 @@
 
 ### Fixed
 
+- **Widescreen DVD subtitles:** 1.8.12 took the letterbox subtitle stream on 16:9 titles whose entries all name widescreen stream 0, the usual layout of a disc with one subtitle language, so the subtitles came out misplaced or empty. A disc ripped with 1.8.12 that shows this has to be ripped again. (CLI, app, server)
+- **Audio channel count in MKV:** a 5.1 or 7.1 track behind a short stereo bumper was declared as stereo; it now states the count of its main content. The audio itself was complete. (CLI, app, server)
+- **Blu-ray track labels** such as "Commentary" follow the clip that carries the track, instead of another playlist's track with the same number. (CLI, app, server)
+- **A drive that drops off the bus while a disc is scanned** is reported as a drive error; the scan could finish with titles missing or with the wrong disc type. (CLI, app, server)
+- **A USB drive that comes back during a rip** is waited for and found again on Linux, on its own port or by its serial number, and on macOS and Linux another drive of the same model is never read in its place. (CLI, app, server)
 - **Pioneer drives in USB-SATA enclosures:** Pioneer Renesas runtime unlock now performs its low-RAM callback pointer writes via dynamically verified 512-byte read-modify-write transfers instead of 4-byte `WRITE BUFFER` writes, so USB-SATA bridges that reject non-512-byte Data-Out transfers no longer hang and disconnect during disc scan. A pointer with no verified 512-byte window around it is still written with 4 bytes. (CLI, app, server)
 - **The start screen keeps watching for drives:** a drive connected after launch, or gone for a moment, shows up without a restart even when no drive was listed before, and the list stays live after a file that failed to open. The watch now asks a drive only whether it holds a disc, and lists the drives again when one comes or goes. (app only: all desktop interfaces)
 - **Season, Disc and First episode on Linux** show for every Kind except Movie, as on macOS and Windows. With Kind on Auto they were hidden, but a mistyped number in them still refused to start the rip. (app only: Linux GTK interface)
