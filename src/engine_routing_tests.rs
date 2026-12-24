@@ -2624,3 +2624,78 @@ fn a_claimed_file_to_replace_survives_a_title_that_never_wrote() {
     assert!(files_in(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// An image that is replaced waits beside its place, with the sidecars that describe it, and
+// comes back exactly as it was unless the new image holds data.
+#[test]
+fn a_replaced_image_comes_back_unless_the_new_one_holds_data() {
+    let none = |_: &fe::Mapfile| false;
+    for what in ["nothing", "started", "read", "read and told", "no room"] {
+        let dir = scratch_dir("image-replace");
+        let (image, map) = (dir.join("x.iso"), dir.join("x.iso.mapfile"));
+        let earlier = [
+            ("x.iso", "earlier image"),
+            ("x.iso.mapfile", "its map"),
+            ("x.iso.names-undo", "its undo"),
+        ];
+        for (name, text) in earlier {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let ui = UiSink(Arc::new(RunState::default()));
+        let size = if what == "no room" { u64::MAX } else { 0 };
+        let run = super::RunImage::claim(&image, &none, true, size, &ui).expect(what);
+        assert!(run.made, "{what}");
+        assert_eq!(std::fs::read(&image).unwrap(), b"", "{what}");
+        assert!(!map.exists(), "{what}");
+        for (name, text) in earlier {
+            let kept = dir.join(name.replace("x.iso", "x.replaced.iso"));
+            let there = std::fs::read_to_string(kept).ok();
+            let want = (what != "no room").then(|| text.to_string());
+            assert_eq!(there, want, "{what}: {name}");
+        }
+        // What the engine does: its mapfile, the image at full length, then the data.
+        if what != "nothing" {
+            let mut new = fe::Mapfile::create(&map, 4096, "test").unwrap();
+            std::fs::write(&image, [0u8; 4096]).unwrap();
+            if what != "started" {
+                new.record(0, 2048, fe::SectorStatus::Finished).unwrap();
+            }
+            new.flush().unwrap();
+        }
+        if what == "read and told" {
+            run.holds_data();
+            assert_eq!(files_in(&dir), ["x.iso", "x.iso.mapfile"], "{what}");
+        }
+        drop(run);
+        if ["nothing", "started"].contains(&what) {
+            assert_eq!(files_in(&dir), earlier.map(|(name, _)| name), "{what}");
+            for (name, text) in earlier {
+                let now = std::fs::read_to_string(dir.join(name)).unwrap();
+                assert_eq!(now, text, "{what}: {name}");
+            }
+        } else {
+            assert_eq!(files_in(&dir), ["x.iso", "x.iso.mapfile"], "{what}");
+            assert_eq!(std::fs::read(&image).unwrap().len(), 4096, "{what}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// A mapfile whose image is gone makes way in the same manner, and an image that is not to be
+// replaced is not touched at all.
+#[test]
+fn a_lone_mapfile_comes_back_and_a_foreign_image_is_refused() {
+    let none = |_: &fe::Mapfile| false;
+    let dir = scratch_dir("image-lone-map");
+    let image = dir.join("x.iso");
+    let ui = UiSink(Arc::new(RunState::default()));
+    std::fs::write(dir.join("x.iso.mapfile"), "its map").unwrap();
+    drop(super::RunImage::claim(&image, &none, true, 0, &ui).expect("a claim"));
+    assert_eq!(files_in(&dir), ["x.iso.mapfile"]);
+    let map = std::fs::read_to_string(dir.join("x.iso.mapfile")).unwrap();
+    assert_eq!(map, "its map");
+    std::fs::write(&image, "").unwrap();
+    assert!(super::RunImage::claim(&image, &none, false, 0, &ui).is_err());
+    assert_eq!(files_in(&dir), ["x.iso", "x.iso.mapfile"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2627,8 +2627,8 @@ pub struct RipRequest {
     /// Ciphertext passthrough — the CLI's `--raw`. ISO output only.
     pub raw: bool,
     /// Settings' "Overwrite existing files": what the disc itself names (its label, a
-    /// container's stem, its own episodes) replaces what is there instead of taking a number.
-    /// A file named after a title is another disc's and never replaced.
+    /// container's stem) replaces what is there instead of taking a number.
+    /// A file named after a title or an episode may be another disc's: never replaced.
     pub force: bool,
     /// Output filename template (the `filename_template` setting). `{title}` is
     /// the disc/volume label, `{n}` the title number. Empty or placeholder-free
@@ -3508,7 +3508,8 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
             }
             std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
             let ours = |map: &fe::Mapfile| unfinished_copy(map, &disc, req.raw);
-            let (dest, replace) = free_image(&dest, &ours, req.force, sink);
+            let source = std::path::Path::new(&req.source);
+            let (dest, replace) = free_image(&dest, source, &ours, req.force, sink);
             show_output(state, &dest);
             state
                 .lines
@@ -3524,7 +3525,8 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 ..gui_plan(req, &format!("iso://{}", dest.display()))
             };
             let lock = hold_iso_lock(&dest, state)?;
-            let image = match RunImage::claim(&dest, &ours, replace) {
+            let size = disc.capacity_bytes;
+            let image = match RunImage::claim(&dest, &ours, replace, size, sink) {
                 Ok(image) => image,
                 Err(e) => {
                     let res = Err(e);
@@ -3541,6 +3543,8 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 locked: true,
                 ..fe::RunWith::default()
             };
+            let ui = sink;
+            let sink = &ImageSink { ui, image: &image };
             let copied = match fe::run_with(&plan, with, sink) {
                 Ok(fe::Report::Image { copy, names, .. }) => Ok((copy, names)),
                 Ok(_) => Err(libfreemkv::Error::StreamUrlInvalid {
@@ -3553,7 +3557,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 .map_err(|e| failed_with("image decrypt failed", &e))
                 .and_then(|(result, names)| {
                     if recovery_produced_no_data(result.bytes_good) {
-                        if image.is_this_runs() {
+                        if image.made {
                             remove_staging_iso(&dest.to_string_lossy(), &disc.mapfile_for(&dest));
                         }
                         return Err("No readable data — no image was written.".into());
@@ -3900,25 +3904,31 @@ fn maps_disc(map: &fe::Mapfile, disc: &libfreemkv::Disc) -> bool {
         && (vid.is_none() || map.vid_fingerprint().is_none_or(|of| Some(of) == vid))
 }
 
-// Whether `map` is a copy of `disc`, `raw` or decrypted, that was stopped or still has
-// sectors to retry: running it again finishes it in place.
+/// Whether `map` is a copy of `disc`, `raw` or decrypted, that was stopped or has sectors it
+/// could not read: running it again goes on in place. A recovery's last pass marks what it gave
+/// up on `Unreadable`, and the next run tries those again.
 fn unfinished_copy(map: &fe::Mapfile, disc: &libfreemkv::Disc, raw: bool) -> bool {
+    let stats = map.stats();
     maps_disc(map, disc)
         && map.is_raw() == Some(raw)
-        && (map.scope().is_some() || map.stats().bytes_pending > 0)
+        && (map.scope().is_some() || stats.bytes_pending > 0 || stats.bytes_unreadable > 0)
 }
 
-// Whether `map` is an image a title rip staged: scoped, which no whole-disc copy is. A run
-// that will `keep` its image may also use a whole encrypted one, which it never deletes.
+/// Whether `map` is an image a title rip staged: scoped, which no whole-disc copy is. A run
+/// that will `keep` its image may also use a whole encrypted one, the user's own finished copy
+/// too: the engine reads it or fills in what is missing, and `RunImage::made` is not set, so
+/// nothing empties or deletes it.
 fn staging_image(map: &fe::Mapfile, disc: &libfreemkv::Disc, keep: bool) -> bool {
     maps_disc(map, disc) && map.is_raw() == Some(true) && (map.scope().is_some() || keep)
 }
 
-// `plain`, or it with the first number under which nothing is there, neither an image nor a
-// mapfile, or an image that is `ours` by its mapfile, or with `force` an image of just that
-// name; and whether what has that name gives way. Says so when it is numbered.
+/// `plain`, or it with the first number under which nothing is there, neither an image nor a
+/// mapfile, or an image that is `ours` by its mapfile, or with `force` an image of just that
+/// name; and whether what has that name gives way. Never the `source`, whatever it is called
+/// here. Says so when it is numbered.
 fn free_image(
     plain: &std::path::Path,
+    source: &std::path::Path,
     ours: &dyn Fn(&fe::Mapfile) -> bool,
     force: bool,
     sink: &UiSink,
@@ -3938,7 +3948,9 @@ fn free_image(
     let usable = |n: &u32| {
         let name = numbered(&stem, *n);
         let there = |ext: &str| OutDir { dir, ext }.look(&name) == Look::Taken;
-        (!there("iso") && !there("iso.mapfile")) || goes_on(&path(*n), ours) || replaces(*n)
+        let usable =
+            (!there("iso") && !there("iso.mapfile")) || goes_on(&path(*n), ours) || replaces(*n);
+        usable && !crate::file_identity::same_file(Some(source), &path(*n))
     };
     let n = (1..=u32::MAX).find(usable).unwrap_or(u32::MAX);
     if n > 1 {
@@ -3956,75 +3968,257 @@ fn free_image(
 }
 
 // Whether the image at `path` is there with a mapfile that makes it `ours`. A mapfile that
-// does not load proves nothing.
+// does not load proves nothing, nor does one beside a file of another length: an image has its
+// full length from the start, and the engine empties a shorter one.
 fn goes_on(path: &std::path::Path, ours: &dyn Fn(&fe::Mapfile) -> bool) -> bool {
-    path.is_file() && fe::Mapfile::load(&fe::mapfile_path_for(path)).is_ok_and(|map| ours(&map))
+    let Ok(image) = std::fs::metadata(path) else {
+        return false;
+    };
+    let map = || fe::Mapfile::load(&fe::mapfile_path_for(path));
+    image.is_file() && map().is_ok_and(|map| map.total_size() == image.len() && ours(&map))
 }
 
-/// The image a run writes, claimed under its lock: a new, empty one the engine may truncate,
-/// one to go on with, or one the user asked to replace. Dropped while still empty, a new one
-/// is taken back.
+// What the engine keeps beside an image: its mapfile, and the undo of its name change.
+const SIDECARS: [&str; 2] = [".mapfile", ".names-undo"];
+
+fn sidecar(image: &std::path::Path, ext: &str) -> std::path::PathBuf {
+    let mut path = image.as_os_str().to_os_string();
+    path.push(ext);
+    path.into()
+}
+
+fn is_there(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok()
+}
+
+fn remove_if_there(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+// Removes an image and then its sidecars, never the other way round: a mapfile without an image
+// describes nothing, but an image without its mapfile passes for a whole one.
+fn remove_image(image: &std::path::Path) -> std::io::Result<()> {
+    remove_if_there(image)?;
+    SIDECARS
+        .iter()
+        .try_for_each(|ext| remove_if_there(&sidecar(image, ext)))
+}
+
+// Copies the sidecars of the image `from` to where `to` will have them, onto disk.
+fn copy_sidecars(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    for ext in SIDECARS {
+        let bytes = match std::fs::read(sidecar(from, ext)) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            bytes => bytes?,
+        };
+        let to = sidecar(to, ext);
+        if std::fs::read(&to).is_ok_and(|there| there == bytes) {
+            continue;
+        }
+        let mut file = std::fs::File::create_new(&to)?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+    }
+    Ok(())
+}
+
+/// An earlier image that is being replaced, moved to a name of its own until the new one holds
+/// data. An image never stands without the sidecars that describe it, wherever a crash falls:
+/// copies of them are at its next name before it moves there, and the ones it leaves go after.
+struct Earlier {
+    place: std::path::PathBuf,
+    kept: std::path::PathBuf,
+}
+
+impl Earlier {
+    // Moves what is at `place` away. On an error it is all still there.
+    fn new(place: &std::path::Path) -> std::io::Result<Self> {
+        if place.exists() {
+            // One that is read-only, or on Windows open elsewhere, is refused here.
+            std::fs::OpenOptions::new().write(true).open(place)?;
+        }
+        let dir = place.parent().unwrap_or(std::path::Path::new(""));
+        let stem = place.file_stem().unwrap_or_default().to_string_lossy();
+        let name = |n| dir.join(format!("{}.iso", numbered(&format!("{stem}.replaced"), n)));
+        let free = |image: &std::path::PathBuf| {
+            !is_there(image) && !SIDECARS.iter().any(|ext| is_there(&sidecar(image, ext)))
+        };
+        let kept = (1..=u32::MAX).map(name).find(free);
+        let earlier = Earlier {
+            place: place.to_path_buf(),
+            kept: kept.ok_or(std::io::ErrorKind::AlreadyExists)?,
+        };
+        let moved = copy_sidecars(place, &earlier.kept).and_then(|()| {
+            match is_there(place) {
+                true => std::fs::rename(place, &earlier.kept),
+                // Only a mapfile, whose image is gone.
+                false => Ok(()),
+            }
+        });
+        if let Err(e) = moved {
+            if !is_there(&earlier.kept) {
+                let _ = remove_image(&earlier.kept);
+            }
+            return Err(e);
+        }
+        if let Err(e) = remove_image(place) {
+            earlier.put_back()?;
+            return Err(e);
+        }
+        Ok(earlier)
+    }
+
+    // Moves it back to its place, which must be empty again.
+    fn put_back(&self) -> std::io::Result<()> {
+        if is_there(&self.place) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        copy_sidecars(&self.kept, &self.place)?;
+        if is_there(&self.kept) {
+            std::fs::rename(&self.kept, &self.place)?;
+        }
+        remove_image(&self.kept)
+    }
+}
+
+/// The image a run writes, claimed under its lock: a new, empty one the engine may truncate, or
+/// one to go on with. An earlier image it replaces is kept aside, and is back in its place
+/// if the run ends without any data. Dropped while still empty, a new one is taken back.
 struct RunImage {
     path: std::path::PathBuf,
-    /// This run made or replaces it.
+    /// This run made it, so this run may delete it.
     made: bool,
-    /// The image it replaces, as it was: the engine empties it when it starts to write.
-    before: OutputStamp,
+    earlier: Mutex<Option<Earlier>>,
+    ui: UiSink,
 }
 
 impl RunImage {
+    // `size`: what the new image will take.
     fn claim(
         path: &std::path::Path,
         ours: &dyn Fn(&fe::Mapfile) -> bool,
         replace: bool,
+        size: u64,
+        ui: &UiSink,
     ) -> Result<Self, String> {
-        let before = output_stamp(&path.to_string_lossy());
-        let made = match std::fs::File::create_new(path) {
-            Ok(_) => true,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let goes_on = goes_on(path, ours);
-                if !goes_on && !(replace && path.is_file()) {
-                    return Err(format!(
-                        "{} appeared after the rip began, and is not replaced. Start again.",
-                        path.display()
-                    ));
-                }
-                !goes_on
-            }
-            Err(e) => return Err(format!("{e}")),
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        let mut image = RunImage {
+            path: path.to_path_buf(),
+            made: false,
+            earlier: Mutex::new(None),
+            ui: UiSink(ui.0.clone()),
         };
-        let path = path.to_path_buf();
-        let image = RunImage { path, made, before };
-        if made && replace {
-            // The engine refuses another disc's mapfile, and calls a finished copy of this
-            // one done: without it the image is written anew.
-            match std::fs::remove_file(fe::mapfile_path_for(&image.path)) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{e}")),
-                _ => {}
+        if goes_on(path, ours) {
+            return Ok(image);
+        }
+        if replace && (is_there(path) || is_there(&fe::mapfile_path_for(path))) {
+            let earlier = Earlier::new(path).map_err(failed)?;
+            image.earlier = Mutex::new(Some(earlier));
+            let dir = path.parent().unwrap_or(std::path::Path::new(""));
+            let free = crate::platform::free_space_bytes(&dir.to_string_lossy());
+            if free.is_some_and(|free| free < size) {
+                // There is no room for both: replacing it is what the user asked for.
+                image.holds_data();
             }
+        }
+        match std::fs::File::create_new(path) {
+            Ok(_) => image.made = true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(format!(
+                    "{} appeared after the rip began, and is not replaced. Start again.",
+                    path.display()
+                ));
+            }
+            Err(e) => return Err(failed(e)),
         }
         Ok(image)
     }
 
-    // Whether what is there now is this run's, so that this run may delete it.
-    fn is_this_runs(&self) -> bool {
-        self.made && output_stamp(&self.path.to_string_lossy()) != self.before
+    // The new image stands for itself now: the earlier one goes, and its room is free.
+    fn holds_data(&self) {
+        let earlier = self
+            .earlier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(earlier) = earlier
+            && let Err(e) = remove_image(&earlier.kept)
+        {
+            self.say(&format!("{}: {e}", earlier.kept.display()));
+        }
+    }
+
+    fn say(&self, line: &str) {
+        fe::Sink::log(&self.ui, fe::Level::Warn, line);
     }
 }
 
 impl Drop for RunImage {
     fn drop(&mut self) {
-        let empty = |path| std::fs::metadata(path).is_ok_and(|image| image.len() == 0);
-        if self.is_this_runs() && empty(&self.path) {
-            let _ = std::fs::remove_file(&self.path);
+        let map = fe::Mapfile::load(&fe::mapfile_path_for(&self.path));
+        let good = map.as_ref().is_ok_and(|map| map.stats().bytes_good > 0);
+        if good {
+            return self.holds_data();
+        }
+        let earlier = self
+            .earlier
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let empty = std::fs::metadata(&self.path).is_ok_and(|image| image.len() == 0);
+        // With the earlier image aside, a new one of any length holds nothing but zeros, if
+        // its mapfile can say so.
+        let unknown = map.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
+        if self.made && (empty || (earlier.is_some() && !unknown)) {
+            let _ = remove_image(&self.path);
+        }
+        let Some(earlier) = earlier else { return };
+        let (place, kept) = (earlier.place.display(), earlier.kept.display());
+        match earlier.put_back() {
+            Ok(()) => self.say(&format!(
+                "Nothing was read: {place} is the earlier one again."
+            )),
+            Err(e) => self.say(&format!("{place}: {e}. The earlier one is now {kept}")),
         }
     }
 }
 
-// Remove the staging ISO and its mapfile sidecar.
+/// The run's sink while an image is written: the first good data ends the wait of the image
+/// it replaces.
+struct ImageSink<'a> {
+    ui: &'a UiSink,
+    image: &'a RunImage,
+}
+
+impl fe::Sink for ImageSink<'_> {
+    fn log(&self, level: fe::Level, msg: &str) {
+        fe::Sink::log(self.ui, level, msg);
+    }
+    fn progress(&self, p: &fe::Progress) {
+        fe::Sink::progress(self.ui, p);
+    }
+    fn should_cancel(&self) -> bool {
+        fe::Sink::should_cancel(self.ui)
+    }
+    fn event(&self, e: &fe::Event<'_>) {
+        if let fe::Event::Pass(pass) = e
+            && pass.bytes_good_total > 0
+        {
+            self.image.holds_data();
+        }
+        fe::Sink::event(self.ui, e);
+    }
+}
+
+// Remove the staging ISO and its mapfile sidecar, the ISO first (see `remove_image`).
 fn remove_staging_iso(iso_path: &str, mapfile: &std::path::Path) {
-    let _ = std::fs::remove_file(mapfile);
-    let _ = std::fs::remove_file(iso_path);
+    if remove_if_there(iso_path.as_ref()).is_ok() {
+        let _ = std::fs::remove_file(mapfile);
+    }
 }
 
 // Whether the staging ISO is removed after the title mux. Three conditions, not one: keep_iso
@@ -4275,13 +4469,15 @@ fn run_disc_scanning(
         // Never over an image that is there for a title rip, whatever the switch says: it would
         // be emptied, and deleted after the mux.
         let force = want_iso && req.force;
-        let (image, replace) = free_image(std::path::Path::new(&iso_path), &ours, force, sink);
+        let source = std::path::Path::new(&req.source);
+        let (image, replace) = free_image(iso_path.as_ref(), source, &ours, force, sink);
         let iso_path = image.to_string_lossy().into_owned();
         if want_iso {
             show_output(state, &image);
         }
         let lock = hold_iso_lock(&image, state)?;
-        let image = match RunImage::claim(&image, &ours, replace) {
+        let size = disc.capacity_bytes;
+        let image = match RunImage::claim(&image, &ours, replace, size, sink) {
             Ok(image) => image,
             Err(e) => {
                 let res = Err(e);
@@ -4315,6 +4511,8 @@ fn run_disc_scanning(
                 locked: true,
                 ..fe::RunWith::default()
             };
+            let ui = sink;
+            let sink = &ImageSink { ui, image: &image };
             let (result, names) = match fe::run_with(&plan, with, sink) {
                 Ok(fe::Report::Image {
                     recovery: Some(r),
@@ -4331,7 +4529,7 @@ fn run_disc_scanning(
             // Read phase done: the deliverable (ISO) or the mux source is on disk,
             // so the drive is no longer needed — eject now, exactly like autorip
             // (which ejects at read-complete and muxes from the staged ISO).
-            end_drive(session, req.auto_eject, sink);
+            end_drive(session, req.auto_eject, ui);
 
             // Recovery verdicts are checked for BOTH output kinds, before the
             // want_iso split — the recovered image is kept in every case, so an
@@ -4353,14 +4551,14 @@ fn run_disc_scanning(
             // `recovery_raw`) ISO with this rip's set and the drive's scan.
             if recovery_produced_no_data(result.good_bytes) {
                 // A whole image that was there before is not this run's to delete.
-                if image.is_this_runs() || staging.is_some() {
+                if image.made || staging.is_some() {
                     let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
                     remove_staging_iso(&iso_path, &map_path);
                 }
                 return Err("Recovery produced no readable data — nothing to mux.".into());
             }
             let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
-            let mux = mux_staged_titles(req, &iso_path, disc, set, &indices, &label, sink, state);
+            let mux = mux_staged_titles(req, &iso_path, disc, set, &indices, &label, ui, state);
             // The staged image is only disposable once the titles it was staged
             // for actually landed. `state.cancel` is the flag the Stop button
             // sets, read directly rather than inferred from the mux's summary.
@@ -4835,10 +5033,20 @@ fn number_names(
             (n, String::new())
         }
         OutKind::DecryptedFolder => {
+            // A disc folder is never unpacked into itself, by any spelling of its path.
+            let source = std::fs::canonicalize(&req.source)
+                .ok()
+                .filter(|p| p.is_dir());
+            let is_source = |to: &std::path::Path| {
+                (source.as_ref()).is_some_and(|source| {
+                    std::fs::canonicalize(to).is_ok_and(|to| source.starts_with(to))
+                })
+            };
             let held = |name: &str| {
                 let exact = dir.join(name);
+                let own = || req.force && spelled(dir, name) && !is_source(&exact);
                 match std::fs::symlink_metadata(&exact) {
-                    Ok(_) => folder_in_use(&exact) && !(req.force && spelled(dir, name)),
+                    Ok(_) => folder_in_use(&exact) && !own(),
                     Err(_) => holds_in_any_case(dir, name),
                 }
             };
@@ -5147,7 +5355,7 @@ fn plan_names(
         ext,
     };
     let template = &req.filename_template;
-    let plan = name_titles(&naming, template, label, titles, Some(&out), req.force);
+    let plan = name_titles(&naming, template, label, titles, Some(&out));
     if plan.overflow {
         fe::Sink::log(
             sink,
@@ -5260,15 +5468,13 @@ fn holds_in_any_case(dir: &std::path::Path, name: &str) -> bool {
 }
 
 // The names `naming` gives `titles`, from what it holds: no network. With `out`, a run about
-// to write there, no name from a title takes an existing file's; a preview has none. `force`:
-// the disc's own episodes may.
+// to write there, no name from a title takes an existing file's; a preview has none.
 fn name_titles(
     naming: &TvNamingRequest,
     template: &str,
     label: &str,
     titles: &[usize],
     out: Option<&OutDir>,
-    force: bool,
 ) -> NamePlan {
     use freemkv_engine::metadata::{MediaKind, episode_numbers, tmdb};
     use std::collections::HashMap;
@@ -5302,20 +5508,11 @@ fn name_titles(
                         .filter(|(idx, _)| ticked(idx))
                         .map(|(_, stem)| stem),
                 );
-                let names: HashMap<usize, String> =
-                    tv_names_from_roster(roster, &meta.title, season, first, episodes)
-                        .into_iter()
-                        .map(|(idx, leaf)| (idx, place(leaf)))
-                        .collect();
-                // Disc 1 is only assumed for a disc that names neither itself nor its first
-                // episode: its numbers may be another disc's, whose files must stay.
-                let numbered = meta.disc.is_some() || meta.episode_start.is_some();
-                let own = |out: &&OutDir| {
-                    let other = |name: &str| out.look(name) == Look::Taken && !out.spells(name);
-                    let mut ripped = names.iter().filter(|(idx, _)| ticked(idx));
-                    force && numbered && !ripped.any(|(_, name)| other(name))
-                };
-                plan.names = match out.filter(|out| !own(out)) {
+                let names = tv_names_from_roster(roster, &meta.title, season, first, episodes)
+                    .into_iter()
+                    .map(|(idx, leaf)| (idx, place(leaf)))
+                    .collect();
+                plan.names = match out {
                     Some(out) => {
                         let dir = out.dir.to_string_lossy();
                         tv_names_if_free(names, titles, &dir, out.ext, &also)
@@ -5411,7 +5608,7 @@ pub fn planned_files(
         volume_id
     };
     let plan = naming.map_or_else(NamePlan::default, |naming| {
-        name_titles(naming, template, label, titles, None, false)
+        name_titles(naming, template, label, titles, None)
     });
     let file = |idx: &usize| {
         let base = plan.names.get(idx).cloned();
