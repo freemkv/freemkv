@@ -946,7 +946,7 @@ class UiGalleryWorkflowTests(unittest.TestCase):
 
 class SupersededTests(GhHarness):
     def newest(self, files):
-        # The launch job's check, for a run on a while qa has moved on to b.
+        # The build job's check, for a run on a while qa has moved on to b.
         a, b = 'a' * 40, 'b' * 40
         routes = {'repos/freemkv/freemkv/git/ref/heads/qa': {'object': {'sha': b}},
                   f'repos/freemkv/freemkv/compare/{a}...{b}':
@@ -1087,19 +1087,18 @@ class SuiteDiagnosticsTests(unittest.TestCase):
                                 capture_output=True, text=True, cwd=temp, env=dict(os.environ, LF_SHA='abc1234', **env))
         return result, temp
 
-    def test_qa_acceptance_failure_still_reports_and_records(self):
-        files = {'freemkv/target/x86_64-unknown-linux-musl/release/freemkv': '',
-                 'freemkv/tests/media_history.py': 'import subprocess\nraise SystemExit(subprocess.call(["bash", "ci/scripts/cli-acceptance.sh"]))\n',
-                 'ci/scripts/cli-acceptance.sh': 'echo "  FAIL dvd remux"\nexit 3\n'}
-        env = {'B': 'fixture-test-bucket', 'FMKV_KEY_URL': 'u', 'FMKV_KEY_AUTH': 'a', 'ISO_DIR': '/nonexistent',
-               'KEYDB_PATH': '/nonexistent', 'FMKV_PYTHON': sys.executable,
-               'FMKV_FETCH_PYTHON': sys.executable, 'RECORD_BASELINE': 'false'}
-        result, temp = self.run_suite('qa.yml', 'Run the full CLI acceptance suite', 'linux', files, env,
-                                      target='x86_64-unknown-linux-musl')
+    def test_a_failed_disc_still_reports_its_disk_and_its_exit(self):
+        files = {'media-cli/freemkv': '',
+                 'freemkv/tests/media_history.py': 'print("  FAIL dvd remux", flush=True)\nraise SystemExit(3)\n',
+                 'freemkv/.github/scripts/disk-watch.sh': 'exec sleep 60\n'}
+        scratch = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, scratch)
+        (Path(scratch) / 'peak').write_text('41\n')
+        env = {'FMKV_KEY_URL': 'u', 'FMKV_KEY_AUTH': 'a', 'DISC': 'dvd', 'RUNNER_TEMP': scratch}
+        result, _ = self.run_suite('qa.yml', 'Run the CLI acceptance suite on this disc', 'linux', files, env)
         self.assertEqual(result.returncode, 3, result.stderr)
-        self.assertIn('FAIL dvd remux', result.stdout.split('every failing check', 1)[-1])
-        self.assertIn('CLI acceptance failed on linux', result.stdout)
-        self.assertIn('libfreemkv=abc1234', (temp / 'cli-linux.txt').read_text())
+        self.assertIn('FAIL dvd remux', result.stdout)
+        self.assertIn('most disk used: 41 GiB', result.stdout)
 
     def test_hash_matrix_suite_failure_still_records(self):
         files = {'freemkv/tests/cli-integration.sh': 'echo "h  a.mkv" >> "$FMKV_HASHES"\nexit 4\n'}

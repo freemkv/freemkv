@@ -241,7 +241,7 @@ class ClassificationTests(unittest.TestCase):
                                           '.github/workflows/qa.yml', 'tests/media_gate.py',
                                           'tests/media-gate-policy.json', 'tests/media_checks.py',
                                           'tests/full_disc_qa.py',
-                                          '.github/runner-templates/user-data-linux.sh',
+                                          '.github/scripts/open-disc.sh',
                                           '.github/scripts/exact-toolchain.sh')]
         cases += [(r, 'assets/x') for r in POLICY['libraries']]
         cases += [('libfreemkv', 'src/udf.rs'), ('libfreemkv', 'build.rs'), ('freemkv-engine', 'src/run.rs'),
@@ -1179,7 +1179,7 @@ class PlanTests(unittest.TestCase):
         self.assertFalse([w for w in ok['warnings'] if 'canary' in w], 'no canary warning once it is active')
         self.assertEqual(ok['notices'], [])
         bad = plan({'ok': False, 'probes': [{'fixture': 'uhd.iso', 'ok': False, 'reason': 'no key'}]})
-        self.assertEqual((bad['status'], bad['run']), ('canary-failed', 'false'), 'red immediately, no EC2')
+        self.assertEqual((bad['status'], bad['run']), ('canary-failed', 'false'), 'red immediately, no disc is read')
         self.assertIn('no key', bad['reason'])
         self.assertEqual(plan(None)['status'], 'canary-failed', 'a canary that never reported fails closed')
 

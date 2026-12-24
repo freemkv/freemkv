@@ -238,13 +238,15 @@ class WorkflowFetchTests(unittest.TestCase):
         qa = (ROOT / '.github/workflows/qa.yml').read_text()
         self.assertNotIn('s3api get-object', qa)
         self.assertNotRegex(qa, r'aws s3 (cp|sync)')
-        self.assertIn('media_fetch.py fetch', qa)
+        self.assertIn('media_fetch.py "$@"', qa)
+        self.assertIn('fetch fetch --manifest small.json', qa)
+        self.assertIn('fetch url --manifest fixtures.json', qa)
         self.assertRegex(qa, r'--require-hashes[^\n]*\\\n\s*-r freemkv/tests/media-fetch-requirements.txt')
 
     def test_fetch_needs_only_get_object(self):
         src = (ROOT / 'tests/media_fetch.py').read_text()
         calls = set(re.findall(r's3\.([a-z_]+)\(', src))
-        self.assertEqual(calls, {'head_object', 'get_object'})
+        self.assertEqual(calls, {'head_object', 'get_object', 'generate_presigned_url'})
 
 
 class RequirementsTests(unittest.TestCase):

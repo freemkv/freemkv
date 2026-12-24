@@ -253,6 +253,9 @@ jobs:
     if: needs.plan-media.outputs.run == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    permissions:
+      contents: read
+      actions: write
     env:
       TARGET: x86_64-unknown-linux-musl
     steps:
@@ -260,6 +263,30 @@ jobs:
         with: { path: freemkv, persist-credentials: false }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
+      - name: Still the newest candidate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$REF" = refs/heads/qa ]; then
+            head=$(gh api "repos/$REPO/git/ref/heads/qa" -q .object.sha)
+            if [ "$head" != "$SHA" ]; then
+              # A docs-only push starts no qa run, so it supersedes nothing: this run still counts.
+              docs=$(python3 freemkv/tests/media_gate.py docs-only --since "$SHA" --head "$head") \
+                || { printf '%s\n' "$docs"; exit 1; }
+              if [ "$docs" = true ]; then
+                echo "qa moved to ${head:0:12} by documentation only; this is still the candidate"
+              else
+                echo "::error title=Superseded::qa moved to ${head:0:12}; this run proves nothing and reads no disc"
+                gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
+                exit 1
+              fi
+            fi
+          fi
       # musl-tools: ring and mimalloc compile C for the musl target.
       - name: Provision the build toolchain
         run: |
@@ -377,7 +404,7 @@ jobs:
           FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
           FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           if [ -z "${FMKV_KEY_URL:-}" ] || [ -z "${FMKV_KEY_AUTH:-}" ]; then
             echo "::error title=Key service not configured::FMKV_KEY_URL / FMKV_KEY_AUTH are unset, so the AACS fixtures (bd, uhd) cannot decrypt."
             exit 1

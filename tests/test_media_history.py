@@ -264,11 +264,11 @@ class ComparisonTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
 
-            def leg(disc, **changes):
-                report = dict({field: field for field in history.SAME}, disc=disc, suite_exit=0,
-                              artifacts={'a4.mkv': {'sha256': 'same'}, f'{disc}.mkv': {'sha256': disc}})
+            def leg(name, **changes):
+                report = dict({field: field for field in history.SAME}, disc=name, suite_exit=0,
+                              artifacts={'a4.mkv': {'sha256': 'same'}, f'{name}.mkv': {'sha256': name}})
                 report.update(changes)
-                history.save(root / disc / 'manifest.json', report)
+                history.save(root / name / 'manifest.json', report)
             leg('dvd')
             leg('bd')
             merged = history.merge(root, ['dvd', 'bd'])
