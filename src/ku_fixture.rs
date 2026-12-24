@@ -22,19 +22,23 @@ const CLIP_UNITS: u32 = 10;
 const AUDIO_PID: u16 = 0x1100;
 const TITLE_SECS: u32 = 120;
 
-// A one-PlayItem MPLS on `clip` whose STN lists the LPCM stream; in/out in 45 kHz ticks.
-fn one_item_mpls(clip: &[u8; 5]) -> Vec<u8> {
+// A one-PlayItem MPLS on `clip` whose STN lists one LPCM stream per entry of `langs`, on
+// PIDs from `AUDIO_PID` up; in/out times in 45 kHz ticks from 1 s.
+fn one_item_mpls(clip: &[u8; 5], langs: &[&[u8; 3]]) -> Vec<u8> {
     let mut item = clip.to_vec();
     item.extend_from_slice(b"M2TS");
     item.extend_from_slice(&[0u8; 3]);
     item.extend_from_slice(&45_000u32.to_be_bytes());
     item.extend_from_slice(&(45_000u32 * (1 + TITLE_SECS)).to_be_bytes());
     item.extend_from_slice(&[0u8; 12]);
-    let mut stn = vec![0u8, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    stn.extend_from_slice(&[3, 0x01]);
-    stn.extend_from_slice(&AUDIO_PID.to_be_bytes());
-    stn.extend_from_slice(&[5, 0x80, 0x31]);
-    stn.extend_from_slice(b"eng");
+    let mut stn = vec![0u8; 16];
+    stn[5] = langs.len() as u8;
+    for (pid, lang) in (AUDIO_PID..).zip(langs) {
+        stn.extend_from_slice(&[3, 0x01]);
+        stn.extend_from_slice(&pid.to_be_bytes());
+        stn.extend_from_slice(&[5, 0x80, 0x31]);
+        stn.extend_from_slice(lang.as_slice());
+    }
     item.extend_from_slice(&stn);
     let mut pl = vec![0u8; 6];
     pl.extend_from_slice(&1u16.to_be_bytes());
@@ -51,15 +55,17 @@ fn one_item_mpls(clip: &[u8; 5]) -> Vec<u8> {
 }
 
 // Source packet `k` of a clip: TP_extra_header (CPI 11₂ when `encrypted`) and one TS packet
-// holding one whole LPCM PES, PTS spread over the title.
-fn lpcm_source_packet(k: u32, n: u32, encrypted: bool) -> [u8; 192] {
+// holding one whole LPCM PES, PTS spread over the title; the packets
+// go to the `tracks` audio PIDs in turn.
+fn lpcm_source_packet(k: u32, n: u32, tracks: u32, encrypted: bool) -> [u8; 192] {
     const AUDIO: usize = 160;
+    let pid = AUDIO_PID + (k % tracks) as u16;
     let mut p = [0u8; 192];
     p[..4].copy_from_slice(&(k * 100).to_be_bytes());
     p[0] = if encrypted { p[0] | 0xC0 } else { p[0] & 0x3F };
     let ts = &mut p[4..];
-    ts[..4].copy_from_slice(&[0x47, 0x40 | (AUDIO_PID >> 8) as u8, AUDIO_PID as u8, 0x30]);
-    ts[3] |= (k & 0x0F) as u8;
+    ts[..4].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x30]);
+    ts[3] |= ((k / tracks) & 0x0F) as u8;
     let stuffing = 188 - 4 - 1 - (14 + 4 + AUDIO);
     ts[4] = stuffing as u8;
     ts[5] = 0x00;
@@ -186,6 +192,12 @@ fn psi_packet(pid: u16, section: &[u8]) -> [u8; 192] {
 
 /// A BD image with one title whose clip is encrypted with `K1` (one declared CPS unit).
 pub(crate) fn bd_image() -> Fx {
+    bd_image_langs(&[b"eng"])
+}
+
+/// [`bd_image`] whose title carries one audio track per entry of `langs`: the same disc
+/// hash, layout and title identity, so it stands in for another read of the same disc.
+pub(crate) fn bd_image_langs(langs: &[&[u8; 3]]) -> Fx {
     let uk_ro = unit_key_ro();
     let files = vec![
         BdFile::new(FILES[0], 1, None),
@@ -198,7 +210,7 @@ pub(crate) fn bd_image() -> Fx {
     let (start, _) = img.files[3];
     for u in 0..CLIP_UNITS {
         let mut unit: Vec<u8> = (0..32)
-            .flat_map(|j| lpcm_source_packet(u * 32 + j, n_packets, true))
+            .flat_map(|j| lpcm_source_packet(u * 32 + j, n_packets, langs.len() as u32, true))
             .collect();
         let at = (start + u * 3) as usize * 2048;
         img.plain[at..at + unit.len()].copy_from_slice(&unit);
@@ -206,7 +218,7 @@ pub(crate) fn bd_image() -> Fx {
         img.image[at..at + unit.len()].copy_from_slice(&unit);
     }
     for (f, bytes) in [
-        (1, one_item_mpls(b"00000")),
+        (1, one_item_mpls(b"00000", langs)),
         (2, minimal_clpi(CLIP_UNITS * 32)),
     ] {
         let at = img.files[f].0 as usize * 2048;

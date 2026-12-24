@@ -397,6 +397,9 @@ fn every_accessor_key_round_trips_including_the_ones_the_suite_missed() {
         "notify_when_rip_finished",
         "raw",
         "force",
+        "persist_stream_preferences",
+        "organize_library",
+        "tmdb_auto",
     ] {
         s.set_bool(key, true);
         assert!(s.get_bool(key), "{key} did not round-trip as true");
@@ -413,6 +416,10 @@ fn every_accessor_key_round_trips_including_the_ones_the_suite_missed() {
     let mut u = Settings::default();
     u.set_bool("force", true);
     assert!(u.force && !u.raw && !u.keep_iso);
+    let mut w = Settings::default();
+    assert!(w.tmdb_auto, "on unless the user turns it off");
+    w.set_bool("tmdb_auto", false);
+    assert!(!w.tmdb_auto && w.persist_stream_preferences);
 }
 
 // The update-check URL's `owner/repo` must match where releases are actually published;

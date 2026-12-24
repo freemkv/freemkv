@@ -138,12 +138,25 @@ fn synthetic_rip_in(
     prepare: impl FnOnce(&std::path::Path, &crate::ku_fixture::Fx),
     tune: impl FnOnce(&mut Config),
 ) -> Rip {
+    let fx = crate::ku_fixture::bd_image();
+    synthetic_rip_of(fx, name, keyed, wipe, shape, prepare, tune)
+}
+
+// `synthetic_rip_in` of the disc `fx`.
+fn synthetic_rip_of(
+    fx: crate::ku_fixture::Fx,
+    name: &str,
+    keyed: bool,
+    wipe: bool,
+    shape: impl FnOnce(FakeTransport, &crate::ku_fixture::Fx) -> FakeTransport,
+    prepare: impl FnOnce(&std::path::Path, &crate::ku_fixture::Fx),
+    tune: impl FnOnce(&mut Config),
+) -> Rip {
     let root = tempfile::tempdir().unwrap();
     let staging_root = root.path().join("staging");
     let output_root = root.path().join("output");
     std::fs::create_dir_all(&staging_root).unwrap();
     std::fs::create_dir_all(&output_root).unwrap();
-    let fx = crate::ku_fixture::bd_image();
     let identity = jobs::aacs_identity(&fx.disc.aacs.as_ref().unwrap().disc_hash).unwrap();
     let job = format!("disc-{identity}");
     let device = format!("synthetic-{name}-{}", std::process::id());
@@ -279,6 +292,38 @@ fn a_single_pass_mkv_rip_muxes_live_from_the_drive() {
         st.state
     );
     assert_eq!(st.outputs.len(), 1);
+}
+
+// The configured default output audio reaches the mux of a fresh rip: live off the drive, and
+// off the staged image when the hand-off falls back to muxing inline.
+#[test]
+fn the_default_audio_language_reaches_a_live_and_an_inline_mux() {
+    let _guard = state_lock();
+    for (name, inline) in [("live-default-lang", false), ("inline-default-lang", true)] {
+        let fx = crate::ku_fixture::bd_image_langs(&crate::ku_fixtures::ENG_DEU);
+        REFUSE_HANDOFF.with(|r| r.set(inline));
+        let rip = synthetic_rip_of(
+            fx,
+            name,
+            true,
+            false,
+            |t, _| t,
+            |_, _| {},
+            |c| {
+                c.default_audio_language = "de".into();
+                c.max_retries = u8::from(inline);
+            },
+        );
+        REFUSE_HANDOFF.with(|r| r.set(false));
+        assert_eq!(rip.row.status, "done", "{name}: {}", rip.row.last_error);
+        let muxed = files_ending(&rip.job_path, ".mkv");
+        assert_eq!(muxed.len(), 1, "{name}: {muxed:?}");
+        assert_eq!(
+            crate::ku_fixtures::audio_tracks(&muxed[0]),
+            crate::ku_fixtures::german_default(),
+            "{name}"
+        );
+    }
 }
 
 #[test]
@@ -511,16 +556,27 @@ fn a_live_mux_whose_drive_dies_mid_feature_is_not_a_clean_finish() {
         },
         |c| c.on_read_error = "stop".into(),
     );
-    assert_ne!(rip.row.status, "ripping");
+    // `error` when the output had opened, `failed` when no frame came before the fault.
     assert!(
-        rip.row.status != "done" || rip.row.errors > 0 || rip.row.lost_video_secs > 0.0,
-        "a fault mid-feature finished clean: {:?}",
+        matches!(rip.row.status.as_str(), "error" | "failed"),
+        "a fault mid-feature read as {:?}",
         rip.row.status
     );
+    assert!(!rip.row.last_error.is_empty());
+    assert_not_handed_off(&rip);
 }
 
-// The same dead sector skipped with no loss tolerance: whatever the mux lost of the
-// feature is a loss, never a clean delivery.
+// Nothing of `rip` is the mover's to file or Review's to confirm.
+fn assert_not_handed_off(rip: &Rip) {
+    use super::staging::StagingState::{Completed, Done, Review};
+    let state = staging::read_state(&rip.job_path)
+        .expect("a job state")
+        .state;
+    assert!(!matches!(state, Done | Review | Completed), "{state:?}");
+}
+
+// The same dead sector skipped with no loss tolerance: what the mux zeroes is feature lost
+// (at 512 bytes a second, 4 s a sector), so the rip is held as a loss abort, not delivered.
 #[test]
 fn a_live_mux_that_skips_a_dead_sector_with_no_tolerance_is_not_clean() {
     let _guard = state_lock();
@@ -556,11 +612,11 @@ fn a_live_mux_that_skips_a_dead_sector_with_no_tolerance_is_not_clean() {
             c.abort_on_lost_secs = 0;
         },
     );
-    assert_ne!(rip.row.status, "ripping");
-    assert!(
-        rip.row.status != "done" || rip.row.errors > 0 || rip.row.lost_video_secs > 0.0,
-        "a skipped dead sector finished clean"
-    );
+    assert_eq!(rip.row.status, "error", "{}", rip.row.last_error);
+    assert!(rip.row.loss_aborted, "{}", rip.row.last_error);
+    assert_not_handed_off(&rip);
+    let st = staging::read_state(&rip.job_path).unwrap();
+    assert_eq!(st.state, staging::StagingState::AbortedLoss);
 }
 
 // Rip `rip`'s disc again on a clean drive, resuming its sweep when `resume_sweep`.
@@ -680,9 +736,31 @@ fn a_loss_aborted_capture_resumes_its_sweep_and_hands_off() {
         },
     );
     assert!(rip.row.loss_aborted, "{}", rip.row.last_error);
+    let fx = crate::ku_fixture::bd_image();
+    let (start, sectors) = fx.img.files[3];
+    let clip = start as usize * 2048..(start + sectors) as usize * 2048;
+    // The staged image's copy of the clip, and the bytes its map still calls unreadable.
+    let captured = || {
+        let one = |suffix| {
+            let mut found = files_ending(&rip.job_path, suffix);
+            assert_eq!(found.len(), 1, "{suffix}: {found:?}");
+            found.remove(0)
+        };
+        let image = std::fs::read(one(".iso")).unwrap();
+        let map = freemkv_engine::Mapfile::load(&one(".mapfile")).unwrap();
+        (image[clip.clone()].to_vec(), map.stats().bytes_unreadable)
+    };
+    let (held, unreadable) = captured();
+    assert!(unreadable > 0 && held != fx.img.image[clip.clone()]);
+
     let row = rerip(&rip, true);
-    assert_ne!(row.status, "ripping");
-    assert!(!files_ending(&rip.job_path, ".iso").is_empty());
+    assert_eq!(row.status, "done", "{}", row.last_error);
+    assert!(!row.loss_aborted);
+    let (recovered, unreadable) = captured();
+    assert_eq!(unreadable, 0);
+    assert!(recovered == fx.img.image[clip.clone()], "the lost sectors");
+    let marker = crate::server::muxer::read_marker(&rip.job_path).expect("a hand-off");
+    assert!(std::path::Path::new(&marker.iso_path).exists());
 }
 
 // The live mux's output name taken by a directory: the stale-output sweep cannot clear

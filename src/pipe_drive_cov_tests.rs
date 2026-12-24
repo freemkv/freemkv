@@ -112,33 +112,67 @@ fn a_missing_device_fails_the_drive_scan() {
     assert_eq!(code, 1, "{text}");
 }
 
+// The audio languages of the MKV at `path`, in track order.
+fn languages(path: &std::path::Path) -> Vec<String> {
+    audio_tracks(path).into_iter().map(|(l, _)| l).collect()
+}
+
+// The names of the files a rip left in `dir`, sorted.
+fn names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = files_under(dir)
+        .iter()
+        .map(|p| p.strip_prefix(dir).unwrap().display().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
 // One title off a fake drive: scanned once, resolved once, then reopened for its mux.
 #[test]
 fn a_drive_title_is_scanned_resolved_and_reopened() {
     let fx = bd_image(&[Some(K1)], 1);
     let dir = TempDir::new("pdc-one");
-    let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
+    let mkv = dir.path().join("out.mkv");
+    let dest = format!("mkv://{}", mkv.display());
     let opens = Rc::new(Cell::new(0));
     let open = swapping(fx.img.image.clone(), fx.img.image.clone(), &opens);
-    let (_code, text) = with_sources(keyed(), || {
+    let (code, text) = with_sources(keyed(), || {
         with_drive(open, || run_cli(SRC, &dest, &["-t", "1"]))
     });
+    assert_eq!(code, 0, "{text}");
     assert_eq!(opens.get(), 2, "one scan and one reopen: {text}");
     assert!(text.contains(&crate::strings::get("rip.ok")), "{text}");
+    assert_eq!(languages(&mkv), ["eng"], "{text}");
 }
 
-// Two named titles, every title, and the scan's main-title choice, beside one file name.
+// Two named titles and every title each get their own reopen and their own file beside the
+// name given; the scan's main-title choice is one title into that name.
 #[test]
 fn drive_titles_are_each_reopened() {
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
-    let cases: [&[&str]; 3] = [&["-t", "1", "-t", "2"], &["-t", "all"], &[]];
-    for a in cases {
+    let both: &[&str] = &["out_t1.mkv", "out_t2.mkv"];
+    let cases: [(&[&str], usize, &[&str]); 3] = [
+        (&["-t", "1", "-t", "2"], 3, both),
+        (&["-t", "all"], 3, both),
+        (&[], 2, &["out.mkv"]),
+    ];
+    for (a, want_opens, files) in cases {
         let dir = TempDir::new("pdc-titles");
         let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
         let opens = Rc::new(Cell::new(0));
         let open = swapping(fx.img.image.clone(), fx.img.image.clone(), &opens);
-        let (_code, text) = with_sources(keyed(), || with_drive(open, || run_cli(SRC, &dest, a)));
-        assert!(opens.get() >= 2, "{a:?}: {text}");
+        let (code, text) = with_sources(keyed(), || with_drive(open, || run_cli(SRC, &dest, a)));
+        assert_eq!(code, 0, "{a:?}: {text}");
+        assert_eq!(
+            opens.get(),
+            want_opens,
+            "the scan, then one per title: {text}"
+        );
+        assert_eq!(names(dir.path()), files, "{a:?}: {text}");
+        for file in files {
+            let mkv = dir.path().join(file);
+            assert_eq!(languages(&mkv), ["eng"], "{a:?} {file}: {text}");
+        }
     }
 }
 
@@ -182,10 +216,27 @@ fn a_reopen_that_finds_another_disc_writes_nothing() {
     let all = format!("mkv://{}", fewer.path().join("out.mkv").display());
     let opens = Rc::new(Cell::new(0));
     let open = swapping(two.img.image.clone(), one.img.image.clone(), &opens);
-    let (_code, text) = with_sources(keyed(), || {
+    let (code, text) = with_sources(keyed(), || {
         with_drive(open, || run_cli(SRC, &all, &["-t", "all"]))
     });
-    assert!(opens.get() >= 2, "{text}");
+    assert_eq!(code, 1, "{text}");
+    assert_eq!(
+        opens.get(),
+        2,
+        "the first refused title ends the rip: {text}"
+    );
+    assert_eq!(names(fewer.path()), [""; 0], "{text}");
+
+    let opens = Rc::new(Cell::new(0));
+    let open = swapping(two.img.image.clone(), one.img.image.clone(), &opens);
+    let (code, text) = with_sources(keyed(), || {
+        with_drive(open, || run_cli(SRC, &all, &["-t", "2"]))
+    });
+    assert_eq!(code, 1, "{text}");
+    assert_eq!(opens.get(), 2, "{text}");
+    let missing = crate::strings::fmt("error.title_out_of_range", &[("num", "2"), ("count", "1")]);
+    assert!(text.contains(&missing), "{text}");
+    assert_eq!(names(fewer.path()), [""; 0], "{text}");
 
     let opens = Rc::new(Cell::new(0));
     let counted = opens.clone();
@@ -209,20 +260,79 @@ fn a_reopen_that_finds_another_disc_writes_nothing() {
     assert!(!mkv.exists(), "{text}");
 }
 
-// `-a` on a drive title: a language the title has is kept, one it lacks is refused.
+// `-a` on a drive title: a language the title has is kept alone, one it lacks is refused.
 #[test]
 fn audio_language_selection_runs_against_the_reopened_title() {
-    let fx = bd_image(&[Some(K1)], 1);
-    for lang in ["eng", "fra"] {
+    let fx = bd_image_langs(&[Some(K1)], 1, &ENG_DEU);
+    for (lang, kept) in [("eng", true), ("deu", true), ("fra", false)] {
         let dir = TempDir::new("pdc-lang");
-        let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
+        let mkv = dir.path().join("out.mkv");
+        let dest = format!("mkv://{}", mkv.display());
         let opens = Rc::new(Cell::new(0));
         let open = swapping(fx.img.image.clone(), fx.img.image.clone(), &opens);
-        let (_code, text) = with_sources(keyed(), || {
+        let (code, text) = with_sources(keyed(), || {
             with_drive(open, || run_cli(SRC, &dest, &["-t", "1", "-a", lang]))
         });
         assert_eq!(opens.get(), 2, "{lang}: {text}");
+        if kept {
+            assert_eq!(code, 0, "{lang}: {text}");
+            assert_eq!(languages(&mkv), [lang], "{text}");
+        } else {
+            assert_eq!(code, 1, "{lang}: {text}");
+            let refusal = crate::strings::fmt(
+                "error.no_lang_match_audio",
+                &[("num", "1"), ("requested", lang), ("available", "deu, eng")],
+            );
+            assert!(text.contains(&refusal), "{text}");
+            assert!(!mkv.exists(), "{text}");
+        }
     }
+}
+
+// `--default-audio-language` reaches a drive title's mux: the output's default track is the
+// one asked for, and without the flag it stays the disc's first.
+#[test]
+fn the_default_audio_language_marks_a_drive_titles_track() {
+    let fx = bd_image_langs(&[Some(K1)], 1, &ENG_DEU);
+    let discs_own = vec![("eng".to_string(), true), ("deu".to_string(), false)];
+    let cases: [(&[&str], _); 2] = [
+        (&["-t", "1"], discs_own),
+        (
+            &["-t", "1", "--default-audio-language", "de"],
+            german_default(),
+        ),
+    ];
+    for (a, want) in cases {
+        let dir = TempDir::new("pdc-default-lang");
+        let mkv = dir.path().join("out.mkv");
+        let dest = format!("mkv://{}", mkv.display());
+        let opens = Rc::new(Cell::new(0));
+        let open = swapping(fx.img.image.clone(), fx.img.image.clone(), &opens);
+        let (code, text) = with_sources(keyed(), || with_drive(open, || run_cli(SRC, &dest, a)));
+        assert_eq!(code, 0, "{a:?}: {text}");
+        assert_eq!(audio_tracks(&mkv), want, "{a:?}: {text}");
+    }
+}
+
+// `--source-names` on a drive: `run` hands the scanned playlists to the file naming.
+#[test]
+fn source_names_name_a_drives_titles_after_their_playlists() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("pdc-source-names");
+    let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
+    let opens = Rc::new(Cell::new(0));
+    let open = swapping(fx.img.image.clone(), fx.img.image.clone(), &opens);
+    let (code, text) = with_sources(keyed(), || {
+        with_drive(open, || {
+            run_cli(SRC, &dest, &["-t", "all", "--source-names"])
+        })
+    });
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(
+        names(dir.path()),
+        ["out_00000.mkv", "out_00001.mkv"],
+        "{text}"
+    );
 }
 
 // Flag and destination checks that need no drive.
@@ -241,8 +351,8 @@ fn flag_and_destination_edges() {
     assert!(validate_dir_input(&file.join("below")).is_err());
 }
 
-// A file the user cannot read or write is refused as an image source and as a destination
-// (a root runner can do both; then both pass).
+// A file the user cannot read or write is refused, by name, as an image source and as a
+// destination. A root runner can open it either way; then both must accept it.
 #[cfg(unix)]
 #[test]
 fn an_unreadable_file_is_refused_where_permissions_hold() {
@@ -251,8 +361,16 @@ fn an_unreadable_file_is_refused_where_permissions_hold() {
     let locked = dir.path().join("locked.iso");
     std::fs::write(&locked, b"x").unwrap();
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // What the OS itself allows this user, asked the way each validator would.
+    let reads = std::fs::File::open(&locked).is_ok();
+    let writes = std::fs::OpenOptions::new().append(true).open(&locked);
+    let writes = writes.is_ok();
     let source = validate_iso_input(&locked);
     let dest = validate_file_dest(&locked);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert_eq!(source.is_err(), dest.is_err(), "{source:?} {dest:?}");
+    assert_eq!(source.is_ok(), reads, "{source:?}");
+    assert_eq!(dest.is_ok(), writes, "{dest:?}");
+    for refusal in [source, dest].into_iter().filter_map(Result::err) {
+        assert!(refusal.contains(&locked.display().to_string()), "{refusal}");
+    }
 }

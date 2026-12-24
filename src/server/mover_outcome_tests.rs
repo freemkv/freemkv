@@ -482,10 +482,10 @@ fn a_rip_with_no_title_files_under_the_output_folder() {
     let left = row(&key);
     clear_error(&key);
     let filed = tmp.path().join("output/Untitled.mkv");
-    assert!(
-        filed.exists() || dir.join("Untitled.mkv").exists(),
-        "the rip is filed or kept: {left:?}"
-    );
+    assert!(filed.exists(), "{left:?}");
+    assert_eq!(std::fs::read(&filed).unwrap(), mkv_bytes(4096));
+    assert!(!dir.join("Untitled.mkv").exists(), "moved, not copied");
+    assert!(left.is_none(), "{left:?}");
     assert!(!tmp.path().join("output/Movies/Untitled").exists());
 }
 

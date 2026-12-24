@@ -265,6 +265,28 @@ fn an_online_scan_with_no_key_service_set_reports_no_key_without_retrying() {
     assert!(!log.contains("retrying key resolution"), "{log}");
 }
 
+// The fixture disc as it reads now, scratched since its capture: the same title-key file,
+// layout and key, every packet's last audio byte different, so a second sweep shows.
+fn reread_disc() -> Vec<u8> {
+    let fx = crate::ku_fixture::bd_image();
+    let mut image = fx.img.image;
+    let (start, sectors) = fx.img.files[3];
+    let clip = start as usize * 2048..(start + sectors) as usize * 2048;
+    for at in clip.step_by(6144) {
+        let mut unit = fx.img.plain[at..at + 6144].to_vec();
+        unit.chunks_mut(192).for_each(|p| p[191] ^= 0xFF);
+        assert!(libfreemkv::aacs::content::encrypt_unit(
+            &mut unit,
+            &crate::ku_fixture::K1
+        ));
+        image[at..at + 6144].copy_from_slice(&unit);
+    }
+    image
+}
+
+// The operator's Rip and Resume leave a finished capture alone. Only an insertion set to
+// `on_insert=resume` with nothing left to resume rips the disc afresh, as 1.7.7 did
+// (`unattended_insert_replaces_finished_staging_but_spares_the_mux_worker`).
 #[test]
 fn a_finished_capture_is_never_ripped_again_by_a_plain_or_resume_request() {
     use crate::server::web::ResumeMode;
@@ -284,18 +306,25 @@ fn a_finished_capture_is_never_ripped_again_by_a_plain_or_resume_request() {
         .find(|p| p.extension().is_some_and(|e| e == "iso"))
         .expect("staged ISO");
     let before = std::fs::read(&iso).unwrap();
-    for mode in [ResumeMode::Default, ResumeMode::Require, ResumeMode::Prefer] {
+    for (mode, status) in [
+        (ResumeMode::Default, "idle"),
+        (ResumeMode::Require, "error"),
+        (ResumeMode::Prefer, "done"),
+    ] {
         let (t, _fake) = FakeTransport::new();
-        let image = crate::ku_fixture::bd_image().img.image;
         SCAN_DRIVE.with(|slot| {
             *slot.borrow_mut() = Some(libfreemkv::Drive::from_transport(Box::new(
-                t.with_image(image),
+                t.with_image(reread_disc()),
             )))
         });
         super::test_trace::traced(|| handle_rip_request(&s.cfg, &s.device, &s.device_path, mode));
         SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
-        assert_ne!(s.row().status, "ripping", "{mode:?}");
-        assert_eq!(std::fs::read(&iso).unwrap(), before, "{mode:?}");
+        let row = s.row();
+        assert_eq!(row.status, status, "{mode:?}: {}", row.last_error);
+        let untouched = std::fs::read(&iso).unwrap() == before;
+        assert_eq!(untouched, mode != ResumeMode::Prefer, "{mode:?}");
+        let done = staging::read_state(&job).unwrap().state;
+        assert_eq!(done, staging::StagingState::Done, "{mode:?}");
     }
 }
 
@@ -490,20 +519,22 @@ fn a_rip_that_reopens_a_drive_it_cannot_scan_reports_it() {
     assert_eq!(row.status, "error", "{}", row.last_error);
 }
 
-// A resume request for a disc whose finished capture was held for its loss: the
-// staged image is muxed again, with no disc reads.
+// A resume request for a disc whose finished capture was held for its loss: the staged image
+// is muxed again, with no disc reads. The image holds a second audio track the disc in the
+// drive does not, so the output shows which of the two it was muxed from.
 #[test]
 fn a_resume_request_remuxes_a_loss_held_capture_from_its_image() {
     use crate::server::web::ResumeMode;
     let _env = crate::server::log::env_guard();
     let _guard = state_lock();
-    let s = scan("resume-remux", true, true, |_| {});
+    let s = scan("resume-remux", true, true, |c| c.keep_iso = true);
     // SAFETY: env access in tests, serialized by env_guard.
     unsafe { std::env::set_var("AUTORIP_DIR", s.staging.parent().unwrap()) };
     let job = s.staging.join(s.row().job_id);
     std::fs::create_dir_all(&job).unwrap();
-    let fx = crate::ku_fixture::bd_image();
+    let fx = crate::ku_fixture::bd_image_langs(&crate::ku_fixtures::ENG_DEU);
     let iso = fx.write(&job, "Held.iso");
+    let image = std::fs::read(&iso).unwrap();
     crate::ku_fixture::write_sidecar(&fx, &iso, false);
     let mut st = staging::DiscState::new(staging::StagingState::AbortedLoss);
     st.failure_reason = Some("aborted: 1.0s lost".into());
@@ -512,13 +543,27 @@ fn a_resume_request_remuxes_a_loss_held_capture_from_its_image() {
         .to_string_lossy()
         .into_owned();
     st.max_retries = 1;
+    // The plan a capture records before its sweep: without it a resume holds for review.
+    st.output_format = Some("mkv".into());
+    st.outputs = vec![staging::Output {
+        filename: "Held.mkv".into(),
+        title_identity: Some(crate::title_identity::TitleIdentity::of(&fx.disc.titles[0])),
+        ..Default::default()
+    }];
     staging::try_write_state(&job, &st).unwrap();
     super::test_trace::traced(|| {
         handle_rip_request(&s.cfg, &s.device, &s.device_path, ResumeMode::Require)
     });
     let row = s.row();
-    assert_ne!(row.status, "ripping");
-    assert!(iso.exists() || job.read_dir().unwrap().next().is_some());
+    assert_eq!(row.status, "done", "{}", row.last_error);
+    let saved = staging::read_state(&job).unwrap();
+    assert_eq!(saved.state, staging::StagingState::Done);
+    let from_image = [("eng".to_string(), true), ("deu".to_string(), false)];
+    assert_eq!(
+        crate::ku_fixtures::audio_tracks(&job.join("Held.mkv")),
+        from_image
+    );
+    assert!(std::fs::read(&iso).unwrap() == image, "the image is kept");
 }
 
 // The scan watchdog speaks up every 15 s while a scan or key resolve runs.
@@ -536,13 +581,19 @@ fn a_long_scan_is_reported_by_its_watchdog() {
     crate::server::log::forget_device(&device);
 }
 
-// A capture stopped half way: its image and a map whose second half was never read.
-fn stage_partial_capture(job: &std::path::Path) -> std::path::PathBuf {
+// A capture stopped half way through the feature's clip: its map ends there, and what
+// follows is zeros in the image. One padding byte it did read is changed, so an image that
+// was swept again from the start shows.
+fn stage_partial_capture(fx: &crate::ku_fixture::Fx, job: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(job).unwrap();
-    let fx = crate::ku_fixture::bd_image();
-    let iso = fx.write(job, "Partial.iso");
     let total = fx.img.image.len() as u64;
-    let half = (total / 2) / 2048 * 2048;
+    let (start, sectors) = fx.img.files[3];
+    let half = u64::from(start + sectors / 2) * 2048;
+    let mut image = fx.img.image.clone();
+    image[half as usize..].fill(0);
+    image[already_read(fx)] ^= 0xFF;
+    let iso = job.join("Partial.iso");
+    std::fs::write(&iso, &image).unwrap();
     let map = freemkv_engine::mapfile_path_for(&iso);
     let mut m = freemkv_engine::Mapfile::create(&map, total, "t").unwrap();
     m.record(0, half, freemkv_engine::SectorStatus::Finished)
@@ -560,26 +611,38 @@ fn stage_partial_capture(job: &std::path::Path) -> std::path::PathBuf {
     iso
 }
 
+// The last byte of `BDMV/index.bdmv`, which no scan or mux here depends on.
+fn already_read(fx: &crate::ku_fixture::Fx) -> usize {
+    let (start, sectors) = fx.img.files[0];
+    (start + sectors) as usize * 2048 - 1
+}
+
 #[test]
 fn resume_requests_continue_a_partial_sweep_from_its_map() {
     use crate::server::web::ResumeMode;
     let _guard = state_lock();
+    let fx = crate::ku_fixture::bd_image();
     for (i, mode) in [ResumeMode::Require, ResumeMode::Prefer]
         .into_iter()
         .enumerate()
     {
         let s = scan(&format!("partial{i}"), true, true, |c| c.max_retries = 1);
         let job = s.staging.join(s.row().job_id);
-        let iso = stage_partial_capture(&job);
+        let iso = stage_partial_capture(&fx, &job);
         super::test_trace::traced(|| handle_rip_request(&s.cfg, &s.device, &s.device_path, mode));
-        let log = crate::server::log::get_device_log(&s.device, 500).join("\n");
         let row = s.row();
-        assert_ne!(row.status, "ripping", "{mode:?}");
-        assert!(
-            log.contains("partial sweep") || !row.last_error.is_empty(),
-            "{mode:?}: {}",
-            row.last_error
+        assert_eq!(row.status, "done", "{mode:?}: {}", row.last_error);
+        assert!(crate::server::muxer::read_marker(&job).is_ok(), "{mode:?}");
+        let image = std::fs::read(&iso).unwrap();
+        let (start, sectors) = fx.img.files[3];
+        let clip = start as usize * 2048..(start + sectors) as usize * 2048;
+        let whole = image[clip.clone()] == fx.img.image[clip];
+        assert!(whole, "{mode:?}: the rest of the clip was read");
+        let kept = already_read(&fx);
+        assert_eq!(
+            image[kept],
+            fx.img.image[kept] ^ 0xFF,
+            "{mode:?}: swept again"
         );
-        assert!(iso.exists(), "{mode:?}");
     }
 }

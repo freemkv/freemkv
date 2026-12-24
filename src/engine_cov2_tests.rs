@@ -116,19 +116,47 @@ fn other_disc(fx: &Fx) -> Vec<u8> {
     image
 }
 
-// The reopened drive holds the same disc: the title muxes (or fails) under its own number.
+// Whether a title's mux off its reopened drive began: the engine logs it before it reads.
+fn mux_began(log: &[String]) -> bool {
+    log.iter().any(|l| l.starts_with("mux: disc title "))
+}
+
+// The reopened drive holds the same disc: the title muxes under its own number.
 #[test]
 fn a_reopened_title_muxes_under_its_number() {
     let fx = bd_image(&[Some(K1)], 1);
     let dir = TempDir::new("cov2-same");
-    let r = req(&dir.path().join("out"), "MKV", vec![0]);
+    let out = dir.path().join("out");
+    let r = req(&out, "MKV", vec![0]);
     let (res, log, asked) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
     assert_eq!(asked, 1, "{res:?} {log:?}");
+    assert!(mux_began(&log), "{log:?}");
+    let files = files_under(&out);
+    assert_eq!(files.len(), 1, "{files:?} {log:?}");
+    let shown = files[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(shown.ends_with("_t1.mkv"), "{shown}");
     assert!(
         log.iter()
-            .any(|l| l.starts_with("title 1 ") || l.starts_with("Title 1: ")),
-        "{res:?} {log:?}"
+            .any(|l| l.starts_with("title 1 -> ") && l.ends_with(&shown)),
+        "{log:?}"
     );
+    assert_eq!(audio_tracks(&files[0]), [("eng".to_string(), true)]);
+}
+
+// The rip's default audio language reaches a title muxed live off its reopened drive.
+#[test]
+fn the_default_audio_language_reaches_a_live_title() {
+    let fx = bd_image_langs(&[Some(K1)], 1, &ENG_DEU);
+    let dir = TempDir::new("cov2-default-lang");
+    let out = dir.path().join("out");
+    let mut r = req(&out, "MKV", vec![0]);
+    r.default_audio_language = Some("deu".into());
+    let (res, log, _) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    let files = files_under(&out);
+    assert_eq!(files.len(), 1, "{files:?} {log:?}");
+    assert_eq!(audio_tracks(&files[0]), german_default());
 }
 
 // Two titles to track files, each reopened into its own subfolder.
@@ -136,14 +164,22 @@ fn a_reopened_title_muxes_under_its_number() {
 fn reopened_titles_demux_one_after_another() {
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
     let dir = TempDir::new("cov2-demux");
-    let r = req(&dir.path().join("out"), TRACKS, vec![0, 1]);
+    let out = dir.path().join("out");
+    let r = req(&out, TRACKS, vec![0, 1]);
     let (res, log, asked) = rip(&r, &fx, fx.img.image.clone());
-    assert!(asked >= 1, "{res:?} {log:?}");
-    assert!(
-        log.iter()
-            .any(|l| l.starts_with("title 1 ") || l.starts_with("Title 1: ")),
-        "{res:?} {log:?}"
-    );
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    assert_eq!(asked, 2, "one reopen per title: {res:?} {log:?}");
+    for n in [1, 2] {
+        let done = format!("title {n} -> ");
+        assert!(log.iter().any(|l| l.starts_with(&done)), "{log:?}");
+        let written = files_under(&out.join(format!("t{n:02}")));
+        let tracks: Vec<_> = written
+            .iter()
+            .filter(|p| p.extension() == Some("pcm".as_ref()))
+            .collect();
+        assert_eq!(tracks.len(), 1, "title {n}: {written:?} {log:?}");
+        assert!(std::fs::metadata(tracks[0]).unwrap().len() > 0);
+    }
 }
 
 // A reopen that lists fewer titles refuses the missing one by name, and writes nothing.
@@ -163,7 +199,8 @@ fn a_reopen_missing_the_picked_title_says_so() {
     );
 }
 
-// A reopen that finds another disc refuses the rip's keys for it before any output.
+// A reopen that finds another disc refuses the rip's keys for it before its mux begins (the
+// library would refuse them too, but only once the title's mux is under way).
 #[test]
 fn a_reopen_of_another_disc_is_refused() {
     let fx = bd_image(&[Some(K1)], 1);
@@ -173,7 +210,9 @@ fn a_reopen_of_another_disc_is_refused() {
     let (res, log, asked) = rip(&r, &fx, other_disc(&fx));
     assert!(res.is_err(), "{log:?}");
     assert_eq!(asked, 1);
-    assert!(log.iter().any(|l| l.starts_with("Title 1: ")), "{log:?}");
+    let refusal = format!("Title 1: {}", explain(libfreemkv::error::E_DECRYPT_FAILED));
+    assert!(log.contains(&refusal), "{log:?}");
+    assert!(!mux_began(&log), "{log:?}");
     assert!(files_under(&out).is_empty(), "{:?}", files_under(&out));
 }
 
@@ -190,15 +229,32 @@ fn every_disc_format_has_a_name() {
     );
 }
 
-// Ejects and the media check over a fake drive and a device path no machine has: each
-// ends in a log line or a verdict, never a panic.
+// Ejects and the media check over a fake drive and a device path no machine has: each eject
+// ends in one log line saying what happened, and the check in no disc.
 #[test]
 fn ejects_and_the_media_check_touch_no_real_drive() {
     let st = Arc::new(RunState::default());
     let sink = UiSink(st.clone());
     eject_device("/dev/fmkv-cov2-no-such-drive", &sink);
+    let said = lines(&st);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].starts_with("eject skipped"), "{said:?}");
+    let is_eject = |c: &[u8]| c[0] == 0x1B && c[4] & 0x03 == 0x02;
+    let held = |t: Box<dyn libfreemkv::scsi::ScsiTransport>| {
+        libfreemkv::DiscSession::from_drive(libfreemkv::Drive::from_transport(t))
+    };
+    let (t, fake) = FakeTransport::new();
+    eject_disc(held(Box::new(t)), &sink);
+    assert_eq!(fake.count(is_eject), 1);
+    let said = lines(&st);
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].starts_with("ejected "), "{said:?}");
+    // A drive that refuses the eject is named as a failure, not passed over.
     let (t, _fake) = FakeTransport::new();
-    let held = libfreemkv::DiscSession::from_drive(libfreemkv::Drive::from_transport(Box::new(t)));
-    eject_disc(held, &sink);
+    let refuses = t.rule(is_eject, libfreemkv::test_util::FakeMode::Fault);
+    eject_disc(held(Box::new(refuses)), &sink);
+    let said = lines(&st);
+    assert_eq!(said.len(), 3, "{said:?}");
+    assert!(said[2].starts_with("eject failed: "), "{said:?}");
     assert_ne!(registry_disc_present(SRC), Some(true));
 }

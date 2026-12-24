@@ -148,7 +148,10 @@ fn info_on_a_stream_container_parses_flags_and_reports_an_unreadable_file() {
     std::fs::write(s.0.join("junk.m2ts"), vec![0u8; 4096]).unwrap();
     let junk = format!("m2ts://{}", s.path("junk.m2ts"));
     let out = run(&["info", &junk]);
-    assert!(out.status.code().is_some(), "{}", text(&out));
+    // Refused as an error (1), never a panic (101) or an empty listing (0).
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(out.stdout.is_empty(), "{}", text(&out));
+    assert!(!out.stderr.is_empty(), "the refusal is explained");
 }
 
 fn bdmv_folder(s: &Scratch) -> std::path::PathBuf {
@@ -176,12 +179,26 @@ fn share_on_a_folder_prints_help_or_captures_into_the_working_directory() {
     let out = run(&["info", &url, "--share", "--help"]);
     assert!(out.status.success(), "{}", text(&out));
     assert!(text(&out).contains("--share"), "{}", text(&out));
-    let out = freemkv()
-        .current_dir(&s.0)
-        .args(["info", &url, "--share", "--quiet"])
-        .output()
-        .expect("failed to run");
-    assert!(out.status.code().is_some(), "{}", text(&out));
+    let share = || {
+        freemkv()
+            .current_dir(&s.0)
+            .args(["info", &url, "--share", "--quiet"])
+            .output()
+            .expect("failed to run")
+    };
+    let profile = s.0.join("disc-profile-backup");
+    // Nothing to capture yet: refused, with no zip to send.
+    let out = share();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(!profile.join("profile.zip").exists());
+    // One nav file is a structure: captured into the working directory.
+    std::fs::write(root.join("BDMV").join("index.bdmv"), b"INDX0200").unwrap();
+    let out = share();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(text(&out).contains("disc-profile-backup"), "{}", text(&out));
+    assert!(profile.join("profile.zip").is_file());
+    let saved = std::fs::read(profile.join("BDMV").join("index.bdmv")).unwrap();
+    assert_eq!(saved, b"INDX0200");
 }
 
 #[test]

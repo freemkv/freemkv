@@ -75,6 +75,25 @@ fn extracting(st: &Arc<RunState>) -> bool {
         .any(|l| l.starts_with("extracting decrypted file tree"))
 }
 
+// The folder rip said so, succeeded, and left `fx`'s one stream file decrypted under `out`.
+fn assert_extracted(
+    fx: &Fx,
+    out: &std::path::Path,
+    res: &Result<String, String>,
+    st: &Arc<RunState>,
+) {
+    let log = lines(st);
+    assert!(extracting(st), "{res:?} {log:?}");
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    let clips: Vec<_> = files_under(out)
+        .into_iter()
+        .filter(|p| p.ends_with("BDMV/STREAM/00000.m2ts"))
+        .collect();
+    assert_eq!(clips.len(), 1, "{res:?} {log:?}");
+    let decrypted = without_cpi(std::fs::read(&clips[0]).unwrap()) == plain_clip(fx, 0);
+    assert!(decrypted, "the clip comes out decrypted: {res:?} {log:?}");
+}
+
 #[test]
 fn an_optical_drive_gets_a_display_name_and_a_legacy_label() {
     let blank = libfreemkv::DriveInfo {
@@ -127,11 +146,12 @@ fn an_image_extracts_its_decrypted_folder() {
     let fx = bd_image(&[Some(K1)], 1);
     let dir = TempDir::new("cov-img-folder");
     let iso = fx.write(dir.path(), "disc.iso");
-    let r = req(&iso.display().to_string(), &dir.path().join("out"), FOLDER);
+    let out = dir.path().join("out");
+    let r = req(&iso.display().to_string(), &out, FOLDER);
     let st = Arc::new(RunState::default());
     let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
     let res = with_sources(f, || run_blocking(&r, &UiSink(st.clone()), &st));
-    assert!(extracting(&st), "{res:?} {:?}", lines(&st));
+    assert_extracted(&fx, &out, &res, &st);
 }
 
 #[test]
@@ -139,14 +159,15 @@ fn a_drive_extracts_its_decrypted_folder() {
     let fx = bd_image(&[Some(K1)], 1);
     let dir = TempDir::new("cov-drive-folder");
     let (scan, _fake) = fresh(&fx);
-    let mut r = req(SRC, &dir.path().join("out"), FOLDER);
+    let out = dir.path().join("out");
+    let mut r = req(SRC, &out, FOLDER);
     r.auto_eject = true;
     let st = Arc::new(RunState::default());
     let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
     let res = with_sources(f, || {
         run_disc_scanning(&r, &UiSink(st.clone()), &st, None, scan)
     });
-    assert!(extracting(&st), "{res:?} {:?}", lines(&st));
+    assert_extracted(&fx, &out, &res, &st);
 }
 
 // A single-pass drive rip reopens the drive per title; a drive that is gone fails the
@@ -233,9 +254,41 @@ fn a_title_muxes_off_a_held_session() {
     let st = Arc::new(RunState::default());
     let dest = format!("mkv://{}", mkv.display());
     let res = mux_session_title(&r, &mut session, 0, &set, &dest, &UiSink(st.clone()));
-    if let Ok(o) = &res
-        && o.completed
-    {
-        assert!(mkv.exists(), "{:?}", lines(&st));
-    }
+    let o = res.unwrap_or_else(|e| panic!("{e}: {:?}", lines(&st)));
+    assert!(o.completed && !o.halted, "{o:?}");
+    assert_eq!(audio_tracks(&mkv), [("eng".to_string(), true)]);
+}
+
+// The default audio language of a rip request reaches the mux on both image routes: a title
+// off the image itself (`title_options`), and one off the image a multipass drive rip stages
+// (`mux_opts`).
+#[test]
+fn the_default_audio_language_reaches_an_image_and_a_staged_mux() {
+    let fx = bd_image_langs(&[Some(K1)], 1, &ENG_DEU);
+    let dir = TempDir::new("cov-default-lang");
+    let keyed = || factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let rip = |out: &std::path::Path, source: &str, multipass: bool| {
+        let mut r = req(source, out, "MKV");
+        r.titles = vec![0];
+        r.default_audio_language = Some("deu".into());
+        r.multipass = multipass;
+        let st = Arc::new(RunState::default());
+        let sink = UiSink(st.clone());
+        let res = with_sources(keyed(), || match multipass {
+            true => run_disc_scanning(&r, &sink, &st, None, fresh(&fx).0),
+            false => run_blocking(&r, &sink, &st),
+        });
+        assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+        let muxed: Vec<_> = files_under(out)
+            .into_iter()
+            .filter(|p| p.extension() == Some("mkv".as_ref()))
+            .collect();
+        assert_eq!(muxed.len(), 1, "{muxed:?}");
+        audio_tracks(&muxed[0])
+    };
+    let iso = fx.write(dir.path(), "disc.iso").display().to_string();
+    let off_image = rip(&dir.path().join("image"), &iso, false);
+    assert_eq!(off_image, german_default(), "off the image");
+    let off_staged = rip(&dir.path().join("staged"), SRC, true);
+    assert_eq!(off_staged, german_default(), "off a staged image");
 }

@@ -55,10 +55,80 @@ fn keydb_status_reports_presence_and_age() {
     assert_eq!(s.keydb_status(), missing);
 }
 
+// A one-request server on a loopback port that answers `reply`; the keydb URL it serves.
+fn serving(reply: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/keydb.cfg", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut sock, _) = listener.accept().unwrap();
+        let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+        while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte).is_ok_and(|n| n == 1) {
+            head.push(byte[0]);
+        }
+        let _ = sock.write_all(&reply);
+    });
+    (url, server)
+}
+
+fn reply(status: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!(
+        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    [head.as_bytes(), body].concat()
+}
+
+// What the app shows when the download itself failed with `e`.
+fn download_failed(e: &libfreemkv::Error) -> String {
+    crate::strings::fmt_or(
+        "gui.log.keydb_download_failed",
+        "Download failed: {error}",
+        &[("error", &e.to_string())],
+    )
+}
+
+// A server that answers, but not with a keydb: an error page, nothing at all, or junk. The
+// keydb already installed stays as it was, and the message says which it was.
+#[test]
+fn a_reply_that_is_no_keydb_never_replaces_the_installed_one() {
+    let temp = tempfile::tempdir().unwrap();
+    let dest = temp.path().join("keydb.cfg");
+    std::fs::write(&dest, KEYDB).unwrap();
+    let update = |bytes: Vec<u8>| {
+        let (url, server) = serving(bytes);
+        let refused = super::update_keydb(&url, dest.to_str().unwrap()).unwrap_err();
+        server.join().unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), KEYDB, "{refused}");
+        refused
+    };
+    // An error page that would parse as a keydb is still an error.
+    assert_eq!(
+        update(reply("500 Internal Server Error", KEYDB)),
+        download_failed(&libfreemkv::Error::KeydbHttp { status: 500 })
+    );
+    assert_eq!(
+        update(reply("200 OK", b"")),
+        crate::strings::get_or("gui.log.keydb_download_empty", "Download was empty")
+    );
+    let junk = update(reply("200 OK", b"<html>not a key database</html>"));
+    assert_ne!(
+        junk,
+        crate::strings::get_or("gui.log.keydb_download_empty", "Download was empty")
+    );
+    // The same server answering with a keydb does install it.
+    let other = [KEYDB, KEYDB].concat();
+    let (url, server) = serving(reply("200 OK", &other));
+    super::update_keydb(&url, dest.to_str().unwrap()).unwrap();
+    server.join().unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), other);
+}
+
 #[test]
 fn update_keydb_refuses_a_missing_url_or_destination_and_a_failed_download() {
-    assert!(super::update_keydb("  ", "/tmp/k.cfg").is_err());
-    assert!(super::update_keydb("https://example.com/k", " ").is_err());
+    let no_url = super::update_keydb("  ", "/tmp/k.cfg").unwrap_err();
+    let no_path = super::update_keydb("https://example.com/k", " ").unwrap_err();
+    assert_ne!(no_url, no_path);
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -67,6 +137,11 @@ fn update_keydb_refuses_a_missing_url_or_destination_and_a_failed_download() {
     let temp = tempfile::tempdir().unwrap();
     let dest = temp.path().join("keydb.cfg");
     let url = format!("http://127.0.0.1:{port}/keydb.cfg");
-    assert!(super::update_keydb(&url, dest.to_str().unwrap()).is_err());
+    assert_eq!(
+        super::update_keydb(&url, dest.to_str().unwrap()).unwrap_err(),
+        download_failed(&libfreemkv::Error::KeydbConnect {
+            host: format!("127.0.0.1:{port}")
+        })
+    );
     assert!(!dest.exists());
 }
