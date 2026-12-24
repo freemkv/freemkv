@@ -154,6 +154,41 @@ fn an_image_extracts_its_decrypted_folder() {
     assert_extracted(&fx, &out, &res, &st);
 }
 
+// A folder that already holds something is never unpacked into, "Overwrite existing files"
+// or not: the disc gets a folder of its own.
+#[test]
+fn a_second_decrypted_folder_is_numbered() {
+    let fx = bd_image(&[Some(K1)], 1);
+    for force in [false, true] {
+        let dir = TempDir::new("cov-second-folder");
+        let iso = fx.write(dir.path(), "disc.iso");
+        let out = dir.path().join("out");
+        let mut r = req(&iso.display().to_string(), &out, FOLDER);
+        r.force = force;
+        let rip = || {
+            let st = Arc::new(RunState::default());
+            let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+            let res = with_sources(f, || run_blocking(&r, &UiSink(st.clone()), &st));
+            assert!(res.is_ok(), "force {force}: {res:?} {:?}", lines(&st));
+        };
+        rip();
+        let first = files_under(&out);
+        for file in &first {
+            std::fs::write(file, b"mine").unwrap();
+        }
+        rip();
+        for file in &first {
+            assert_eq!(std::fs::read(file).unwrap(), b"mine", "{}", file.display());
+        }
+        assert_eq!(files_under(&out).len(), first.len() * 2);
+        let folders: Vec<_> = (std::fs::read_dir(&out).unwrap().flatten())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(folders.len(), 2, "{folders:?}");
+        assert!(folders.iter().any(|f| f.ends_with(" (2)")), "{folders:?}");
+    }
+}
+
 #[test]
 fn a_drive_extracts_its_decrypted_folder() {
     let fx = bd_image(&[Some(K1)], 1);

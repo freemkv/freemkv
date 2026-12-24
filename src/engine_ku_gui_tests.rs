@@ -509,6 +509,34 @@ fn a_second_rip_to_track_files_never_replaces_the_first_ones() {
     }
 }
 
+// An image decrypted to an ISO again: the first result stays, with its mapfile or without.
+#[test]
+fn a_second_decrypted_image_is_numbered() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for mapped in [true, false] {
+        let dir = TempDir::new("numbered-iso");
+        let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+        let mut r = req(&iso, &out, Vec::new());
+        r.format = "Whole disc → ISO image".into();
+        rip_two(&r);
+        let image = |n: &String| n.ends_with(".iso");
+        let first = names_in(&out).into_iter().find(image).expect("the image");
+        let map = fe::mapfile_path_for(&out.join(&first));
+        if !mapped {
+            let _ = std::fs::remove_file(&map);
+        }
+        let before = std::fs::read(out.join(&first)).unwrap();
+        let log = rip_two(&r);
+        assert!(std::fs::read(out.join(&first)).unwrap() == before);
+        let second = format!("{} (2).iso", first.trim_end_matches(".iso"));
+        let names = names_in(&out);
+        assert!(
+            names.contains(&second),
+            "mapped {mapped}: {names:?} {log:?}"
+        );
+    }
+}
+
 // The titles of a multi-pass rip, muxed from its staged image, follow the same rule.
 #[test]
 fn a_second_staged_mux_is_numbered_too() {

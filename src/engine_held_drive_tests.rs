@@ -475,6 +475,163 @@ fn staging_never_touches_an_image_that_was_already_there() {
     assert_eq!(count("mkv"), 1, "{left:?}");
 }
 
+// One rip of `fx` off a drive into `out`, its request as `change` leaves it.
+fn drive_rip(
+    fx: &Fx,
+    out: &std::path::Path,
+    change: impl Fn(&mut RipRequest),
+) -> (Result<String, String>, Arc<RunState>) {
+    let mut r = req(out);
+    change(&mut r);
+    let st = Arc::new(RunState::default());
+    let (scan, _fake) = fresh(fx);
+    let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+    let res = with_sources(f, || {
+        run_disc_scanning(&r, &UiSink(st.clone()), &st, None, scan)
+    });
+    (res, st)
+}
+
+fn to_titles(r: &mut RipRequest) {
+    r.format = "MKV".into();
+    r.multipass = true;
+    r.titles = vec![0];
+}
+
+// The names of the files in `dir` that end in `.{ext}`, in order.
+fn named(dir: &std::path::Path, ext: &str) -> Vec<String> {
+    let name = |p: std::path::PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+    let mut names: Vec<String> = files_under(dir).into_iter().map(name).collect();
+    names.retain(|n| n.ends_with(&format!(".{ext}")));
+    names.sort();
+    names
+}
+
+// The one image in `dir`, and its name without the extension.
+fn only_image(dir: &std::path::Path) -> (std::path::PathBuf, String) {
+    let images = named(dir, "iso");
+    assert_eq!(images.len(), 1, "{images:?}");
+    let label = images[0].trim_end_matches(".iso").to_string();
+    (dir.join(&images[0]), label)
+}
+
+/// A finished whole-disc image keeps its mapfile, so that is no sign of an unfinished rip: a
+/// multi-pass title rip of the same disc leaves the image as it is, whichever kind it is.
+#[test]
+fn a_finished_image_survives_a_multi_pass_title_rip() {
+    let fx = bd_image(&[Some(K1)], 1);
+    for (raw, keep) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("raw {raw}, keep {keep}");
+        let dir = TempDir::new("finished-image");
+        let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = raw);
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let (image, label) = only_image(dir.path());
+        assert_eq!(named(dir.path(), "mapfile").len(), 1, "{what}");
+        let before = std::fs::read(&image).unwrap();
+
+        let (res, st) = drive_rip(&fx, dir.path(), |r| {
+            to_titles(r);
+            r.keep_iso = keep;
+        });
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        assert!(image.exists(), "{what}: deleted");
+        assert!(
+            std::fs::read(&image).unwrap() == before,
+            "{what}: rewritten"
+        );
+        assert_eq!(named(dir.path(), "mkv").len(), 1, "{what}");
+        // A kept staging image is whole and encrypted: that is what the raw one already is.
+        let mut images = vec![format!("{label}.iso")];
+        if keep && !raw {
+            images.insert(0, format!("{label} (2).iso"));
+        }
+        assert_eq!(named(dir.path(), "iso"), images, "{what}");
+    }
+}
+
+/// A title rip that ended before its titles were written keeps what it read; started again it
+/// goes on with that image, and then deletes it.
+#[test]
+fn a_stopped_staging_image_is_resumed_and_then_deleted() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("resumed-staging");
+    // No file system takes this name, so the title cannot be written.
+    let (res, st) = drive_rip(&fx, dir.path(), |r| {
+        to_titles(r);
+        r.filename_template = "x".repeat(400);
+    });
+    let log = lines(&st);
+    assert!(res.is_err(), "{log:?}");
+    let failed = log.iter().filter(|l| l.starts_with("Title 1: ")).count();
+    assert_eq!(failed, 1, "{log:?}");
+    only_image(dir.path());
+    let (res, st) = drive_rip(&fx, dir.path(), to_titles);
+    let log = lines(&st);
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    assert!(!log.iter().any(|l| l.contains("(2)")), "{log:?}");
+    let left: Vec<_> = files_under(dir.path());
+    assert!(named(dir.path(), "iso").is_empty(), "{left:?}");
+    assert_eq!(named(dir.path(), "mkv").len(), 1, "{left:?}");
+}
+
+/// Whole disc to ISO: an image that is there is only gone on with, never replaced. A finished
+/// one, one of the other kind, another disc's and one with no mapfile are all numbered past.
+#[test]
+fn a_second_whole_disc_image_is_numbered() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let other = bd_image(&[Some(K1), Some(K2)], 2);
+    for (what, disc, raw, mapped) in [
+        ("finished", &fx, false, true),
+        ("the other kind", &fx, true, true),
+        ("another disc", &other, false, true),
+        ("no mapfile", &fx, false, false),
+    ] {
+        let dir = TempDir::new("second-image");
+        let (res, st) = drive_rip(&fx, dir.path(), |_| {});
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let (image, label) = only_image(dir.path());
+        let map = fe::mapfile_path_for(&image);
+        if !mapped {
+            std::fs::remove_file(&map).unwrap();
+        }
+        let before = (std::fs::read(&image).unwrap(), std::fs::read(&map).ok());
+        let (res, st) = drive_rip(disc, dir.path(), |r| r.raw = raw);
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let after = (std::fs::read(&image).unwrap(), std::fs::read(&map).ok());
+        assert!(before == after, "{what}: the first image changed");
+        let second = format!("{label} (2).iso");
+        let images = [second.clone(), format!("{label}.iso")];
+        assert_eq!(named(dir.path(), "iso"), images, "{what}");
+        let shown = st.output_target.lock().unwrap().clone();
+        assert!(shown.is_some_and(|t| t.ends_with(&second)), "{what}");
+    }
+}
+
+/// A copy that was stopped is finished in place, under its own name.
+#[test]
+fn an_unfinished_whole_disc_image_is_resumed() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("resumed-image");
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    let (image, _) = only_image(dir.path());
+    let whole = std::fs::read(&image).unwrap();
+    // As a Stop before the clip was read leaves it.
+    let (start, count) = fx.clip(0);
+    let (at, len) = (u64::from(start) * 2048, u64::from(count) * 2048);
+    let mut part = whole.clone();
+    part[at as usize..(at + len) as usize].fill(0);
+    std::fs::write(&image, part).unwrap();
+    let mut map = fe::Mapfile::load(&fe::mapfile_path_for(&image)).unwrap();
+    map.record(at, len, fe::SectorStatus::NonTried).unwrap();
+    map.flush().unwrap();
+    drop(map);
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    only_image(dir.path());
+    assert!(std::fs::read(&image).unwrap() == whole, "not finished");
+}
+
 /// The ready screen's check of its drives, which can outlive the ready screen, asks the
 /// registry about another drive and leaves the one held for Start open.
 #[test]
