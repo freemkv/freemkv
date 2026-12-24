@@ -38,6 +38,10 @@ on:
         description: 'With trial: only these discs, as JSON, e.g. ["dvd"].'
         type: string
         default: ''
+      hosted:
+        description: With trial, on GitHub's machines instead of our own.
+        type: boolean
+        default: false
       skip_media:
         description: Skip the full discs. qa is red if it was required (unproven).
         type: boolean
@@ -90,9 +94,9 @@ jobs:
           path: freemkv
           persist-credentials: false
       - name: Some of the discs are a trial only
-        if: inputs.discs != '' && !inputs.trial
+        if: (inputs.discs != '' || inputs.hosted) && !inputs.trial
         run: |
-          echo "::error title=discs without trial::a sign-off needs every disc."
+          echo "::error title=Not a trial::a sign-off needs every disc, on our own machine."
           exit 1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
@@ -361,11 +365,11 @@ jobs:
     if: needs.plan-media.outputs.run == 'true'
     strategy:
       fail-fast: false
-      max-parallel: 1
+      max-parallel: ${{ fromJSON(inputs.trial && inputs.hosted && '4' || '1') }}
       matrix:
         disc: ${{ fromJSON(inputs.trial && inputs.discs || needs.plan-media.outputs.legs) }}
     # Our own machine, and never for a pull request: this workflow runs on pushes to qa and by hand.
-    runs-on: [self-hosted, linux-x86, 'dispatch:ram=6G', 'dispatch:cpu=4']
+    runs-on: ${{ fromJSON(inputs.trial && inputs.hosted && '["ubuntu-24.04"]' || '["self-hosted","linux-x86","dispatch:ram=6G","dispatch:cpu=4"]') }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -425,7 +429,7 @@ jobs:
             exit 1
           fi
           chmod +x media-cli/freemkv
-          bash freemkv/.github/scripts/disk-watch.sh 60 "$RUNNER_TEMP/peak" & watch=$!
+          bash freemkv/.github/scripts/disk-watch.sh 56 "$RUNNER_TEMP/peak" & watch=$!
           export TMPDIR="$RUNNER_TEMP" FMKV_PYTHON=/usr/bin/python3 I="$PWD/isos"
           FMKV_MEDIA_CHECKS="$PWD/freemkv/tests/media_checks.py" \
           FMKV_DVD_ISO="$I/disc/dvd.iso" FMKV_BD_ISO="$I/disc/bd.iso" \
@@ -439,7 +443,7 @@ jobs:
               --target x86_64-unknown-linux-musl --out "answers/$DISC"
           rc=$?
           kill "$watch" 2>/dev/null
-          echo "most disk used: $(cat "$RUNNER_TEMP/peak") GiB"
+          echo "most disk used by this leg: $(cat "$RUNNER_TEMP/peak") GiB"
           exit $rc
       - name: Leg identity
         run: |

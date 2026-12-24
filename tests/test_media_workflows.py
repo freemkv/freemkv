@@ -1098,7 +1098,7 @@ class SuiteDiagnosticsTests(unittest.TestCase):
         result, _ = self.run_suite('qa.yml', 'Run the CLI acceptance suite on this disc', 'linux', files, env)
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn('FAIL dvd remux', result.stdout)
-        self.assertIn('most disk used: 41 GiB', result.stdout)
+        self.assertIn('most disk used by this leg: 41 GiB', result.stdout)
 
     def test_hash_matrix_suite_failure_still_records(self):
         files = {'freemkv/tests/cli-integration.sh': 'echo "h  a.mkv" >> "$FMKV_HASHES"\nexit 4\n'}

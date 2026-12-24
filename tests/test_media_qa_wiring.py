@@ -88,8 +88,12 @@ class StructureTests(unittest.TestCase):
 
     def test_discs_run_one_at_a_time_on_our_own_machine(self):
         disc = self.jobs['disc']
-        self.assertEqual(disc['strategy']['max-parallel'], 1, 'other work on that machine comes in between')
-        self.assertTrue(set(POLICY['runner_labels']) <= set(disc['runs-on']))
+        # GitHub's machines only for a trial, which records nothing; else ours, one leg at a time,
+        # so that other work on that machine comes in between.
+        hosted = 'fromJSON(inputs.trial && inputs.hosted && '
+        self.assertEqual(disc['strategy']['max-parallel'], '${{ ' + hosted + "'4' || '1') }}")
+        ours = re.fullmatch(r"\$\{\{ " + re.escape(hosted) + r"'\[\"ubuntu-24\.04\"\]' \|\| '(.*)'\) \}\}", disc['runs-on'])
+        self.assertTrue(set(POLICY['runner_labels']) <= set(json.loads(ours.group(1))))
         self.assertIn('needs.plan-media.outputs.legs', disc['strategy']['matrix']['disc'])
         self.assertLessEqual(disc['timeout-minutes'], 90)
         others = {n for n, j in self.jobs.items() if 'self-hosted' in (j.get('runs-on') or [])}
@@ -166,7 +170,7 @@ class StructureTests(unittest.TestCase):
         step = next(s for s in self.jobs['media-verdict']['steps'] if s.get('name') == 'Media verdict')
         self.assertEqual(step['env']['TRIAL'], '${{ inputs.trial }}')
         guard = next(s for s in self.jobs['plan-media']['steps'] if s.get('name') == 'Some of the discs are a trial only')
-        self.assertEqual(guard['if'], "inputs.discs != '' && !inputs.trial")
+        self.assertEqual(guard['if'], "(inputs.discs != '' || inputs.hosted) && !inputs.trial")
         self.assertIn('exit 1', guard['run'])
         self.assertIn('-f sign_off=true', plan['env']['SKIP_REASON'])
 
