@@ -836,3 +836,43 @@ fn frozen_source_legacy_review_names_the_existing_clear_finished_recovery() {
     assert!(matches!(ending, Ending::Done { .. }), "{ending:?}");
     assert_eq!(fresh.source_stamp, Some(stamp));
 }
+
+// An ISO that cannot be looked at after a failed landing was not proven unchanged: the kept
+// file loses its source, while the job still ends in the storage error a Retry waits on.
+#[cfg(unix)]
+#[test]
+fn frozen_source_unreadable_after_a_failed_landing_demotes_the_kept_artifact() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let job = proven(&lib, &dirs, 1, false);
+    let stage = t.path().join("stage");
+    let ending = run(
+        &lib,
+        &dirs,
+        &job,
+        |_| Ok(titles(1)),
+        |r, _, _| {
+            let kept = write_kept(
+                &stage,
+                "new",
+                &r.target,
+                &movie(),
+                crate::server::util::epoch_secs(),
+            );
+            rewrite_kept_iso(&kept, &job.iso);
+            // A link to itself fails to stat (ELOOP) without reading as missing.
+            std::fs::remove_file(&job.iso)?;
+            std::os::unix::fs::symlink(&job.iso, &job.iso)?;
+            Err(kept_error(
+                &kept,
+                std::io::Error::other("the share went away"),
+            ))
+        },
+    );
+    assert!(
+        matches!(&ending, Ending::Failed(e) if e.to_string().contains("the share went away")),
+        "{ending:?}"
+    );
+    let saved = lib.queue.snapshot();
+    assert!(unproven(&saved.jobs[0].outputs[0]));
+    assert!(saved.jobs[0].outputs[0].staged.is_some());
+}

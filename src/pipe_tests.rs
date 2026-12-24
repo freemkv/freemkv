@@ -114,14 +114,6 @@ fn default_audio_language_flag_canonicalizes_valid_tags_and_rejects_invalid() {
         let f = parse_flags(&["--default-audio-language".into(), raw.into()]).unwrap();
         assert_eq!(f.default_audio_language.as_deref(), Some(want), "{raw}");
     }
-    for bad in ["xx", "de,en", "all", "none", "ALL", "", "  ", "und"] {
-        let err = parse_flags(&["--default-audio-language".into(), bad.into()]).unwrap_err();
-        assert!(
-            err.contains(&format!("Unknown presentation language \"{bad}\""))
-                && !err.contains("E9083"),
-            "{bad}: {err}"
-        );
-    }
     assert!(parse_flags(&["--default-audio-language".into()]).is_err());
 }
 
@@ -2832,4 +2824,14 @@ fn numeric_batch_rejects_later_title_before_starting_any_job() {
                 .next()
                 .is_none()
     );
+}
+
+// A bad value names the option it was given to, not --presentation-language.
+#[test]
+fn a_bad_default_audio_language_names_its_own_option() {
+    for bad in ["xx", "de,en", "all", "none", "ALL", "", "  ", "und"] {
+        let err = parse_flags(&["--default-audio-language".into(), bad.into()]).unwrap_err();
+        assert!(err.contains("--default-audio-language"), "{bad}: {err}");
+        assert!(!err.contains("presentation language"), "{bad}: {err}");
+    }
 }

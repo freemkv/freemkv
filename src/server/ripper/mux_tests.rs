@@ -1210,3 +1210,14 @@ fn a_stalled_mux_is_shown_stalled_and_then_recovered() {
     super::super::STATE.lock().unwrap().remove(device);
     crate::server::log::forget_device(device);
 }
+
+#[test]
+fn the_undelivered_streams_note_counts_in_real_words() {
+    let one = undelivered_streams_note(&[1]);
+    assert!(one.contains("but 1 stream could not be delivered"), "{one}");
+    let two = undelivered_streams_note(&[1, 3]);
+    assert!(
+        two.contains("but 2 streams could not be delivered"),
+        "{two}"
+    );
+}

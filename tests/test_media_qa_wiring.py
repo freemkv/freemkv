@@ -787,6 +787,9 @@ class PinTests(unittest.TestCase):
         # shadow) would 404.
         r = {f'repos/freemkv/{repo}/commits/heads/{branch}': {'sha': SIB_SHA[repo]} for repo in mg.SIBLINGS}
         r['repos/freemkv/freemkv/git/ref/heads/qa'] = {'object': {'sha': qa_head}}
+        # What moved qa on from this run's commit, when it did: code.
+        r[f'repos/freemkv/freemkv/compare/{SIB_SHA["freemkv"]}...{qa_head}'] = {
+            'status': 'ahead', 'files': [{'filename': 'src/main.rs'}]}
         return r
 
     def test_sibling_tips_on_dev(self):
@@ -800,6 +803,22 @@ class PinTests(unittest.TestCase):
         self.assertTrue(mg.pin('refs/heads/qa', SIB_SHA['freemkv'], '', routes.__getitem__)[1])
         routes['repos/freemkv/freemkv/git/ref/heads/qa'] = {'object': {'sha': SIB_SHA['freemkv']}}
         self.assertFalse(mg.pin('refs/heads/qa', SIB_SHA['freemkv'], '', routes.__getitem__)[1])
+
+    def test_a_docs_only_push_to_qa_does_not_supersede(self):
+        """Such a push starts no qa run (qa.yml's paths-ignore), so nothing newer tests the candidate."""
+        head = 'e' * 40
+        compare = f'repos/freemkv/freemkv/compare/{SIB_SHA["freemkv"]}...{head}'
+        docs = ['CHANGELOG.md', '.github/release-notes/1.8.13.md', 'fuzz/README.md']
+        for status, files, superseded in (
+                ('ahead', docs, False), ('ahead', docs + ['src/main.rs'], True),
+                ('ahead', ['README.md'], True), ('ahead', ['docs/CHANGELOG.md'], True),
+                ('ahead', [], True), ('diverged', docs, True),
+                # GitHub lists at most 300 files: a full list may leave code out.
+                ('ahead', [f'.github/release-notes/{n}.md' for n in range(300)], True)):
+            routes = self.routes('qa', qa_head=head)
+            routes[compare] = {'status': status, 'files': [{'filename': f} for f in files]}
+            with self.subTest(status=status, files=files[-1:]):
+                self.assertIs(mg.pin('refs/heads/qa', SIB_SHA['freemkv'], '', routes.__getitem__)[1], superseded)
 
     def test_a_tag_named_qa_is_refused(self):
         """Review 2 item 1: a dispatch on refs/tags/qa has GITHUB_REF_NAME "qa" too."""
