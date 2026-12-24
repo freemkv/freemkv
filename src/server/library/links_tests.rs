@@ -172,3 +172,40 @@ fn recording_from_a_disc_refiled_at_the_same_iso_path_drops_the_earlier_discs_li
     assert_eq!(links.len(), 1, "{links:?}");
     assert!(links.contains_key(&s2));
 }
+
+// A delivery's link vouches for its files against the disc then at the ISO's path, never against
+// any later one: with the stamp its delivery verified, or, without one, not at all.
+#[cfg(unix)]
+#[test]
+fn a_delivery_whose_iso_cannot_be_looked_at_never_vouches_for_a_later_disc() {
+    for verified in [true, false] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("movies");
+        std::fs::create_dir_all(&root).unwrap();
+        let (mkv, iso) = (root.join("A.mkv"), t.path().join("A.iso"));
+        std::fs::write(&mkv, b"movie").unwrap();
+        std::fs::write(&iso, b"image").unwrap();
+        let iso_then = Stamp::read(&iso).unwrap();
+        // The share goes away between the delivery's check and the link: a link to itself
+        // fails the look without reading as missing.
+        std::fs::remove_file(&iso).unwrap();
+        std::os::unix::fs::symlink(&iso, &iso).unwrap();
+        record_delivery_stamped(
+            t.path().to_str().unwrap(),
+            [
+                (mkv.to_str().unwrap(), Stamp::read(&mkv).ok()),
+                (iso.to_str().unwrap(), verified.then_some(iso_then)),
+            ],
+        )
+        .unwrap();
+        let link = entries(t.path()).remove(&mkv).expect("still linked");
+        assert_eq!(link.iso, iso);
+        assert_eq!(link.iso_stamp, verified.then_some(iso_then));
+        // Another disc is filed there later.
+        std::fs::remove_file(&iso).unwrap();
+        std::fs::write(&iso, b"another disc").unwrap();
+        let links = entries(t.path());
+        let owned = super::super::owned::capture(&links, &iso, &[root]).unwrap();
+        assert_eq!(owned, Vec::new(), "verified: {verified}");
+    }
+}
