@@ -284,7 +284,7 @@ jobs:
       - name: Record the libfreemkv sha
         shell: bash
         run: echo "LF_SHA=$(git -C libfreemkv rev-parse --short HEAD)" >> "$GITHUB_ENV"
-      # The 35 MB DVD image, from the private bucket of the test discs, with its read-only key.
+      # The DVD image from the private bucket of the test discs, with the key that can only read it.
       - name: Fetch the disc fixture
         shell: bash
         env:
@@ -296,7 +296,7 @@ jobs:
           AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
         run: |
           [ -n "$AWS_SECRET_ACCESS_KEY" ] || { echo "::error::Required DVD fixture credentials are missing"; exit 1; }
-          aws s3 cp "s3://$B/ci-fixtures/dvd.iso" dvd.iso --quiet && ls -l dvd.iso
+          aws s3 cp "s3://$B/dvd.iso" dvd.iso --quiet && ls -l dvd.iso
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       - name: Install media tools
