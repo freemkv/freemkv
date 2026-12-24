@@ -11,7 +11,7 @@ jobs:
     env: { AWS_REQUEST_CHECKSUM_CALCULATION: when_required, SET: "${{ matrix.set }}" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with: { role-to-assume: "${{ matrix.set == 'answers' && secrets.FMKV_RUNNER_ROLE || secrets.FMKV_FIXTURES_ROLE }}", aws-region: us-west-2 }
       - name: Copy
         env:

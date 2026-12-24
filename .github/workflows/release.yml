@@ -329,7 +329,7 @@ jobs:
 
       - name: Upload
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           files: |
             ${{ matrix.asset }}.zip
@@ -573,7 +573,7 @@ jobs:
           fi
       - name: Upload
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           fail_on_unmatched_files: true
           files: |
@@ -590,7 +590,7 @@ jobs:
         run: gh release upload "$TAG" "$F" "$F.sha256" --clobber
       - name: Upload the legacy alias
         if: matrix.legacy && github.ref_type == 'tag'
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           fail_on_unmatched_files: true
           files: |
