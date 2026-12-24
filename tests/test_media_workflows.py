@@ -79,7 +79,7 @@ while rest:
         query = rest.pop(0)
     elif arg == '-X':
         method = rest.pop(0)
-    elif arg in ('-f', '-F'):
+    elif arg in ('-f', '-F', '-H'):
         rest.pop(0)
     elif path is None:
         path = arg
@@ -96,7 +96,8 @@ if route is None or isinstance(route, int):
     sys.stdout.write(json.dumps({'message': 'Not Found' if status == 404 else 'Server Error', 'status': str(status)}))
     sys.stderr.write(f'gh: {"Not Found" if status == 404 else "Server Error"} (HTTP {status})\n')
     sys.exit(1)
-out = json.dumps(route)
+# A file read raw is a string.
+out = route if isinstance(route, str) else json.dumps(route)
 if query:
     out = subprocess.run(['jq', '-r', query], input=out, capture_output=True, text=True, check=True).stdout
 sys.stdout.write(out)
@@ -348,6 +349,17 @@ class ReleasePreflightTests(GhHarness):
         result, _ = self.preflight(self.docs_push(['CHANGELOG.md', '.github/release-notes/1.8.12.md']))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('changes only docs since aaaaaaa', result.stdout)
+
+    def test_an_edit_and_its_revert_are_gated_by_the_last_built_commit(self):
+        # The compare lists no file: qa's tree is the one CI ran on.
+        result, _ = self.preflight(self.docs_push([]))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('changes only docs since aaaaaaa', result.stdout)
+        # An answer without a file list is no such proof.
+        routes = self.docs_push([])
+        routes[f"repos/freemkv/freemkv/compare/{'a' * 40}...{'e' * 40}"] = {'status': 'ahead'}
+        result, _ = self.preflight(routes)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
 
     def test_a_docs_push_does_not_hide_code_a_red_base_or_a_red_guard(self):
         result, _ = self.preflight(self.docs_push(['CHANGELOG.md', 'src/main.rs']))
@@ -719,6 +731,42 @@ class PromoteTests(GhHarness):
                 self.assertNotEqual(result.returncode, 0, result.stdout)
                 self.assertIn('::error::freemkv: cannot read', result.stdout)
 
+    def test_an_edit_and_its_revert_are_gated_by_the_last_built_commit(self):
+        compare = f"repos/freemkv/freemkv/compare/{'d' * 40}...{'f' * 40}"
+        red = [dict(r, conclusion='failure') for r in green_runs('dev', ('CI',))]
+        for what, runs, answer, ok in (
+                ('same tree', green_runs('dev'), {'files': []}, True),
+                ('same tree, red base', red, {'files': []}, False),
+                ('no file list', green_runs('dev'), {'status': 'ahead'}, False),
+                ('failed read', green_runs('dev'), 502, False)):
+            routes = self.docs_dev({'workflow_runs': runs})
+            routes[compare] = answer
+            with self.subTest(what):
+                result, _ = self.check(routes)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+
+    # Stands in for the compiler: the program it "builds" fails on a CHANGELOG with UNTAGGED in it.
+    RUSTC = ('rustc() { printf \'#!/bin/sh\\n! grep -q UNTAGGED "%s/CHANGELOG.md"\\n\' '
+             '"$CARGO_MANIFEST_DIR" > "${!#}"; chmod +x "${!#}"; }\n')
+
+    def test_the_candidates_changelog_is_checked_whatever_was_pushed_last(self):
+        step = "Check the CHANGELOG of freemkv's candidate"
+        sha = 'd' * 40
+        key = f'repos/freemkv/freemkv/contents/CHANGELOG.md?ref={sha}'
+        for what, answer, ok in (('tagged', '- a line (CLI, app, server)\n', True),
+                                 ('untagged', '- UNTAGGED\n', False), ('unreadable', 502, False)):
+            routes = {key: answer,
+                      f'repos/freemkv/freemkv/contents/tests/changelog_coverage.rs?ref={sha}': '// the test\n'}
+            with self.subTest(what):
+                result, _ = self.gh(routes, self.RUSTC + run_block('promote.yml', step),
+                                    files={'shas': f"libfreemkv {'c' * 40} ready\nfreemkv {sha} ready\n"})
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+        # A dry run checks it too, and nothing is pushed before it.
+        text = (WORKFLOWS / 'promote.yml').read_text()
+        at = text.index(f'- name: {step}\n')
+        self.assertLess(at, text.index('- name: Promote dev → qa, in dependency order'))
+        self.assertNotIn('if: ', text[at:].split('run: |', 1)[0])
+
     def test_only_the_base_commits_dev_runs_gate_a_docs_only_push(self):
         # The base was promoted already: its qa run is red until the sign-off, hash-matrix still runs.
         pending = [dict(green_runs('qa', ('qa ' + 'd' * 40,))[0], conclusion='failure'),
@@ -903,7 +951,7 @@ class SupersededTests(GhHarness):
         routes = {'repos/freemkv/freemkv/git/ref/heads/qa': {'object': {'sha': b}},
                   f'repos/freemkv/freemkv/compare/{a}...{b}':
                       {'status': 'ahead', 'files': [{'filename': f} for f in files]}
-                      if files else 502}
+                      if files is not None else 502}
         bin_dir = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, bin_dir)
         (bin_dir / 'gh').write_text(f'#!/bin/sh\nexec "{sys.executable}" "$FAKE_GH" "$@"\n')
@@ -915,15 +963,18 @@ class SupersededTests(GhHarness):
             'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
 
     def test_a_docs_only_push_does_not_supersede_the_run_before_it(self):
-        result, log = self.newest(['CHANGELOG.md', '.github/release-notes/1.8.13.md'])
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn('/cancel', log)
+        # No file at all: an edit and its revert, the same tree again.
+        for files in (['CHANGELOG.md', '.github/release-notes/1.8.13.md'], []):
+            with self.subTest(files=files):
+                result, log = self.newest(files)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertNotIn('/cancel', log)
 
     def test_a_code_push_supersedes_and_a_failed_read_cancels_nothing(self):
         result, log = self.newest(['CHANGELOG.md', 'src/main.rs'])
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('actions/runs/5/cancel', log)
-        result, log = self.newest([])
+        result, log = self.newest(None)
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn('/cancel', log)
 

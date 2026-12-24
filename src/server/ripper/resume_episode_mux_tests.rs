@@ -168,6 +168,87 @@ fn a_saved_movie_image_muxes_its_one_output() {
     assert_eq!(job.muxed().len(), 1);
 }
 
+// Keep ISO off: the finished resume frees the disc-sized image, whatever the plan's length.
+#[test]
+fn a_finished_resume_without_keep_iso_prunes_the_image() {
+    let _g = guards();
+    for episodes in [1, 2] {
+        let job = Job::new(episodes, Some(crate::ku_fixture::K1));
+        job.cfg.write().unwrap().keep_iso = false;
+        let outcome = job.run();
+        assert!(outcome.success, "{:?}", outcome.failure_reason);
+        assert_eq!(job.muxed().len(), episodes);
+        assert!(!job.iso.exists());
+        assert!(!freemkv_engine::mapfile_path_for(&job.iso).exists());
+    }
+}
+
+// Presses Stop as the `nth` mux of a run begins, on the run's own thread.
+struct StopAtMux {
+    device: &'static str,
+    nth: usize,
+    begun: std::sync::atomic::AtomicUsize,
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StopAtMux {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        struct Begins(bool);
+        impl tracing::field::Visit for Begins {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 |= field.name() == "message" && format!("{value:?}") == "begin";
+            }
+        }
+        let mut begins = Begins(false);
+        event.record(&mut begins);
+        if event.metadata().target() == "autorip::mux"
+            && begins.0
+            && self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.nth
+        {
+            super::super::device_halt(self.device)
+                .expect("a running mux can be stopped")
+                .cancel();
+        }
+    }
+}
+
+// A Stop during the second episode is not a dropped episode: nothing is handed off, the image
+// stays although Keep ISO is off, and the next resume makes both.
+#[test]
+fn a_resume_stopped_during_its_second_episode_hands_nothing_off() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let _g = guards();
+    let job = Job::new(2, Some(crate::ku_fixture::K1));
+    job.cfg.write().unwrap().keep_iso = false;
+    let marker = staging::read_state(&job.dir).unwrap().to_ripped_marker();
+    let stop = StopAtMux {
+        device: "_mux",
+        nth: 2,
+        begun: Default::default(),
+    };
+    // A second live dispatcher, for the reason `traced` keeps one.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let stopped =
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(stop), || {
+            remux_from_ripped_marker(&job.cfg, &job.dir, &marker)
+        });
+    assert!(!stopped.success);
+    let first = job.dir.join("Show - S01E01.mkv");
+    assert_eq!(
+        job.muxed(),
+        [first],
+        "the stopped episode leaves no partial"
+    );
+    let saved = staging::read_state(&job.dir).unwrap();
+    assert_eq!(saved.state, staging::StagingState::Ripped);
+    assert_eq!(saved.outputs.len(), 2, "both stay planned");
+    assert!(job.iso.exists());
+    assert!(freemkv_engine::mapfile_path_for(&job.iso).exists());
+
+    let outcome = job.run();
+    assert!(outcome.success, "{:?}", outcome.failure_reason);
+    assert_eq!(job.muxed().len(), 2);
+}
+
 #[test]
 fn a_saved_image_with_no_key_keeps_the_capture_for_a_later_mux() {
     let _g = guards();

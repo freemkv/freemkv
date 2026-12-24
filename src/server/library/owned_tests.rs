@@ -126,3 +126,27 @@ fn eligible_paths_filters_by_rules_without_touching_disk() {
     .into();
     assert_eq!(eligible_paths(&links, &iso, &[root]), vec![mine]);
 }
+
+// "No file is ours" would be a wrong answer: it is what the remux and Change match act on.
+#[cfg(unix)]
+#[test]
+fn an_iso_that_cannot_be_looked_at_is_an_error_not_an_empty_list() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path().join("movies");
+    std::fs::create_dir_all(&root).unwrap();
+    let mkv = root.join("A.mkv");
+    std::fs::write(&mkv, b"x").unwrap();
+    let iso = t.path().join("A.iso");
+    let mut mine = link(&mkv, &iso);
+    std::fs::write(&iso, b"iso").unwrap();
+    mine.iso_stamp = super::super::links::iso_stamp(&iso);
+    let links = HashMap::from([(mkv, mine)]);
+    let roots = std::slice::from_ref(&root);
+    assert_eq!(capture(&links, &iso, roots).unwrap().len(), 1);
+    std::fs::remove_file(&iso).unwrap();
+    assert_eq!(capture(&links, &iso, roots).unwrap(), Vec::new());
+    // A link to itself: ELOOP, not "not found".
+    std::os::unix::fs::symlink(&iso, &iso).unwrap();
+    let e = capture(&links, &iso, roots).unwrap_err();
+    assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
+}

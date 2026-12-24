@@ -51,7 +51,10 @@ fn no_dvd_file_without_a_known_dvd_break() {
 #[test]
 fn an_image_named_dvd_is_never_overwritten() {
     let d = disc(DiscFormat::Dvd, dual(Some(2_084_960)));
-    assert!(layer_break_file(&d, Path::new("/out/Movie.dvd")).is_none());
+    // In any case: on macOS and Windows, Movie.DVD and Movie.dvd are one file.
+    for name in ["/out/Movie.dvd", "/out/Movie.DVD", "/out/Movie.Dvd"] {
+        assert!(layer_break_file(&d, Path::new(name)).is_none(), "{name}");
+    }
 }
 
 #[test]

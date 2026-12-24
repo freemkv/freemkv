@@ -812,7 +812,8 @@ class PinTests(unittest.TestCase):
         for status, files, superseded in (
                 ('ahead', docs, False), ('ahead', docs + ['src/main.rs'], True),
                 ('ahead', ['README.md'], True), ('ahead', ['docs/CHANGELOG.md'], True),
-                ('ahead', [], True), ('diverged', docs, True),
+                # No file at all: an edit and its revert, the same tree again.
+                ('ahead', [], False), ('diverged', docs, True),
                 # GitHub lists at most 300 files: a full list may leave code out.
                 ('ahead', [f'.github/release-notes/{n}.md' for n in range(300)], True)):
             routes = self.routes('qa', qa_head=head)

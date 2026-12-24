@@ -419,14 +419,25 @@ fn logs_download_zips_the_log_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
     let logs = tmp.path().join("logs");
-    std::fs::create_dir_all(logs.join("sub")).unwrap();
+    std::fs::create_dir_all(logs.join("sub/deeper")).unwrap();
     std::fs::write(logs.join("a.log"), "alpha\n").unwrap();
     std::fs::write(logs.join("sub").join("b.log"), "beta\n").unwrap();
+    std::fs::write(logs.join("sub/deeper/c.log"), "gamma\n").unwrap();
     let (code, head, body) = exchange(&cfg, "GET", "/api/logs/download", None, &[]);
     assert_eq!(code, 200, "{head}");
     assert!(head.contains("application/zip"), "{head}");
     assert!(head.contains("freemkv-logs-"), "{head}");
-    assert!(body.starts_with(b"PK"), "a zip archive");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(body)).expect("a zip archive");
+    for (name, text) in [("a.log", "alpha\n"), ("sub/b.log", "beta\n")] {
+        let mut held = String::new();
+        zip.by_name(name)
+            .unwrap_or_else(|e| panic!("{name}: {e}"))
+            .read_to_string(&mut held)
+            .unwrap();
+        assert_eq!(held, text, "{name}");
+    }
+    // One folder deep: a device's own logs, nothing below them.
+    assert!(zip.by_name("sub/deeper/c.log").is_err());
 }
 
 #[test]

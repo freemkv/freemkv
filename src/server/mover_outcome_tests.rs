@@ -235,11 +235,15 @@ fn a_moved_away_output_is_logged_once() {
         filename: "gone.mkv".into(),
         ..Default::default()
     };
-    for _ in 0..2 {
-        let (kept, gone) = split_moved_away(tmp.path(), vec![output()]);
-        assert!(kept.is_empty());
-        assert_eq!(gone.len(), 1);
-    }
+    let ((), log) = crate::server::ripper::test_trace::traced(|| {
+        for _ in 0..2 {
+            let (kept, gone) = split_moved_away(tmp.path(), vec![output()]);
+            assert!(kept.is_empty());
+            assert_eq!(gone.len(), 1);
+        }
+    });
+    let lines = log.matches("already filed by the earlier version").count();
+    assert_eq!(lines, 1, "{log}");
 }
 
 #[test]
