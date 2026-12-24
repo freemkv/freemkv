@@ -226,7 +226,7 @@ fn host_on<'a>(
     lost: &Arc<AtomicBool>,
 ) -> ServerPassHost<'a> {
     let opts = &libfreemkv::ScanOptions::default;
-    let bus = BusEncrypted::of(disc, &session.drive, opts, lost.clone());
+    let setup = DriveSetup::of(disc, &session.drive, opts, lost.clone());
     ServerPassHost {
         device,
         device_path: "/nonexistent/first-path",
@@ -237,7 +237,7 @@ fn host_on<'a>(
         attempt: 0,
         gave_up: false,
         halted: false,
-        bus,
+        setup,
     }
 }
 
@@ -360,12 +360,11 @@ fn image_drive() -> libfreemkv::Drive {
 }
 
 #[test]
-fn only_a_drive_that_removes_bus_encryption_is_set_up_again() {
+fn a_disc_is_bus_encrypted_only_where_its_drive_removes_that() {
     let drive = image_drive();
     let opts = libfreemkv::ScanOptions::default;
-    let wants = |disc: &libfreemkv::Disc| {
-        BusEncrypted::of(disc, &drive, &opts, Arc::new(AtomicBool::new(false))).is_some()
-    };
+    let wants =
+        |disc: &libfreemkv::Disc| DriveSetup::of(disc, &drive, &opts, never_lost()).bus_encrypted;
     let mut disc = host_key_disc();
     assert!(wants(&disc));
     disc.aacs.as_mut().unwrap().bus_encryption = false;
@@ -381,24 +380,33 @@ fn a_drive_scanned_again_is_read_on_only_for_the_same_disc_with_its_bus_key() {
     let (first, drive) = (host_key_disc(), image_drive());
     let opts = libfreemkv::ScanOptions::default;
     let lost = Arc::new(AtomicBool::new(false));
-    let bus = BusEncrypted::of(&first, &drive, &opts, lost).unwrap();
+    let setup = DriveSetup::of(&first, &drive, &opts, lost);
     let again = host_key_disc();
-    assert_eq!(bus.verdict(&again, Some(HostCert)), Rescan::Ready);
-    let unlocked = Some(Firmware("unlocked this time"));
-    assert_eq!(bus.verdict(&again, unlocked), Rescan::Ready);
-    let refused = |disc: &libfreemkv::Disc, route, why: &str| match bus.verdict(disc, route) {
+    assert_eq!(setup.verdict(&again, Some(HostCert)), Rescan::Ready);
+    let unlocked = Some(Firmware("freemkv"));
+    assert_eq!(setup.verdict(&again, unlocked), Rescan::Ready);
+    let refused = |disc: &libfreemkv::Disc, route, why: &str| match setup.verdict(disc, route) {
         Rescan::Refused(said) => assert!(said.contains(why), "{said}"),
         other => panic!("{why}: {other:?}"),
     };
-    refused(&again, None, "bus key");
+    refused(&again, None, "bus encryption");
     let mut blind = host_key_disc();
     blind.aacs.as_mut().unwrap().bus_encryption = false;
-    refused(&blind, Some(HostCert), "bus key");
+    refused(&blind, Some(HostCert), "bus encryption");
     let mut other = host_key_disc();
     other.aacs.as_mut().unwrap().disc_hash = "0".repeat(40);
     refused(&other, Some(HostCert), "another disc");
     other.aacs = None;
     refused(&other, None, "another disc");
+    let mut relabelled = host_key_disc();
+    relabelled.volume_id = "SEASON_2".into();
+    refused(&relabelled, Some(HostCert), "another disc");
+    // Nothing to remove: only the disc itself counts.
+    let plain = crate::ku_fixture::bd_image().scan();
+    let setup = DriveSetup::of(&plain, &drive, &opts, never_lost());
+    assert_eq!(setup.verdict(&plain, None), Rescan::Ready);
+    let changed = setup.verdict(&relabelled, None);
+    assert!(matches!(changed, Rescan::Refused(_)), "{changed:?}");
 }
 
 #[test]
@@ -406,10 +414,10 @@ fn a_stop_during_the_scan_of_a_lost_drive_is_a_stop() {
     let (first, mut drive) = (host_key_disc(), image_drive());
     let opts = libfreemkv::ScanOptions::default;
     let lost = Arc::new(AtomicBool::new(false));
-    let bus = BusEncrypted::of(&first, &drive, &opts, lost).unwrap();
+    let setup = DriveSetup::of(&first, &drive, &opts, lost);
     let halt = libfreemkv::Halt::new();
     halt.cancel();
-    assert_eq!(bus.rescan(&mut drive, &halt), Rescan::Stopped);
+    assert_eq!(setup.rescan(&mut drive, &halt), Rescan::Stopped);
 }
 
 // A patch pass that lost the drive: the next one scans first, and without the bus key it reads

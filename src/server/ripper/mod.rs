@@ -4148,8 +4148,8 @@ fn rip_disc_inner(
             user_halt.clone(),
         );
         let scan_opts = || scan_opts_for(&cfg_read);
-        let bus =
-            passes::BusEncrypted::of(&disc, &session.drive, &scan_opts, pass_sink.lost.clone());
+        let setup =
+            passes::DriveSetup::of(&disc, &session.drive, &scan_opts, pass_sink.lost.clone());
         let mut host = passes::ServerPassHost {
             device,
             device_path,
@@ -4160,7 +4160,7 @@ fn rip_disc_inner(
             attempt: 0,
             gave_up: false,
             halted: false,
-            bus,
+            setup,
         };
         let plan = freemkv_engine::Plan {
             source: format!("disc://{device_path}"),
