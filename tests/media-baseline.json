@@ -22,8 +22,8 @@
       "expected_differences": {
         "hddvd.mkv": {
           "baseline": "c6877e1d4973593ef04547527cde18e67118849a68703edd6274114977ff5e27",
-          "candidate": "7dbf3e51d1cb064c78d273f34239aae3e4304f395173a648d045410116c77c74",
-          "reason": "1.8.12 fixed VC-1 V_MS/VFW/FOURCC timestamps in Matroska (monotonic decode-order timestamps for B-frames on HD-DVD/Blu-ray VC-1)"
+          "candidate": "3488c89881e32718946aa5b908276c6984c1c4439fbcc8e00a25b03bdd4ebc5d",
+          "reason": "1.8.12 fixed VC-1 V_MS/VFW/FOURCC timestamps in Matroska (monotonic decode-order timestamps for B-frames on HD-DVD/Blu-ray VC-1); 1.8.13 makes the block timestamps always rise: 20092 pictures shared the one before them in 1.8.12, none does now, and every packet's size and checksum is unchanged"
         }
       }
     }
