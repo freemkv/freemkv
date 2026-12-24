@@ -6,8 +6,8 @@ use super::{
     out_kind, planned_files, recovery_plan, recovery_produced_no_data, recovery_raw,
     run_disc_scanning, run_stream, should_delete_staging_iso, source_scheme, staging_not_kept_note,
     stream_selection_for, sysfs_optical_nodes, title_basename, title_dest, title_options,
-    title_plan, tmdb_kind_fits, tmdb_query, tv_names_from_roster, tv_names_if_free,
-    verify_selection_identity, verify_title_identity, whole_image_gate,
+    title_plan, tmdb_kind_fits, tmdb_query, tv_names_from_roster, verify_selection_identity,
+    verify_title_identity, whole_image_gate,
 };
 use std::sync::Arc;
 
@@ -94,7 +94,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
     );
     let keep = slice(
         "        let keep = req.keep_iso && staging.is_none();",
-        "                remove_staging_iso(&iso_path, &map_path);",
+        "                remove_staging_iso(&iso_path);",
     );
     assert!(
         keep.contains("should_delete_staging_iso(keep,"),
@@ -166,7 +166,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
     //     reason the same way — "no disc in the drive" also arrives as
     //     "Write failed (Other)."
     let bringup = slice(
-        "        let mut session = match fe::open_scan(",
+        "        let mut session = match open_scan(",
         "        // This is a DIFFERENT scan",
     );
     assert!(
@@ -1059,7 +1059,8 @@ fn a_disc_folder_is_never_unpacked_into_itself() {
             r.force = force;
             let sink = UiSink(Arc::new(RunState::default()));
             let own = vec![(0, "DISC".to_string())];
-            let names = super::number_names(&r, own, None, super::Taken::default(), &sink);
+            let (out, taken) = (super::OutDir::of_run(&r, &sink), super::Taken::default());
+            let names = super::number_names(&r, &out, own, (None, "DISC"), taken, &sink);
             assert_eq!(named(&names, 0), "DISC (2)", "{source} {force}");
         }
     }
@@ -1222,10 +1223,13 @@ fn guarded_tv_paths(dir: &std::path::Path, label: &str, roster: &[usize]) -> Vec
     let disc = freemkv_engine::metadata::tmdb::disc_from_label(label);
     let first =
         freemkv_engine::metadata::episode_numbers(roster.len(), disc, None).expect("first episode");
-    let names = tv_names_from_roster(roster, "Show", 1, first, &[]);
+    let mut names = tv_names_from_roster(roster, "Show", 1, first, &[]);
     let mut r = req();
     r.dest_dir = dir.to_string_lossy().into_owned();
-    let names = tv_names_if_free(names, roster, &r.dest_dir, "mkv", &[]);
+    let out = super::OutDir::new(dir, None);
+    if super::episodes_held((&out, "mkv"), &names, roster, &[]).is_some() {
+        names.clear();
+    }
     roster
         .iter()
         .map(|&idx| title_dest(&r, OutKind::File("mkv"), label, idx, true, &names).1)
@@ -2511,7 +2515,7 @@ fn starts_own_lookup_follows_the_disc_pages_rules() {
     let ask = AskTmdb {
         lookup: &|query| {
             asked.borrow_mut().push(query.to_string());
-            Some(tmdb_entry("Fargo", 1996, MediaKind::Movie))
+            Ok(Some(tmdb_entry("Fargo", 1996, MediaKind::Movie)))
         },
         season: &|_, _| Vec::new(),
     };
@@ -2892,7 +2896,7 @@ fn start_fetches_the_episode_names_of_the_discs_season() {
     naming.operator.season = Some(2);
     let asked = std::cell::RefCell::new(Vec::new());
     let ask = AskTmdb {
-        lookup: &|_| Some(tmdb_entry("Show", 2004, MediaKind::Tv)),
+        lookup: &|_| Ok(Some(tmdb_entry("Show", 2004, MediaKind::Tv))),
         season: &|id, season| {
             asked.borrow_mut().push((id, season));
             named_pilot()
@@ -2991,4 +2995,83 @@ fn a_name_the_system_refuses_is_not_called_taken() {
         assert_eq!(said.count(), 1, "{log:?}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A run looks for hundreds of names in one folder, which can be a slow share: it is listed
+// once. A stopped run looks for none, and an image is never taken for free because of a Stop.
+#[test]
+fn a_folder_is_listed_once_and_not_at_all_after_a_stop() {
+    use super::{Look, OutDir};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = scratch_dir("one-listing");
+    std::fs::create_dir(dir.join("Heat (1995)")).unwrap();
+    std::fs::write(dir.join("Heat (1995)/HEAT_t1.mkv"), "").unwrap();
+    std::fs::write(dir.join("He\u{202e}at_t2.mkv"), "").unwrap();
+    let stop = AtomicBool::new(false);
+    let out = OutDir::new(&dir, Some(&stop));
+    let taken = |out: &OutDir, name: &str| matches!(out.look(name), Look::Taken);
+    // In another case, and with a character nobody sees.
+    assert!(taken(&out, "heat (1995)/Heat_t1.mkv"));
+    assert!(taken(&out, "HEAT_t2.mkv"));
+    assert!(!out.spells("heat (1995)/Heat_t1.mkv") && out.spells("Heat (1995)/HEAT_t1.mkv"));
+    assert!(!taken(&out, "Heat_t3.mkv"));
+    // Not listed again: only the file's own name is asked for.
+    std::fs::write(dir.join("HEAT_T3.mkv"), "").unwrap();
+    std::fs::write(dir.join("Heat_t4.mkv"), "").unwrap();
+    assert_eq!(out.lists.borrow().len(), 2);
+    assert!(!out.holds_in_any_case("Heat_t3.mkv"));
+    assert!(taken(&out, "Heat_t4.mkv"));
+    stop.store(true, Ordering::SeqCst);
+    assert!(!taken(&out, "Heat_t4.mkv"));
+    let stopped = OutDir::new(&dir, Some(&stop));
+    assert!(!taken(&stopped, "heat_t4.mkv") && stopped.lists.borrow().is_empty());
+    assert!(taken(&OutDir::new(&dir, None), "heat_t4.mkv"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A lookup TMDB did not answer is not one that found nothing: the log says what went wrong.
+#[test]
+fn a_lookup_without_an_answer_is_logged_with_its_reason() {
+    use freemkv_engine::metadata::tmdb::Problem;
+    let dir = scratch_dir("no-answer");
+    let mut disc = disc_of(4);
+    disc.volume_id = "HEAT".into();
+    let mut r = req();
+    r.dest_dir = dir.to_string_lossy().into_owned();
+    r.titles = vec![0];
+    r.tv_naming = Some(TvNamingRequest {
+        api_key: "KEY".into(),
+        ..Default::default()
+    });
+    let log = |answer: fn() -> Result<Option<super::TmdbResult>, Problem>| {
+        let state = Arc::new(RunState::default());
+        let ask = AskTmdb {
+            lookup: &|_| answer(),
+            season: &|_, _| Vec::new(),
+        };
+        naming_plan_with(&r, &disc, "HEAT", &UiSink(state.clone()), &ask);
+        state.lines.lock().unwrap().join("\n")
+    };
+    let unsure = "No confident TMDB match";
+    assert!(log(|| Ok(None)).contains(unsure));
+    let refused = log(|| Err(Problem::BadKey));
+    let why = crate::ui::problem_text(Problem::BadKey);
+    assert!(
+        refused.contains(&why) && !refused.contains(unsure),
+        "{refused}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The two failures of an extraction a user can do something about come with their figures.
+#[test]
+fn a_failed_extraction_names_its_figures() {
+    let full = super::extraction_failed(&libfreemkv::Error::DirInsufficientSpace {
+        required: 60_000_000_000,
+        available: 40_000_000_000,
+    });
+    assert!(full.contains("60.0 GB needed, 40.0 GB free"), "{full}");
+    let errno = std::io::Error::from_raw_os_error(13);
+    let denied = super::extraction_failed(&libfreemkv::Error::DirWriteFailed { errno: Some(13) });
+    assert!(denied.contains(&errno.to_string()), "{denied}");
 }

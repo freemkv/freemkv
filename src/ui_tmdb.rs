@@ -57,8 +57,50 @@ impl Answer {
             Answer::Match(found) => Answer::Match(found.map(clean_entry)),
             Answer::Search(found) => Answer::Search(found.into_iter().map(clean_entry).collect()),
             Answer::Season(episodes) => Answer::Season(clean_episodes(episodes)),
-            answer @ (Answer::Poster(_) | Answer::KeyAccepted) => answer,
+            Answer::Poster(poster) => Answer::Poster(poster.filter(|file| poster_fits(file))),
+            Answer::KeyAccepted => Answer::KeyAccepted,
         }
+    }
+}
+
+/// The largest poster a window is given to decode, in pixels: TMDB's originals are no larger.
+const POSTER_LIMIT: (u32, u32) = (2000, 3000);
+
+// Whether the picture in `file` is small enough to decode. A file of a megabyte can hold a
+// gigabyte of pixels, and every shell decodes it on its UI thread.
+fn poster_fits(file: &[u8]) -> bool {
+    let (width, height) = png_size(file).or_else(|| jpeg_size(file)).unwrap_or((0, 0));
+    (1..=POSTER_LIMIT.0).contains(&width) && (1..=POSTER_LIMIT.1).contains(&height)
+}
+
+// The size a PNG states in its first chunk (PNG 11.2.2, IHDR).
+fn png_size(file: &[u8]) -> Option<(u32, u32)> {
+    let header = file.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    let size = header.get(4..)?.strip_prefix(b"IHDR")?;
+    let number = |at: usize| Some(u32::from_be_bytes(*size.get(at..)?.first_chunk()?));
+    Some((number(0)?, number(4)?))
+}
+
+// The size a JPEG states in its frame header (ITU-T T.81 B.2.2), which comes before any
+// picture data; the segments in front of it are passed over by their lengths.
+fn jpeg_size(file: &[u8]) -> Option<(u32, u32)> {
+    let mut rest = file.strip_prefix(&[0xFF, 0xD8])?;
+    loop {
+        // A marker is 0xFF, repeated at will, and one more byte.
+        let start = rest.strip_prefix(&[0xFF])?;
+        let fill = start.iter().take_while(|&&byte| byte == 0xFF).count();
+        let (&marker, segment) = start.get(fill..)?.split_first()?;
+        let number = |at: usize| Some(u16::from_be_bytes(*segment.get(at..)?.first_chunk()?));
+        match marker {
+            // SOF0 to SOF15, but for DHT, JPG and DAC: length, precision, height, width.
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                return Some((u32::from(number(5)?), u32::from(number(3)?)));
+            }
+            // The picture, or its end, without a frame header; or a marker without a length.
+            0x00 | 0x01 | 0xD0..=0xDA => return None,
+            _ => {}
+        }
+        rest = segment.get(usize::from(number(0)?.max(2))..)?;
     }
 }
 
@@ -243,8 +285,8 @@ fn take_answer(rx: &Receiver<Asked>) -> Option<Asked> {
     }
 }
 
-// Why TMDB did not answer, and what to do about it.
-fn problem_text(problem: Problem) -> String {
+/// Why TMDB did not answer, and what to do about it.
+pub(crate) fn problem_text(problem: Problem) -> String {
     match problem {
         Problem::BadKey => get_or(
             "gui.tmdb.bad_key",
@@ -353,9 +395,11 @@ impl App {
     }
 
     // The entry naming this disc: the operator's pick while Name and Year still say so, else
-    // the sure match for the name as it stands. A chosen Kind rules out the other kind.
+    // the sure match for the name as it stands. A chosen Kind rules out the other kind, and a
+    // pick of that kind does not hide the match.
     fn tmdb_entry(&self) -> Option<&TmdbResult> {
         let d = &self.details;
+        let fits = |e: &&TmdbResult| crate::engine::tmdb_kind_fits(d.kind, e);
         let picked = self.tmdb.picked.as_ref().filter(|p| {
             let year = d.year.trim();
             d.name.trim() == p.title.trim() && (year.is_empty() || year == p.year.to_string())
@@ -364,9 +408,7 @@ impl App {
             Some((query, Outcome::Found(found))) if *query == self.tmdb_query() => Some(found),
             _ => None,
         };
-        picked
-            .or_else(found)
-            .filter(|e| crate::engine::tmdb_kind_fits(d.kind, e))
+        picked.filter(fits).or_else(|| found().filter(fits))
     }
 
     // The season the match's episode names are wanted for; `None` for anything but a series.
@@ -571,6 +613,11 @@ impl App {
 
     // Without names the episodes keep their numbers; Start asks once more.
     fn tmdb_season_answered(&mut self, id: u64, season: u16, asked: Asked) {
+        // For a name or Kind the operator has left since, it says nothing about what is asked
+        // for now, whose retry it must not touch. Wanted again, the season is asked for again.
+        if self.tmdb_season() != Some((id, season)) {
+            return;
+        }
         let problem = match asked {
             Ok(Answer::Season(episodes)) => {
                 self.tmdb.episodes = Some((id, season, episodes));

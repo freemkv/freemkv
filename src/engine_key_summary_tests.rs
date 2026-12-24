@@ -1,4 +1,4 @@
-use super::{error_code, key_summary};
+use super::key_summary;
 
 pub(super) fn disc(encrypted: bool) -> libfreemkv::Disc {
     libfreemkv::Disc {
@@ -63,12 +63,13 @@ fn banked_keys_never_unlock_without_a_set() {
     assert_eq!(key_summary(&d, Some(&none)), "locked — no key yet");
 }
 
-// error_code must parse the digit run, not the whole Display string.
-// Regression: trim_start_matches('E').parse() returned 0 for every
+// The engine's error_code, which the per-title log lines go by, must parse the digit run, not
+// the whole Display string. Regression: trim_start_matches('E').parse() returned 0 for every
 // error that carries data after the code (E7022's disc hash, etc).
 #[test]
 fn error_code_parses_codes_that_carry_data() {
-    let c = |s: &str| error_code(&std::io::Error::other(s.to_string()));
+    let code = |s: &str| freemkv_engine::error_code(&std::io::Error::other(s.to_string()));
+    let c = |s: &str| code(s).unwrap_or(0);
     // Bare form (already worked).
     assert_eq!(c("E9048"), 9048);
     // Data-carrying forms — all of these used to yield 0.
@@ -103,7 +104,7 @@ fn removing_the_staging_iso_removes_its_sidecars() {
     std::fs::write(&map, b"m").unwrap();
     let undo = dir.join("L.iso.names-undo");
     std::fs::write(&undo, b"u").unwrap();
-    super::remove_staging_iso(iso.to_str().unwrap(), &map);
+    super::remove_staging_iso(iso.to_str().unwrap());
     assert!(!iso.exists() && !map.exists());
     assert!(!undo.exists(), "the undo of its name change goes too");
     let _ = std::fs::remove_dir_all(&dir);

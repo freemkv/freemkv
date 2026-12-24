@@ -20,8 +20,16 @@ pub enum KeyMode {
     OnlineOnly,
 }
 
+/// A key service's token as `Debug` output shows it: whether there is one, never what it is.
+pub(crate) fn redacted(token: Option<&str>) -> &'static str {
+    match token {
+        None | Some("") => "",
+        Some(_) => "<redacted>",
+    }
+}
+
 /// Where a request's keys are looked up (never the keys themselves).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct KeySettings {
     /// The local keydb, already resolved to a path by the front end.
     pub keydb_path: Option<String>,
@@ -33,12 +41,33 @@ pub struct KeySettings {
     pub mode: KeyMode,
 }
 
+impl std::fmt::Debug for KeySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeySettings")
+            .field("keydb_path", &self.keydb_path)
+            .field("key_url", &self.key_url)
+            .field("key_auth", &redacted(self.key_auth.as_deref()))
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
 /// The CLI's key flags (`--keydb`, `--key-url`, `--key-auth`).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CliKeys {
     pub keydb: Option<String>,
     pub key_url: Option<String>,
     pub key_auth: Option<String>,
+}
+
+impl std::fmt::Debug for CliKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CliKeys")
+            .field("keydb", &self.keydb)
+            .field("key_url", &self.key_url)
+            .field("key_auth", &redacted(self.key_auth.as_deref()))
+            .finish()
+    }
 }
 
 /// The CLI's key flags as settings: `--key-url` with no `--keydb` asks only the key service;

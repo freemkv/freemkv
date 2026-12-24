@@ -391,7 +391,7 @@ fn parse_error_code(s: &str) -> Option<(&str, &str)> {
 // ── CLI entry point ─────────────────────────────────────────────────────────
 
 /// Flags parsed from the rip argument list.
-#[derive(Default, Debug)]
+#[derive(Default)]
 struct ParsedFlags {
     presentation_language: Option<String>,
     default_audio_language: Option<String>,
@@ -416,6 +416,45 @@ struct ParsedFlags {
     /// `--source-names`: name each title's file after the title's own source
     /// (`<name>_00024.mkv` for `00024.mpls`) instead of `<name>_t<N>`.
     source_names: bool,
+}
+
+// Without the key token; every field is named, so that a new one is not forgotten here.
+impl std::fmt::Debug for ParsedFlags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ParsedFlags {
+            presentation_language,
+            default_audio_language,
+            verbose,
+            quiet,
+            raw,
+            multipass,
+            force,
+            keydb_path,
+            key_url,
+            key_auth,
+            title_nums,
+            all_titles,
+            streams,
+            source_names,
+        } = self;
+        let key_auth = crate::plan_core::redacted(key_auth.as_deref());
+        f.debug_struct("ParsedFlags")
+            .field("presentation_language", presentation_language)
+            .field("default_audio_language", default_audio_language)
+            .field("verbose", verbose)
+            .field("quiet", quiet)
+            .field("raw", raw)
+            .field("multipass", multipass)
+            .field("force", force)
+            .field("keydb_path", keydb_path)
+            .field("key_url", key_url)
+            .field("key_auth", &key_auth)
+            .field("title_nums", title_nums)
+            .field("all_titles", all_titles)
+            .field("streams", streams)
+            .field("source_names", source_names)
+            .finish()
+    }
 }
 
 fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String> {
@@ -467,7 +506,7 @@ fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String>
 /// both `--keydb` and `--key-url` are given, the keydb is consulted first (local-first),
 /// so an offline hit never makes a key-service round-trip. Passing `--key-url` alone
 /// bypasses the keydb entirely. See [`key_params`] for the full source-list policy.
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Clone)]
 pub struct KeyConfig {
     /// `--keydb PATH` — local `keydb.cfg` (else the standard location).
     keydb_path: Option<String>,
@@ -475,6 +514,19 @@ pub struct KeyConfig {
     key_url: Option<String>,
     /// `--key-auth TOKEN` — bearer token sent to the key service (optional).
     key_auth: Option<String>,
+}
+
+impl std::fmt::Debug for KeyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyConfig")
+            .field("keydb_path", &self.keydb_path)
+            .field("key_url", &self.key_url)
+            .field(
+                "key_auth",
+                &crate::plan_core::redacted(self.key_auth.as_deref()),
+            )
+            .finish()
+    }
 }
 
 impl KeyConfig {

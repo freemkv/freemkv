@@ -575,3 +575,37 @@ fn a_poster_of_a_monstrous_size_is_not_shown() {
     assert_eq!(d.tmdb, "Matched on TMDB: Heat (1995) · Movie");
     assert_eq!(d.poster, None);
 }
+
+// The picture's size is read from the file's own header, past whatever comes before it; one
+// whose size cannot be read is not decoded either.
+#[test]
+fn a_posters_size_is_read_from_its_header() {
+    // SOI, an APP0 and a DHT segment, a fill byte, then a frame header `sof` of that size.
+    let jpeg = |sof: u8, width: u16, height: u16| {
+        let mut file = vec![0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 1, 2, 0xFF, 0xC4, 0, 3, 9];
+        file.extend([0xFF, 0xFF, sof, 0, 11, 8]);
+        file.extend(height.to_be_bytes());
+        file.extend(width.to_be_bytes());
+        file
+    };
+    for sof in [0xC0, 0xC2] {
+        assert_eq!(jpeg_size(&jpeg(sof, 154, 231)), Some((154, 231)));
+        assert!(poster_fits(&jpeg(sof, 2000, 3000)));
+        assert!(!poster_fits(&jpeg(sof, 2001, 3000)));
+        assert!(!poster_fits(&jpeg(sof, 2000, 3001)));
+        assert!(!poster_fits(&jpeg(sof, 154, 0)));
+    }
+    assert!(poster_fits(&png(2000, 3000, 0)) && !poster_fits(&png(2000, 3001, 0)));
+    let whole = jpeg(0xC0, 154, 231);
+    for cut in 0..whole.len() {
+        assert!(!poster_fits(&whole[..cut]), "{cut}");
+    }
+    // Picture data before any frame header, a segment that ends nowhere, and other files.
+    let scan: &[u8] = &[
+        0xFF, 0xD8, 0xFF, 0xDA, 0, 2, 0xFF, 0xC0, 0, 11, 8, 0, 9, 0, 9,
+    ];
+    let endless: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0xFF, 0xFF, 0];
+    for file in [scan, endless, b"GIF89a", b"\x89PNG\r\n\x1a\n"] {
+        assert!(!poster_fits(file), "{file:?}");
+    }
+}

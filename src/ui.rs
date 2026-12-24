@@ -13,6 +13,7 @@ use std::cell::RefCell;
 
 #[path = "ui_tmdb.rs"]
 mod tmdb_match;
+pub(crate) use tmdb_match::problem_text;
 pub use tmdb_match::{Poster, SEARCH_RESULTS, SearchView, tmdb_labels};
 
 // ── the title tree ────────────────────────────────────────────────────────
@@ -1312,13 +1313,7 @@ fn is_disc_tree_dir(name: &std::ffi::OsStr) -> bool {
 /// root, the same rule the engine's `dir://` scan applies before it builds the
 /// image (libfreemkv's `dirimage` plan, which is not public); a `BDMV` or
 /// `VIDEO_TS` folder itself resolves to its parent, the root a user meant.
-#[allow(dead_code)] // the macOS binary compiles `ui` too, and opens through `resolve_source`
-pub fn disc_folder_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    read_disc_folder_root(dir).ok().flatten()
-}
-
-// `disc_folder_root`, with the system's error when the folder could not be listed: it may
-// well be a disc folder then.
+/// The system's error when the folder could not be listed: it may well be a disc folder then.
 fn read_disc_folder_root(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
     let mut unread = None;
     match std::fs::read_dir(dir) {
@@ -1366,7 +1361,7 @@ fn resolve_source(path: &str) -> Result<String, String> {
     }
 }
 
-/// The Notice for a folder that [`disc_folder_root`] refuses.
+/// The Notice for a folder that is no disc tree (`read_disc_folder_root`).
 pub fn not_disc_folder_notice() -> String {
     crate::strings::get_or(
         "gui.log.not_disc_folder",
@@ -2360,7 +2355,7 @@ pub enum Effect {
     /// Show a file picker limited to `SOURCE_EXTS`; on choose → `Cmd::Open`.
     PickSource,
     /// Show a folder picker for a disc folder; on choose → [`App::open`], which
-    /// accepts only a disc tree (see [`disc_folder_root`]).
+    /// accepts only a disc tree (`read_disc_folder_root`).
     PickSourceFolder,
     /// Show a folder picker; on choose → set the output directory.
     PickOutputDir,
@@ -2551,8 +2546,8 @@ const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 const PRESENCE_SETTLE: std::time::Duration = std::time::Duration::from_secs(2);
 
 // The autodetect disc URL: try every drive, take the one holding media.
-// Named because the launch probe passes it through three places and a
-// typo in any of them would scan the wrong thing.
+// Named because the launch probe passes it through three places and the
+// insert-the-disc Retry through one: a typo in any would scan the wrong thing.
 const PROBE_SOURCE: &str = "disc://";
 
 /// Everything the app knows. No widgets, no platform types.
@@ -2605,14 +2600,13 @@ pub struct App {
     /// its own scan still means what the tree said, instead of trusting an
     /// integer across the longest window in the app.
     pub title_ids: Vec<crate::engine::TitleIdentity>,
-    /// The disc's RAW volume id from the scan, empty for a container source or
-    /// when the disc carries none.
+    /// The disc's volume id from the scan (`Scanned::volume_id`), empty for a
+    /// container source or when the disc carries none.
     ///
-    /// Raw on purpose: this is not display text (`Scanned::label` is, and it is
-    /// sanitised and given a "(no label)" fallback for the log pane) — it is
-    /// the string the ENGINE will build the output filename from, so the panel
-    /// can name the file that will actually appear. It goes nowhere near a
-    /// path without `sanitize_label`, which `title_basename` applies.
+    /// Not the disc row's text (`Scanned::label` is, with its "(no label)"
+    /// fallback) — it is the string the ENGINE will build the output filename
+    /// from, so the panel can name the file that will actually appear. It goes
+    /// nowhere near a path without `sanitize_label`, which `title_basename` applies.
     pub disc_label: String,
     /// The disc details row: this source's name, year, kind and numbering. Session state,
     /// reset by every new scan; never saved.
@@ -4821,15 +4815,9 @@ impl App {
                 ),
             );
         }
-        // The Retry after E7034 reads the disc's Volume ID from a drive (KU §4.2 Q4).
-        let vid_from = if self.vid_retry && !drive_source {
-            match self.disc_source(true) {
-                Some(drive) => Some(drive),
-                None => return vec![Effect::Redraw],
-            }
-        } else {
-            None
-        };
+        // The Retry after E7034 reads the disc's Volume ID from a drive (KU §4.2 Q4): the rip's
+        // worker finds the one with a disc, as listing them here sends each a command.
+        let vid_from = (self.vid_retry && !drive_source).then(|| PROBE_SOURCE.to_string());
         // The rip resolves its own keys; the open recheck's lookup and verdict are moot now.
         if let Some((_, halt, _)) = self.recheck.take() {
             halt.cancel();

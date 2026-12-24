@@ -55,22 +55,25 @@ pub fn with_drive<T>(scan: FakeDrive, f: impl FnOnce() -> T) -> T {
 /// Scan the disc in the drive at `source` (`disc://` or `disc://DEVICE`) with NO key call
 /// (KU §4.2): the disc's in-memory VID for an image whose keys need it (E7034), for the
 /// GUI's Start after the disc is inserted. The CLI has no such step (USER 2026-09-28).
+/// `halt`, the run's Stop, ends the bring-up and the scan.
 // The GUI's; the CLI binary builds this module without the GUI off macOS.
 #[allow(dead_code)]
 pub fn drive_scan(
     source: &str,
     credentials: Option<libfreemkv::DriveCredentials>,
+    halt: &Halt,
 ) -> Result<Disc, Error> {
     #[cfg(test)]
     if let Some(scan) = TEST_DRIVE.with(|t| *t.borrow()) {
-        let _ = (source, credentials);
+        let _ = (source, credentials, halt);
         return scan();
     }
     let target = match libfreemkv::parse_url(source) {
         libfreemkv::StreamUrl::Disc { device: Some(p) } => libfreemkv::DeviceTarget::Path(p),
         _ => libfreemkv::DeviceTarget::Autodetect,
     };
-    let mut session = fe::open_scan(target, credentials, false)?;
+    let progress = libfreemkv::halt::Liveness::new();
+    let mut session = fe::open_scan_with(target, credentials, false, halt, &progress)?;
     session.take_disc().ok_or(Error::NoStreams)
 }
 

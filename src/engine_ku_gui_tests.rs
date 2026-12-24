@@ -792,6 +792,55 @@ fn a_second_staged_mux_is_numbered_too() {
     assert_eq!(new, ["DISC_t1 (2).mkv", "DISC_t2 (2).mkv"]);
 }
 
+// Stopped while its file is being written, a title off an image, or a container, leaves what
+// it has: the file stays, and the log and the result say where it is.
+#[test]
+fn a_conversion_stopped_in_the_middle_keeps_its_partial_file() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for container in [false, true] {
+        let dir = TempDir::new("partial-kept");
+        let (mut source, out) = (dir.path().join("clip.mpg"), dir.path().join("out"));
+        match container {
+            true => crate::lossy::mpg_source_fixture(&source),
+            false => source = fx.write(dir.path(), "disc.iso"),
+        }
+        // What a mux leaves that Stop ends after its output opened.
+        let halfway = |plan: &fe::Plan| {
+            std::fs::write(plan.dest.trim_start_matches("mkv://"), b"half a film")?;
+            Ok(libfreemkv::MuxOutcome {
+                completed: false,
+                halted: true,
+                output_opened: true,
+                bytes_written: 11,
+                errors: 0,
+                lost_bytes: 0,
+                streams: 1,
+                undelivered_streams: Vec::new(),
+            })
+        };
+        TEST_MUX.with(|t| *t.borrow_mut() = Some(Box::new(halfway)));
+        let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+        let (done, st) = with_sources(f, || run(&req(&source, &out, vec![0])));
+        TEST_MUX.with(|t| *t.borrow_mut() = None);
+        let log = st.lines.lock().unwrap().clone();
+        let files = names_in(&out);
+        assert_eq!(files.len(), 1, "container {container}: {done:?} {log:?}");
+        let kept = std::fs::read(out.join(&files[0])).unwrap();
+        assert_eq!(kept, b"half a film");
+        let said = format!(
+            "cancelled — partial output kept: {}/{}",
+            out.display(),
+            files[0]
+        );
+        assert!(log.iter().any(|l| l.ends_with(&said)), "{said}: {log:?}");
+        let text = done.expect("a Stop is no failure");
+        assert!(
+            text.starts_with("Cancelled") && text.contains("partial"),
+            "{text}"
+        );
+    }
+}
+
 /// FT2 (§2.5): a raw disc→ISO rip with auto_eject ejects on the scan's own handle once
 /// the read is done: the one open is the scan, and LoEj reaches that handle.
 #[test]
