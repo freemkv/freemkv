@@ -2835,3 +2835,12 @@ fn a_bad_default_audio_language_names_its_own_option() {
         assert!(!err.contains("presentation language"), "{bad}: {err}");
     }
 }
+
+#[test]
+fn a_bad_default_audio_language_shows_the_value_too() {
+    let err = parse_flags(&["--default-audio-language".into(), "xx".into()]).unwrap_err();
+    assert!(
+        err.contains("Unknown language \"xx\" for --default-audio-language."),
+        "{err}"
+    );
+}

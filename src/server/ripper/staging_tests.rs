@@ -3304,3 +3304,20 @@ fn a_first_movie_correction_replans_a_plan_its_label_made_tv() {
     save_user_metadata(&disc, titled("Film", MediaKind::Movie)).unwrap();
     assert!(read_state(&disc).unwrap().replan_required);
 }
+
+// A single pass keeps no image to plan from: a Movie correction saved before the sweep files
+// the finished rip under the film instead of leaving it undelivered.
+#[test]
+fn a_single_pass_movie_correction_before_the_sweep_is_delivered_as_a_movie() {
+    let disc = tmpdir();
+    begin_capture(&disc, 0, "identity").unwrap();
+    save_user_metadata(&disc, titled("Film", MediaKind::Movie)).unwrap();
+    start_sweep(&disc, |s| stamp_plan(s, MediaKind::Tv, 0)).unwrap();
+    assert!(!read_state(&disc).unwrap().replan_required);
+    mark_handoff(&disc, true, |s| stamp_plan(s, MediaKind::Tv, 1)).unwrap();
+    let st = read_state(&disc).unwrap();
+    assert!(!st.replan_required);
+    assert_eq!(st.state, StagingState::Done);
+    assert_eq!(st.media_type, MediaKind::Movie);
+    assert_eq!(st.title, "Film");
+}

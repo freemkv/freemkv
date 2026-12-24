@@ -837,42 +837,155 @@ fn frozen_source_legacy_review_names_the_existing_clear_finished_recovery() {
     assert_eq!(fresh.source_stamp, Some(stamp));
 }
 
-// An ISO that cannot be looked at after a failed landing was not proven unchanged: the kept
-// file loses its source, while the job still ends in the storage error a Retry waits on.
+// Make `iso` fail to stat (a link to itself: ELOOP) without reading as missing; returns where
+// the real one went, for `unhide_iso`.
 #[cfg(unix)]
-#[test]
-fn frozen_source_unreadable_after_a_failed_landing_demotes_the_kept_artifact() {
-    let (t, lib, dirs) = library_with(&["A"]);
-    let job = proven(&lib, &dirs, 1, false);
-    let stage = t.path().join("stage");
+fn hide_iso(iso: &Path) -> std::path::PathBuf {
+    let aside = iso.with_extension("aside");
+    std::fs::rename(iso, &aside).unwrap();
+    std::os::unix::fs::symlink(iso, iso).unwrap();
+    aside
+}
+
+#[cfg(unix)]
+fn unhide_iso(iso: &Path, aside: &Path) {
+    std::fs::remove_file(iso).unwrap();
+    std::fs::rename(aside, iso).unwrap();
+}
+
+#[cfg(unix)]
+fn retry(lib: &Library, dirs: &Dirs) -> Ending {
+    let job = lib.queue.snapshot().jobs[0].clone();
+    let arbiter = Arbiter::new();
+    let mut sink = test_sink(lib, &arbiter);
+    sink.job_id = job.id;
+    remux_planned(&job, job.plan.as_ref().unwrap(), &cfg(dirs), &sink)
+}
+
+// The one output is kept on staging, and nothing says its source is refused.
+#[cfg(unix)]
+fn assert_kept_undecided(lib: &Library, job: &Job) {
+    let saved = lib.queue.snapshot();
+    assert!(!unproven(&saved.jobs[0].outputs[0]));
+    assert!(saved.jobs[0].outputs[0].staged.is_some());
+    assert!(!job.target.exists(), "published without a source");
+}
+
+// A landing fails while the ISO's share is away too: the kept file, and where the ISO went.
+#[cfg(unix)]
+fn fail_landing_with_the_iso_away(
+    lib: &Library,
+    dirs: &Dirs,
+    job: &Job,
+    stage: &Path,
+) -> std::path::PathBuf {
+    let mut aside = None;
     let ending = run(
-        &lib,
-        &dirs,
-        &job,
+        lib,
+        dirs,
+        job,
         |_| Ok(titles(1)),
         |r, _, _| {
-            let kept = write_kept(
-                &stage,
-                "new",
-                &r.target,
-                &movie(),
-                crate::server::util::epoch_secs(),
-            );
+            let now = crate::server::util::epoch_secs();
+            let kept = write_kept(stage, "new", &r.target, &movie(), now);
             rewrite_kept_iso(&kept, &job.iso);
-            // A link to itself fails to stat (ELOOP) without reading as missing.
-            std::fs::remove_file(&job.iso)?;
-            std::os::unix::fs::symlink(&job.iso, &job.iso)?;
-            Err(kept_error(
-                &kept,
-                std::io::Error::other("the share went away"),
-            ))
+            aside = Some(hide_iso(&job.iso));
+            let cause = std::io::Error::other("the share went away");
+            Err(kept_error(&kept, cause))
         },
     );
     assert!(
         matches!(&ending, Ending::Failed(e) if e.to_string().contains("the share went away")),
         "{ending:?}"
     );
+    assert_kept_undecided(lib, job);
+    aside.unwrap()
+}
+
+// The 1.8.12 promise: an outage costs neither the retry nor the file's ownership.
+#[cfg(unix)]
+#[test]
+fn frozen_source_unreadable_after_a_failed_landing_is_checked_again_on_retry() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let job = proven(&lib, &dirs, 1, false);
+    let aside = fail_landing_with_the_iso_away(&lib, &dirs, &job, &t.path().join("stage"));
+
+    let ending = retry(&lib, &dirs);
+    let Ending::Failed(e) = &ending else {
+        panic!("an unreadable source was accepted: {ending:?}");
+    };
+    assert_ne!(e.to_string(), source_review().to_string());
+    assert_kept_undecided(&lib, &job);
+
+    unhide_iso(&job.iso, &aside);
+    let ending = retry(&lib, &dirs);
+    assert!(matches!(ending, Ending::Done { .. }), "{ending:?}");
+    let link = super::super::super::links::entries(&t.path().join("config"))
+        .remove(&job.target)
+        .unwrap();
+    assert_eq!(link.iso_stamp, job.source_stamp);
+    assert!(link.stamp.is_some());
+}
+
+// Still undecided after a restart; an ISO replaced meanwhile sends the job to review.
+#[cfg(unix)]
+#[test]
+fn frozen_source_replaced_while_unreadable_is_not_published_by_the_retry() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let job = proven(&lib, &dirs, 1, false);
+    fail_landing_with_the_iso_away(&lib, &dirs, &job, &t.path().join("stage"));
+    drop(lib);
+    let lib = Library::open(&t.path().join("config"), &t.path().join("logs"));
+    std::fs::remove_file(&job.iso).unwrap();
+    std::fs::write(&job.iso, b"another disc").unwrap();
+
+    let ending = retry(&lib, &dirs);
+    assert!(
+        matches!(&ending, Ending::Failed(e) if e.to_string() == source_review().to_string()),
+        "{ending:?}"
+    );
+    assert!(!job.target.exists());
     let saved = lib.queue.snapshot();
     assert!(unproven(&saved.jobs[0].outputs[0]));
     assert!(saved.jobs[0].outputs[0].staged.is_some());
+}
+
+// The same when only the ISO's share is away, so the last look before the rename fails.
+#[cfg(unix)]
+#[test]
+fn frozen_source_unreadable_at_the_landing_keeps_the_file_undecided() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let job = proven(&lib, &dirs, 1, false);
+    let stage = t.path().join("stage");
+    let arbiter = Arbiter::new();
+    let mut sink = test_sink(&lib, &arbiter);
+    sink.job_id = job.id;
+    let mut aside = None;
+    let ending = remux_planned_with_scan(
+        &job,
+        job.plan.as_ref().unwrap(),
+        &cfg(&dirs),
+        &sink,
+        |_| Ok(titles(1)),
+        |r, _, ordinal| {
+            execute_staged(r, &sink, &stage, ordinal, |staged, capture| {
+                let report = super::landing::engine_into_stage(staged, capture)?;
+                aside = Some(hide_iso(&job.iso));
+                Ok(report)
+            })
+        },
+    );
+    assert!(
+        matches!(&ending, Ending::Failed(e) if e.to_string() != source_review().to_string()),
+        "{ending:?}"
+    );
+    assert_kept_undecided(&lib, &job);
+
+    unhide_iso(&job.iso, &aside.unwrap());
+    let ending = retry(&lib, &dirs);
+    assert!(matches!(ending, Ending::Done { .. }), "{ending:?}");
+    let link = super::super::super::links::entries(&t.path().join("config"))
+        .remove(&job.target)
+        .unwrap();
+    assert_eq!(link.iso_stamp, job.source_stamp);
 }
