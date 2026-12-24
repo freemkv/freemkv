@@ -7,7 +7,7 @@ name: release-orchestrate
 # once the logic isn't a file).
 #
 # Division of labour: qa does the hard verification (full-platform CI + the
-# real-media matrix on ephemeral EC2). GREEN qa across all eight IS the release
+# real-media legs on our own machine). GREEN qa across all eight IS the release
 # signal. This workflow re-checks that qa is green, then does pure MECHANICS:
 # version bumps, the git-tag re-pin cascade, lockfile regen, tags in dependency
 # order, `main` advance, docs-site version. No clippy/test/media re-run here.

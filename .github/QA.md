@@ -12,7 +12,7 @@ green, so `ci.yml` does not run again there. A push to `qa` runs what `dev` did
 not: `hash-matrix.yml`, the Snap and Flatpak builds, and `qa.yml`, which is only
 the full-disc media sign-off. It reuses green evidence for the rip-affecting
 inputs, or stays pending (red) until the one sign-off per release,
-`gh workflow run qa.yml --ref qa -f sign_off=true`, runs the EC2 matrix. A green
+`gh workflow run qa.yml --ref qa -f sign_off=true`, rips the full discs. A green
 `qa` is the claim "this is production worth".
 
 `main` only ever receives a `qa` that is green: `release-orchestrate.yml` advances
@@ -57,8 +57,8 @@ before you push rather than after. It is no longer the thing standing between a
 mistake and a release.
 
 One still-manual row is the honest remainder: the CLI contract check. The media
-rows are no longer manual — they run on ephemeral EC2 runners against full-size
-disc images in S3, described under "the real-media gate" below.
+rows are no longer manual — they run on our own Linux machine against full-size
+disc images in R2, described under "the real-media gate" below.
 
 ## What runs where, and why
 
@@ -73,7 +73,7 @@ disc images in S3, described under "the real-media gate" below.
 | **release-profile tests**, run on Linux and macOS, built on Windows | GitHub Actions (`ci.yml`) | every push |
 | **CLI integration, end to end** | GitHub Actions (`ci.yml`, `freemkv`) | every push |
 | **cross-platform output parity** | GitHub Actions (`hash-matrix.yml`) | push to `qa` + manual |
-| **real-media acceptance, full-size** | ephemeral EC2 (linux) | `qa` sign-off dispatch — see below |
+| **real-media acceptance, full-size** | our own machine (linux) | `qa` sign-off dispatch — see below |
 | **GUI gate** | GitHub Actions (`ci.yml`, linux + windows) | every push |
 | mutation runs (~12k mutants, ~1 h) | EC2, sharded | pre-release only |
 
@@ -132,26 +132,30 @@ need a logged-in desktop, which the hosted runners do not give us.
 
 `disc://` and real `iso://` need media no hosted runner has: hosted runners
 ship ~14 GB of disk against a 34 GB Blu-ray and a 53 GB UHD. So `qa.yml` runs
-the acceptance suite on **one ephemeral Linux EC2 runner** against full-size
-disc images held in S3. The question it answers is "does Linux make the same
+the acceptance suite on **our own Linux machine** against full-size disc images
+held in a private R2 bucket. The question it answers is "does Linux make the same
 hashes as the last release": Windows is covered by the hosted `ci.yml` and
-`windows-app.yml` jobs, not by a second EC2 leg.
+`windows-app.yml` jobs.
 
 | job | what it does |
 |---|---|
-| `launch` | mints a single-use registration token and starts one EC2 instance |
-| `cli-matrix (linux)` | builds the CLI, fetches the fixtures, runs `cli-acceptance.sh`, hashes every output and compares it with the pinned release manifests |
+| `build-cli` | builds the one static CLI every leg runs, and records its hash |
+| `disc (dvd)`, `(hddvd)`, `(bd)`, `(uhd)` | one after another: runs `cli-acceptance.sh` with this disc alone and hashes every output |
+| `cli-matrix (linux)` | puts the four answers together and compares them with the pinned release manifests |
 
-**Instance store.** The policy's Linux types all carry local NVMe
-(`c6id`/`m6id`), and `user-data-linux.sh` mounts it as the runner's work dir,
-so the fixtures, the build and the suite's outputs never touch the EBS root.
-That volume (gp3, 500 MB/s) capped the fetch and every full-disc rip. A type
-without instance store falls back to the root volume.
+**One leg per disc.** An image and its rip together need up to 110 GB, more than
+a machine can lend. A leg opens its image in place over HTTPS (`open-disc.sh`), so
+only the rip is on disk, and ends itself before it uses too much of it
+(`disk-watch.sh`). The suite names every check it skips for a missing disc;
+`media_history.py` accepts a leg only if it skipped exactly the other discs'
+checks, so together the legs skip nothing. The checks without a disc run in every
+leg and must give the same answer in each.
 
-**Fixtures — one per family**, in the bucket named by the `FMKV_FIXTURES_BUCKET` secret:
+**Fixtures — one per family**, in the bucket named by the `FMKV_DISCS_BUCKET` secret:
 `dvd.iso` (CSS), `bd.iso` (AACS v1), `uhd.iso` (AACS 2.0), `hddvd.iso`
-(MPEG-PS/VC-1). ~110 GiB, held for the whole run rather than fetched per rip,
-because the format, selection and `dir://` groups revisit them.
+(MPEG-PS/VC-1). ~110 GiB. Their sizes and ETags are pinned in
+`tests/media-gate-policy.json`; an object that differs is refused. The legs hold a
+key that can only read this bucket; only `publish-media-history` can write to it.
 
 **Keys — BOTH sources, because neither covers everything.**
 `FMKV_KEY_URL` / `FMKV_KEY_AUTH` (repo secrets) point at the online key
@@ -159,7 +163,7 @@ service, the one autorip ships with by default; `keydb.cfg` is fetched from
 the fixtures bucket alongside the discs. That pairing is what a real user has,
 and it is also what the fixtures require:
 
-- the online service had **no key for the Blu-ray fixture** — the first EC2 run
+- the online service had **no key for the Blu-ray fixture** — the first run
   got through the whole DVD and then died on `E7022 No key source has a
   decryption key for this disc (id: 20312DAD...)`. The keydb holds it.
 - the keydb has **no entry for the UHD fixture** — a keydb holds VUKs only for
@@ -169,31 +173,18 @@ So each family also exercises a different key path, which one source alone
 would not. With a service configured the suite treats a skip as a FAILURE
 (`EXPECTED_SKIPS` is emptied), so a key gap can no longer hide as a skip.
 
-The job checks both secrets are set BEFORE fetching 121 GiB, because otherwise
-the run gets six minutes in, rips the DVD fine (CSS needs no key) and only then
-reports a key error that reads like a media defect.
-
-**Teardown — independent mechanisms**, because each can fail alone:
-`--ephemeral` de-registers the runner after one job; `shutdown` against
-`InstanceInitiatedShutdownBehavior=terminate` deletes the instance and its
-volume; the in-instance 90-min self-destruct stops a hung box; and the `launch`
-job's `if: always()` Tear down step at the end of qa.yml terminates every
-instance tagged `launched-by=<run id>` (success, failure or cancel). There is no
-scheduled sweeper.
-
-**Cost control is the sign-off.** Nothing touches real media until a person
+**The sign-off is asked for.** Nothing touches real media until a person
 dispatches it, and promote only moves qa to dev shas whose `ci.yml` (lint, unit
 and release-profile suites, the Windows build, CLI integration, the GUI gate)
-is green, so a typo cannot burn a two-hour rip. The EC2 matrix starts right
-after `plan-media`, on the qa sign-off dispatch, never on a push. A single
-explicit dev dispatch can record a new historical fixture epoch, and
-`trial=true` (qa or dev) times the leg without recording evidence, history or
-tags: `gh workflow run qa.yml --ref dev -f trial=true`.
+is green. The legs start after `plan-media` and `build-cli`, on the qa sign-off
+dispatch, never on a push. `trial=true` (qa or dev) runs them without recording
+evidence, history or tags, all of them or some:
+`gh workflow run qa.yml --ref dev -f trial=true -f discs='["dvd"]'`.
 
 **Release comparisons run the candidate once.** `tests/media-baseline.json`
-pins SHA-256 digests for the historical manifests in the same S3 bucket as the
-disc fixtures (`media-history/v1/<version>/<target>/<sha256>.json`). The EC2
-leg downloads those small manifests, verifies their bytes, fixture pins,
+pins SHA-256 digests for the historical manifests in the same bucket as the
+disc fixtures (`media-history/v1/<version>/<target>/<sha256>.json`). `cli-matrix`
+downloads those small manifests, verifies their bytes, fixture pins,
 harness, toolchain and hash method, then compares the candidate output against
 every listed released version: media files on their stream content and timing
 (ffmpeg `framecrc` plus stream and chapter metadata), other files byte for byte,
@@ -207,15 +198,10 @@ the next release's historical answer. When preparing 1.8.6, add the approved
 fixture set requires a new explicitly pinned history epoch; it cannot silently
 pass by comparing unlike inputs.
 
-To create a deliberate 1.8.4 reference epoch after a fixture replacement, dispatch
-`qa.yml` from `dev` with `record_baseline=true` (this forces a fresh EC2 media run).
-The Linux leg rebuilds the exact six pinned 1.8.4 revisions and saves only its
-reference manifest. The workflow publishes those manifests immutably
-under the normal versioned history keys. This mode skips candidate media evidence
-and the release verdict; it cannot certify a candidate. After the manifests are
-published, update `media-baseline.json` with its SHA-256 digest, land that
-pin update on dev, then promote normally. Routine QA leaves `record_baseline=false`
-and remains candidate-only.
+After a fixture replacement the reference has to be made again: build the pinned
+release, run each leg with it (`media_history.py --record-baseline`), publish the
+manifest and pin its SHA-256 digest in `media-baseline.json`. No workflow does this
+at present.
 
 ### What this gate does NOT cover
 
@@ -224,19 +210,15 @@ Ubuntu HTTPS archive instead of the slow Azure mirror. Installation has a five-m
 deadline and bounded network retries.
 
 If the hosted key-service canary fails only at the transport layer, QA requires
-a fresh EC2 media run, even if older media evidence exists. The acceptance
+a fresh run of the discs, even if older media evidence exists. The acceptance
 suite must prove the service and decrypted outputs there. An HTTP
 authentication error, wrong key, or malformed response still fails preflight.
 
-A runner that stops before taking its media job is replaced once using the same
-launch path, a fresh registration token, and a refreshed launch record. This
-keeps a transient bootstrap failure from failing the run. Media hash collection
+Media hash collection
 processes up to sixteen files at a time with the same hash method, and reads each
 media file once for both of its hashes.
 
-**macOS, on full-size media.** EC2 Mac requires a Dedicated Host with a
-24-hour minimum allocation, which is not worth it per qa push. macOS is still
-compared on hosted runners by `hash-matrix.yml`, against synthetic media and a
+**macOS, on full-size media.** Not run. macOS is compared on hosted runners by `hash-matrix.yml`, against synthetic media and a
 35 MB DVD fixture — so the mux and the UDF walk are proven there; what is not
 proven on macOS is full-size, multi-family real media.
 

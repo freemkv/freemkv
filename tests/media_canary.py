@@ -640,7 +640,7 @@ def main(argv=None):
     p.add_argument('--externals', type=Path, required=True)
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--policy', type=Path, default=POLICY)
-    p.add_argument('--region', default=os.environ.get('AWS_REGION', 'us-west-2'))
+    p.add_argument('--region', default=os.environ.get('AWS_REGION', 'auto'))
     args = p.parse_args(argv)
     try:
         policy = json.loads(args.policy.read_text())

@@ -253,7 +253,7 @@ class WorkflowToolchainTests(unittest.TestCase):
 
     def test_shipped_and_evidence_builds_assert_a_clean_environment(self):
         shipped = [('release.yml', 'test'), ('release.yml', 'build'), ('windows-app.yml', 'build'), ('release.yml', 'cli-binaries'),
-                   ('deb.yml', 'build'), ('appimage.yml', 'build'), ('qa.yml', 'cli-matrix')]
+                   ('deb.yml', 'build'), ('appimage.yml', 'build'), ('qa.yml', 'build-cli')]
         for wf, job in shipped:
             steps = jobs(wf)[job]
             with self.subTest(wf=wf, job=job):

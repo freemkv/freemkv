@@ -1,0 +1,55 @@
+# Temporary: copies the pinned test discs and the released answers once from the old S3 bucket to R2,
+# part by part, so that every object keeps its ETag. Removed when the copy is done.
+name: discs-to-r2
+on: { push: { branches: [dev], paths: ['.github/workflows/discs-to-r2.yml'] } }
+permissions: { contents: read, id-token: write }
+jobs:
+  copy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy: { fail-fast: false, matrix: { set: [uhd.iso, bd.iso, hddvd.iso, dvd.iso, small, answers] } }
+    env: { AWS_REQUEST_CHECKSUM_CALCULATION: when_required, SET: "${{ matrix.set }}" }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with: { role-to-assume: "${{ matrix.set == 'answers' && secrets.FMKV_RUNNER_ROLE || secrets.FMKV_FIXTURES_ROLE }}", aws-region: us-west-2 }
+      - name: Copy
+        env:
+          S: ${{ secrets.FMKV_FIXTURES_BUCKET }}
+          D: ${{ secrets.FMKV_DISCS_BUCKET }}
+          END: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          ID: ${{ secrets.FMKV_DISCS_WRITE_ID }}
+          KEY: ${{ secrets.FMKV_DISCS_WRITE_KEY }}
+        run: |
+          set -euo pipefail
+          r2() { env -u AWS_SESSION_TOKEN AWS_ACCESS_KEY_ID="$ID" AWS_SECRET_ACCESS_KEY="$KEY" AWS_REGION=auto AWS_DEFAULT_REGION=auto aws --endpoint-url "$END" s3api "$@"; }
+          part() { # key, etag, upload, part size, number
+            f="$RUNNER_TEMP/p$5"; lo=$((($5-1)*$4))
+            for try in 1 2 3 4 5; do
+              aws s3api get-object --bucket "$S" --key "$1" --if-match "$2" --range "bytes=$lo-$((lo+$4-1))" "$f" >/dev/null &&
+              r2 upload-part --bucket "$D" --key "$1" --upload-id "$3" --part-number "$5" --body "$f" --query ETag --output text > "$RUNNER_TEMP/etag$5" && { rm -f "$f"; return 0; }
+              sleep $((try*3))
+            done; return 1; }
+          export -f r2 part
+          whole() { aws s3api get-object --bucket "$S" --key "$1" one >/dev/null; r2 put-object --bucket "$D" --key "$1" --body one >/dev/null; }
+          pins=tests/media-gate-policy.json
+          case "$SET" in
+            answers) for t in x86_64-unknown-linux-musl x86_64-pc-windows-msvc; do
+                       h=$(jq -r --arg t $t '.history[0].manifests[$t].sha256' tests/media-baseline.json); k="media-history/v1/1.8.4/$t/$h.json"
+                       whole "$k"; [ "$(sha256sum one | cut -d' ' -f1)" = "$h" ]; echo "$k copied"; done; exit 0 ;;
+            small) keys=$(jq -r '.fixtures|to_entries[]|select(.value.size<1000000000).key' $pins) ;;
+            *) keys=$SET ;;
+          esac
+          for k in $keys; do
+            pin() { jq -r --arg k "$k" ".fixtures[\$k].$1 // empty" $pins; }
+            e=$(pin etag); n=$(pin parts); t0=$(date +%s)
+            if [ -z "$n" ]; then whole "$k"; else
+              u=$(r2 create-multipart-upload --bucket "$D" --key "$k" --query UploadId --output text); P=$(pin part_size); export S D END ID KEY
+              seq "$n" | xargs -P 24 -I{} bash -c 'part "$@"' _ "$k" "$e" "$u" "$P" {}
+              for i in $(seq "$n"); do jq -cn --argjson i "$i" --arg e "$(tr -d '"' < "$RUNNER_TEMP/etag$i")" '{PartNumber:$i,ETag:$e}'; done | jq -cs '{Parts:.}' > parts.json
+              r2 complete-multipart-upload --bucket "$D" --key "$k" --upload-id "$u" --multipart-upload file://parts.json >/dev/null; rm -f "$RUNNER_TEMP"/etag*
+            fi
+            got=$(r2 head-object --bucket "$D" --key "$k" --query '[ETag,ContentLength]' --output json | jq -c .); want=$(jq -c --arg k "$k" '.fixtures[$k]|[.etag,.size]' $pins)
+            [ "$got" = "$want" ] || { echo "::error::$k: $got, wanted $want"; exit 1; }
+            echo "$k: same bytes and ETag, $(( $(date +%s)-t0 )) s"
+          done

@@ -9,7 +9,6 @@ Commands (all fail closed):
   seal       confirm a plan belongs to this run and candidate (any attempt)
   release-lock-assert   third-party lock entries must equal between two locks
   fingerprint           print F for a workspace (diagnostic)
-  launch-spec           the run-instances arguments for one EC2 leg, from the policy
   docs-only             whether qa moved from --since to --head by documentation alone
 
 The design is qa-media-gate-design-v4.md (private notes); the policy is
@@ -18,6 +17,7 @@ tests/media-gate-policy.json, which is itself a required input.
 
 import argparse
 import base64
+import copy
 import datetime
 import fnmatch
 import hashlib
@@ -1117,20 +1117,25 @@ def read_evidence(ref, request):
     return out + [tag]
 
 
+MEDIA_TARGET = 'x86_64-unknown-linux-musl'
+
+
+def legs(policy):
+    """One leg per disc: the images and their rips together need more disk than one machine lends."""
+    return list(policy['discs'])
+
+
+def leg_job(leg):
+    return f'disc ({leg})'
+
+
 def required_jobs(policy):
-    jobs = ['cli-matrix (linux)', 'record-media-evidence']
+    jobs = ['build-cli', *(leg_job(leg) for leg in legs(policy)), 'cli-matrix (linux)', 'record-media-evidence']
     if policy['perf']['enabled']:
         jobs += ['cli-perf (linux)']
     return jobs
 
 
-def legs(policy):
-    # Linux only: the sign-off is "Linux makes the same hashes as the last release".
-    return ['linux'] + (['linux-perf'] if policy['perf']['enabled'] else [])
-
-
-LEG_JOB = {'linux': 'cli-matrix (linux)', 'windows': 'cli-matrix (windows)',
-           'linux-perf': 'cli-perf (linux)', 'windows-perf': 'cli-perf (windows)'}
 def job_named(jobs, name):
     """The job called `name`, also when GitHub appends other matrix values ("cli-matrix (linux, …)")."""
     for job in jobs:
@@ -1138,10 +1143,6 @@ def job_named(jobs, name):
         if n == name or (name.endswith(')') and n.startswith(name[:-1] + ', ')):
             return job
     return None
-
-
-LEG_TARGET = {'linux': 'x86_64-unknown-linux-musl', 'windows': 'x86_64-pc-windows-msvc',
-              'linux-perf': 'x86_64-unknown-linux-musl', 'windows-perf': 'x86_64-pc-windows-msvc'}
 
 
 def with_record_done(jobs):
@@ -1176,31 +1177,27 @@ def check_evidence(f, run_id, evidence_bytes, lock_bytes, run, jobs, policy, req
         if (job_named(jobs, name) or {}).get('conclusion') != 'success':
             raise ValueError(f'job {name!r} is not success')
     runner_re = re.compile(policy['runner_name_re'])
-    label = f'run-{run_id}'
+    binaries = set()
     for leg in legs(policy):
         rec = (ev.get('legs') or {}).get(leg)
-        job = job_named(jobs, LEG_JOB[leg])
-        if not isinstance(rec, dict):
+        job = job_named(jobs, leg_job(leg))
+        if not isinstance(rec, dict) or rec.get('leg') != leg:
             raise ValueError(f'leg {leg} not recorded')
-        m = runner_re.fullmatch(job.get('runner_name') or '')
-        if not m:
+        if not runner_re.fullmatch(job.get('runner_name') or ''):
             raise ValueError(f'leg {leg} ran on {job.get("runner_name")!r}')
-        if rec.get('instance_id') != m.group(3):
-            raise ValueError(f'leg {leg} instance {rec.get("instance_id")!r} is not the runner {job["runner_name"]!r}')
         if rec.get('runner_name') != job.get('runner_name'):
             raise ValueError(f'leg {leg} record names {rec.get("runner_name")!r}, the job ran on {job["runner_name"]!r}')
-        if bool(m.group(2)) != leg.endswith('-perf'):
-            raise ValueError(f'leg {leg} ran on the wrong runner class')
-        if label not in (job.get('labels') or []):
-            raise ValueError(f'leg {leg} lacked the {label} label')
-        if rec.get('launched_by') != run_id:
-            raise ValueError(f'leg {leg} instance not confirmed launched by this run')
+        if not set(policy['runner_labels']) <= set(job.get('labels') or []):
+            raise ValueError(f'leg {leg} ran without the labels {policy["runner_labels"]}')
         if rec.get('rustc_release') != inputs.get('toolchain'):
             raise ValueError(f'leg {leg} rustc {rec.get("rustc_release")!r} != TC')
-        if rec.get('target') != LEG_TARGET[leg]:
+        if rec.get('target') != MEDIA_TARGET:
             raise ValueError(f'leg {leg} built {rec.get("target")!r}')
-        if not rec.get('instance_type') or not rec.get('c_toolchain') or rec.get('env_clean') is not True:
-            raise ValueError(f'leg {leg} lacks instance type, C toolchain or a clean environment')
+        if not rec.get('c_toolchain') or rec.get('env_clean') is not True:
+            raise ValueError(f'leg {leg} lacks its C toolchain or a clean environment')
+        binaries.add(str(rec.get('binary_sha256')))
+    if len(binaries) != 1 or not re.fullmatch(r'[0-9a-f]{64}', next(iter(binaries))):
+        raise ValueError('the legs did not all run one recorded CLI')
     if policy['perf']['enabled']:
         perf = ev.get('perf')
         if not isinstance(perf, dict) or set(perf) != {'linux'}:
@@ -1291,7 +1288,7 @@ def canary(policy, result, ref):
 
 
 def hosted_canary_transport_fallback(policy, result, env):
-    """A hosted transport failure requires fresh key proof on the QA EC2 runners."""
+    """A hosted transport failure requires fresh key proof from the disc legs."""
     if env.get('GITHUB_REF') != 'refs/heads/qa':
         return False
     probes = [p['fixture'] for p in policy['canary'].get('probes', [])]
@@ -1367,31 +1364,29 @@ def plan(ws, policy, env, externals, request=gh_api, run=subprocess.run, canary_
         warnings.append('the key-service canary has no probes configured (policy canary.probes); '
                         'decision 15 is not enforced until one is added')
     canary_ok, canary_why, note = canary(policy, canary_result, env.get('GITHUB_REF', ''))
-    ec2_key_proof = hosted_canary_transport_fallback(policy, canary_result, env)
-    if ec2_key_proof:
+    fresh_key_proof = hosted_canary_transport_fallback(policy, canary_result, env)
+    if fresh_key_proof:
         canary_ok = True
         warnings.append('hosted key-service canary could not connect; this media run '
-                        'must prove keys in the EC2 acceptance and full-disc suites')
+                        'must prove the keys in the disc legs')
     if note:
         notices.append(note)
     proven = find_evidence(f, policy, request, perf_check, download=download) if canary_ok else None
-    status, go, reason = decide(proven is not None, env.get('RUN_MEDIA') == 'true' or ec2_key_proof,
+    status, go, reason = decide(proven is not None, env.get('RUN_MEDIA') == 'true' or fresh_key_proof,
                                 env.get('SKIP_MEDIA') == 'true' or '[skip-media]' in env.get('HEAD_MESSAGE', ''),
                                 env.get('SKIP_REASON') or ('[skip-media]' if '[skip-media]' in env.get('HEAD_MESSAGE', '') else ''),
                                 canary_ok, env.get('SUPERSEDED') == 'true', canary_why)
-    if ec2_key_proof and status == 'run':
-        reason = 'fresh EC2 key proof after hosted canary transport failure'
+    if fresh_key_proof and status == 'run':
+        reason = 'fresh key proof after hosted canary transport failure'
     if proven:
         warnings += proven['warnings']
     evidence = {'schema': SCHEMA, 'fingerprint': f, 'inputs': inputs, 'revisions': revisions,
-                'hosted_canary_transport_fallback': ec2_key_proof,
+                'hosted_canary_transport_fallback': fresh_key_proof,
                 'lock_sha256': sha256(lock_text.encode()), 'run_id': int(env['GITHUB_RUN_ID'])}
     outputs = {'status': status, 'run': str(go).lower(), 'fingerprint': f, 'reason': reason,
                'revisions': json.dumps(revisions, sort_keys=True), 'toolchain': inputs['toolchain'],
                'evidence_url': proven['url'] if proven else '', 'harness': policy['harness']['sha'],
                'legs': json.dumps(legs(policy)),
-               'launch_templates': json.dumps({k: v for k, v in externals.get('launch_templates', {}).items()
-                                               if isinstance(v, dict)}, sort_keys=True),
                'warnings': warnings, 'notices': notices}
     return outputs, evidence, lock_text
 
@@ -1451,168 +1446,35 @@ def pin(ref, sha, requested, request=gh_api):
     return revisions, superseded
 
 
-def launch_templates(policy):
-    """The functional templates. Perf legs launch from these too, with run-instances overrides."""
-    return sorted({cfg['template'] for cfg in policy['launch'].values()})
-
-
-def leg_labels(leg, run_id):
-    """The runner labels a leg's instance registers with (freemkv-media[-perf],<os>,run-<id>)."""
-    os_name, perf = leg.split('-')[0], leg.endswith('-perf')
-    return f'freemkv-media{"-perf" if perf else ""},{os_name},run-{run_id}'
-
-
-# The launch-template fields an On-Demand launch reproduces without the template, and the ones it
-# deliberately replaces. Anything else in the pinned version fails the launch rather than silently
-# launching something the template would not have.
-ON_DEMAND_CARRIED = ('ImageId', 'InstanceType', 'IamInstanceProfile', 'SecurityGroupIds', 'BlockDeviceMappings',
-                     'MetadataOptions', 'InstanceInitiatedShutdownBehavior', 'TagSpecifications')
-ON_DEMAND_REPLACED = ('InstanceMarketOptions', 'UserData')   # On-Demand, and this commit's user-data
-OWN_TAGS = ('freemkv-ci', 'runner-token-param', 'runner-repo', 'launched-by', 'runner-labels')
-
-
-def on_demand_launch(data, template, version, mappings):
-    """run-instances input for an On-Demand instance equivalent to `template` v`version`, launched
-    WITHOUT the template: run-instances can override a template's InstanceMarketOptions but never
-    clear them, so an On-Demand launch through a Spot template would still be Spot.
-    Returns {'input': <run-instances JSON>, 'tags': [template instance tags not set by the launcher]}."""
-    unknown = sorted(set(data) - set(ON_DEMAND_CARRIED) - set(ON_DEMAND_REPLACED))
-    if unknown:
-        raise ValueError(f'{template} v{version} sets {unknown}, which an On-Demand launch without the template '
-                         'does not reproduce; add them to ON_DEMAND_CARRIED or drop them from the template')
-    for field in ('ImageId', 'IamInstanceProfile', 'SecurityGroupIds', 'BlockDeviceMappings', 'MetadataOptions'):
-        if not data.get(field):
-            raise ValueError(f'{template} v{version} has no {field} for an On-Demand launch')
-    if (data['MetadataOptions'] or {}).get('InstanceMetadataTags') != 'enabled':
-        raise ValueError(f'{template} v{version} does not enable InstanceMetadataTags: the user-data reads its '
-                         'token parameter and labels from the instance tags')
-    if data.get('InstanceInitiatedShutdownBehavior') != 'terminate':
-        raise ValueError(f'{template} v{version}: InstanceInitiatedShutdownBehavior must be terminate '
-                         '(the runner deletes itself by shutting down)')
-    out = {k: data[k] for k in ('ImageId', 'InstanceType', 'IamInstanceProfile', 'SecurityGroupIds',
-                                'MetadataOptions', 'InstanceInitiatedShutdownBehavior') if k in data}
-    out['BlockDeviceMappings'] = mappings if mappings is not None else data['BlockDeviceMappings']
-    others = sorted({str(spec.get('ResourceType')) for spec in data.get('TagSpecifications') or []
-                     if spec.get('ResourceType') != 'instance'})
-    if others:
-        raise ValueError(f'{template} v{version} tags {others} at launch, which an On-Demand launch without the '
-                         'template does not reproduce (only instance tags are carried); drop them from the template '
-                         'or teach on_demand_launch to pass them')
-    tags = [t for spec in data.get('TagSpecifications') or [] if spec.get('ResourceType') == 'instance'
-            for t in spec.get('Tags') or [] if t.get('Key') not in OWN_TAGS]
-    return {'input': out, 'tags': tags}
-
-
-def launch_spec(policy, leg, run_id, ref, templates, aws=None, attempt=1, reference_epoch=False, trial=False):
-    """Everything the launch step passes to run-instances for one leg, from the policy alone:
-    - the functional template at its planned version (no separate perf templates exist);
-    - perf differences as overrides: the perf instance type, no type fallback, the root volume;
-    - the market: Spot through the template with the policy's price cap (never the template's);
-      then, if the policy asks, On-Demand WITHOUT the template (on_demand_launch), from the pinned
-      version's own image, profile, security groups, volumes and metadata options;
-    - a registration-token parameter per run, attempt and leg (the roles' existing
-      /freemkv-ci/runner-reg/* scope); the instance deletes it after reading.
-    qa branch only by default. The explicit reference-epoch mode permits dev
-    solely to refresh released media references, and a trial permits dev to time the legs;
-    neither can ever record candidate evidence."""
-    if reference_epoch and ref != 'refs/heads/dev':
-        raise ValueError(f'reference epoch launch is dev-only, not {ref!r}')
-    if ref != 'refs/heads/qa' and not ((reference_epoch or trial) and ref == 'refs/heads/dev'):
-        raise ValueError(f'the media legs launch on the qa branch only, not {ref!r} '
-                         '(evidence is recorded for qa-branch runs only)')
-    if leg not in legs(policy):
-        raise ValueError(f'leg {leg!r} is not launched under this policy ({legs(policy)})')
-    os_name, perf = leg.split('-')[0], leg.endswith('-perf')
-    cfg = policy['launch'][os_name]
-    template = cfg['template']
-    # The version plan-media pinned (and fingerprinted into F). Without it there is nothing to
-    # launch: '$Default' would be read at launch time and could be a version F never saw.
-    pin = templates.get(template)
-    if not isinstance(pin, dict) or not isinstance(pin.get('version'), int) or isinstance(pin.get('version'), bool) \
-            or pin['version'] < 1:
-        raise ValueError(f'{template} has no pinned version in the plan ({pin!r}); refusing to launch '
-                         'an unpinned template (the plan could not read the launch templates)')
-    version = str(pin['version'])
-    types = [policy['perf']['instance_type']] if perf else list(cfg.get('types', []))
-    markets = [{'name': 'template', 'options': None, 'template': True}]
-    # A reclaimed spot instance kills the leg mid-suite ('runner lost communication'), and the
-    # spot fallback below only covers a spot LAUNCH failing: `on_demand_only` skips spot entirely.
-    if cfg.get('on_demand_only'):
-        markets = [{'name': 'on-demand', 'options': None, 'template': False}]
-    elif cfg.get('spot_max_price'):
-        markets = [{'name': 'spot', 'template': True, 'options': {'MarketType': 'spot', 'SpotOptions': {
-            'MaxPrice': str(cfg['spot_max_price']), 'SpotInstanceType': 'one-time',
-            'InstanceInterruptionBehavior': 'terminate'}}}]
-        if cfg.get('on_demand_fallback'):
-            markets.append({'name': 'on-demand', 'options': None, 'template': False})
-    need_mappings = perf and policy['perf'].get('root_volume_gib')
-    on_demand = any(not m['template'] for m in markets)
-    data = {}
-    if need_mappings or on_demand:
-        data = (aws or aws_json)('ec2', 'describe-launch-template-versions', '--launch-template-name', template,
-                                 '--versions', version)['LaunchTemplateVersions'][0]['LaunchTemplateData']
-    mappings = None
-    if need_mappings:
-        mappings = [dict(m, Ebs=dict(m['Ebs'])) if 'Ebs' in m else dict(m)
-                    for m in data.get('BlockDeviceMappings') or []]
-        root = next((m for m in mappings if 'Ebs' in m), None)
-        if root is None:
-            raise ValueError(f'{template} v{version} has no EBS root volume to resize for {leg}')
-        root['Ebs']['VolumeSize'] = int(policy['perf']['root_volume_gib'])
-    od = on_demand_launch(data, template, version, mappings) if on_demand else None
-    return {'leg': leg, 'os': os_name, 'template': template, 'version': version, 'types': types,
-            'markets': markets, 'block_device_mappings': mappings, 'on_demand': od, 'labels': leg_labels(leg, run_id),
-            'job': LEG_JOB[leg], 'param': f'/freemkv-ci/runner-reg/{int(run_id)}-{int(attempt)}-{leg}',
-            'user_data': f'.github/runner-templates/user-data-{os_name}.{"ps1" if os_name == "windows" else "sh"}'}
-
-
 def aws_json(*args, run=subprocess.run):
     res = run(['aws', *args, '--output', 'json'], capture_output=True, text=True, check=True)
     return json.loads(res.stdout)
 
 
 def read_externals(part, policy, bucket=None, run=subprocess.run):
-    """The fixture pins (S3 HEAD) or the launch-template pins (the $Default version)."""
-    if part == 'fixtures':
-        out = {}
-        for key in policy['fixtures']:
-            head = aws_json('s3api', 'head-object', '--bucket', bucket, '--key', key, run=run)
-            version = head.get('VersionId')
-            pin = {'etag': head['ETag'], 'size': head['ContentLength'],
-                   'version_id': version if version not in (None, 'null') else None}
-            if '-' in head['ETag'].strip('"'):
-                # The exact upload part size, so tests/media_fetch.py can verify the ETag in flight.
-                first = aws_json('s3api', 'head-object', '--bucket', bucket, '--key', key, '--part-number', '1',
-                                 '--if-match', head['ETag'], run=run)
-                pin.update(part_size=first['ContentLength'], parts=first.get('PartsCount'))
-            out[key] = pin
-        return out
-    out = {}
-    for name in launch_templates(policy):
-        data = aws_json('ec2', 'describe-launch-template-versions', '--launch-template-name', name,
-                        '--versions', '$Default', run=run)['LaunchTemplateVersions'][0]
-        lt = data['LaunchTemplateData']
-        out[name] = {'version': data['VersionNumber'], 'image_id': lt.get('ImageId'),
-                     'instance_type': lt.get('InstanceType')}
-    return out
+    """The fixture pins: the policy's, once the bucket is seen to hold exactly those objects."""
+    if part != 'fixtures':
+        raise ValueError(f'no externals called {part!r}')
+    for key, pin in policy['fixtures'].items():
+        head = aws_json('s3api', 'head-object', '--bucket', bucket, '--key', key, run=run)
+        if (head['ETag'], head['ContentLength']) != (pin['etag'], pin['size']):
+            raise ValueError(f'{key} in the bucket is not the pinned object')
+    return copy.deepcopy(policy['fixtures'])
 
 
-def imds(path, opener=None):
-    import urllib.request
-    opener = opener or urllib.request.urlopen
-    token = opener(urllib.request.Request('http://169.254.169.254/latest/api/token', method='PUT', headers={
-        'X-aws-ec2-metadata-token-ttl-seconds': '60'}), timeout=5).read().decode()
-    return opener(urllib.request.Request(f'http://169.254.169.254/latest/meta-data/{path}', headers={
-        'X-aws-ec2-metadata-token': token}), timeout=5).read().decode().strip()
-
-
-def leg_identity(leg, target, c_toolchain, env, run=subprocess.run, meta=imds):
-    """What an EC2 leg records about itself; record-media-evidence cross-checks every field."""
+def build_record(binary, target, c_toolchain, run=subprocess.run):
+    """What build-cli records about the one CLI every disc leg runs."""
     rustc = run(['rustc', '-Vv'], capture_output=True, text=True, check=True).stdout
     release = next((l.split(':', 1)[1].strip() for l in rustc.splitlines() if l.startswith('release:')), '')
-    return {'leg': leg, 'runner_name': env.get('RUNNER_NAME', ''), 'target': target, 'rustc_release': release,
-            'rustc': rustc.strip(), 'instance_id': meta('instance-id'), 'instance_type': meta('instance-type'),
-            'c_toolchain': c_toolchain.strip(), 'env_clean': True}
+    return {'target': target, 'rustc_release': release, 'rustc': rustc.strip(), 'c_toolchain': c_toolchain.strip(),
+            'env_clean': True, 'binary_sha256': sha256(Path(binary).read_bytes())}
+
+
+def leg_record(leg, binary, build, env):
+    """What a disc leg records about itself: the build record of the CLI it ran, proven by its hash."""
+    if build.get('binary_sha256') != sha256(Path(binary).read_bytes()):
+        raise ValueError(f'leg {leg}: the CLI is not the one build-cli recorded')
+    return dict(build, leg=leg, runner_name=env.get('RUNNER_NAME', ''))
 
 
 def gh_post(endpoint, body):
@@ -1658,51 +1520,14 @@ def write_evidence_tag(f, run_id, evidence_bytes, lock_bytes, post=gh_post, requ
     return name, commit
 
 
-def record(plan_dir, legs_dir, policy, env, request=gh_api, aws=aws_json, post=gh_post):
-    """Seal the plan, cross-check every leg against the jobs API and EC2, then write the evidence tag."""
+def record(plan_dir, legs_dir, policy, env, request=gh_api, post=gh_post):
+    """Seal the plan, check every leg against the jobs API, then write the evidence tag."""
     run_id = int(env['GITHUB_RUN_ID'])
     ev = seal(plan_dir, run_id, env['GITHUB_SHA'])
     lock = (plan_dir / 'Cargo.lock').read_bytes()
     run = request(f'repos/{OWNER}/freemkv/actions/runs/{run_id}')
     jobs = request(f'repos/{OWNER}/freemkv/actions/runs/{run_id}/jobs?filter=latest&per_page=100')['jobs']
-    runner_re = re.compile(policy['runner_name_re'])
-    # What each launch job wrote when it started an instance (any attempt of this run).
-    launched = {}
-    for path in legs_dir.glob('launch-*.json'):
-        att = json.loads(path.read_text())
-        launched[att.get('instance_id')] = att
-    legs_out = {}
-    for leg in legs(policy):
-        rec = json.loads((legs_dir / f'leg-{leg}.json').read_text())
-        job = job_named(jobs, LEG_JOB[leg]) or {}
-        m = runner_re.fullmatch(job.get('runner_name') or '')
-        if not m or rec.get('runner_name') != job.get('runner_name') or rec.get('instance_id') != m.group(3):
-            raise ValueError(f'leg {leg}: runner {job.get("runner_name")!r} does not match its record')
-        os_name = leg.split('-')[0]
-        want_labels = leg_labels(leg, run_id)
-        att = launched.get(rec['instance_id'])
-        if not att or att.get('launched_by') != run_id or att.get('os') != os_name \
-                or att.get('runner_labels') != want_labels:
-            raise ValueError(f'leg {leg}: instance {rec["instance_id"]} has no launch record from run {run_id}')
-        # EC2 keeps a terminated instance visible for about an hour; confirm while it can.
-        try:
-            reservations = aws('ec2', 'describe-instances', '--instance-ids', rec['instance_id'])['Reservations']
-        except subprocess.CalledProcessError as exc:
-            # Only "gone after termination" falls back to the launch record; any other error is fatal.
-            if 'InvalidInstanceID.NotFound' not in f'{exc.stdout or ""}{exc.stderr or ""}{exc.output or ""}':
-                raise
-            print(f'::notice::{leg}: {rec["instance_id"]} no longer visible in EC2; using its launch record')
-            reservations = []
-        for res in reservations:
-            for inst in res['Instances']:
-                tags = {t['Key']: t['Value'] for t in inst.get('Tags', [])}
-                if tags.get('launched-by') != str(run_id) or tags.get('runner-labels') != want_labels:
-                    raise ValueError(f'leg {leg}: instance {rec["instance_id"]} was not launched by run {run_id}')
-        rec['launched_by'] = run_id
-        rec['launch_template'] = att.get('launch_template')
-        rec['launch_template_version'] = att.get('launch_template_version')
-        legs_out[leg] = rec
-    ev['legs'] = legs_out
+    ev['legs'] = {leg: json.loads((legs_dir / f'leg-{leg}.json').read_text()) for leg in legs(policy)}
     evidence_bytes = json.dumps(ev, indent=1, sort_keys=True).encode()
     done = with_record_done(jobs)
     check_evidence(ev['fingerprint'], run_id, evidence_bytes, lock, run, done, policy, request, finished=False)
@@ -1714,7 +1539,7 @@ def verdict(env):
     status, reason = env.get('STATUS', ''), env.get('REASON', '')
     lines = [f'### Full-disc media: {status or "no plan"}', '', reason]
     if status == 'canary-failed':
-        return False, lines + ['', 'the key-service canary failed, so no EC2 ran and qa is red (decision 15). '
+        return False, lines + ['', 'the key-service canary failed, so no disc was read and qa is red (decision 15). '
                                    '"Re-run failed jobs" re-runs the canary.']
     if env.get('PLAN_RESULT') != 'success':
         return False, lines + ['', 'plan-media failed: the candidate could not be pinned or a classification '
@@ -1756,7 +1581,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('mode', choices=('guards', 'checkout', 'plan', 'restore', 'seal',
                                          'release-lock-assert', 'fingerprint', 'pin', 'externals',
-                                         'leg', 'record', 'verdict', 'launch-spec', 'docs-only'))
+                                         'build-record', 'leg', 'record', 'verdict', 'docs-only'))
     parser.add_argument('--workspace', type=Path, default=Path.cwd())
     parser.add_argument('--plan-directory', type=Path, default=Path('media-plan'))
     parser.add_argument('--revisions')
@@ -1765,16 +1590,14 @@ def main(argv=None):
     parser.add_argument('--candidate', type=Path)
     parser.add_argument('--k-only', action='store_true')
     parser.add_argument('--policy', type=Path, default=POLICY)
-    parser.add_argument('--part', choices=('fixtures', 'launch_templates'))
+    parser.add_argument('--part', choices=('fixtures',))
     parser.add_argument('--bucket')
     parser.add_argument('--out', type=Path)
     parser.add_argument('--leg')
-    parser.add_argument('--reference-epoch', action='store_true',
-                        help='permit an explicit historical reference run on refs/heads/dev')
-    parser.add_argument('--trial', action='store_true',
-                        help='permit a no-evidence trial run of the legs on refs/heads/dev')
     parser.add_argument('--target')
     parser.add_argument('--c-toolchain', default='')
+    parser.add_argument('--binary', type=Path)
+    parser.add_argument('--build', type=Path, help="build-cli's record (leg)")
     parser.add_argument('--legs', type=Path)
     parser.add_argument('--canary', type=Path, help="tests/media_canary.py's result (plan)")
     parser.add_argument('--since', help="the run's own commit (docs-only)")
@@ -1817,17 +1640,13 @@ def main(argv=None):
                 current[args.part] = {'error': str(exc)[:500]}
             args.out.write_text(json.dumps(current, indent=1, sort_keys=True) + '\n')
             return 0
-        if args.mode == 'leg':
-            rec = leg_identity(args.leg, args.target, args.c_toolchain, os.environ)
+        if args.mode in ('build-record', 'leg'):
+            if args.mode == 'leg':
+                rec = leg_record(args.leg, args.binary, json.loads(args.build.read_text()), os.environ)
+            else:
+                rec = build_record(args.binary, args.target, args.c_toolchain)
             args.out.write_text(json.dumps(rec, indent=1, sort_keys=True) + '\n')
             print(json.dumps(rec, indent=1, sort_keys=True))
-            return 0
-        if args.mode == 'launch-spec':
-            spec = launch_spec(policy, args.leg, int(os.environ['GITHUB_RUN_ID']), os.environ['GITHUB_REF'],
-                               json.loads(os.environ.get('TEMPLATES') or '{}'),
-                               attempt=int(os.environ.get('GITHUB_RUN_ATTEMPT') or 1),
-                               reference_epoch=args.reference_epoch, trial=args.trial)
-            print(json.dumps(spec, sort_keys=True))
             return 0
         if args.mode == 'record':
             name, commit = record(args.plan_directory, args.legs, policy, os.environ)
@@ -1851,7 +1670,7 @@ def main(argv=None):
                 print(f'::error::third-party lock entry differs: {d}')
             return 1 if diff else 0
         if args.mode == 'plan' and not args.externals:
-            raise ValueError('plan needs --externals (the fixture and launch-template pins)')
+            raise ValueError('plan needs --externals (the fixture pins)')
         externals = json.loads(args.externals.read_text()) if args.externals else {}
         if args.mode == 'fingerprint':
             lock = (ws / 'freemkv' / 'Cargo.lock').read_text()

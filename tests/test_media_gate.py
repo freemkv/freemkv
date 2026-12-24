@@ -220,8 +220,6 @@ class Workspace:
 FEATURES = {'x86_64-unknown-linux-musl': [['serde_json', '1.0.151', 'default,std'], ['libfreemkv', '', 'rip']]}
 EXTERNALS = {
     'fixtures': {k: {'version_id': f'v-{k}', 'etag': f'"{k}"'} for k in POLICY['fixtures']},
-    'launch_templates': {k: {'version': 3, 'image_id': 'ami-1', 'instance_type': 'c7i.4xlarge',
-                             'user_data_sha256': 'u'} for k in mg.launch_templates(POLICY)},
 }
 
 
@@ -551,10 +549,7 @@ class FingerprintTests(unittest.TestCase):
         phi['x86_64-unknown-linux-musl'].append(['flate2', '1.1.10', 'zlib-rs'])
         self.assertTrue(self.changed(features=phi), 'unlock enabling a flate2 backend (Φ)')
         for path, value in ((('fixtures', 'uhd.iso', 'etag'), '"other"'),
-                            (('fixtures', 'bd.iso', 'version_id'), 'v2'),
-                            (('launch_templates', 'freemkv-runner-linux', 'version'), 4),
-                            (('launch_templates', 'freemkv-runner-linux', 'image_id'), 'ami-2'),
-                            (('launch_templates', 'freemkv-runner-linux', 'instance_type'), 'c6i.4xlarge')):
+                            (('fixtures', 'bd.iso', 'version_id'), 'v2')):
             ext = copy.deepcopy(EXTERNALS)
             ext[path[0]][path[1]][path[2]] = value
             with self.subTest(external=path):
@@ -627,12 +622,12 @@ class RecordSelfCheckTests(unittest.TestCase):
         self.assertEqual(len(mg.with_record_done([])), 1)
 
 
+RUNNER = 'dispatcher-0123456789ab-4719772569058690224'
+
+
 def leg_record(leg):
-    target = mg.LEG_TARGET[leg]
-    return {'runner_name': f'ephemeral-{leg}-i-0123456789abcdef0', 'instance_id': 'i-0123456789abcdef0',
-            'launched_by': RUN_ID,
-            'rustc_release': '1.98.1', 'target': target, 'instance_type': 'c7i.4xlarge',
-            'c_toolchain': 'musl-gcc: gcc 13.2.0', 'env_clean': True}
+    return {'leg': leg, 'runner_name': RUNNER, 'rustc_release': '1.98.1', 'target': mg.MEDIA_TARGET,
+            'c_toolchain': 'musl-gcc: gcc 13.2.0', 'env_clean': True, 'binary_sha256': 'a' * 64}
 
 
 class Evidence:
@@ -659,9 +654,9 @@ class Evidence:
         self.jobs = [{'name': n, 'conclusion': 'success', 'runner_name': None, 'labels': []}
                      for n in mg.required_jobs(policy)]
         for leg in mg.legs(policy):
-            job = next(j for j in self.jobs if j['name'] == mg.LEG_JOB[leg])
+            job = next(j for j in self.jobs if j['name'] == mg.leg_job(leg))
             job.update(runner_name=self.ev['legs'][leg]['runner_name'],
-                       labels=['self-hosted', 'freemkv-media', leg.split('-')[0], f'run-{RUN_ID}'])
+                       labels=['self-hosted', 'linux-x86', 'dispatch:ram=6G'])
         self.error = None
         self.tags = None
         # What run RUN_ID's own plan-media uploaded: the candidate it planned (no legs yet).
@@ -745,8 +740,8 @@ class DecideTests(unittest.TestCase):
             'wrong schema': lambda e: e.ev.update(schema=3),
             'F not recomputable': lambda e: e.ev['inputs'].update(toolchain='1.98.2'),
             'F not recomputable (files)': lambda e: e.ev['inputs']['files'][0].__setitem__(2, '0' * 64),
-            'leg record from another runner': lambda e: e.ev['legs']['linux'].update(
-                runner_name='ephemeral-linux-i-0fedcba9876543210'),
+            'leg record from another runner': lambda e: e.ev['legs']['bd'].update(
+                runner_name='dispatcher-ffffffffffff-1'),
             'lock digest': lambda e: setattr(e, 'lock', e.lock + b'\n'),
             'K not from the lock': lambda e: e.ev['inputs']['K'].pop(),
             'run not found': lambda e: setattr(e, 'run', {}),
@@ -761,18 +756,20 @@ class DecideTests(unittest.TestCase):
             'head sha': lambda e: e.run.update(head_sha='f' * 40),
             'run id mismatch': lambda e: e.ev.update(run_id=RUN_ID + 1),
             'job failed': lambda e: e.job('cli-matrix (linux)').update(conclusion='failure'),
+            'one disc failed': lambda e: e.job('disc (uhd)').update(conclusion='failure'),
+            'build failed': lambda e: e.job('build-cli').update(conclusion='failure'),
             'record failed': lambda e: e.job('record-media-evidence').update(conclusion='cancelled'),
-            'rogue runner': lambda e: [e.job('cli-matrix (linux)').update(runner_name='freemkv-media-1'),
-                                       e.ev['legs']['linux'].update(runner_name='freemkv-media-1')],
-            'no run label': lambda e: e.job('cli-matrix (linux)').update(labels=['self-hosted', 'freemkv-media']),
-            'launched-by unconfirmed': lambda e: e.ev['legs']['linux'].update(launched_by=None),
-            'rustc != TC': lambda e: e.ev['legs']['linux'].update(rustc_release='1.98.2'),
-            'gnu target': lambda e: e.ev['legs']['linux'].update(target='x86_64-unknown-linux-gnu'),
-            'no instance type': lambda e: e.ev['legs']['linux'].update(instance_type=''),
-            'no C toolchain': lambda e: e.ev['legs']['linux'].pop('c_toolchain'),
-            'instance is not the runner': lambda e: e.ev['legs']['linux'].update(instance_id='i-0fedcba9876543210'),
-            'dirty env': lambda e: e.ev['legs']['linux'].update(env_clean=False),
-            'leg missing': lambda e: e.ev['legs'].pop('linux'),
+            'rogue runner': lambda e: [e.job('disc (bd)').update(runner_name='GitHub Actions 12'),
+                                       e.ev['legs']['bd'].update(runner_name='GitHub Actions 12')],
+            'another machine class': lambda e: e.job('disc (bd)').update(labels=['self-hosted', 'linux-arm']),
+            'rustc != TC': lambda e: e.ev['legs']['bd'].update(rustc_release='1.98.2'),
+            'gnu target': lambda e: e.ev['legs']['bd'].update(target='x86_64-unknown-linux-gnu'),
+            'no C toolchain': lambda e: e.ev['legs']['bd'].pop('c_toolchain'),
+            'dirty env': lambda e: e.ev['legs']['bd'].update(env_clean=False),
+            'another CLI in one leg': lambda e: e.ev['legs']['bd'].update(binary_sha256='b' * 64),
+            'no CLI hash': lambda e: [rec.pop('binary_sha256') for rec in e.ev['legs'].values()],
+            'leg missing': lambda e: e.ev['legs'].pop('dvd'),
+            'one leg under two names': lambda e: e.ev['legs'].update(dvd=e.ev['legs']['bd']),
             'oversized': lambda e: e.ev.update(pad='x' * (mg.MAX_EVIDENCE + 1)),
         }
         for name, apply in cases.items():
@@ -789,11 +786,6 @@ class DecideTests(unittest.TestCase):
         e.ev['perf'] = {'linux': {'verdict': 'PASS'}}
         self.assertIsNone(e.found(lambda r, p: False), 'perf verdict does not recompute')
         self.assertIsNotNone(e.found(lambda r, p: True))
-        e = Evidence(self, perf_policy)
-        e.ev['perf'] = {'linux': {}}
-        e.ev['legs']['linux-perf']['runner_name'] = 'ephemeral-linux-i-0123456789abcdef0'
-        e.job('cli-perf (linux)')['runner_name'] = 'ephemeral-linux-i-0123456789abcdef0'
-        self.assertIsNone(e.found(lambda r, p: True), 'perf leg on a functional runner')
 
     def test_forged_tags_are_rejected(self):
         """A tag anyone but a real, successful qa.yml run wrote, whose commit is the qa tip or an
@@ -1197,7 +1189,7 @@ class PlanTests(unittest.TestCase):
         self.assertFalse([w for w in out['warnings'] if 'canary' in w])
         self.assertTrue(any('qa branch only' in n for n in out['notices']))
 
-    def test_hosted_transport_failure_requires_fresh_ec2_despite_saved_evidence(self):
+    def test_hosted_transport_failure_requires_fresh_discs_despite_saved_evidence(self):
         e = Evidence(self)
         env = {'REVISIONS': json.dumps(SIB_SHA), 'GITHUB_RUN_ID': str(RUN_ID),
                'GITHUB_REF': 'refs/heads/qa', 'RUN_MEDIA': 'false'}
@@ -1207,10 +1199,10 @@ class PlanTests(unittest.TestCase):
                       download=e.download, run=self.run, canary_result=result,
                       tree=lambda root, k, run: FEATURES)[0]
         self.assertEqual((out['status'], out['run']), ('run', 'true'))
-        self.assertIn('fresh EC2 key proof', out['reason'])
+        self.assertIn('fresh key proof', out['reason'])
 
-    def test_plan_names_the_legs_to_launch(self):
-        self.assertEqual(json.loads(self.plan()['legs']), ['linux'])
+    def test_plan_names_one_leg_per_disc(self):
+        self.assertEqual(json.loads(self.plan()['legs']), ['dvd', 'hddvd', 'bd', 'uhd'])
 
     def test_env_driven_decisions(self):
         self.assertEqual(self.plan()['status'], 'run')

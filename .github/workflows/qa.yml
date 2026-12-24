@@ -3,12 +3,14 @@ run-name: qa ${{ inputs.dispatch_id || github.sha }}
 
 # The release candidate gate. plan-media pins the candidate (the six rip-crate
 # shas and one resolved lock, L_qa) for every job, and decides whether the
-# full-disc EC2 matrix must run: green evidence for the rip-affecting inputs
+# full discs must be ripped: green evidence for the rip-affecting inputs
 # (tests/media_gate.py, policy tests/media-gate-policy.json) is reused. Without
-# it, a push leaves the media pending (qa red) and EC2 runs only on the final
+# it, a push leaves the media pending (qa red) and the discs run only on the final
 # sign-off, once per release: gh workflow run qa.yml --ref qa -f sign_off=true.
-# media-verdict is the one media answer: the Linux leg's output hashes against the
-# pinned release manifests. trial=true times the leg on qa or dev and records
+# The images live in a private R2 bucket (no download fees); a leg reads its own
+# in place. One leg per disc, one after another, on our own Linux machine; media-verdict is
+# the one media answer: the legs' output hashes against the pinned release
+# manifests. trial=true runs the legs (or some of them) on qa or dev and records
 # nothing. Everything else (release-profile tests, the Windows build, CLI
 # integration, the GUI gate) runs in ci.yml on dev first.
 
@@ -21,27 +23,27 @@ on:
   workflow_dispatch:
     inputs:
       sign_off:
-        description: Final media sign-off. Reuses green evidence, else runs the full-disc EC2 matrix once.
+        description: Final media sign-off. Reuses green evidence, else rips the full discs once.
         type: boolean
         default: false
       run_media:
-        description: Run the full-disc EC2 matrix even when green evidence exists.
+        description: Rip the full discs even when green evidence exists.
         type: boolean
         default: false
       trial:
-        description: Time the EC2 legs (qa or dev). Records no evidence, history or tags; signs nothing off.
+        description: Try the disc legs (qa or dev). Records no evidence, history or tags; signs nothing off.
         type: boolean
         default: false
-      record_baseline:
-        description: One-time 1.8.4 reference epoch on dev; produces no candidate verdict.
-        type: boolean
-        default: false
+      discs:
+        description: 'With trial: only these discs, as JSON, e.g. ["dvd"].'
+        type: string
+        default: ''
       skip_media:
-        description: Skip the full-disc matrix. qa is red if it was required (unproven).
+        description: Skip the full discs. qa is red if it was required (unproven).
         type: boolean
         default: false
       skip_reason:
-        description: Why the full-disc matrix is skipped (required with skip_media).
+        description: Why the full discs are skipped (required with skip_media).
         type: string
         default: ''
       revisions:
@@ -54,7 +56,7 @@ on:
         default: ''
 
 # One group per candidate sha: a newer candidate is never cancelled by an older
-# run, and a cancelled run tears down its own EC2 instances (launch teardown).
+# run.
 concurrency:
   group: qa-${{ github.ref }}-${{ github.sha }}
   cancel-in-progress: true
@@ -73,7 +75,6 @@ jobs:
     permissions:
       contents: read
       actions: read
-      id-token: write
     outputs:
       run: ${{ steps.plan.outputs.run }}
       status: ${{ steps.plan.outputs.status }}
@@ -81,7 +82,6 @@ jobs:
       fingerprint: ${{ steps.plan.outputs.fingerprint }}
       revisions: ${{ steps.plan.outputs.revisions }}
       harness: ${{ steps.plan.outputs.harness }}
-      launch_templates: ${{ steps.plan.outputs.launch_templates }}
       legs: ${{ steps.plan.outputs.legs }}
       evidence_url: ${{ steps.plan.outputs.evidence_url }}
     steps:
@@ -89,19 +89,10 @@ jobs:
         with:
           path: freemkv
           persist-credentials: false
-      - name: Restrict reference epoch recording to dev
-        if: inputs.record_baseline
-        shell: bash
+      - name: Some of the discs are a trial only
+        if: inputs.discs != '' && !inputs.trial
         run: |
-          set -euo pipefail
-          if [ "$GITHUB_REF" != refs/heads/dev ]; then
-            echo "::error title=Reference epoch is dev-only::record_baseline is permitted only on dev."
-            exit 1
-          fi
-      - name: A trial is not a reference epoch
-        if: inputs.trial && inputs.record_baseline
-        run: |
-          echo "::error title=trial and record_baseline::pick one: a trial records nothing."
+          echo "::error title=discs without trial::a sign-off needs every disc."
           exit 1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
@@ -115,26 +106,30 @@ jobs:
         run: python3 freemkv/tests/media_gate.py pin --workspace .
       # External inputs are fingerprinted too. A read failure is recorded, which
       # can only force a run (fail-safe), never reuse.
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        continue-on-error: true
-        with:
-          role-to-assume: ${{ secrets.FMKV_FIXTURES_ROLE }}
-          aws-region: us-west-2
       - name: Pin the fixtures
         env:
-          B: ${{ secrets.FMKV_FIXTURES_BUCKET }}
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
         run: python3 freemkv/tests/media_gate.py externals --part fixtures --bucket "$B" --out externals.json
       # Decision 15: the key service must still return the UHD fixture's key, proven by
       # decrypting the fixture's own ciphertext (tests/media_canary.py). It reads only the
-      # AACS files and a few sample units of the pinned object (ranged GETs, the fixtures
-      # role above). qa only, never dev; a failure or a missing result makes the plan
-      # red ("canary-failed") before any EC2.
+      # AACS files and a few sample units of the pinned object (ranged GETs). qa only, never dev; a failure or a missing result makes the plan
+      # red ("canary-failed") before any disc is read.
       - name: Key-service canary
         # The full ref: a dispatch on a TAG named qa has ref_name "qa" too.
         if: github.ref == 'refs/heads/qa'
         continue-on-error: true
         env:
-          B: ${{ secrets.FMKV_FIXTURES_BUCKET }}
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
           FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
         run: |
@@ -182,22 +177,15 @@ jobs:
                   kind = 'other (' + type(reason).__name__ + ')'
               print('key-service probe error:', kind)
           PY
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        continue-on-error: true
-        with:
-          role-to-assume: ${{ secrets.FMKV_RUNNER_ROLE }}
-          aws-region: us-west-2
-      - name: Pin the launch templates
-        run: python3 freemkv/tests/media_gate.py externals --part launch_templates --out externals.json
       - name: Plan
         id: plan
         env:
           GH_TOKEN: ${{ github.token }}
           REVISIONS: ${{ steps.pin.outputs.revisions }}
           SUPERSEDED: ${{ steps.pin.outputs.superseded }}
-          RUN_MEDIA: ${{ inputs.run_media || inputs.record_baseline || inputs.trial }}
-          # EC2 runs only when asked for: every other run reuses evidence or stays pending.
-          SKIP_MEDIA: ${{ inputs.skip_media || !(inputs.sign_off || inputs.run_media || inputs.record_baseline || inputs.trial) }}
+          RUN_MEDIA: ${{ inputs.run_media || inputs.trial }}
+          # The discs run only when asked for: every other run reuses evidence or stays pending.
+          SKIP_MEDIA: ${{ inputs.skip_media || !(inputs.sign_off || inputs.run_media || inputs.trial) }}
           SKIP_REASON: ${{ inputs.skip_reason || 'final sign-off pending, run gh workflow run qa.yml --ref qa -f sign_off=true' }}
           HEAD_MESSAGE: ${{ github.event.head_commit.message }}
         run: python3 freemkv/tests/media_gate.py plan --workspace . --externals externals.json --canary canary.json --plan-directory media-plan
@@ -259,301 +247,40 @@ jobs:
       tag: ${{ needs.rc-tag.outputs.tag }}
       sibling: qa
 
-  # One job per EC2 leg: launch a runner only this run can use (the run-<id>
-  # label), then watch the leg and end with its conclusion, so "Re-run failed
-  # jobs" re-runs both and gets a fresh instance. Teardown always runs, so a
-  # cancelled run never strands an instance. Everything run-instances gets comes
-  # from `media_gate.py launch-spec` (the policy): the functional template at its
-  # planned version, the perf legs' differences as overrides, and the Spot cap.
-  launch:
+  # The one CLI every leg runs, built from the planned candidate.
+  build-cli:
     needs: [plan-media]
     if: needs.plan-media.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    # The NVMe leg takes ~25 min; a stuck leg is torn down well before the
-    # instance's own 90-min self-destruct.
-    timeout-minutes: 60
-    permissions:
-      id-token: write
-      contents: read
-      actions: write
-    strategy:
-      fail-fast: false
-      matrix:
-        leg: ${{ fromJSON(needs.plan-media.outputs.legs || '["linux"]') }}
+    timeout-minutes: 30
     env:
-      GH_TOKEN: ${{ github.token }}
-      LEG: ${{ matrix.leg }}
-      RUN_ID: ${{ github.run_id }}
-      ATTEMPT: ${{ github.run_attempt }}
-      REPO: ${{ github.repository }}
+      TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: freemkv
-          persist-credentials: false
-          sparse-checkout: |
-            .github/runner-templates
-            .github/scripts
-            tests
+        with: { path: freemkv, persist-credentials: false }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
-      - name: Still the newest candidate
-        env:
-          REF: ${{ github.ref }}
-          SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          if [ "$REF" = refs/heads/qa ]; then
-            head=$(gh api "repos/$REPO/git/ref/heads/qa" -q .object.sha)
-            if [ "$head" != "$SHA" ]; then
-              # A docs-only push starts no qa run, so it supersedes nothing: this run still counts.
-              docs=$(python3 freemkv/tests/media_gate.py docs-only --since "$SHA" --head "$head") \
-                || { printf '%s\n' "$docs"; exit 1; }
-              if [ "$docs" = true ]; then
-                echo "qa moved to ${head:0:12} by documentation only; this is still the candidate"
-              else
-                echo "::error title=Superseded::qa moved to ${head:0:12}; this run proves nothing and launches nothing"
-                gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
-                exit 1
-              fi
-            fi
-          fi
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ secrets.FMKV_RUNNER_ROLE }}
-          aws-region: us-west-2
-      - name: Launch spec
-        id: spec
-        env:
-          TEMPLATES: ${{ needs.plan-media.outputs.launch_templates }}
-          RECORD_BASELINE: ${{ inputs.record_baseline }}
-          TRIAL: ${{ inputs.trial }}
-        run: |
-          set -euo pipefail
-          if [ "$RECORD_BASELINE" = "true" ]; then
-            spec=$(python3 freemkv/tests/media_gate.py launch-spec --leg "$LEG" --reference-epoch)
-          elif [ "$TRIAL" = "true" ]; then
-            spec=$(python3 freemkv/tests/media_gate.py launch-spec --leg "$LEG" --trial)
-          else
-            spec=$(python3 freemkv/tests/media_gate.py launch-spec --leg "$LEG")
-          fi
-          echo "$spec" | jq .
-          {
-            echo "spec=$spec"
-            echo "param=$(jq -r .param <<<"$spec")"
-            echo "labels=$(jq -r .labels <<<"$spec")"
-            echo "job=$(jq -r .job <<<"$spec")"
-          } >> "$GITHUB_OUTPUT"
-      # One parameter per run, attempt and leg (/freemkv-ci/runner-reg/<run>-<attempt>-<leg>,
-      # inside the /freemkv-ci/runner-reg/* scope both roles already have), so two
-      # overlapping runs never read each other's token. The instance deletes it right
-      # after reading (its own role allows that); the launcher has no delete permission
-      # and needs none: a token nobody read expires 60 minutes after it was minted.
-      - name: Mint a registration token and stash it in SSM (SecureString)
-        id: reg
-        env:
-          GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
-          PARAM: ${{ steps.spec.outputs.param }}
-        run: |
-          set -euo pipefail
-          # Org-level runner: needs only the org "Self-hosted runners" permission, never Administration.
-          tok=$(gh api -X POST "orgs/${REPO%%/*}/actions/runners/registration-token" -q .token)
-          echo "::add-mask::$tok"
-          aws ssm put-parameter --name "$PARAM" --type SecureString --value "$tok" --overwrite >/dev/null
-          echo "param=$PARAM" >> "$GITHUB_OUTPUT"
-      # The planned launch-template version, and the user-data from this commit
-      # (so the runner registers with this run's labels).
-      - name: Launch the ephemeral runner
-        id: launch
-        env:
-          PARAM: ${{ steps.reg.outputs.param }}
-          SPEC: ${{ steps.spec.outputs.spec }}
-        run: |
-          bash freemkv/.github/scripts/launch-media-runner.sh
-      # Ends with the leg's conclusion. A leg not picked up by the deadline (the
-      # instance never registered) terminates the instance and cancels the run.
-      - name: Watch the leg
-        id: watch
-        env:
-          INSTANCE: ${{ steps.launch.outputs.instance }}
-          JOB: ${{ steps.spec.outputs.job }}
-          SPEC: ${{ steps.spec.outputs.spec }}
-          PARAM: ${{ steps.reg.outputs.param }}
-          REGISTRATION_AUTH: ${{ secrets.ORG_DISPATCH_TOKEN }}
-        run: |
-          set -uo pipefail
-          leg="$JOB"
-          limit=900
-          deadline=$(( $(date +%s) + limit ))
-          picked=false
-          retries=0
-          abort_bootstrap() {
-            gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
-            exit 1
-          }
-          while :; do
-            # A failed poll is retried; only a leg never picked up by the deadline is fatal.
-            # The leg's name, or the same name with further matrix values ("cli-matrix (linux, …)").
-            if ! state=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$ATTEMPT/jobs?per_page=100" \
-                           -q ".jobs[] | select(.name == \"$leg\" or (.name | startswith(\"${leg%)}, \"))) | \"\(.status) \(.conclusion)\"" \
-                           2>/dev/null | head -1) || [ -z "$state" ]; then
-              state="unknown none"
-            fi
-            read -r status conclusion <<<"$state"
-            [ "$status" = in_progress ] && picked=true
-            if [ "$status" = completed ]; then
-              echo "$leg: $conclusion"
-              [ "$conclusion" = success ]; exit $?
-            fi
-            if [ "$picked" = false ]; then
-              instance_state=$(aws ec2 describe-instances --instance-ids "$INSTANCE" --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || echo unknown)
-              case "$instance_state" in terminated|shutting-down|stopped|stopping)
-                if [ "$retries" -lt 1 ]; then
-                  echo "::warning::${LEG} bootstrap stopped before registration; retrying once on a fresh runner"
-                  retries=$((retries + 1))
-                  tok=$(GH_TOKEN="$REGISTRATION_AUTH" gh api -X POST "orgs/${REPO%%/*}/actions/runners/registration-token" -q .token) || abort_bootstrap
-                  echo "::add-mask::$tok"
-                  aws ssm put-parameter --name "$PARAM" --type SecureString --value "$tok" --overwrite >/dev/null || abort_bootstrap
-                  retry_output="$RUNNER_TEMP/runner-retry-$LEG.txt"
-                  GITHUB_OUTPUT="$retry_output" bash freemkv/.github/scripts/launch-media-runner.sh || abort_bootstrap
-                  INSTANCE=$(sed -n 's/^instance=//p' "$retry_output" | tail -1)
-                  [ -n "$INSTANCE" ] || abort_bootstrap
-                  deadline=$(( $(date +%s) + limit ))
-                  continue
-                fi
-                echo "::error::${LEG} bootstrap stopped twice before registration"
-                gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
-                exit 1
-              esac
-            fi
-            if [ "$picked" = false ] && [ "$(date +%s)" -gt "$deadline" ]; then
-              echo "::error title=Runner never picked up the leg::$leg is still '$status' $((limit / 60)) min after launch — terminating $INSTANCE and cancelling the run"
-              aws ec2 terminate-instances --instance-ids "$INSTANCE" >/dev/null 2>&1 || true
-              gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
-              exit 1
-            fi
-            sleep 30
-          done
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.launch.outputs.instance != ''
-        with:
-          name: "launch-${{ matrix.leg }}-${{ github.run_attempt }}"
-          path: "launch-${{ matrix.leg }}-${{ github.run_attempt }}.json"
-          overwrite: true
-      # Anything failing before the watch (credentials, token, launch) would leave
-      # the leg queued for a runner that never comes: cancel the run instead.
-      - name: Cancel the run (no runner is coming)
-        if: failure() && steps.watch.outcome != 'failure'
-        run: gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
-      # Fresh credentials: the watch can outlive the first session.
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        if: always() && steps.spec.outputs.labels != ''
-        with:
-          role-to-assume: ${{ secrets.FMKV_RUNNER_ROLE }}
-          aws-region: us-west-2
-      # The registration-token parameter is not deleted here (see the mint step).
-      - name: Tear down
-        if: always() && steps.spec.outputs.labels != ''
-        env:
-          LABELS: ${{ steps.spec.outputs.labels }}
-          INSTANCE: ${{ steps.launch.outputs.instance }}
-        run: |
-          # Every live instance this run launched for this leg, including one whose id was
-          # never written because the run was cancelled mid-launch.
-          # JSON filters: the CLI's shorthand would split the comma-separated label value.
-          filters=$(jq -cn --arg r "$RUN_ID" --arg l "$LABELS" '[
-            {Name: "tag:launched-by", Values: [$r]}, {Name: "tag:runner-labels", Values: [$l]},
-            {Name: "instance-state-name", Values: ["pending", "running", "stopping", "stopped"]}]')
-          ids=$(aws ec2 describe-instances --filters "$filters" \
-                  --query 'Reservations[].Instances[].InstanceId' --output text 2>/dev/null || true)
-          for id in $INSTANCE $ids; do
-            aws ec2 terminate-instances --instance-ids "$id" --query 'TerminatingInstances[0].CurrentState.Name' --output text || true
-          done
-
-  cli-matrix:
-    # Not `needs: launch`: a failed leg fails its launch job too, so "Re-run failed
-    # jobs" re-runs the pair and gets a fresh instance for this run's label.
-    needs: [plan-media]
-    if: needs.plan-media.outputs.run == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        # Linux only: the sign-off is "the Linux CLI makes the same hashes as the last
-        # release". Windows is covered by ci.yml and windows-app.yml on hosted runners.
-        os: [linux]
-        # The target release.yml ships the CLI for. On musl the gui feature is cfg'd out.
-        include:
-          - os: linux
-            target: x86_64-unknown-linux-musl
-    # run-<id>: only the instance this run launched can take the job.
-    runs-on: [self-hosted, freemkv-media, "${{ matrix.os }}", "run-${{ github.run_id }}"]
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: freemkv }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: freemkv/freemkv-ci
-          ref: ${{ needs.plan-media.outputs.harness }}
-          token: ${{ secrets.ORG_DISPATCH_TOKEN }}
-          persist-credentials: false
-          path: ci
-      - name: Install ffmpeg
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg python3 python3-venv libbluray-bin
-          command -v ffprobe >/dev/null || {
-            echo "::error title=ffprobe missing::the acceptance suite verifies every output with ffprobe; without it the run would only be checking exit codes"
-            exit 1
-          }
-          ffprobe -version | head -1
-          PY=$(command -v python3 || true)
-          if [ -z "$PY" ] || ! "$PY" -c 'import sys; sys.exit(0 if sys.version_info[0] == 3 else 1)'; then
-            echo "::error title=python 3 missing::the acceptance suite analyses every output timeline with a python program; without it the timeline checks would not run"
-            exit 1
-          fi
-          echo "FMKV_PYTHON=$PY" >> "$GITHUB_ENV"
-          "$PY" --version
-          # The work tree (fixtures, build, suite scratch) sits on the instance-store NVMe
-          # the user-data mounted, when the instance type has one.
-          df -h "$GITHUB_WORKSPACE" | tail -1
+      # musl-tools: ring and mimalloc compile C for the musl target.
       - name: Provision the build toolchain
-        shell: bash
         run: |
           set -euo pipefail
-          # musl-tools: ring and mimalloc compile C for the musl target.
-          sudo apt-get install -y -qq build-essential curl musl-tools
-          # One exact toolchain: freemkv's rust-version, as release.yml and
-          # release-orchestrate use. Any rustup failure fails the job; never fall back to the AMI's.
-          cargo_bin="$HOME/.cargo/bin"
-          if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$cargo_bin/rustup" ]; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-              | sh -s -- -y --profile minimal --default-toolchain none
-          fi
-          export PATH="$cargo_bin:$PATH"
-          echo "$cargo_bin" >> "$GITHUB_PATH"
-          bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml "${{ matrix.target }}"
+          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools
+          bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml "$TARGET"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: media-plan, path: media-plan }
-      - name: Build from the planned candidate
-        shell: bash
+      - name: Check out the planned candidate
         env:
           REVISIONS: ${{ needs.plan-media.outputs.revisions }}
         run: |
           set -euo pipefail
-          "$FMKV_PYTHON" freemkv/tests/media_gate.py checkout --workspace . --revisions "$REVISIONS"
-          "$FMKV_PYTHON" freemkv/tests/media_gate.py restore --workspace . --plan-directory media-plan
-          echo "LF_SHA=$(git -C libfreemkv rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          python3 freemkv/tests/media_gate.py checkout --workspace . --revisions "$REVISIONS"
+          python3 freemkv/tests/media_gate.py restore --workspace . --plan-directory media-plan
       # Catches the gui feature's crates leaking into the CLI build.
       - name: The CLI build has no UI dependencies
-        shell: bash
         working-directory: freemkv
         run: |
           set -euo pipefail
-          tree=$(cargo tree --locked -e normal,build --target "${{ matrix.target }}" --prefix none)
+          tree=$(cargo tree --locked -e normal,build --target "$TARGET" --prefix none)
           ui=$(grep -E '^(gtk4|gdk4|libadwaita|glib-sys|gobject-sys|gio-sys|winsafe|windows|objc2-app-kit) ' \
                  <<<"$tree" | sed 's/ (\*)$//' | sort -u || true)
           if [ -n "$ui" ]; then
@@ -563,158 +290,180 @@ jobs:
           fi
       - name: Clean build environment and C toolchain
         id: cenv
-        shell: bash
-        run: bash freemkv/.github/scripts/exact-toolchain.sh assert-env "${{ matrix.target }}" freemkv
+        run: bash freemkv/.github/scripts/exact-toolchain.sh assert-env "$TARGET" freemkv
       - name: Build the CLI
-        shell: bash
         working-directory: freemkv
-        run: cargo build --locked --release --target "${{ matrix.target }}" --bin freemkv
+        run: cargo build --locked --release --target "$TARGET" --bin freemkv
       - name: The Linux CLI is static
-        shell: bash
         run: |
-          BIN="freemkv/target/${{ matrix.target }}/release/freemkv"
-          if readelf -d "$BIN" | grep -q NEEDED; then
-            readelf -d "$BIN"; echo "::error::the Linux CLI is not static"; exit 1
+          mkdir media-cli && cp "freemkv/target/$TARGET/release/freemkv" media-cli/
+          if readelf -d media-cli/freemkv | grep -q NEEDED; then
+            readelf -d media-cli/freemkv; echo "::error::the Linux CLI is not static"; exit 1
           fi
-      # All keys at once, every ranged GET pinned to the ETag (or VersionId)
-      # recorded first, and each object's ETag recomputed from the bytes as they
-      # arrive (tests/media_fetch.py). The report records the fetch time per key.
-      - name: Fetch the disc fixtures and key database
-        shell: bash
+      - name: Build record
         env:
-          B: ${{ secrets.FMKV_FIXTURES_BUCKET }}
+          C_TOOLCHAIN: ${{ steps.cenv.outputs.c_toolchain }}
+        run: |
+          python3 freemkv/tests/media_gate.py build-record --binary media-cli/freemkv --target "$TARGET" \
+            --c-toolchain "$C_TOOLCHAIN" --out media-cli/build.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: media-cli, path: media-cli, overwrite: true, if-no-files-found: error }
+
+  # One leg per disc: an image and its rip together can need 110 GB, more than a
+  # machine can lend. The image is read in place over HTTPS, only the rip is on
+  # disk. One leg at a time, so that other work on that machine comes in between.
+  # tests/media_history.py makes sure that together the legs skip nothing.
+  disc:
+    needs: [plan-media, build-cli]
+    if: needs.plan-media.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        disc: ${{ fromJSON(inputs.trial && inputs.discs || needs.plan-media.outputs.legs) }}
+    # Our own machine, and never for a pull request: this workflow runs on pushes to qa and by hand.
+    runs-on: [self-hosted, linux-x86, 'dispatch:ram=6G', 'dispatch:cpu=4']
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    env:
+      DISC: ${{ matrix.disc }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: freemkv, persist-credentials: false }
+      # A key that can only read this one repository.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: freemkv/freemkv-ci
+          ref: ${{ needs.plan-media.outputs.harness }}
+          ssh-key: ${{ secrets.FMKV_HARNESS_KEY }}
+          persist-credentials: false
+          path: ci
+      - name: Tools
         run: |
           set -euo pipefail
-          export AWS_DEFAULT_REGION=us-west-2 AWS_REGION=us-west-2
-          ISO_DIR="$(pwd)/isos"
-          venv="$RUNNER_TEMP/fetch-venv"
-          venv_py="$venv/bin/python"
-          echo "ISO_DIR=$ISO_DIR" >> "$GITHUB_ENV"
-          echo "KEYDB_PATH=$ISO_DIR/keydb.cfg" >> "$GITHUB_ENV"
-          "$FMKV_PYTHON" -m venv "$venv"
-          echo "FMKV_FETCH_PYTHON=$venv_py" >> "$GITHUB_ENV"
-          "$venv_py" -m pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: \
-            -r freemkv/tests/media-fetch-requirements.txt
-          # The fixture pins plan-media fingerprinted; resolve afresh only if it could not read them.
-          "$venv_py" - <<'PY'
-          import json
-          ext = json.load(open('media-plan/evidence.json'))['inputs']['externals']
-          if 'error' not in ext.get('fixtures', {'error': 1}):
-              json.dump(ext['fixtures'], open('fixtures.json', 'w'))
-          PY
-          [ -f fixtures.json ] || "$venv_py" freemkv/tests/media_fetch.py resolve --bucket "$B" --out fixtures.json
-          "$venv_py" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest fixtures.json \
-            --dest isos --report "fetch-${{ matrix.os }}.json"
-          df -h . | tail -1
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg python3 python3-venv libbluray-bin nbdkit libnbd-bin
+          ffprobe -version | head -1
+          bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes \
+            --only-binary=:all: -r freemkv/tests/media-fetch-requirements.txt
+          df -h / | tail -1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: media-plan, path: media-plan }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: media-cli, path: media-cli }
+      # The planned pins: the small files are copied and verified, the image is opened in place.
+      - name: Fetch the small fixtures and open the disc
+        env:
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+        run: |
+          set -euo pipefail
+          jq -e '.inputs.externals.fixtures | select(has("error") | not)' media-plan/evidence.json > fixtures.json
+          jq 'with_entries(select(.value.size < 1000000000))' fixtures.json > small.json
+          fetch() { "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py "$@" --bucket "$B"; }
+          fetch fetch --manifest small.json --dest isos
+          (umask 077; fetch url --manifest fixtures.json --keys "$DISC.iso" --out "$RUNNER_TEMP/address")
+          sed 's/^/::add-mask::/' "$RUNNER_TEMP/address"; echo
+          bash freemkv/.github/scripts/open-disc.sh "$PWD/isos/disc/$DISC.iso" "$RUNNER_TEMP/address"
+      - name: Run the CLI acceptance suite on this disc
+        env:
+          FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
+          FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
+        run: |
+          set -uo pipefail
+          if [ -z "${FMKV_KEY_URL:-}" ] || [ -z "${FMKV_KEY_AUTH:-}" ]; then
+            echo "::error title=Key service not configured::FMKV_KEY_URL / FMKV_KEY_AUTH are unset, so the AACS fixtures (bd, uhd) cannot decrypt."
+            exit 1
+          fi
+          chmod +x media-cli/freemkv
+          bash freemkv/.github/scripts/disk-watch.sh 60 "$RUNNER_TEMP/peak" & watch=$!
+          export TMPDIR="$RUNNER_TEMP" FMKV_PYTHON=/usr/bin/python3 I="$PWD/isos"
+          FMKV_MEDIA_CHECKS="$PWD/freemkv/tests/media_checks.py" \
+          FMKV_DVD_ISO="$I/disc/dvd.iso" FMKV_BD_ISO="$I/disc/bd.iso" \
+          FMKV_UHD_ISO="$I/disc/uhd.iso" FMKV_HDDVD_ISO="$I/disc/hddvd.iso" \
+          FMKV_SYN_M2TS_LPCM="$I/synthetic-m2ts-h264-bframes-lpcm16-lpcm24.m2ts" \
+          FMKV_SYN_MKV_ADTS="$I/synthetic-mkv-h264-aac-mp2-mp3.mkv" \
+          FMKV_SYN_MPG="$I/synthetic-mpg-mpeg2-interlaced-mp2-lpcm24.mpg" \
+          FMKV_BD_DAMAGE_PATCH="$I/bd-aacs-damage.patch.json" FMKV_KEYDB="$I/keydb.cfg" \
+            python3 freemkv/tests/media_history.py --disc "$DISC" --binary media-cli/freemkv \
+              --harness ci/scripts/cli-acceptance.sh --plan-directory media-plan \
+              --target x86_64-unknown-linux-musl --out "answers/$DISC"
+          rc=$?
+          kill "$watch" 2>/dev/null
+          echo "most disk used: $(cat "$RUNNER_TEMP/peak") GiB"
+          exit $rc
+      - name: Leg identity
+        run: |
+          python3 freemkv/tests/media_gate.py leg --leg "$DISC" --binary media-cli/freemkv \
+            --build media-cli/build.json --out "answers/$DISC/leg-$DISC.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: "fetch-report-${{ matrix.os }}"
-          path: "fetch-${{ matrix.os }}.json"
+          name: "disc-${{ matrix.disc }}"
+          path: answers
+          retention-days: 90
+          if-no-files-found: warn
           overwrite: true
-          if-no-files-found: ignore
-      - name: Run the full CLI acceptance suite
-        id: suite
-        shell: bash
+
+  # The legs' answers together, against every pinned release.
+  cli-matrix:
+    name: cli-matrix (linux)
+    needs: [plan-media, disc]
+    if: needs.plan-media.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: freemkv, persist-credentials: false }
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: { python-version: '3.12' }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: media-plan, path: media-plan }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'disc-*', path: answers, merge-multiple: true }
+      - name: Compare with the pinned releases
         env:
-          B: ${{ secrets.FMKV_FIXTURES_BUCKET }}
-          FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
-          FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
-          RECORD_BASELINE: ${{ inputs.record_baseline }}
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          DISCS: ${{ inputs.trial && inputs.discs || needs.plan-media.outputs.legs }}
         run: |
-          set +e -uo pipefail
-          if [ -z "${FMKV_KEY_URL:-}" ] || [ -z "${FMKV_KEY_AUTH:-}" ]; then
-            echo "::error title=Key service not configured::FMKV_KEY_URL / FMKV_KEY_AUTH are unset, so the AACS fixtures (bd, uhd) cannot decrypt. Set them as repo secrets. The DVD would still pass, because CSS needs no key — do not read a green DVD as evidence the keys work."
-            exit 1
-          fi
-
-          BIN="$PWD/freemkv/target/${{ matrix.target }}/release/freemkv"
-          # Suite scratch on the work volume (the NVMe instance store), not the root disk.
-          export TMPDIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
-          [ -x "$BIN" ] || {
-            echo "::error title=CLI binary missing::expected a release build at $BIN"; exit 1; }
-
-          chmod +x ci/scripts/cli-acceptance.sh || true
-          BASELINE_ARGS=()
-          if [ "$RECORD_BASELINE" = "true" ]; then
-            BASELINE_ARGS=(--record-baseline --workspace historical-build)
-          fi
-          FMKV_MEDIA_CHECKS="$PWD/freemkv/tests/media_checks.py" \
-          FMKV_BIN="$BIN" \
-          FMKV_DVD_ISO="$ISO_DIR/dvd.iso" \
-          FMKV_BD_ISO="$ISO_DIR/bd.iso" \
-          FMKV_UHD_ISO="$ISO_DIR/uhd.iso" \
-          FMKV_HDDVD_ISO="$ISO_DIR/hddvd.iso" \
-          FMKV_SYN_M2TS_LPCM="$ISO_DIR/synthetic-m2ts-h264-bframes-lpcm16-lpcm24.m2ts" \
-          FMKV_SYN_MKV_ADTS="$ISO_DIR/synthetic-mkv-h264-aac-mp2-mp3.mkv" \
-          FMKV_SYN_MPG="$ISO_DIR/synthetic-mpg-mpeg2-interlaced-mp2-lpcm24.mpg" \
-          FMKV_BD_DAMAGE_PATCH="$ISO_DIR/bd-aacs-damage.patch.json" \
-          FMKV_KEYDB="$KEYDB_PATH" \
-          FMKV_HASHES="$PWD/cli-${{ matrix.os }}.txt" \
-            "$FMKV_FETCH_PYTHON" freemkv/tests/media_history.py \
-              --binary "$BIN" --harness ci/scripts/cli-acceptance.sh \
-              --bucket "$B" \
-              --plan-directory media-plan --target "${{ matrix.target }}" \
-              --out "release-comparison/${{ matrix.os }}" "${BASELINE_ARGS[@]}" \
-              2>&1 | tee "suite-${{ matrix.os }}.log"
-          rc=${PIPESTATUS[0]}
-
-          if [ "$rc" != 0 ]; then
-            echo "── every failing check on ${{ matrix.os }} ──"
-            grep -E '^  (FAIL|SKIP)' "suite-${{ matrix.os }}.log" || true
-            echo "──"
-          fi
-
-          if [ "$rc" != 0 ]; then
-            echo "::error title=CLI acceptance failed on ${{ matrix.os }}::the suite exited $rc — the FAIL/SKIP lines naming each check are in this step's log above"
-          fi
-          if [ "$RECORD_BASELINE" = "true" ]; then
-            LF_SHA=$("$FMKV_PYTHON" -c 'import json; print(json.load(open("freemkv/tests/media-baseline.json"))["history"][0]["revisions"]["libfreemkv"][:7])')
-          fi
-          echo "libfreemkv=$LF_SHA" >> "cli-${{ matrix.os }}.txt"
-          echo "── hashes recorded on ${{ matrix.os }} ──"
-          cat "cli-${{ matrix.os }}.txt"
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes \
+            --only-binary=:all: -r freemkv/tests/media-fetch-requirements.txt
+          rc=0
+          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_history.py --merge answers --discs "$DISCS" \
+            --bucket "$B" --plan-directory media-plan --out release-comparison/linux || rc=$?
+          cat release-comparison/linux/candidate/raw-hashes.txt
           exit $rc
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: "release-comparison-${{ matrix.os }}"
-          path: "release-comparison/${{ matrix.os }}"
+          name: release-comparison-linux
+          path: release-comparison/linux
           retention-days: 90
           if-no-files-found: error
           overwrite: true
-      # What record-media-evidence cross-checks against the jobs API and EC2.
-      - name: Leg identity
-        shell: bash
-        env:
-          C_TOOLCHAIN: ${{ steps.cenv.outputs.c_toolchain }}
-        run: |
-          "$FMKV_PYTHON" freemkv/tests/media_gate.py leg --leg "${{ matrix.os }}" --target "${{ matrix.target }}" \
-            --c-toolchain "$C_TOOLCHAIN" --out "leg-${{ matrix.os }}.json"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: "leg-${{ matrix.os }}"
-          path: "leg-${{ matrix.os }}.json"
-          overwrite: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: "cli-matrix-${{ matrix.os }}"
-          path: "cli-${{ matrix.os }}.txt"
-          overwrite: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
-        with:
-          name: "cli-suite-log-${{ matrix.os }}"
-          path: "suite-${{ matrix.os }}.log"
-          overwrite: true
 
-  # History is written for qa (and the dev reference epoch) only, never for a trial.
+  # History is written for qa only, never for a trial.
   archive-release-comparison:
     needs: [plan-media, cli-matrix]
     if: >-
       always() && needs.plan-media.outputs.run == 'true' && inputs.trial != true
-      && (github.ref == 'refs/heads/qa' || inputs.record_baseline == true)
+      && github.ref == 'refs/heads/qa'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -734,49 +483,36 @@ jobs:
     if: >-
       always() && needs.plan-media.outputs.run == 'true'
       && needs.cli-matrix.result == 'success'
-      && inputs.trial != true
-      && (inputs.record_baseline == true || needs.record-media-evidence.result == 'success')
+      && inputs.trial != true && needs.record-media-evidence.result == 'success'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: release-comparison-linux, path: history/release-comparison-linux }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: inputs.record_baseline == true
-        with: { name: media-plan, path: history/media-plan }
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ secrets.FMKV_RUNNER_ROLE }}
-          aws-region: us-west-2
       - name: Publish immutable history manifests beside the ISO fixtures
         env:
-          B: ${{ secrets.FMKV_FIXTURES_BUCKET }}
-          RECORD_BASELINE: ${{ inputs.record_baseline }}
-          PLAN_DIR: history/media-plan
-        run: |
-          if [ "$RECORD_BASELINE" = "true" ]; then
-            python3 tests/media_history.py --publish-baseline history --bucket "$B" \
-              --plan-directory "$PLAN_DIR"
-          else
-            python3 tests/media_history.py --publish history --bucket "$B"
-          fi
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_WRITE_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_WRITE_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+        run: python3 tests/media_history.py --publish history --bucket "$B"
 
   # Writes the evidence: an annotated tag media-evidence/<F>/<run_id> on an
   # orphan commit holding evidence.json and the built Cargo.lock.
   record-media-evidence:
-    needs: [plan-media, launch, cli-matrix]
+    needs: [plan-media, cli-matrix]
     if: >-
-      always() && needs.plan-media.outputs.run == 'true' && needs.launch.result == 'success'
+      always() && needs.plan-media.outputs.run == 'true'
       && needs.cli-matrix.result == 'success' && github.ref == 'refs/heads/qa'
-      && inputs.record_baseline != true && inputs.trial != true
+      && inputs.trial != true
     runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read
-      id-token: write
     outputs:
       tag: ${{ steps.record.outputs.tag }}
     steps:
@@ -789,23 +525,19 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: media-plan, path: media-plan }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: 'leg-*', path: legs, merge-multiple: true }
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: 'launch-*', path: legs, merge-multiple: true }
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        with:
-          role-to-assume: ${{ secrets.FMKV_RUNNER_ROLE }}
-          aws-region: us-west-2
+        with: { pattern: 'disc-*', path: answers, merge-multiple: true }
       - name: Record the evidence
         id: record
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 freemkv/tests/media_gate.py record --plan-directory media-plan --legs legs
+        run: |
+          mkdir legs && cp answers/*/leg-*.json legs/
+          python3 freemkv/tests/media_gate.py record --plan-directory media-plan --legs legs
 
   # The one media answer (I-1): green only if evidence was reused or written by this run.
   media-verdict:
-    needs: [plan-media, launch, cli-matrix, record-media-evidence, publish-media-history]
-    if: "${{ always() && inputs.record_baseline != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    needs: [plan-media, disc, cli-matrix, record-media-evidence, publish-media-history]
+    if: "${{ always() && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -825,31 +557,3 @@ jobs:
           TAG: ${{ needs.record-media-evidence.outputs.tag }}
           TRIAL: ${{ inputs.trial }}
         run: python3 freemkv/tests/media_gate.py verdict
-
-  baseline-epoch-verdict:
-    needs: [plan-media, launch, cli-matrix, publish-media-history]
-    if: always() && inputs.record_baseline == true
-    runs-on: ubuntu-24.04
-    steps:
-      - name: Verify reference-only epoch result
-        env:
-          PLAN: ${{ needs.plan-media.result }}
-          PLAN_RUN: ${{ needs.plan-media.outputs.run }}
-          LAUNCH: ${{ needs.launch.result }}
-          MATRIX: ${{ needs.cli-matrix.result }}
-          PUBLISH: ${{ needs.publish-media-history.result }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          for result in PLAN LAUNCH MATRIX PUBLISH; do
-            value="${!result}"
-            if [ "$value" != success ]; then
-              echo "::error title=Reference epoch incomplete::$result concluded $value"
-              exit 1
-            fi
-          done
-          if [ "$PLAN_RUN" != true ]; then
-            echo "::error title=Reference epoch not run::plan-media did not launch fresh media legs"
-            exit 1
-          fi
-          echo "1.8.4 Linux and Windows reference manifests were recorded. No candidate media verdict or reusable candidate evidence was produced."

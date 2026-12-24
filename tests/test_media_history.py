@@ -239,6 +239,48 @@ class ComparisonTests(unittest.TestCase):
                     history.publish_baseline(root, 'bucket', spec_path, '42', '1', plan_directory)
                 put.assert_not_called()
 
+    def suite_log(self, disc, *extra):
+        skips = [prefix for other, prefixes in history.SKIPS.items() if other != disc for prefix in prefixes]
+        return '\n'.join(['  PASS its own check', *(f'  SKIP {name} x)' for name in skips), *extra,
+                          'UNEXPECTED SKIP(S) — a check stopped running:'])
+
+    def test_one_disc_is_green_only_when_just_the_other_discs_are_skipped(self):
+        for disc in history.IMAGE:
+            with self.subTest(disc=disc):
+                log = self.suite_log(disc)
+                self.assertEqual(history.disc_problems(log, 1, disc), [])
+                self.assertTrue(history.disc_problems(log + '\n  FAIL BD output', 1, disc))
+                self.assertTrue(history.disc_problems(log + '\n  SKIP UHD iso rip, no key for this disc', 1, disc))
+                self.assertTrue(history.disc_problems(log + f'\n  SKIP {history.SKIPS[disc][0]} x)', 1, disc))
+                self.assertTrue(history.disc_problems(log, 2, disc), 'it stopped early')
+                self.assertTrue(history.disc_problems(log.replace('  SKIP ', '  PASS ', 1), 1, disc))
+
+    def test_every_disc_has_a_leg_an_image_and_its_skips(self):
+        discs = set(history.gate.legs(history.gate.load_policy()))
+        self.assertEqual(discs, set(history.IMAGE))
+        self.assertEqual(discs, set(history.SKIPS))
+
+    def test_legs_merge_only_when_they_agree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def leg(disc, **changes):
+                report = dict({field: field for field in history.SAME}, disc=disc, suite_exit=0,
+                              artifacts={'a4.mkv': {'sha256': 'same'}, f'{disc}.mkv': {'sha256': disc}})
+                report.update(changes)
+                history.save(root / disc / 'manifest.json', report)
+            leg('dvd')
+            leg('bd')
+            merged = history.merge(root, ['dvd', 'bd'])
+            self.assertEqual(set(merged['artifacts']), {'a4.mkv', 'dvd.mkv', 'bd.mkv'})
+            self.assertEqual(merged['suite_exit'], 0)
+            for changes in ({'suite_exit': 1}, {'binary_sha256': 'other'}, {'disc': 'uhd'},
+                            {'artifacts': {'a4.mkv': {'sha256': 'different'}}}):
+                with self.subTest(changes=changes):
+                    leg('bd', **changes)
+                    with self.assertRaises(ValueError):
+                        history.merge(root, ['dvd', 'bd'])
+
     def test_failed_suite_keeps_its_historical_answers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

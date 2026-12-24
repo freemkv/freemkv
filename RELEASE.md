@@ -58,7 +58,7 @@ gh workflow run qa.yml --repo freemkv/freemkv --ref qa -f sign_off=true
 ```
 
 It reuses evidence from an earlier run if nothing that affects a rip has changed,
-and otherwise rips the discs on an EC2 machine.
+and otherwise rips the discs on our own Linux machine.
 [`.github/QA.md`](.github/QA.md) says what it covers.
 
 If something is wrong, fix it on `dev` and go back to step 2.

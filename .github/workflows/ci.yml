@@ -547,8 +547,7 @@ jobs:
       - run: cargo test --release --tests ${{ matrix.features }}
         working-directory: freemkv
 
-  # The release-profile test builds on Windows, and the EC2 Windows leg's
-  # bootstrap parsed before qa can launch it. The installer is built and
+  # The release-profile test builds on Windows. The installer is built and
   # round-tripped by windows-app.yml on the same push.
   windows-build:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
@@ -557,14 +556,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
-      - name: Validate Windows bootstrap syntax
-        shell: powershell
-        run: |
-          $source = Get-Content freemkv/.github/runner-templates/user-data-windows.ps1 -Raw
-          $source = $source -replace '(?s)^<powershell>\s*', '' -replace '(?s)</powershell>\s*$', ''
-          $tokens = $null; $errors = $null
-          [System.Management.Automation.Language.Parser]::ParseInput($source, [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors.Count) { $errors | Format-List; throw 'Invalid Windows bootstrap syntax' }
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock

@@ -1,6 +1,6 @@
 {
   "schema": 4,
-  "revision": 6,
+  "revision": 7,
   "libraries": ["libfreemkv", "freemkv-engine", "freemkv-keysources"],
   "library_required": ["src/**", "build.rs", "Cargo.toml"],
   "library_inert": [".github/**", "tests/**", "benches/**", "examples/**", "docs/**", "*.md", "*.rst",
@@ -13,7 +13,7 @@
   "freemkv_modules": ["pipe", "keydb_fetch", "file_identity", "title_identity", "disc_copy_verdict", "sources", "rip_keys", "cli_stop", "artifact_lock", "plan_core"],
   "freemkv_test_modules": ["selection_test_fixtures"],
   "freemkv_crate_roots": ["src/main.rs", "src/lib.rs"],
-  "control_plane": [".github/workflows/qa.yml", ".github/scripts/exact-toolchain.sh", ".github/scripts/launch-media-runner.sh", ".github/runner-templates/**",
+  "control_plane": [".github/workflows/qa.yml", ".github/scripts/exact-toolchain.sh", ".github/scripts/open-disc.sh", ".github/scripts/disk-watch.sh",
                     "tests/media_gate.py", "tests/media_perf.py", "tests/media_fetch.py", "tests/media_checks.py",
                     "tests/media_canary.py", "tests/media_history.py", "tests/full_disc_qa.py", "tests/media-baseline.json",
                     "tests/media-gate-policy.json", "tests/media-fetch-requirements.txt"],
@@ -35,14 +35,21 @@
   },
   "closure_roots": ["ureq", "mimalloc", "libc", "tempfile"],
   "closure_skip": ["freemkv-unlock", "freemkv-i18n"],
-  "runner_name_re": "^ephemeral-(linux|windows)(-perf)?-(i-[0-9a-f]{8,17})$",
+  "runner_name_re": "^dispatcher-[0-9a-f]{12}-[0-9]+$",
+  "runner_labels": ["self-hosted", "linux-x86"],
+  "discs": ["dvd", "hddvd", "bd", "uhd"],
   "harness": {"repository": "freemkv/freemkv-ci", "sha": "d84cebe85373b0fdbd21d1cc75eff9705004f9b9"},
-  "launch": {
-    "linux": {"template": "freemkv-runner-linux", "types": ["c6id.4xlarge", "m6id.4xlarge", "c6id.8xlarge"],
-              "on_demand_only": true, "spot_max_price": "0.72", "on_demand_fallback": true}
+  "fixtures": {
+    "dvd.iso": {"etag": "\"654654f402c699e73b76fe4806dea131-804\"", "part_size": 8388608, "parts": 804, "size": 6743590912, "version_id": null},
+    "bd.iso": {"etag": "\"006f45b12b0824ba9843b2a61bb1bb47-4429\"", "part_size": 8388608, "parts": 4429, "size": 37151703040, "version_id": null},
+    "uhd.iso": {"etag": "\"d73b61430314815287cb592d085b9e8f-424\"", "part_size": 134217728, "parts": 424, "size": 56890556416, "version_id": null},
+    "hddvd.iso": {"etag": "\"8a3e436d5adb4d144a4700a9269f2203-2029\"", "part_size": 8388608, "parts": 2029, "size": 17018060800, "version_id": null},
+    "keydb.cfg": {"etag": "\"d4c2dd850823548b51124d2dff0692c0-1\"", "part_size": 24489617, "parts": 1, "size": 24489617, "version_id": null},
+    "synthetic-m2ts-h264-bframes-lpcm16-lpcm24.m2ts": {"etag": "\"7a3c7076ebdb5529ef64cf55d3e6d54d\"", "size": 8976384, "version_id": null},
+    "synthetic-mkv-h264-aac-mp2-mp3.mkv": {"etag": "\"0b206a63c6d879a1b72da8bf23b9b77f\"", "size": 2279020, "version_id": null},
+    "synthetic-mpg-mpeg2-interlaced-mp2-lpcm24.mpg": {"etag": "\"9fb8ae1a488a3359af1ea03ff79dd7af\"", "size": 4970496, "version_id": null},
+    "bd-aacs-damage.patch.json": {"etag": "\"2f30d62f96426fcbb8b715ac15297cea\"", "size": 756, "version_id": null}
   },
-  "fixtures": ["dvd.iso", "bd.iso", "uhd.iso", "hddvd.iso", "keydb.cfg",
-    "synthetic-m2ts-h264-bframes-lpcm16-lpcm24.m2ts", "synthetic-mkv-h264-aac-mp2-mp3.mkv", "synthetic-mpg-mpeg2-interlaced-mp2-lpcm24.mpg", "bd-aacs-damage.patch.json"],
   "canary": {"probes": [{"fixture": "uhd.iso"}]},
   "perf": {
     "enabled": false,

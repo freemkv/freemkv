@@ -18,6 +18,21 @@ METADATA = {'.mpls', '.clpi', '.ifo', '.bup', '.inf', '.bak', '.bdmv', '.bdjo',
             '.jar', '.png', '.jpg', '.jpeg', '.cer', '.tbl', '.aacs'}
 
 
+# Where the suite takes each disc from, and what it skips without it. A leg has one disc, so every
+# other disc's skips must be in its log, each once, and none of its own: together the legs skip nothing.
+IMAGE = {'dvd': 'FMKV_DVD_ISO', 'hddvd': 'FMKV_HDDVD_ISO', 'bd': 'FMKV_BD_ISO', 'uhd': 'FMKV_UHD_ISO'}
+SKIPS = {
+    'dvd': ('DVD main-title rip (no fixture', 'selection matrix (needs', 'format matrix (needs',
+            'dir:// source matrix (needs', 'round-trips (needs', 'A1 real DVD leg (needs'),
+    'hddvd': ('HD-DVD main-title rip (no fixture',),
+    'bd': ('BD main-title rip (no fixture', 'A2 BD m2ts DTS (needs', 'A6 AACS damage leg (needs bd.iso'),
+    'uhd': ('UHD main-title rip (no fixture', 'A2 UHD m2ts DTS (needs'),
+}
+# What every leg of one run must agree on before their answers count as one.
+SAME = ('schema', 'run_id', 'target', 'version', 'revisions', 'lock_sha256', 'binary_sha256', 'fixtures',
+        'harness', 'hash_method', 'rustc', 'ffmpeg')
+
+
 def sha256(path):
     with path.open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -106,9 +121,9 @@ def save(path, data):
 
 
 def download_manifest(bucket, key, destination):
-    # The fixture-fetch venv has pinned boto3 on both EC2 operating systems.
+    # The store (endpoint, region, key) comes from the environment.
     import boto3
-    boto3.client('s3', region_name='us-west-2').download_file(bucket, key, str(destination))
+    boto3.client('s3').download_file(bucket, key, str(destination))
 
 
 def build_baseline(workspace, spec, target):
@@ -177,12 +192,13 @@ def historical_manifest(bucket, spec, target, identity, destination):
     return report
 
 
-def run_suite(binary, harness, destination, identity):
+def run_suite(binary, harness, destination, identity, images=None):
     # The existing harness retains its scratch files until hashes have been saved, then we clean them.
     destination = destination.resolve()
     with tempfile.TemporaryDirectory(prefix='media-history-') as scratch:
         env = dict(os.environ, FMKV_BIN=binary.resolve().as_posix(), FMKV_KEEP_SCRATCH='1',
-                   TMPDIR=scratch.replace('\\', '/'), FMKV_HASHES=(destination / 'raw-hashes.txt').as_posix())
+                   TMPDIR=scratch.replace('\\', '/'), FMKV_HASHES=(destination / 'raw-hashes.txt').as_posix(),
+                   **(images or {}))
         destination.mkdir(parents=True, exist_ok=True)
         with (destination / 'suite.log').open('w') as log:
             with subprocess.Popen(['bash', harness.resolve().as_posix()], env=env,
@@ -199,13 +215,23 @@ def run_suite(binary, harness, destination, identity):
     return report
 
 
+def disc_problems(log, suite_exit, disc):
+    """Why a one-disc run of the suite is not green: [] when all of the disc's own checks ran and passed."""
+    failed = re.findall(r'^  FAIL (.*)$', log, re.M)
+    skipped = re.findall(r'^  SKIP (.*)$', log, re.M)
+    others = [prefix for other, prefixes in SKIPS.items() if other != disc for prefix in prefixes]
+    problems = [f'failed: {name}' for name in failed]
+    problems += [f'unexpected skip: {name}' for name in skipped if not name.startswith(tuple(others))]
+    problems += [f'the suite did not name once what it skips without the other discs: {prefix}'
+                 for prefix in others if sum(name.startswith(prefix) for name in skipped) != 1]
+    # The suite fails a run with skips; any other end means it stopped early.
+    if suite_exit != 1 or not re.search(r'^  PASS ', log, re.M) or 'UNEXPECTED SKIP(S)' not in log:
+        problems.append(f'the suite ended with {suite_exit} before its summary')
+    return problems
+
+
 def run(args):
-    spec = json.loads(args.baseline.read_text())
-    history = spec['history']
-    if not history or len({entry['version'] for entry in history}) != len(history):
-        raise ValueError('media history must contain unique released versions')
-    if any(not gate.valid_revisions(entry['revisions']) for entry in history):
-        raise ValueError('media history must pin all six release revisions')
+    """One disc's leg: the suite with this disc alone, and its answers."""
     plan = json.loads((args.plan_directory / 'evidence.json').read_text())
     identity = {'schema': 1, 'run_id': os.environ.get('GITHUB_RUN_ID'),
                 'hash_method': 'framecrc-copyts-stream-and-chapter-metadata-v2',
@@ -215,35 +241,76 @@ def run(args):
                 'rustc': subprocess.check_output(['rustc', '-Vv'], text=True),
                 'ffmpeg': subprocess.check_output(['ffmpeg', '-version'], text=True).splitlines()[0]}
     if args.record_baseline:
-        return record_baseline(args, spec, plan, identity)
-    baselines = {entry['version']: historical_manifest(args.bucket, entry, args.target,
-                 identity, args.out / entry['version'] / 'manifest.json') for entry in history}
+        return record_baseline(args, json.loads(args.baseline.read_text()), plan, identity)
     version = subprocess.check_output([str(args.binary.resolve()), 'version'], text=True).strip()
+    absent = {name: f'/nonexistent/{disc}.iso' for disc, name in IMAGE.items() if disc != args.disc}
+    report = run_suite(args.binary, args.harness, args.out,
+                       dict(identity, version=version, revisions=plan['revisions'],
+                            lock_sha256=plan['lock_sha256'], disc=args.disc), images=absent)
+    problems = disc_problems((args.out / 'suite.log').read_text(), report['suite_exit'], args.disc)
+    for problem in problems:
+        print(f'::error title=Disc {args.disc}::{problem}')
+    report['suite_exit'] = int(bool(problems))
+    save(args.out / 'manifest.json', report)
+    return report['suite_exit']
+
+
+def merge(parts, discs):
+    """The legs' answers as one. Files every leg makes (the synthetic ones) must be the same in each."""
+    reports = {disc: json.loads((parts / disc / 'manifest.json').read_text()) for disc in discs}
+    first, artifacts = reports[discs[0]], {}
+    for disc, report in reports.items():
+        if report.get('disc') != disc or report.get('suite_exit') != 0 or not report.get('artifacts'):
+            raise ValueError(f'the {disc} leg has no green answer')
+        for field in SAME:
+            if report.get(field) != first.get(field):
+                raise ValueError(f'the {disc} leg differs in {field} from the {discs[0]} leg')
+        for name, answer in report['artifacts'].items():
+            if artifacts.setdefault(name, answer) != answer:
+                raise ValueError(f'{name} is not the same in every leg (seen in {disc})')
+    return dict({field: first.get(field) for field in SAME}, suite_exit=0, artifacts=artifacts,
+                run_attempt=os.environ.get('GITHUB_RUN_ATTEMPT'), discs=list(discs))
+
+
+def compare_with_history(args, discs, every_disc):
+    """Merge the legs and compare them with every pinned release. Without all discs (a trial) only the
+    files the discs at hand make are compared."""
+    history = json.loads(args.baseline.read_text())['history']
+    if not history or len({entry['version'] for entry in history}) != len(history):
+        raise ValueError('media history must contain unique released versions')
+    if any(not gate.valid_revisions(entry['revisions']) for entry in history):
+        raise ValueError('media history must pin all six release revisions')
+    candidate = merge(args.merge, discs)
+    save(args.out / 'candidate' / 'manifest.json', candidate)
+    (args.out / 'candidate' / 'Cargo.lock').write_bytes((args.plan_directory / 'Cargo.lock').read_bytes())
+    lines = {line for disc in discs for line in (args.merge / disc / 'raw-hashes.txt').read_text().splitlines()}
+    (args.out / 'candidate' / 'raw-hashes.txt').write_text(
+        ''.join(f'{line}\n' for line in sorted(lines, key=lambda line: line.split('  ', 1)[-1])))
+    version = candidate['version']
+
     def version_parts(value):
         return tuple(int(part) for part in value.split('.'))
     if any(version_parts(entry['version']) >= version_parts(version) for entry in history):
         raise ValueError('media history must contain only earlier released versions')
-    candidate = run_suite(args.binary, args.harness, args.out / 'candidate',
-                          dict(identity, version=version, revisions=plan['revisions'],
-                               lock_sha256=plan['lock_sha256']))
-    (args.out / 'candidate' / 'Cargo.lock').write_bytes((args.plan_directory / 'Cargo.lock').read_bytes())
-    if os.environ.get('FMKV_HASHES'):
-        Path(os.environ['FMKV_HASHES']).write_bytes((args.out / 'candidate/raw-hashes.txt').read_bytes())
     comparisons = {}
     for entry in history:
         old_version = entry['version']
-        comparison = compare(baselines[old_version]['artifacts'], candidate['artifacts'],
-                             entry['expected_differences'])
+        old = historical_manifest(args.bucket, entry, candidate['target'], candidate,
+                                  args.out / old_version / 'manifest.json')['artifacts']
+        expected = entry['expected_differences']
+        if not every_disc:
+            old = {name: answer for name, answer in old.items() if name in candidate['artifacts']}
+            expected = {name: why for name, why in expected.items() if name in candidate['artifacts']}
+        comparison = compare(old, candidate['artifacts'], expected)
         comparisons[old_version] = comparison
         save(args.out / f'comparison-{old_version}.json', comparison)
-        print(f"{old_version} → {version}: {len(comparison['differences'])} changed outputs; "
-              f"{len(comparison['container_only'])} container-only changes; "
+        print(f"{old_version} → {version}: {len(old)} files compared; {len(comparison['differences'])} changed "
+              f"outputs; {len(comparison['container_only'])} container-only changes; "
               f"{len(comparison['unexpected'])} unexplained changes")
         for name in comparison['unexpected']:
             print(f'UNEXPECTED against {old_version}: {name}')
     save(args.out / 'comparison.json', {'comparisons': comparisons})
-    return int(bool(candidate['suite_exit'] or any(c['unexpected'] or c['stale_exceptions']
-                                                  for c in comparisons.values())))
+    return int(any(c['unexpected'] or c['stale_exceptions'] for c in comparisons.values()))
 
 
 def archive(directory, run_id, attempt, post=gate.gh_post):
@@ -277,14 +344,14 @@ def publish(directory, bucket):
                f"{report['target']}/{digest}.json")
         command = ['aws', 's3api', 'put-object', '--bucket', bucket, '--key', key,
                    '--body', str(path), '--content-type', 'application/json',
-                   '--if-none-match', '*', '--region', 'us-west-2']
+                   '--if-none-match', '*']
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode:
             # An Actions retry can encounter its own immutable object. Verify it byte for byte.
             with tempfile.TemporaryDirectory() as scratch:
                 existing = Path(scratch) / 'manifest.json'
                 subprocess.run(['aws', 's3api', 'get-object', '--bucket', bucket, '--key', key,
-                                str(existing), '--region', 'us-west-2'], check=True,
+                                str(existing)], check=True,
                                stdout=subprocess.DEVNULL)
                 if sha256(existing) != digest:
                     raise ValueError(f'published answer differs: {key}')
@@ -339,13 +406,13 @@ def publish_baseline(directory, bucket, spec_path=Path(__file__).with_name('medi
         key = f"media-history/v1/{report['version']}/{report['target']}/{digest}.json"
         result = subprocess.run(['aws', 's3api', 'put-object', '--bucket', bucket, '--key', key,
                                  '--body', str(path), '--content-type', 'application/json',
-                                 '--if-none-match', '*', '--region', 'us-west-2'],
+                                 '--if-none-match', '*'],
                                 capture_output=True, text=True)
         if result.returncode:
             with tempfile.TemporaryDirectory() as scratch:
                 existing = Path(scratch) / 'manifest.json'
                 subprocess.run(['aws', 's3api', 'get-object', '--bucket', bucket, '--key', key,
-                                str(existing), '--region', 'us-west-2'], check=True,
+                                str(existing)], check=True,
                                stdout=subprocess.DEVNULL)
                 if sha256(existing) != digest:
                     raise ValueError(f'published baseline differs: {key}')
@@ -366,6 +433,9 @@ def main():
     parser.add_argument('--out', type=Path, default=Path('release-comparison'))
     parser.add_argument('--workspace', type=Path, default=Path('historical-build'))
     parser.add_argument('--target')
+    parser.add_argument('--disc', choices=tuple(IMAGE), help='run the suite with this disc alone')
+    parser.add_argument('--merge', type=Path, help="the directory with every leg's answers, one per disc")
+    parser.add_argument('--discs', type=json.loads, help='the legs to merge, as JSON (default: the policy)')
     args = parser.parse_args()
     if args.archive:
         archive(args.archive, os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT'])
@@ -378,6 +448,12 @@ def main():
                          os.environ.get('GITHUB_RUN_ID'), os.environ.get('GITHUB_RUN_ATTEMPT'),
                          args.plan_directory)
         return 0
+    if args.merge:
+        every = gate.legs(gate.load_policy())
+        discs = args.discs or every
+        return compare_with_history(args, discs, set(discs) == set(every))
+    if not args.disc and not args.record_baseline:
+        parser.error('--disc, --merge or --record-baseline')
     return run(args)
 
 
