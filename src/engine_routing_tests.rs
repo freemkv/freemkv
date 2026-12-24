@@ -2630,7 +2630,7 @@ fn a_claimed_file_to_replace_survives_a_title_that_never_wrote() {
 #[test]
 fn a_replaced_image_comes_back_unless_the_new_one_holds_data() {
     let none = |_: &fe::Mapfile| false;
-    for what in ["nothing", "started", "read", "read and told", "no room"] {
+    for what in ["nothing", "started", "read", "no room"] {
         let dir = scratch_dir("image-replace");
         let (image, map) = (dir.join("x.iso"), dir.join("x.iso.mapfile"));
         let earlier = [
@@ -2662,10 +2662,10 @@ fn a_replaced_image_comes_back_unless_the_new_one_holds_data() {
             }
             new.flush().unwrap();
         }
-        if what == "read and told" {
-            run.holds_data();
-            assert_eq!(files_in(&dir), ["x.iso", "x.iso.mapfile"], "{what}");
-        }
+        // It waits until the run ends, whatever the new image holds by then.
+        let waits = dir.join("x.replaced.iso").exists();
+        assert_eq!(waits, what != "no room", "{what}");
+        assert_eq!(run.replacing(), waits, "{what}");
         drop(run);
         if ["nothing", "started"].contains(&what) {
             assert_eq!(files_in(&dir), earlier.map(|(name, _)| name), "{what}");
@@ -2698,4 +2698,44 @@ fn a_lone_mapfile_comes_back_and_a_foreign_image_is_refused() {
     assert!(super::RunImage::claim(&image, &none, false, 0, &ui).is_err());
     assert_eq!(files_in(&dir), ["x.iso", "x.iso.mapfile"]);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Stopped dead after any step of a replacement, or of putting the earlier image back, every
+// image that holds something has its own mapfile, and the next replacement loses nothing.
+#[test]
+fn an_image_has_its_own_mapfile_wherever_a_replacement_stops() {
+    let none = |_: &fe::Mapfile| false;
+    let there = |path: &std::path::Path| std::fs::read_to_string(path).unwrap_or_default();
+    for (from, to) in [("x.iso", "x.replaced.iso"), ("x.replaced.iso", "x.iso")] {
+        for steps in 0..=super::MOVE_IMAGE.len() {
+            let what = format!("{from}, {steps} steps");
+            let dir = scratch_dir("image-crash");
+            std::fs::write(dir.join(from), "earlier").unwrap();
+            std::fs::write(dir.join(format!("{from}.mapfile")), "map of earlier").unwrap();
+            for step in &super::MOVE_IMAGE[..steps] {
+                step(&dir.join(from), &dir.join(to)).unwrap();
+            }
+            let intact = || {
+                let whole = |name: &&str| {
+                    let map = there(&dir.join(format!("{name}.mapfile")));
+                    let image = there(&dir.join(name));
+                    assert!(
+                        image.is_empty() || map == format!("map of {image}"),
+                        "{what}"
+                    );
+                    image == "earlier"
+                };
+                [from, to].iter().filter(|name| whole(name)).count()
+            };
+            assert_eq!(intact(), 1, "{what}");
+            // The run after the crash, stopped before it reads anything.
+            let ui = UiSink(Arc::new(RunState::default()));
+            let image = dir.join("x.iso");
+            let run = super::RunImage::claim(&image, &none, true, 0, &ui).expect(&what);
+            assert_eq!(there(&image), "", "{what}");
+            drop(run);
+            assert_eq!(intact(), 1, "{what}: after the next run");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }

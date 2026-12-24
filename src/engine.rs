@@ -3543,8 +3543,6 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 locked: true,
                 ..fe::RunWith::default()
             };
-            let ui = sink;
-            let sink = &ImageSink { ui, image: &image };
             let copied = match fe::run_with(&plan, with, sink) {
                 Ok(fe::Report::Image { copy, names, .. }) => Ok((copy, names)),
                 Ok(_) => Err(libfreemkv::Error::StreamUrlInvalid {
@@ -3552,7 +3550,10 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 }),
                 Err(e) => Err(e),
             };
-            let halted = matches!(&copied, Ok((r, _)) if r.halted);
+            // With nothing read no image is kept, though an earlier one may be back.
+            let halted = copied
+                .as_ref()
+                .is_ok_and(|(r, _)| r.halted && !recovery_produced_no_data(r.bytes_good));
             let res = copied
                 .map_err(|e| failed_with("image decrypt failed", &e))
                 .and_then(|(result, names)| {
@@ -3964,6 +3965,12 @@ fn free_image(
             ),
         );
     }
+    let left = waiting_name(plain, 1);
+    if is_there(&left) {
+        let left = left.display();
+        let line = format!("{left} is the earlier image from a run that did not end.");
+        fe::Sink::log(sink, fe::Level::Warn, &line);
+    }
     (path(n), replaces(n))
 }
 
@@ -4026,73 +4033,63 @@ fn copy_sidecars(from: &std::path::Path, to: &std::path::Path) -> std::io::Resul
     Ok(())
 }
 
-/// An earlier image that is being replaced, moved to a name of its own until the new one holds
-/// data. An image never stands without the sidecars that describe it, wherever a crash falls:
-/// copies of them are at its next name before it moves there, and the ones it leaves go after.
-struct Earlier {
-    place: std::path::PathBuf,
-    kept: std::path::PathBuf,
+/// The steps that move an image, in the order that never leaves one without the sidecars that
+/// describe it, wherever a crash falls: copies of them are at its next name before it is, and
+/// the ones it leaves go after it. A mapfile may move alone, its image gone.
+const MOVE_IMAGE: [fn(&std::path::Path, &std::path::Path) -> std::io::Result<()>; 3] = [
+    copy_sidecars,
+    |from, to| match is_there(from) {
+        true => std::fs::rename(from, to),
+        false => Ok(()),
+    },
+    |from, _| remove_image(from),
+];
+
+fn move_image(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if is_there(to) {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    MOVE_IMAGE.iter().try_for_each(|step| step(from, to))
 }
 
-impl Earlier {
-    // Moves what is at `place` away. On an error it is all still there.
-    fn new(place: &std::path::Path) -> std::io::Result<Self> {
-        if place.exists() {
-            // One that is read-only, or on Windows open elsewhere, is refused here.
-            std::fs::OpenOptions::new().write(true).open(place)?;
-        }
-        let dir = place.parent().unwrap_or(std::path::Path::new(""));
-        let stem = place.file_stem().unwrap_or_default().to_string_lossy();
-        let name = |n| dir.join(format!("{}.iso", numbered(&format!("{stem}.replaced"), n)));
-        let free = |image: &std::path::PathBuf| {
-            !is_there(image) && !SIDECARS.iter().any(|ext| is_there(&sidecar(image, ext)))
-        };
-        let kept = (1..=u32::MAX).map(name).find(free);
-        let earlier = Earlier {
-            place: place.to_path_buf(),
-            kept: kept.ok_or(std::io::ErrorKind::AlreadyExists)?,
-        };
-        let moved = copy_sidecars(place, &earlier.kept).and_then(|()| {
-            match is_there(place) {
-                true => std::fs::rename(place, &earlier.kept),
-                // Only a mapfile, whose image is gone.
-                false => Ok(()),
-            }
-        });
-        if let Err(e) = moved {
-            if !is_there(&earlier.kept) {
-                let _ = remove_image(&earlier.kept);
-            }
-            return Err(e);
-        }
-        if let Err(e) = remove_image(place) {
-            earlier.put_back()?;
-            return Err(e);
-        }
-        Ok(earlier)
-    }
+// Where the image at `image` waits while it is replaced: the `n`th such name.
+fn waiting_name(image: &std::path::Path, n: u32) -> std::path::PathBuf {
+    let stem = image.file_stem().unwrap_or_default().to_string_lossy();
+    image.with_file_name(format!("{}.iso", numbered(&format!("{stem}.replaced"), n)))
+}
 
-    // Moves it back to its place, which must be empty again.
-    fn put_back(&self) -> std::io::Result<()> {
-        if is_there(&self.place) {
-            return Err(std::io::ErrorKind::AlreadyExists.into());
-        }
-        copy_sidecars(&self.kept, &self.place)?;
-        if is_there(&self.kept) {
-            std::fs::rename(&self.kept, &self.place)?;
-        }
-        remove_image(&self.kept)
+// Moves the image at `place` to the first free such name. On an error it is still in place.
+fn set_aside(place: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    if place.exists() {
+        // One that is read-only, or on Windows open elsewhere, is refused here.
+        std::fs::OpenOptions::new().write(true).open(place)?;
     }
+    let free = |image: &std::path::PathBuf| {
+        !is_there(image) && !SIDECARS.iter().any(|ext| is_there(&sidecar(image, ext)))
+    };
+    let mut names = (1..=u32::MAX).map(|n| waiting_name(place, n));
+    let kept = names.find(free).ok_or(std::io::ErrorKind::AlreadyExists)?;
+    if let Err(e) = move_image(place, &kept) {
+        if is_there(&kept) {
+            move_image(&kept, place)?;
+        } else {
+            let _ = remove_image(&kept);
+        }
+        return Err(e);
+    }
+    Ok(kept)
 }
 
 /// The image a run writes, claimed under its lock: a new, empty one the engine may truncate, or
-/// one to go on with. An earlier image it replaces is kept aside, and is back in its place
-/// if the run ends without any data. Dropped while still empty, a new one is taken back.
+/// one to go on with. An earlier image it replaces waits aside until the run ends: then it goes
+/// if the new one holds data, and is back in its place if not. Dropped while still empty, a new
+/// one is taken back.
 struct RunImage {
     path: std::path::PathBuf,
     /// This run made it, so this run may delete it.
     made: bool,
-    earlier: Mutex<Option<Earlier>>,
+    /// Where the earlier image waits.
+    earlier: Option<std::path::PathBuf>,
     ui: UiSink,
 }
 
@@ -4109,21 +4106,19 @@ impl RunImage {
         let mut image = RunImage {
             path: path.to_path_buf(),
             made: false,
-            earlier: Mutex::new(None),
+            earlier: None,
             ui: UiSink(ui.0.clone()),
         };
         if goes_on(path, ours) {
             return Ok(image);
         }
         if replace && (is_there(path) || is_there(&fe::mapfile_path_for(path))) {
-            let earlier = Earlier::new(path).map_err(failed)?;
-            image.earlier = Mutex::new(Some(earlier));
+            let kept = set_aside(path).map_err(failed)?;
             let dir = path.parent().unwrap_or(std::path::Path::new(""));
             let free = crate::platform::free_space_bytes(&dir.to_string_lossy());
-            if free.is_some_and(|free| free < size) {
-                // There is no room for both: replacing it is what the user asked for.
-                image.holds_data();
-            }
+            // Without room for both it goes now: replacing it is what the user asked for.
+            let room = free.is_some_and(|free| free >= size);
+            image.earlier = (room || remove_image(&kept).is_err()).then_some(kept);
         }
         match std::fs::File::create_new(path) {
             Ok(_) => image.made = true,
@@ -4138,22 +4133,9 @@ impl RunImage {
         Ok(image)
     }
 
-    // The new image stands for itself now: the earlier one goes, and its room is free.
-    fn holds_data(&self) {
-        let earlier = self
-            .earlier
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(earlier) = earlier
-            && let Err(e) = remove_image(&earlier.kept)
-        {
-            self.say(&format!("{}: {e}", earlier.kept.display()));
-        }
-    }
-
-    fn say(&self, line: &str) {
-        fe::Sink::log(&self.ui, fe::Level::Warn, line);
+    // Whether an earlier image comes back if this one ends without data.
+    fn replacing(&self) -> bool {
+        self.earlier.is_some()
     }
 }
 
@@ -4161,56 +4143,27 @@ impl Drop for RunImage {
     fn drop(&mut self) {
         let map = fe::Mapfile::load(&fe::mapfile_path_for(&self.path));
         let good = map.as_ref().is_ok_and(|map| map.stats().bytes_good > 0);
-        if good {
-            return self.holds_data();
-        }
-        let earlier = self
-            .earlier
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        let empty = std::fs::metadata(&self.path).is_ok_and(|image| image.len() == 0);
-        // With the earlier image aside, a new one of any length holds nothing but zeros, if
-        // its mapfile can say so.
+        // A mapfile that is there but does not load cannot say that the image holds nothing.
         let unknown = map.is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound);
-        if self.made && (empty || (earlier.is_some() && !unknown)) {
+        let empty = std::fs::metadata(&self.path).is_ok_and(|image| image.len() == 0);
+        if self.made && !good && (empty || (self.replacing() && !unknown)) {
             let _ = remove_image(&self.path);
         }
-        let Some(earlier) = earlier else { return };
-        let (place, kept) = (earlier.place.display(), earlier.kept.display());
-        match earlier.put_back() {
-            Ok(()) => self.say(&format!(
-                "Nothing was read: {place} is the earlier one again."
-            )),
-            Err(e) => self.say(&format!("{place}: {e}. The earlier one is now {kept}")),
+        let Some(kept) = self.earlier.take() else {
+            return;
+        };
+        let done = match good {
+            true => remove_image(&kept),
+            false => move_image(&kept, &self.path),
+        };
+        // Say where it is now, if it is not gone.
+        let waits = is_there(&kept);
+        if waits || (!good && is_there(&self.path)) {
+            let at = if waits { &kept } else { &self.path };
+            let why = done.err().map_or_else(String::new, |e| format!(" ({e})"));
+            let line = format!("The earlier image is {}{why}", at.display());
+            fe::Sink::log(&self.ui, fe::Level::Warn, &line);
         }
-    }
-}
-
-/// The run's sink while an image is written: the first good data ends the wait of the image
-/// it replaces.
-struct ImageSink<'a> {
-    ui: &'a UiSink,
-    image: &'a RunImage,
-}
-
-impl fe::Sink for ImageSink<'_> {
-    fn log(&self, level: fe::Level, msg: &str) {
-        fe::Sink::log(self.ui, level, msg);
-    }
-    fn progress(&self, p: &fe::Progress) {
-        fe::Sink::progress(self.ui, p);
-    }
-    fn should_cancel(&self) -> bool {
-        fe::Sink::should_cancel(self.ui)
-    }
-    fn event(&self, e: &fe::Event<'_>) {
-        if let fe::Event::Pass(pass) = e
-            && pass.bytes_good_total > 0
-        {
-            self.image.holds_data();
-        }
-        fe::Sink::event(self.ui, e);
     }
 }
 
@@ -4511,8 +4464,6 @@ fn run_disc_scanning(
                 locked: true,
                 ..fe::RunWith::default()
             };
-            let ui = sink;
-            let sink = &ImageSink { ui, image: &image };
             let (result, names) = match fe::run_with(&plan, with, sink) {
                 Ok(fe::Report::Image {
                     recovery: Some(r),
@@ -4529,7 +4480,14 @@ fn run_disc_scanning(
             // Read phase done: the deliverable (ISO) or the mux source is on disk,
             // so the drive is no longer needed — eject now, exactly like autorip
             // (which ejects at read-complete and muxes from the staged ISO).
-            end_drive(session, req.auto_eject, ui);
+            end_drive(session, req.auto_eject, sink);
+
+            // The earlier image comes back, so this run keeps neither an ISO nor progress.
+            if image.replacing() && recovery_produced_no_data(result.good_bytes) {
+                halted = false;
+                let unread = result.unreadable_bytes;
+                return Err(crate::disc_copy_verdict::iso_no_data_error(unread));
+            }
 
             // Recovery verdicts are checked for BOTH output kinds, before the
             // want_iso split — the recovered image is kept in every case, so an
@@ -4558,7 +4516,7 @@ fn run_disc_scanning(
                 return Err("Recovery produced no readable data — nothing to mux.".into());
             }
             let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
-            let mux = mux_staged_titles(req, &iso_path, disc, set, &indices, &label, ui, state);
+            let mux = mux_staged_titles(req, &iso_path, disc, set, &indices, &label, sink, state);
             // The staged image is only disposable once the titles it was staged
             // for actually landed. `state.cancel` is the flag the Stop button
             // sets, read directly rather than inferred from the mux's summary.
