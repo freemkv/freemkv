@@ -531,6 +531,78 @@ fn a_sweep_whose_drive_faults_and_cannot_be_found_again_fails() {
     assert!(files_ending(&rip.job_path, ".mkv").is_empty());
 }
 
+// A drive lost mid-sweep comes back as a new one, on which the disc was never scanned. Where the
+// first one read through the AACS host key, only a scan makes the new one remove the bus
+// encryption: this one has no host certificate to do it with, so nothing more is read from it.
+#[test]
+fn a_drive_back_after_a_fault_goes_on_only_if_it_reads_the_disc_as_the_first_did() {
+    let _guard = state_lock();
+    for (name, host_key) in [("back-plain", false), ("back-host-key", true)] {
+        let device = format!("synthetic-{name}-{}", std::process::id());
+        let rip = synthetic_rip_in(
+            name,
+            true,
+            false,
+            |t, fx| {
+                let (start, sectors) = fx.img.files[3];
+                let bad = start + sectors / 2;
+                t.rule(
+                    move |cdb| {
+                        if cdb[0] != 0x28 {
+                            return false;
+                        }
+                        let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
+                        let len = u32::from(u16::from_be_bytes([cdb[7], cdb[8]]));
+                        lba <= bad && bad < lba + len.max(1)
+                    },
+                    libfreemkv::test_util::FakeMode::Fault,
+                )
+            },
+            |_, fx| {
+                let (fresh, _) = FakeTransport::new();
+                let fresh = fresh.with_image(fx.img.image.clone());
+                SCAN_DRIVE.with(|slot| {
+                    *slot.borrow_mut() = Some(libfreemkv::Drive::from_transport(Box::new(fresh)))
+                });
+                super::session::REDISCOVERED
+                    .with(|slot| *slot.borrow_mut() = Some("/nonexistent/back-again".into()));
+                if host_key {
+                    // What a scan through the host certificate records of a bus-encrypted disc.
+                    let mut session = take_session(&device).unwrap();
+                    let disc = session.disc.as_mut().unwrap();
+                    let aacs = disc.aacs.as_mut().unwrap();
+                    aacs.bus_encryption = true;
+                    aacs.volume_id = crate::ku_fixture::VID;
+                    let route = disc.bus_route(&session.drive);
+                    assert_eq!(route, Some(libfreemkv::BusRoute::HostCert));
+                    store_session(&device, session);
+                }
+            },
+            |c| {
+                c.max_retries = 1;
+                c.transport_recovery_delay_secs = 0;
+            },
+        );
+        SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+        let maps = files_ending(&rip.job_path, ".mapfile");
+        assert_eq!(maps.len(), 1, "{name}: what was read stays resumable");
+        let stats = freemkv_engine::Mapfile::load(&maps[0]).unwrap().stats();
+        assert!(stats.bytes_good > 0, "{name}");
+        if host_key {
+            assert_eq!(rip.row.status, "error", "{name}: {}", rip.trace);
+            assert!(stats.bytes_pending > 0, "{name}: {stats:?}");
+            assert!(
+                rip.trace.contains("new start goes on from what was read"),
+                "{}",
+                rip.trace
+            );
+        } else {
+            assert_eq!(rip.row.status, "done", "{name}: {}", rip.row.last_error);
+            assert!(rip.trace.contains("resuming from mapfile"), "{}", rip.trace);
+        }
+    }
+}
+
 // A hand-off to the mux worker that does not land falls back to muxing the staged image
 // inline, for a one-title plan.
 #[test]
