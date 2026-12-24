@@ -271,6 +271,7 @@ jobs:
           mkdir -p /tmp/changelog/tests
           for f in CHANGELOG.md tests/changelog_coverage.rs; do
             gh api -H 'Accept: application/vnd.github.raw+json' "repos/freemkv/freemkv/contents/$f?ref=$sha" > "/tmp/changelog/$f" \
+              && [ -s "/tmp/changelog/$f" ] \
               || { echo "::error::freemkv: cannot read $f at ${sha:0:7}"; exit 1; }
           done
           CARGO_MANIFEST_DIR=/tmp/changelog rustc --edition 2024 --test /tmp/changelog/tests/changelog_coverage.rs -o /tmp/changelog/check

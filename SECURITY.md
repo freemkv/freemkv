@@ -45,6 +45,9 @@ behind each claim:
   - **`freemkv info --share`:** posts your drive's profile to GitHub, and only
     after you answer yes to its question.
   - **Server:** webhooks, and other Library servers you connect it to.
+  - **`network://` streams** (command line, and the server's network output): the
+    video goes to, or is accepted from, the address you give, over plain TCP without
+    encryption or a password. Use it only on a network you trust.
 
   TLS connections go through `ureq`/`rustls`, which validates certificates by
   default (`info --share` uses the system's `curl`). Answers are treated as

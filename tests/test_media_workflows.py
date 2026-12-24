@@ -754,7 +754,7 @@ class PromoteTests(GhHarness):
         sha = 'd' * 40
         key = f'repos/freemkv/freemkv/contents/CHANGELOG.md?ref={sha}'
         for what, answer, ok in (('tagged', '- a line (CLI, app, server)\n', True),
-                                 ('untagged', '- UNTAGGED\n', False), ('unreadable', 502, False)):
+                                 ('untagged', '- UNTAGGED\n', False), ('empty', '', False), ('unreadable', 502, False)):
             routes = {key: answer,
                       f'repos/freemkv/freemkv/contents/tests/changelog_coverage.rs?ref={sha}': '// the test\n'}
             with self.subTest(what):

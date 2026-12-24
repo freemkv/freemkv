@@ -28,7 +28,10 @@ commit that `dev` does not have.
   users. The release publishes them on the website.
 - The same version in every repository's `Cargo.toml`. It may still be the last
   one: the release sets the new version, the dependency tags and the lock files.
-- CI green on `dev` in every repository.
+- CI green on `dev` in every repository, and here also the package builds: `Release`,
+  `Debian package`, `AppImage`, `RPM package`, `Arch Linux package` and `Windows app`.
+  They run on `dev` only. `promote.yml` does not wait for the first three, but the
+  release refuses without them.
 
 ## 2. Promote `dev` to `qa`
 
@@ -48,7 +51,7 @@ again where a dependency has moved.
 A push to `qa` starts [`qa.yml`](.github/workflows/qa.yml),
 [`hash-matrix.yml`](.github/workflows/hash-matrix.yml) and the Snap and Flatpak
 builds. `qa.yml` stays red until there is evidence from full-size discs for this
-code. If that is why it is red, and everything else is green, sign off:
+code. If that is why it is red, and everything else is green, on `dev` too, sign off:
 
 ```bash
 gh workflow run qa.yml --repo freemkv/freemkv --ref qa -f sign_off=true
