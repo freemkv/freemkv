@@ -2548,7 +2548,7 @@ fn a_claimed_output_replaces_nothing_and_frees_its_name() {
     let out = dir.to_string_lossy().into_owned();
     let claim = |kind, name: &str| {
         let target = format!("{out}/{name}");
-        Claim::new(kind, &out, (String::new(), target)).expect("a claim")
+        Claim::new(kind, &out, (String::new(), target), false).expect("a claim")
     };
     let mkv = OutKind::File("mkv");
     std::fs::write(dir.join("x.mkv"), "earlier").unwrap();
@@ -2574,5 +2574,28 @@ fn a_claimed_output_replaces_nothing_and_frees_its_name() {
     std::fs::write(dir.join("t01 (2)/a.ac3"), "tracks").unwrap();
     drop(written);
     assert!(dir.join("t01 (2)/a.ac3").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// To be replaced, a file is claimed as it is: a title that never opened it leaves it alone,
+// and one that emptied it and failed leaves nothing broken behind.
+#[test]
+fn a_claimed_file_to_replace_survives_a_title_that_never_wrote() {
+    let dir = scratch_dir("claim-replace");
+    let out = dir.to_string_lossy().into_owned();
+    let claim = || {
+        let dest = (String::new(), format!("{out}/x.mkv"));
+        Claim::new(OutKind::File("mkv"), &out, dest, true).expect("a claim")
+    };
+    let file = dir.join("x.mkv");
+    std::fs::write(&file, "earlier").unwrap();
+    let untouched = claim();
+    assert_eq!(untouched.target, format!("{out}/x.mkv"));
+    drop(untouched);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "earlier");
+    let failed = claim();
+    std::fs::write(&file, "").unwrap();
+    drop(failed);
+    assert!(files_in(&dir).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }

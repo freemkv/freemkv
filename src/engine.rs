@@ -1983,6 +1983,9 @@ pub struct RunState {
     /// The run refused E7034: only the disc's Volume ID can finish the key (KU §4.2), so
     /// the shell's next Start is the insert-the-disc Retry.
     pub needs_disc: AtomicBool,
+    /// The outputs that were there when the run was named and that it may replace: names of
+    /// the disc's own, with "Overwrite existing files" on.
+    replaces: Mutex<std::collections::HashSet<String>>,
     /// Lock order: `bars`, then `prog`.
     bars: Mutex<Bars>,
 }
@@ -2623,7 +2626,9 @@ pub struct RipRequest {
     pub explicit_streams: bool,
     /// Ciphertext passthrough — the CLI's `--raw`. ISO output only.
     pub raw: bool,
-    /// Overwrite a non-empty destination — the CLI's `--force`.
+    /// Settings' "Overwrite existing files": what the disc itself names (its label, a
+    /// container's stem, its own episodes) replaces what is there instead of taking a number.
+    /// A file named after a title is another disc's and never replaced.
     pub force: bool,
     /// Output filename template (the `filename_template` setting). `{title}` is
     /// the disc/volume label, `{n}` the title number. Empty or placeholder-free
@@ -2816,7 +2821,7 @@ fn run_extract_folder(
     state: &Arc<RunState>,
 ) -> Result<String, String> {
     // A folder that holds something is a previous extract's, or another disc's: this one gets
-    // a number, with "Overwrite existing files" on too.
+    // a number, or is unpacked into it with "Overwrite existing files" on.
     let own = sanitize_label(label);
     let naming = number_names(req, vec![(0, own.clone())], None, Taken::default(), sink);
     let own = naming.get(&0).unwrap_or(&own);
@@ -2825,6 +2830,7 @@ fn run_extract_folder(
         OutKind::DecryptedFolder,
         &req.dest_dir,
         (String::new(), target),
+        req.force,
     )
     .map_err(|e| format!("{e}"))?;
     let dest = std::path::PathBuf::from(claim.target.trim_end_matches('/'));
@@ -3502,7 +3508,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
             }
             std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
             let ours = |map: &fe::Mapfile| unfinished_copy(map, &disc, req.raw);
-            let dest = free_image(&dest, &ours, sink);
+            let (dest, replace) = free_image(&dest, &ours, req.force, sink);
             show_output(state, &dest);
             state
                 .lines
@@ -3518,7 +3524,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 ..gui_plan(req, &format!("iso://{}", dest.display()))
             };
             let lock = hold_iso_lock(&dest, state)?;
-            let image = match RunImage::claim(&dest, &ours) {
+            let image = match RunImage::claim(&dest, &ours, replace) {
                 Ok(image) => image,
                 Err(e) => {
                     let res = Err(e);
@@ -3547,7 +3553,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 .map_err(|e| failed_with("image decrypt failed", &e))
                 .and_then(|(result, names)| {
                     if recovery_produced_no_data(result.bytes_good) {
-                        if image.made {
+                        if image.is_this_runs() {
                             remove_staging_iso(&dest.to_string_lossy(), &disc.mapfile_for(&dest));
                         }
                         return Err("No readable data — no image was written.".into());
@@ -3909,19 +3915,30 @@ fn staging_image(map: &fe::Mapfile, disc: &libfreemkv::Disc, keep: bool) -> bool
 }
 
 // `plain`, or it with the first number under which nothing is there, neither an image nor a
-// mapfile, or an image that is `ours` by its mapfile. Says so when it is numbered.
+// mapfile, or an image that is `ours` by its mapfile, or with `force` an image of just that
+// name; and whether what has that name gives way. Says so when it is numbered.
 fn free_image(
     plain: &std::path::Path,
     ours: &dyn Fn(&fe::Mapfile) -> bool,
+    force: bool,
     sink: &UiSink,
-) -> std::path::PathBuf {
+) -> (std::path::PathBuf, bool) {
     let dir = plain.parent().unwrap_or(std::path::Path::new(""));
     let stem = plain.file_stem().unwrap_or_default().to_string_lossy();
     let path = |n: u32| dir.join(format!("{}.iso", numbered(&stem, n)));
+    // An image or a mapfile that is there under another spelling is somebody else's.
+    let replaces = |n: u32| {
+        let name = numbered(&stem, n);
+        let own = |ext: &str| {
+            let out = OutDir { dir, ext };
+            out.look(&name) != Look::Taken || out.spells(&name)
+        };
+        force && own("iso") && own("iso.mapfile")
+    };
     let usable = |n: &u32| {
         let name = numbered(&stem, *n);
         let there = |ext: &str| OutDir { dir, ext }.look(&name) == Look::Taken;
-        (!there("iso") && !there("iso.mapfile")) || goes_on(&path(*n), ours)
+        (!there("iso") && !there("iso.mapfile")) || goes_on(&path(*n), ours) || replaces(*n)
     };
     let n = (1..=u32::MAX).find(usable).unwrap_or(u32::MAX);
     if n > 1 {
@@ -3930,12 +3947,12 @@ fn free_image(
             sink,
             fe::Level::Warn,
             &format!(
-                "Nothing is replaced: {stem}.iso or its mapfile already exists. \
+                "Name already taken: {stem}.iso or its mapfile already exists. \
                  Using a number instead: {name}.iso"
             ),
         );
     }
-    path(n)
+    (path(n), replaces(n))
 }
 
 // Whether the image at `path` is there with a mapfile that makes it `ours`. A mapfile that
@@ -3945,37 +3962,60 @@ fn goes_on(path: &std::path::Path, ours: &dyn Fn(&fe::Mapfile) -> bool) -> bool 
 }
 
 /// The image a run writes, claimed under its lock: a new, empty one the engine may truncate,
-/// or one to go on with. Dropped while still empty, a new one is taken back.
+/// one to go on with, or one the user asked to replace. Dropped while still empty, a new one
+/// is taken back.
 struct RunImage {
     path: std::path::PathBuf,
-    /// This run made it, so this run may delete it.
+    /// This run made or replaces it.
     made: bool,
+    /// The image it replaces, as it was: the engine empties it when it starts to write.
+    before: OutputStamp,
 }
 
 impl RunImage {
-    fn claim(path: &std::path::Path, ours: &dyn Fn(&fe::Mapfile) -> bool) -> Result<Self, String> {
+    fn claim(
+        path: &std::path::Path,
+        ours: &dyn Fn(&fe::Mapfile) -> bool,
+        replace: bool,
+    ) -> Result<Self, String> {
+        let before = output_stamp(&path.to_string_lossy());
         let made = match std::fs::File::create_new(path) {
             Ok(_) => true,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !goes_on(path, ours) {
+                let goes_on = goes_on(path, ours);
+                if !goes_on && !(replace && path.is_file()) {
                     return Err(format!(
                         "{} appeared after the rip began, and is not replaced. Start again.",
                         path.display()
                     ));
                 }
-                false
+                !goes_on
             }
             Err(e) => return Err(format!("{e}")),
         };
         let path = path.to_path_buf();
-        Ok(RunImage { path, made })
+        let image = RunImage { path, made, before };
+        if made && replace {
+            // The engine refuses another disc's mapfile, and calls a finished copy of this
+            // one done: without it the image is written anew.
+            match std::fs::remove_file(fe::mapfile_path_for(&image.path)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{e}")),
+                _ => {}
+            }
+        }
+        Ok(image)
+    }
+
+    // Whether what is there now is this run's, so that this run may delete it.
+    fn is_this_runs(&self) -> bool {
+        self.made && output_stamp(&self.path.to_string_lossy()) != self.before
     }
 }
 
 impl Drop for RunImage {
     fn drop(&mut self) {
         let empty = |path| std::fs::metadata(path).is_ok_and(|image| image.len() == 0);
-        if self.made && empty(&self.path) {
+        if self.is_this_runs() && empty(&self.path) {
             let _ = std::fs::remove_file(&self.path);
         }
     }
@@ -4232,13 +4272,16 @@ fn run_disc_scanning(
             true => unfinished_copy(map, &disc, job.raw),
             false => staging_image(map, &disc, req.keep_iso && staging.is_none()),
         };
-        let image = free_image(std::path::Path::new(&iso_path), &ours, sink);
+        // Never over an image that is there for a title rip, whatever the switch says: it would
+        // be emptied, and deleted after the mux.
+        let force = want_iso && req.force;
+        let (image, replace) = free_image(std::path::Path::new(&iso_path), &ours, force, sink);
         let iso_path = image.to_string_lossy().into_owned();
         if want_iso {
             show_output(state, &image);
         }
         let lock = hold_iso_lock(&image, state)?;
-        let image = match RunImage::claim(&image, &ours) {
+        let image = match RunImage::claim(&image, &ours, replace) {
             Ok(image) => image,
             Err(e) => {
                 let res = Err(e);
@@ -4310,7 +4353,7 @@ fn run_disc_scanning(
             // `recovery_raw`) ISO with this rip's set and the drive's scan.
             if recovery_produced_no_data(result.good_bytes) {
                 // A whole image that was there before is not this run's to delete.
-                if image.made || staging.is_some() {
+                if image.is_this_runs() || staging.is_some() {
                     let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
                     remove_staging_iso(&iso_path, &map_path);
                 }
@@ -4748,10 +4791,11 @@ fn track_folder(idx: usize) -> String {
     format!("t{:02}", idx + 1)
 }
 
-/// The last step of naming a run, so that it never replaces a file: when any of its `own`
-/// names is taken, all of them with the first ` (2)`, ` (3)`… that is free for every one.
-/// Empty when they are free as they are. Track files take the number on their folder. Says
-/// once which names the run uses and why, `taken` included.
+/// The last step of naming a run: when any of its `own` names is taken, all of them with the
+/// first ` (2)`, ` (3)`… that is free for every one. Empty when they are free as they are.
+/// Track files take the number on their folder. With `req.force` a file of just that name is
+/// the disc's own, to be replaced: by now no name still stands that a title's file has.
+/// Says once which names the run uses and why, `taken` included.
 fn number_names(
     req: &RipRequest,
     own: Vec<(usize, String)>,
@@ -4767,9 +4811,20 @@ fn number_names(
     let (n, end) = match out_kind(&req.format) {
         OutKind::File(ext) => {
             let out = OutDir { dir, ext };
-            let held = |name: &str| out.look(name) == Look::Taken;
-            (free(1, &held), format!(".{ext}"))
+            let own_file = |name: &str| req.force && out.spells(name);
+            let held = |name: &str| out.look(name) == Look::Taken && !own_file(name);
+            let n = free(1, &held);
+            let mut replaces = sink.0.replaces.lock().unwrap_or_else(|e| e.into_inner());
+            for (_, name) in &own {
+                let name = numbered(name, n);
+                if own_file(&name) {
+                    replaces.insert(format!("{}/{name}.{ext}", req.dest_dir));
+                }
+            }
+            (n, format!(".{ext}"))
         }
+        // The library names the tracks, after the disc.
+        OutKind::Demux(_) if req.force => (1, String::new()),
         OutKind::Demux(_) => {
             // One title's tracks go straight into the output folder, if none are there.
             let alone = !demux_needs_subdirs(own.len());
@@ -4783,7 +4838,7 @@ fn number_names(
             let held = |name: &str| {
                 let exact = dir.join(name);
                 match std::fs::symlink_metadata(&exact) {
-                    Ok(_) => folder_in_use(&exact),
+                    Ok(_) => folder_in_use(&exact) && !(req.force && spelled(dir, name)),
                     Err(_) => holds_in_any_case(dir, name),
                 }
             };
@@ -4809,7 +4864,7 @@ fn number_names(
             sink,
             fe::Level::Warn,
             &format!(
-                "Nothing is replaced: {}. Using {} instead: {}{end}{more}",
+                "Name already taken: {}. Using {} instead: {}{end}{more}",
                 taken.why.join(", "),
                 taken.using,
                 numbered(name, n)
@@ -4876,10 +4931,10 @@ fn holds_tracks(
         })
 }
 
-/// A title's output, made just before its mux and never over an existing one: libfreemkv
-/// truncates the file it opens, so it is given an empty one that this run created. Unless
-/// [`keep`](Self::keep) is called, dropping it takes back what it made: a title that wrote
-/// nothing, however it ended, leaves its name free for the next run.
+/// A title's output, made just before its mux and never over one it may not replace: libfreemkv
+/// truncates the file it opens, so it is given an empty one that this run created, or one the
+/// user asked to replace. Unless [`keep`](Self::keep) is called, dropping it takes back what
+/// it made: a title that wrote nothing, however it ended, leaves its name free for the next.
 struct Claim {
     url: String,
     target: String,
@@ -4890,17 +4945,21 @@ struct Claim {
 enum Made {
     File,
     Folder,
-    /// An empty folder that was there, or the output folder itself.
+    /// The earlier file that is to be replaced, as it was: the mux empties it as it opens it.
+    Replaced(OutputStamp),
+    /// A folder that was there, or the output folder itself.
     Nothing,
 }
 
 impl Claim {
     // Claims `target` (`title_dest`'s, with its sink URL) or, if something took the name since
-    // the run was planned, that name with a number of its own.
+    // the run was planned, that name with a number of its own. With `replace`, what has the
+    // name was there then and gives way.
     fn new(
         kind: OutKind,
         dest_dir: &str,
         (url, target): (String, String),
+        replace: bool,
     ) -> std::io::Result<Self> {
         use std::io::ErrorKind::AlreadyExists;
         let scheme = match kind {
@@ -4932,10 +4991,14 @@ impl Claim {
             };
             let made = match made {
                 Err(e) if e.kind() == AlreadyExists => {
-                    if file || folder_in_use(std::path::Path::new(&target)) {
-                        continue;
+                    let there = std::path::Path::new(&target);
+                    let replace = replace && n == 1;
+                    match file {
+                        true if replace && there.is_file() => Made::Replaced(output_stamp(&target)),
+                        false if replace && there.is_dir() => Made::Nothing,
+                        false if !folder_in_use(there) => Made::Nothing,
+                        _ => continue,
                     }
-                    Made::Nothing
                 }
                 made => made?,
             };
@@ -4961,6 +5024,8 @@ impl Drop for Claim {
         match self.made {
             _ if self.kept => {}
             Made::File => remove_failed_output(&self.target, None),
+            // Untouched it is still the earlier rip; emptied it is this run's failure.
+            Made::Replaced(before) => remove_failed_output(&self.target, before),
             // Only when empty: tracks a failed title did write stay, as they always have.
             Made::Folder => {
                 let _ = std::fs::remove_dir(&self.target);
@@ -4981,7 +5046,21 @@ fn claim_title(
     state: &RunState,
 ) -> std::io::Result<Claim> {
     let dest = title_dest(req, kind, label, idx, multi, naming);
-    let claim = Claim::new(kind, &req.dest_dir, dest)?;
+    // A track folder is only ever numbered with the switch off. A file must have been found by
+    // `number_names`, and is never the source.
+    let replace = req.force
+        && match kind {
+            OutKind::File(_) => {
+                let (from, to) = (
+                    std::path::Path::new(&req.source),
+                    std::path::Path::new(&dest.1),
+                );
+                let replaces = state.replaces.lock().unwrap_or_else(|e| e.into_inner());
+                replaces.contains(&dest.1) && !crate::file_identity::same_file(Some(from), to)
+            }
+            _ => true,
+        };
+    let claim = Claim::new(kind, &req.dest_dir, dest, replace)?;
     if matches!(kind, OutKind::File(_)) {
         show_output(state, std::path::Path::new(&claim.target));
     }
@@ -5068,7 +5147,7 @@ fn plan_names(
         ext,
     };
     let template = &req.filename_template;
-    let plan = name_titles(&naming, template, label, titles, Some(&out));
+    let plan = name_titles(&naming, template, label, titles, Some(&out), req.force);
     if plan.overflow {
         fe::Sink::log(
             sink,
@@ -5125,6 +5204,19 @@ struct OutDir<'a> {
     ext: &'a str,
 }
 
+// Whether `dir` holds `name`, `/`-separated, spelled exactly so. On macOS and Windows a path
+// also opens a file whose name is in another case, which is another name's file.
+fn spelled(dir: &std::path::Path, name: &str) -> bool {
+    let (part, rest) = match name.split_once('/') {
+        Some((part, rest)) => (part, Some(rest)),
+        None => (name, None),
+    };
+    let mut entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.any(|e| {
+        e.file_name().to_string_lossy() == part && rest.is_none_or(|rest| spelled(&e.path(), rest))
+    })
+}
+
 #[derive(PartialEq)]
 enum Look {
     Free,
@@ -5134,6 +5226,10 @@ enum Look {
 }
 
 impl OutDir<'_> {
+    fn spells(&self, stem: &str) -> bool {
+        spelled(self.dir, &format!("{stem}.{}", self.ext))
+    }
+
     // The file system answers for its own rules, and names apart only in case are one name
     // everywhere, as they are on macOS and Windows.
     fn look(&self, stem: &str) -> Look {
@@ -5164,13 +5260,15 @@ fn holds_in_any_case(dir: &std::path::Path, name: &str) -> bool {
 }
 
 // The names `naming` gives `titles`, from what it holds: no network. With `out`, a run about
-// to write there, no name from a title takes an existing file's; a preview has none.
+// to write there, no name from a title takes an existing file's; a preview has none. `force`:
+// the disc's own episodes may.
 fn name_titles(
     naming: &TvNamingRequest,
     template: &str,
     label: &str,
     titles: &[usize],
     out: Option<&OutDir>,
+    force: bool,
 ) -> NamePlan {
     use freemkv_engine::metadata::{MediaKind, episode_numbers, tmdb};
     use std::collections::HashMap;
@@ -5204,11 +5302,20 @@ fn name_titles(
                         .filter(|(idx, _)| ticked(idx))
                         .map(|(_, stem)| stem),
                 );
-                let names = tv_names_from_roster(roster, &meta.title, season, first, episodes)
-                    .into_iter()
-                    .map(|(idx, leaf)| (idx, place(leaf)))
-                    .collect();
-                plan.names = match out {
+                let names: HashMap<usize, String> =
+                    tv_names_from_roster(roster, &meta.title, season, first, episodes)
+                        .into_iter()
+                        .map(|(idx, leaf)| (idx, place(leaf)))
+                        .collect();
+                // Disc 1 is only assumed for a disc that names neither itself nor its first
+                // episode: its numbers may be another disc's, whose files must stay.
+                let numbered = meta.disc.is_some() || meta.episode_start.is_some();
+                let own = |out: &&OutDir| {
+                    let other = |name: &str| out.look(name) == Look::Taken && !out.spells(name);
+                    let mut ripped = names.iter().filter(|(idx, _)| ticked(idx));
+                    force && numbered && !ripped.any(|(_, name)| other(name))
+                };
+                plan.names = match out.filter(|out| !own(out)) {
                     Some(out) => {
                         let dir = out.dir.to_string_lossy();
                         tv_names_if_free(names, titles, &dir, out.ext, &also)
@@ -5304,7 +5411,7 @@ pub fn planned_files(
         volume_id
     };
     let plan = naming.map_or_else(NamePlan::default, |naming| {
-        name_titles(naming, template, label, titles, None)
+        name_titles(naming, template, label, titles, None, false)
     });
     let file = |idx: &usize| {
         let base = plan.names.get(idx).cloned();
@@ -5529,15 +5636,17 @@ fn run_title(
     }
 }
 
-// What is at `path` before a title's mux: length and mtime, `None` when absent.
-fn output_stamp(path: &str) -> Option<(u64, Option<std::time::SystemTime>)> {
+// What was at a path before a title's mux: length and mtime, `None` when absent.
+type OutputStamp = Option<(u64, Option<std::time::SystemTime>)>;
+
+fn output_stamp(path: &str) -> OutputStamp {
     let m = std::fs::metadata(path).ok()?;
     Some((m.len(), m.modified().ok()))
 }
 
 // Remove the file a failed mux left at `path`, unless it is the one `before` saw untouched:
 // an error before the output opened must not delete an earlier rip.
-fn remove_failed_output(path: &str, before: Option<(u64, Option<std::time::SystemTime>)>) {
+fn remove_failed_output(path: &str, before: OutputStamp) {
     if output_stamp(path) != before {
         let _ = std::fs::remove_file(path);
     }
