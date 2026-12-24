@@ -24,6 +24,15 @@ fn the_poll_loop_scans_staging_at_start_and_stops_on_shutdown() {
         std::fs::create_dir_all(&dir).unwrap();
         staging::try_write_state(&dir, &staging::DiscState::new(state)).unwrap();
     }
+    // Two sweeps the last run left behind: one restarted into for the first time, one that
+    // already used up its restarts.
+    for (name, restarts) in [("swept-job", 0), ("looping-job", staging::RESTART_LIMIT)] {
+        let dir = staging_root.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = staging::DiscState::new(staging::StagingState::Sweeping);
+        st.restart_count = restarts;
+        staging::try_write_state(&dir, &st).unwrap();
+    }
     let cfg = Arc::new(RwLock::new(Config {
         staging_dir: staging_root.to_string_lossy().into_owned(),
         ..Config::default()
@@ -38,7 +47,15 @@ fn the_poll_loop_scans_staging_at_start_and_stops_on_shutdown() {
     let started = std::time::Instant::now();
     looping.join().unwrap();
     assert!(started.elapsed() < Duration::from_secs(30));
-    assert!(staging_root.join("failed-job").exists());
+    let state = |name: &str| {
+        let st = staging::read_state(&staging_root.join(name));
+        st.map(|st| (st.state, st.restart_count))
+    };
+    use super::staging::StagingState::{Failed, Stopped, Sweeping};
+    assert_eq!(state("failed-job"), Some((Failed, 0)));
+    assert_eq!(state("stopped-job"), Some((Stopped, 0)));
+    assert_eq!(state("swept-job"), Some((Sweeping, 1)), "restart counted");
+    assert_eq!(state("looping-job"), Some((Failed, 0)), "quarantined");
 }
 
 const TICKS_CHILD: &str = "FREEMKV_TEST_POLL_TICKS_CHILD";

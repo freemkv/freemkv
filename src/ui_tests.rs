@@ -3819,6 +3819,51 @@ fn open_preflight_is_keyed_for_every_ticked_title() {
     );
 }
 
+// The default output audio saved in Settings (as its canonical code) is the default track of
+// the file a desktop rip writes. The run is on its own thread, so its keys come from a real
+// keydb file.
+#[test]
+fn the_default_audio_language_setting_reaches_the_file_a_run_writes() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image_langs(&[Some(K1)], 1, &ENG_DEU);
+    let dir = TempDir::new("run-default-lang");
+    let iso = fx.write(dir.path(), "disc.iso").display().to_string();
+    let keydb = dir.path().join("keydb.cfg");
+    write_keydb(&fx, &keydb, &K1);
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut app = App::new();
+    let mut form = opened_form(&mut app);
+    form.default_audio_language = "de".into();
+    form.selection = "All titles".into();
+    form.min_title_secs = "0".into();
+    form.key_source = "Local keydb only".into();
+    form.keydb_path = keydb.display().to_string();
+    app.dispatch(Cmd::CommitSettings(Box::new(form)));
+    settle_workers(&mut app);
+    assert_eq!(app.settings.default_audio_language, "deu");
+    app.output_dir = out.display().to_string();
+    app.format = "Selected titles → MKV".into();
+    app.open(&iso);
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
+    app.dispatch(Cmd::Run);
+    let run = app.run.clone().expect("the rip started");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !run.finished.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < until, "the rip never finished");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let said = run.lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        *run.outcome.lock().unwrap_or_else(|e| e.into_inner()),
+        crate::engine::RunOutcome::Completed,
+        "{said:?}"
+    );
+    let files = files_under(&out);
+    assert_eq!(files.len(), 1, "{files:?} {said:?}");
+    assert_eq!(audio_tracks(&files[0]), german_default());
+}
+
 // Start cancels the open recheck: its key lookup would run beside the rip's own, and its
 // open-time verdict and key set must not land on the Progress page of the running rip.
 #[test]
@@ -5222,20 +5267,47 @@ fn a_home_drive_row_names_the_model_over_its_path_and_status() {
     );
 }
 
+// `an_empty_drive` and a second one beside it.
+fn two_drives() -> Vec<HomeDrive> {
+    let mut drives = an_empty_drive();
+    drives.push(HomeDrive {
+        device: "/dev/sr2".into(),
+        display: "/dev/sr2  FAKE SECOND (rev 1.00)".into(),
+        legacy_label: "FAKE SECOND".into(),
+        present: Some(true),
+    });
+    drives
+}
+
+// Ejects by naming the source it was handed, which `poll_eject` logs.
+fn fake_eject_named(source: &str) -> Result<String, String> {
+    Ok(source.to_string())
+}
+
 // #102: a ready-screen drive's own Eject opens that drive's tray, off the UI thread, and
 // leaves the ready screen in place; with a source open it does nothing.
 #[test]
 fn a_home_drive_ejects_from_the_ready_screen() {
-    let mut app = launched_home(an_empty_drive);
-    app.eject_fn = fake_eject_ok;
-    let before = EJECT_CALLS.load(Ordering::SeqCst);
-    let fx = app.eject_home_drive(0);
+    let mut app = launched_home(two_drives);
+    app.eject_fn = fake_eject_named;
+    assert_eq!(app.home_drives[1].device, "/dev/sr2");
+    let ejected = |app: &App, source: &str| {
+        let line = crate::strings::fmt_or(
+            "gui.log.ejected",
+            "Ejected the disc ({device}).",
+            &[("device", source)],
+        );
+        app.log.iter().filter(|l| l.text == line).count()
+    };
+    let fx = app.eject_home_drive(1);
     assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
     drain_eject(&mut app);
-    assert!(
-        EJECT_CALLS.load(Ordering::SeqCst) > before,
-        "the eject never ran"
+    assert_eq!(
+        ejected(&app, "disc:///dev/sr2"),
+        1,
+        "the chosen drive, once"
     );
+    assert_eq!(ejected(&app, "disc:///dev/sr1"), 0, "never its neighbour");
     assert_eq!(app.page, Page::Empty);
     assert!(app.source.is_empty());
     assert!(app.eject_home_drive(9).is_empty(), "no such drive");

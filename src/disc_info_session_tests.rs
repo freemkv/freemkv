@@ -1,5 +1,5 @@
 //! `report_session` over a fake drive serving a scanned BD image: every report shape runs.
-use super::report_session;
+use super::{report_session, title_lines};
 use crate::ku_fixtures::{Fx, bd_image};
 use crate::output::Output;
 use libfreemkv::test_util::FakeTransport;
@@ -10,12 +10,28 @@ fn session(fx: &Fx) -> libfreemkv::DiscSession {
     libfreemkv::DiscSession::from_drive(drive)
 }
 
+// Six titles, one more than the short listing shows: `full` lists them all, the default and
+// `basic` five and how many are left, and only `basic` leaves the streams out.
 #[test]
 fn a_clear_disc_reports_in_every_listing_mode() {
-    let fx = bd_image(&[None, None], 1);
-    for (full, basic) in [(false, false), (true, false), (false, true)] {
+    let fx = bd_image(&[None; 6], 1);
+    let more = crate::strings::fmt("disc.more_titles", &[("count", "1")]);
+    let audio = format!("{}:", crate::strings::get("disc.audio"));
+    for (full, basic, rows, tracks) in [
+        (false, false, 5, 5),
+        (true, false, 6, 6),
+        (false, true, 5, 0),
+    ] {
         let out = Output::new(false, false);
-        report_session(session(&fx), &out, false, full, basic, &None);
+        let ((), text) = crate::output::capture(|| {
+            report_session(session(&fx), &out, false, full, basic, &None)
+        });
+        let count = |needle: &str| text.lines().filter(|l| l.contains(needle)).count();
+        assert_eq!(count(".mpls"), rows, "full={full} basic={basic}: {text}");
+        assert_eq!(count(&audio), tracks, "full={full} basic={basic}: {text}");
+        assert_eq!(text.contains(&more), !full, "full={full}: {text}");
+        let listing = title_lines(&fx.disc, full, false, basic).join("\n");
+        assert!(text.contains(&listing), "full={full} basic={basic}: {text}");
     }
 }
 
@@ -25,7 +41,19 @@ fn a_verbose_report_on_an_encrypted_disc_runs_the_key_block() {
     let tmp = tempfile::tempdir().unwrap();
     let keydb = Some(tmp.path().join("no-keydb.cfg").display().to_string());
     let out = Output::new(true, false);
-    report_session(session(&fx), &out, true, false, false, &keydb);
+    let ((), text) =
+        crate::output::capture(|| report_session(session(&fx), &out, true, false, false, &keydb));
+    let hash = &fx.disc.aacs.as_ref().unwrap().disc_hash;
+    assert!(text.contains(&format!("Disc hash: {hash}")), "{text}");
+    assert!(text.contains("Keys: none (0 unit keys)"), "{text}");
+    assert!(text.contains("00000.mpls"), "{text}");
+    // Without `-v` there is no key block, and `-q` prints nothing at all.
+    let out = Output::new(false, false);
+    let ((), text) =
+        crate::output::capture(|| report_session(session(&fx), &out, false, false, false, &keydb));
+    assert!(!text.contains("Keys: "), "{text}");
     let out = Output::new(false, true);
-    report_session(session(&fx), &out, false, true, false, &None);
+    let ((), text) =
+        crate::output::capture(|| report_session(session(&fx), &out, false, true, false, &None));
+    assert_eq!(text, "");
 }

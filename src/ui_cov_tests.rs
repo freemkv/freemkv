@@ -227,17 +227,26 @@ fn workers_that_cannot_start_degrade_in_place() {
 #[test]
 fn check_updates_in_flight_and_a_container_mismatch_on_pick() {
     let mut app = App::new();
-    let (_tx, rx) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
     app.update_check = Some(rx);
     assert_eq!(app.dispatch(Cmd::CheckUpdates), vec![Effect::Redraw]);
+    tx.send("cov: the first check's verdict".into())
+        .expect("the running check is still the one listened to");
+    app.tick();
+    assert!(logged(&app, "cov: the first check's verdict"));
 
     let sc = one_title();
-    app.video_codecs = sc.video_codecs.clone();
+    // MP4 is offered only while some title fits it, so a second title's video does.
+    app.video_codecs = vec!["MPEG-2".into(), "HEVC".into()];
     app.tree = Tree::from_scan(&sc, "All titles", 0.0, &LangPrefs::default());
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
     app.dispatch(Cmd::SetFormat("Selected titles → MP4"));
-    if let Some(m) = app.container_mismatch() {
-        assert!(logged(&app, &m), "{m}");
-    }
+    let m = app
+        .container_mismatch()
+        .expect("the ticked MPEG-2 title cannot go in an MP4");
+    let warned: Vec<_> = app.log.iter().filter(|l| l.text == m).collect();
+    assert_eq!(warned.len(), 1, "{m}");
+    assert_eq!(warned[0].kind, LogKind::Notice, "{m}");
 }
 
 // "Keep encrypted" on an image source is ignored, and said to be.

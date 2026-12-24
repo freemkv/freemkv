@@ -10,7 +10,7 @@ struct Job {
 
 impl Job {
     // A captured two-title image saved with `episodes` planned episode outputs, its keydb
-    // holding `key` for the disc (none: no keydb).
+    // holding `key` for the disc (none: no keydb). Each title has an English and a German track.
     fn new(episodes: usize, key: Option<[u8; 16]>) -> Self {
         let temp = tempfile::tempdir().unwrap();
         // SAFETY: each caller holds env_guard for this fixture's lifetime.
@@ -18,7 +18,8 @@ impl Job {
         let dir = temp.path().join("staging").join("Show");
         std::fs::create_dir_all(&dir).unwrap();
         let k1 = crate::ku_fixture::K1;
-        let fx = crate::ku_fixtures::bd_image(&[Some(k1), Some(k1)], 1);
+        let langs = crate::ku_fixtures::ENG_DEU;
+        let fx = crate::ku_fixtures::bd_image_langs(&[Some(k1), Some(k1)], 1, &langs);
         let iso = fx.write(&dir, "Show.iso");
         crate::ku_fixtures::sidecar(&fx, &iso, true);
         let map = freemkv_engine::mapfile_path_for(&iso);
@@ -135,6 +136,27 @@ fn a_saved_tv_image_muxes_every_planned_episode() {
     let saved = staging::read_state(&job.dir).unwrap();
     assert_eq!(saved.outputs.len(), 2);
     assert!(job.iso.exists(), "keep_iso retains the image");
+}
+
+// The default output audio in force at the resume marks every output: the primary, muxed by
+// the resume itself, and the episodes its loop muxes after it.
+#[test]
+fn the_default_audio_language_reaches_every_resumed_output() {
+    let _g = guards();
+    let job = Job::new(2, Some(crate::ku_fixture::K1));
+    job.cfg.write().unwrap().default_audio_language = "de".into();
+    let outcome = job.run();
+    assert!(outcome.success, "{:?}", outcome.failure_reason);
+    let muxed = job.muxed();
+    assert_eq!(muxed.len(), 2, "{muxed:?}");
+    for mkv in &muxed {
+        assert_eq!(
+            crate::ku_fixtures::audio_tracks(mkv),
+            crate::ku_fixtures::german_default(),
+            "{}",
+            mkv.display()
+        );
+    }
 }
 
 #[test]

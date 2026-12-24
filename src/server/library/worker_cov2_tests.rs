@@ -234,6 +234,18 @@ fn a_saved_match_without_a_media_type_plans_nothing() {
     assert!(e.to_string().contains("no media type"), "{e}");
 }
 
+// The one output a one-title image plans to, whatever it was matched as: that title, no
+// episode, under the row's own file name; frozen in the queue with the ISO it was planned from.
+fn assert_plans_the_one_title(lib: &Library, job: &Job, filename: &str) {
+    let plan = job.plan.as_ref().expect("a plan");
+    assert_eq!(plan.outputs, vec![output("title-0", 0, filename)]);
+    assert_eq!(job.output_targets(), vec![job.target.clone()]);
+    let stamp = crate::server::library::links::iso_stamp(&job.iso);
+    assert!(stamp.is_some() && job.source_stamp == stamp, "{job:?}");
+    let saved = lib.queue.snapshot().jobs[0].clone();
+    assert_eq!(saved.plan, job.plan, "frozen in the queue");
+}
+
 // A real disc image in a fresh library: (temp dir, library, its claimed job).
 fn imaged(name: &str) -> (tempfile::TempDir, Library, Job) {
     let t = tempfile::tempdir().unwrap();
@@ -252,13 +264,14 @@ fn an_automatic_movie_plan_scans_the_image_and_writes_no_media() {
         output_dir: t.path().join("output").to_string_lossy().into_owned(),
         ..Config::default()
     };
-    match attach_automatic_movie_plan(&lib, &cfg, &mut job) {
-        Ok(()) => assert!(job.plan.is_some()),
-        Err(e) => assert!(!e.to_string().is_empty()),
-    }
+    attach_automatic_movie_plan(&lib, &cfg, &mut job).expect("a readable image plans");
+    assert_plans_the_one_title(&lib, &job, "Film.mkv");
     assert!(!job.target.exists(), "planning writes no media");
 }
 
+// A row recorded as one episode of a split disc never takes the disc's only title as a
+// whole-disc movie: no planned episode lands on it, so it is refused by name. The same image
+// under a row that is no episode plans.
 #[test]
 fn an_episode_row_plans_only_its_own_output_or_says_why_not() {
     let (t, lib, mut job) = imaged("Show");
@@ -284,11 +297,58 @@ fn an_episode_row_plans_only_its_own_output_or_says_why_not() {
         kind: Some(MediaKind::Tv),
         ..Default::default()
     });
-    match attach_from_lookup(&lib, &cfg, &mut job, Ok(Some(found))) {
-        Ok(()) => assert_eq!(job.output_targets().len(), 1, "{job:?}"),
-        Err(e) => assert!(!e.to_string().is_empty()),
-    }
+    let e = attach_from_lookup(&lib, &cfg, &mut job, Ok(Some(found.clone()))).unwrap_err();
+    assert_eq!(e.to_string(), episode_alone(&job.target).to_string());
+    assert!(job.plan.is_none());
+    assert!(
+        lib.queue.snapshot().jobs[0].plan.is_none(),
+        "nothing frozen"
+    );
     assert!(!job.target.exists(), "planning writes no media");
+
+    let (_t, lib, mut job) = imaged("Show");
+    job.title = "Show".into();
+    attach_from_lookup(&lib, &cfg, &mut job, Ok(Some(found))).expect("no episode row");
+    assert_plans_the_one_title(&lib, &job, "Show.mkv");
+    assert_eq!(job.plan.unwrap().media.tmdb_id, 7, "matched as the show");
+}
+
+// The Library's default output audio is the default track of the file a remux lands.
+#[test]
+fn the_default_audio_language_reaches_the_remuxed_file() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let fx = crate::ku_fixtures::bd_image_langs(
+        &[Some(crate::ku_fixtures::K1)],
+        1,
+        &crate::ku_fixtures::ENG_DEU,
+    );
+    let iso = fx.write(dirs.isos.as_ref().unwrap(), "B.iso");
+    let keydb = t.path().join("keydb.cfg");
+    crate::ku_fixtures::write_keydb(&fx, &keydb, &crate::ku_fixtures::K1);
+    let cfg = Config {
+        default_audio_language: "de".into(),
+        key_source: "local".into(),
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        ..library_cfg(&dirs)
+    };
+    let target = dirs.library.join("B/B.mkv");
+    let mut job = queued(&lib, iso, target.clone());
+    attach_automatic_movie_plan(&lib, &cfg, &mut job).unwrap();
+    let plan = job.plan.clone().unwrap();
+    let arbiter = Arbiter::new();
+    let mut sink = test_sink(&lib, &arbiter);
+    sink.job_id = job.id;
+    let keys = crate::server::keysource::key_params(&cfg);
+    // As `remux_planned` runs it with no staging folder set, whatever the environment says.
+    let ending = remux_planned_with(&job, &plan, &cfg, &sink, |request, kept, _| {
+        assert!(kept.is_none());
+        freemkv_engine::remux_iso(request, &keys, &sink).map(|r| r.writing_app)
+    });
+    assert!(matches!(ending, Ending::Done { .. }), "{ending:?}");
+    assert_eq!(
+        crate::ku_fixtures::audio_tracks(&target),
+        crate::ku_fixtures::german_default()
+    );
 }
 
 #[test]
@@ -527,6 +587,13 @@ fn the_remux_loop_waits_runs_a_job_and_drains_on_stop() {
         run(&lib, &cfg, &arbiter);
     }
     assert!(lib.running().is_none());
+    // The one pass before the stop claimed the job and ran it to its end: its ISO is gone, so
+    // it failed at planning.
+    let job = lib.queue.snapshot().jobs[0].clone();
+    assert_eq!(job.state, JobState::Failed, "{job:?}");
+    let lines = console(&lib);
+    let command = format!("$ freemkv iso://{}", job.iso.display());
+    assert!(lines.iter().any(|l| l.starts_with(&command)), "{lines:?}");
     assert!(!dirs.library.join("B/B.mkv").exists());
 }
 

@@ -152,12 +152,21 @@ fn a_share_with_a_disc_folds_its_structure_into_the_profile() {
     };
     share_drive(&mut d, flags, &b);
     let dir = profile_dir(&b);
-    assert!(dir.join("profile.zip").is_file());
-    let names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
-    assert!(names.len() > 3, "{names:?}");
+    let zip = std::fs::File::open(dir.join("profile.zip")).unwrap();
+    let mut zip = zip::ZipArchive::new(zip).unwrap();
+    // The fixture's nav files, in its file order.
+    let nav = [
+        "BDMV/index.bdmv",
+        "BDMV/PLAYLIST/00000.mpls",
+        "BDMV/CLIPINF/00000.clpi",
+    ];
+    for (rel, &(start, sectors)) in nav.iter().zip(&fx.img.files) {
+        let at = start as usize * 2048;
+        let on_disc = &fx.img.image[at..at + sectors as usize * 2048];
+        let saved = std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        assert!(saved == on_disc, "{rel} is not the disc's");
+        assert!(zip.by_name(rel).is_ok(), "{rel} is not in the zip");
+    }
     let _ = std::fs::remove_dir_all(&b);
 }
 

@@ -449,6 +449,7 @@ fn damaged_links_fail_only_a_job_that_may_overwrite() {
     assert!(!linked_episode(&config, &job, true).unwrap());
 }
 
+// One title is no episode set: a TV match plans it as one file, still filed as the show.
 #[test]
 fn a_tv_lookup_result_plans_a_real_image_or_says_why_not() {
     let t = tempfile::tempdir().unwrap();
@@ -475,9 +476,13 @@ fn a_tv_lookup_result_plans_a_real_image_or_says_why_not() {
         kind: Some(MediaKind::Tv),
         ..Default::default()
     });
-    match attach_from_lookup(&lib, &cfg, &mut job, Ok(Some(found))) {
-        Ok(()) => assert!(job.plan.is_some()),
-        Err(e) => assert!(!e.to_string().is_empty()),
-    }
+    attach_from_lookup(&lib, &cfg, &mut job, Ok(Some(found))).expect("a readable image plans");
+    let plan = job.plan.as_ref().expect("a plan");
+    assert_eq!(plan.media.kind, Some(MediaKind::Tv), "{plan:?}");
+    assert_eq!((plan.media.title.as_str(), plan.media.tmdb_id), ("Show", 7));
+    let outputs: Vec<_> = (plan.outputs.iter())
+        .map(|o| (o.title_index, o.episode, o.filename.as_str()))
+        .collect();
+    assert_eq!(outputs, [(0, None, "Show.mkv")]);
     assert!(!job.target.exists(), "planning writes no media");
 }

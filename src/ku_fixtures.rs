@@ -24,20 +24,23 @@ pub const AUDIO_PID: u16 = 0x1100;
 /// Each title's running time; its clip's audio spans it.
 pub const TITLE_SECS: u32 = 120;
 
-// A one-PlayItem MPLS on `clip` whose STN lists the LPCM stream (KS-10 aside, one CPS
-// unit per clip here). In/out times in 45 kHz ticks from 1 s.
-fn one_item_mpls(clip: &[u8; 5]) -> Vec<u8> {
+// A one-PlayItem MPLS on `clip` whose STN lists one LPCM stream per entry of `langs`, on
+// PIDs from `AUDIO_PID` up; in/out times in 45 kHz ticks from 1 s.
+fn one_item_mpls(clip: &[u8; 5], langs: &[&[u8; 3]]) -> Vec<u8> {
     let mut item = clip.to_vec();
     item.extend_from_slice(b"M2TS");
     item.extend_from_slice(&[0u8; 3]);
     item.extend_from_slice(&45_000u32.to_be_bytes());
     item.extend_from_slice(&(45_000u32 * (1 + TITLE_SECS)).to_be_bytes());
     item.extend_from_slice(&[0u8; 12]);
-    let mut stn = vec![0u8, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    stn.extend_from_slice(&[3, 0x01]);
-    stn.extend_from_slice(&AUDIO_PID.to_be_bytes());
-    stn.extend_from_slice(&[5, 0x80, 0x31]);
-    stn.extend_from_slice(b"eng");
+    let mut stn = vec![0u8; 16];
+    stn[5] = langs.len() as u8;
+    for (pid, lang) in (AUDIO_PID..).zip(langs) {
+        stn.extend_from_slice(&[3, 0x01]);
+        stn.extend_from_slice(&pid.to_be_bytes());
+        stn.extend_from_slice(&[5, 0x80, 0x31]);
+        stn.extend_from_slice(lang.as_slice());
+    }
     item.extend_from_slice(&stn);
     let mut pl = vec![0u8; 6];
     pl.extend_from_slice(&1u16.to_be_bytes());
@@ -54,15 +57,17 @@ fn one_item_mpls(clip: &[u8; 5]) -> Vec<u8> {
 }
 
 // Source packet `k` of a clip: a TP_extra_header (CPI 11₂ when `encrypted`, KS-5) and one
-// TS packet holding one whole LPCM PES (private_stream_1), PTS spread over the title.
-fn lpcm_source_packet(k: u32, n: u32, encrypted: bool) -> [u8; 192] {
+// TS packet holding one whole LPCM PES (private_stream_1), PTS spread over the title; the packets
+// go to the `tracks` audio PIDs in turn.
+fn lpcm_source_packet(k: u32, n: u32, tracks: u32, encrypted: bool) -> [u8; 192] {
     const AUDIO: usize = 160;
+    let pid = AUDIO_PID + (k % tracks) as u16;
     let mut p = [0u8; 192];
     p[..4].copy_from_slice(&(k * 100).to_be_bytes());
     p[0] = if encrypted { p[0] | 0xC0 } else { p[0] & 0x3F };
     let ts = &mut p[4..];
-    ts[..4].copy_from_slice(&[0x47, 0x40 | (AUDIO_PID >> 8) as u8, AUDIO_PID as u8, 0x30]);
-    ts[3] |= (k & 0x0F) as u8;
+    ts[..4].copy_from_slice(&[0x47, 0x40 | (pid >> 8) as u8, pid as u8, 0x30]);
+    ts[3] |= ((k / tracks) & 0x0F) as u8;
     let stuffing = 188 - 4 - 1 - (14 + 4 + AUDIO);
     ts[4] = stuffing as u8;
     ts[5] = 0x00;
@@ -129,6 +134,19 @@ pub fn bd_image(clips: &[Option<[u8; 16]>], declared: usize) -> Fx {
 
 /// [`bd_image`] with each clip's length in units (a larger title's piece is asked first).
 pub fn bd_image_sized(sized: &[(Option<[u8; 16]>, u32)], declared: usize) -> Fx {
+    build(sized, declared, &[b"eng"])
+}
+
+/// Audio languages for [`bd_image_langs`]: the disc's default first, then another.
+pub const ENG_DEU: [&[u8; 3]; 2] = [b"eng", b"deu"];
+
+/// [`bd_image`] whose titles each carry one audio track per entry of `langs`.
+pub fn bd_image_langs(clips: &[Option<[u8; 16]>], declared: usize, langs: &[&[u8; 3]]) -> Fx {
+    let sized: Vec<(Option<[u8; 16]>, u32)> = clips.iter().map(|k| (*k, CLIP_UNITS)).collect();
+    build(&sized, declared, langs)
+}
+
+fn build(sized: &[(Option<[u8; 16]>, u32)], declared: usize, langs: &[&[u8; 3]]) -> Fx {
     let clips: Vec<Option<[u8; 16]>> = sized.iter().map(|c| c.0).collect();
     let uk_ro = libfreemkv::test_util::unit_key_ro(
         AacsVersion::V10,
@@ -156,7 +174,9 @@ pub fn bd_image_sized(sized: &[(Option<[u8; 16]>, u32)], declared: usize) -> Fx 
         let n_packets = sized[i].1 * 32;
         for u in 0..sized[i].1 {
             let mut unit: Vec<u8> = (0..32)
-                .flat_map(|j| lpcm_source_packet(u * 32 + j, n_packets, key.is_some()))
+                .flat_map(|j| {
+                    lpcm_source_packet(u * 32 + j, n_packets, langs.len() as u32, key.is_some())
+                })
                 .collect();
             let at = (start + u * 3) as usize * 2048;
             img.plain[at..at + unit.len()].copy_from_slice(&unit);
@@ -170,7 +190,7 @@ pub fn bd_image_sized(sized: &[(Option<[u8; 16]>, u32)], declared: usize) -> Fx 
         let clip = format!("{i:05}");
         let clip: [u8; 5] = clip.as_bytes().try_into().unwrap();
         for (f, bytes) in [
-            (1 + i, one_item_mpls(&clip)),
+            (1 + i, one_item_mpls(&clip, langs)),
             (1 + n + i, minimal_clpi(units * 32)),
         ] {
             let at = img.files[f].0 as usize * 2048;
@@ -618,6 +638,83 @@ pub fn fk3_cases() -> Vec<Fk3Case> {
             code: Some(libfreemkv::error::E_AACS_VID_NEEDS_DISC),
         },
     ]
+}
+
+/// Write a keydb at `path` whose entry for `fx`'s disc holds the unit key `key`: what a real
+/// key source reads, for a run on a thread `with_sources` does not reach.
+pub fn write_keydb(fx: &Fx, path: &Path, key: &[u8; 16]) {
+    let hash = libfreemkv::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash);
+    let hex: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(path, format!("0x{hash} = KU | U | 1-0x{hex}\n")).unwrap();
+}
+
+/// Stream bytes with every packet's copy-permission bits cleared: all a decrypt may change
+/// beside the cipher (KS-5).
+pub fn without_cpi(mut clip: Vec<u8>) -> Vec<u8> {
+    clip.chunks_mut(192).for_each(|p| p[0] &= 0x3F);
+    clip
+}
+
+/// The plaintext of `fx`'s stream file `i`, [`without_cpi`].
+pub fn plain_clip(fx: &Fx, i: usize) -> Vec<u8> {
+    let (start, sectors) = fx.clip(i);
+    let at = start as usize * 2048;
+    without_cpi(fx.img.plain[at..at + sectors as usize * 2048].to_vec())
+}
+
+// The children of an EBML master's body: each element's ID, marker bits kept, and payload.
+fn ebml_children(mut body: &[u8]) -> Vec<(u32, &[u8])> {
+    let mut out = Vec::new();
+    while let Some(&first) = body.first() {
+        let id_len = first.leading_zeros() as usize + 1;
+        let Some(&lead) = body.get(id_len) else {
+            break;
+        };
+        let size_len = lead.leading_zeros() as usize + 1;
+        let at = id_len + size_len;
+        if id_len > 4 || size_len > 8 || at > body.len() {
+            break;
+        }
+        let id = (body[..id_len].iter()).fold(0u32, |n, &b| (n << 8) | u32::from(b));
+        let lead = u64::from(lead) & ((1u64 << (8 - size_len)) - 1);
+        let size = (body[id_len + 1..at].iter()).fold(lead, |n, &b| (n << 8) | u64::from(b));
+        // An unknown-size element runs to the end of its parent.
+        let end = body
+            .len()
+            .min(at.saturating_add(usize::try_from(size).unwrap_or(usize::MAX)));
+        out.push((id, &body[at..end]));
+        body = &body[end..];
+    }
+    out
+}
+
+fn ebml_child(body: &[u8], id: u32) -> Option<&[u8]> {
+    let found = ebml_children(body).into_iter().find(|(i, _)| *i == id);
+    found.map(|(_, payload)| payload)
+}
+
+/// Each audio track of the MKV at `path`, in track order: its language and whether it is
+/// the default track. RFC 9559: Tracks 0x1654AE6B, TrackEntry 0xAE, TrackType 0x83 (2 =
+/// audio), Language 0x22B59C, FlagDefault 0x88 (1 when absent).
+pub fn audio_tracks(path: &Path) -> Vec<(String, bool)> {
+    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let segment = ebml_child(&bytes, 0x1853_8067).expect("a Segment");
+    let tracks = ebml_child(segment, 0x1654_AE6B).expect("a Tracks element");
+    ebml_children(tracks)
+        .into_iter()
+        .filter(|(id, entry)| *id == 0xAE && ebml_child(entry, 0x83).is_some_and(|t| t == [2u8]))
+        .map(|(_, entry)| {
+            let language = ebml_child(entry, 0x22_B59C).unwrap_or(b"eng");
+            let default = ebml_child(entry, 0x88).is_none_or(|v| v.iter().any(|&b| b != 0));
+            (String::from_utf8_lossy(language).into_owned(), default)
+        })
+        .collect()
+}
+
+/// What [`audio_tracks`] reads from a title of an [`ENG_DEU`] image muxed with German as the
+/// default output audio.
+pub fn german_default() -> Vec<(String, bool)> {
+    vec![("eng".into(), false), ("deu".into(), true)]
 }
 
 /// The `E<code>` a shell's failure text names, if any.

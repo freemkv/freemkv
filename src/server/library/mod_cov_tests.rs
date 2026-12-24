@@ -47,8 +47,15 @@ fn reaudit_queues_the_files_asked_for_or_every_file() {
     );
     let file = t.path().join("A.mkv");
     std::fs::write(&file, b"mkv").unwrap();
-    let n = lib.reaudit(Some(std::slice::from_ref(&file)));
-    assert!(n <= 1, "{n}");
+    let one = Some(std::slice::from_ref(&file));
+    assert!(!lib.audits.is_queued(&file));
+    assert_eq!(lib.reaudit(one), 1);
+    assert!(lib.audits.is_queued(&file));
+    assert_eq!(
+        lib.reaudit(one),
+        0,
+        "a file already waiting keeps its place"
+    );
 }
 
 #[test]

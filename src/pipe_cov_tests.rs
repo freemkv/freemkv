@@ -107,9 +107,45 @@ fn an_image_to_a_folder_reports_the_extraction() {
     let src = format!("iso://{}", iso.display());
     let dest = format!("dir://{}", out.display());
     let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
-    let (_code, text) = with_sources(f, || run_cli(&src, &dest, &[]));
+    let (code, text) = with_sources(f, || run_cli(&src, &dest, &[]));
+    assert_eq!(code, 0, "{text}");
     let extracting = crate::strings::fmt("dir.extracting", &[("path", &out.display().to_string())]);
     assert!(text.contains(&extracting), "{text}");
+    let clip = std::fs::read(out.join("BDMV/STREAM/00000.m2ts")).expect("the stream file");
+    let decrypted = without_cpi(clip) == plain_clip(&fx, 0);
+    assert!(decrypted, "the clip comes out decrypted: {text}");
+}
+
+// `--default-audio-language` and `--source-names` over an image: the language reaches every
+// title's mux, and `run` hands the scanned playlists to the file naming.
+#[test]
+fn the_default_audio_language_and_source_names_reach_an_images_titles() {
+    let fx = bd_image_langs(&[None, None], 1, &ENG_DEU);
+    let dir = TempDir::new("cov-default-lang");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let out = dir.path().join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let src = format!("iso://{}", iso.display());
+    let dest = format!("mkv://{}", out.join("out.mkv").display());
+    let a = [
+        "-t",
+        "all",
+        "--source-names",
+        "--default-audio-language",
+        "de",
+    ];
+    let (code, text) = with_sources(factory(&[], &Calls::default()), || run_cli(&src, &dest, &a));
+    assert_eq!(code, 0, "{text}");
+    let mut files = files_under(&out);
+    files.sort();
+    assert_eq!(
+        files,
+        [out.join("out_00000.mkv"), out.join("out_00001.mkv")],
+        "{text}"
+    );
+    for mkv in &files {
+        assert_eq!(audio_tracks(mkv), german_default(), "{}", mkv.display());
+    }
 }
 
 // An image copied onto itself is refused before the engine opens anything.
