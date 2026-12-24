@@ -106,6 +106,10 @@ fn recovery_milestones_publish_pass_state_damage_and_actionable_logs() {
     assert_eq!(row.pass, 2);
     assert_eq!(row.total_passes, 3);
     assert_eq!(row.errors, 0);
+    assert!(
+        sink.lost.load(Ordering::Relaxed),
+        "pass 2 ended wedged: the next one may have to scan first"
+    );
     assert!(!sink.should_cancel());
     halt.store(true, Ordering::Relaxed);
     assert!(sink.should_cancel());
@@ -232,6 +236,7 @@ fn a_transport_fault_whose_drive_cannot_be_found_again_gives_up() {
             attempt: 0,
             gave_up: false,
             halted: false,
+            host_key: None,
         };
         let fault = libfreemkv::Error::ScsiError {
             opcode: 0x28,
@@ -270,6 +275,7 @@ fn a_spin_cycle_that_fails_before_a_patch_pass_settles_instead() {
         attempt: 0,
         gave_up: false,
         halted: false,
+        host_key: None,
     };
     let started = std::time::Instant::now();
     host.before_patch(2);
@@ -309,6 +315,7 @@ fn a_transport_fault_whose_drive_returns_reopens_it_and_continues() {
             attempt: 0,
             gave_up: false,
             halted: false,
+            host_key: None,
         };
         let fault = libfreemkv::Error::ScsiError {
             opcode: 0x28,
@@ -335,4 +342,114 @@ fn a_transport_fault_whose_drive_returns_reopens_it_and_continues() {
         drop(fresh_fake);
         crate::server::log::forget_device(&device);
     }
+}
+
+// The fixture disc as a scan through the host certificate leaves it, bus encryption included.
+fn host_key_disc() -> libfreemkv::Disc {
+    let mut disc = crate::ku_fixture::bd_image().scan();
+    let aacs = disc.aacs.as_mut().unwrap();
+    aacs.bus_encryption = true;
+    aacs.volume_id = crate::ku_fixture::VID;
+    disc
+}
+
+fn image_drive() -> libfreemkv::Drive {
+    let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
+    libfreemkv::Drive::from_transport(Box::new(
+        t.with_image(crate::ku_fixture::bd_image().img.image),
+    ))
+}
+
+#[test]
+fn only_a_bus_encrypted_disc_read_with_the_host_key_is_scanned_again() {
+    let drive = image_drive();
+    let opts = libfreemkv::ScanOptions::default;
+    let wants = |disc: &libfreemkv::Disc| {
+        HostKeyDisc::of(disc, &drive, &opts, Arc::new(AtomicBool::new(false))).is_some()
+    };
+    let mut disc = host_key_disc();
+    assert!(wants(&disc));
+    disc.aacs.as_mut().unwrap().bus_encryption = false;
+    assert!(!wants(&disc), "no bus encryption");
+    let mut disc = host_key_disc();
+    disc.aacs.as_mut().unwrap().volume_id = [0; 16];
+    assert!(!wants(&disc), "no handshake: another route, or none");
+}
+
+#[test]
+fn a_drive_scanned_again_is_read_on_only_for_the_same_disc_with_its_bus_key() {
+    use libfreemkv::BusRoute::{Firmware, HostCert};
+    let (first, drive) = (host_key_disc(), image_drive());
+    let opts = libfreemkv::ScanOptions::default;
+    let lost = Arc::new(AtomicBool::new(false));
+    let host_key = HostKeyDisc::of(&first, &drive, &opts, lost).unwrap();
+    let again = host_key_disc();
+    assert_eq!(host_key.verdict(&again, Some(HostCert)), Rescan::Ready);
+    let unlocked = Some(Firmware("unlocked this time"));
+    assert_eq!(host_key.verdict(&again, unlocked), Rescan::Ready);
+    let refused = |disc: &libfreemkv::Disc, route, why: &str| match host_key.verdict(disc, route) {
+        Rescan::Refused(said) => assert!(said.contains(why), "{said}"),
+        other => panic!("{why}: {other:?}"),
+    };
+    refused(&again, None, "bus key");
+    let mut blind = host_key_disc();
+    blind.aacs.as_mut().unwrap().bus_encryption = false;
+    refused(&blind, Some(HostCert), "bus key");
+    let mut other = host_key_disc();
+    other.aacs.as_mut().unwrap().disc_hash = "0".repeat(40);
+    refused(&other, Some(HostCert), "another disc");
+    other.aacs = None;
+    refused(&other, None, "another disc");
+}
+
+#[test]
+fn a_stop_during_the_scan_of_a_lost_drive_is_a_stop() {
+    let (first, mut drive) = (host_key_disc(), image_drive());
+    let opts = libfreemkv::ScanOptions::default;
+    let lost = Arc::new(AtomicBool::new(false));
+    let host_key = HostKeyDisc::of(&first, &drive, &opts, lost).unwrap();
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    assert_eq!(host_key.rescan(&mut drive, &halt), Rescan::Stopped);
+}
+
+// A patch pass that lost the drive: the next one scans first, and without the bus key it reads
+// no sector of it.
+#[test]
+fn a_patch_pass_never_reads_a_lost_drive_that_gives_no_bus_key() {
+    use freemkv_engine::PassHost;
+    let device = format!("patch-lost-{}", std::process::id());
+    let first = host_key_disc();
+    let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
+    let image = crate::ku_fixture::bd_image().img.image;
+    let mut session = session_on(t.with_image(image), "/nonexistent/patch-lost");
+    let opts = libfreemkv::ScanOptions::default;
+    let lost = Arc::new(AtomicBool::new(false));
+    let host_key = HostKeyDisc::of(&first, &session.drive, &opts, lost.clone());
+    assert!(host_key.is_some());
+    let mut host = ServerPassHost {
+        device: &device,
+        device_path: "/nonexistent/patch-lost",
+        session: &mut session,
+        halt: Arc::new(AtomicBool::new(false)),
+        user_halt: Arc::new(AtomicBool::new(false)),
+        delay_secs: 0,
+        attempt: 0,
+        gave_up: false,
+        halted: false,
+        host_key,
+    };
+    let mut sector = [0u8; 2048];
+    host.rescan_if_lost(2);
+    assert!(
+        host.reader().read_sectors(0, 1, &mut sector, false).is_ok(),
+        "a drive that was never lost is read as before"
+    );
+    lost.store(true, Ordering::Relaxed);
+    host.rescan_if_lost(3);
+    let e = (host.reader().read_sectors(0, 1, &mut sector, false)).unwrap_err();
+    assert!(e.is_scsi_transport_failure(), "{e}");
+    let log = crate::server::log::get_device_log(&device, 100).join("\n");
+    assert!(log.contains("no more is read from the drive"), "{log}");
+    crate::server::log::forget_device(&device);
 }

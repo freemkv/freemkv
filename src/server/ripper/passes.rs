@@ -34,11 +34,109 @@ pub(super) struct ServerPassHost<'a> {
     pub(super) gave_up: bool,
     /// A Stop ended a transport recovery.
     pub(super) halted: bool,
+    /// What a lost drive must be given again before it is read; `None`: opening it is enough.
+    pub(super) host_key: Option<HostKeyDisc<'a>>,
+}
+
+/// A bus-encrypted disc that was scanned through the AACS host key. Only `Disc::scan` gives a
+/// drive the key and the map that remove the bus encryption, so a drive that lost its
+/// connection is scanned again before a pass reads on: its sectors would otherwise be stored
+/// still bus-encrypted, with no error.
+pub(super) struct HostKeyDisc<'a> {
+    disc: &'a libfreemkv::Disc,
+    /// The options the rip scans with.
+    opts: &'a dyn Fn() -> libfreemkv::ScanOptions,
+    /// A patch pass lost the drive (set by the sink); the next one scans first.
+    lost: Arc<AtomicBool>,
+    /// That scan failed: the passes read this instead of the drive.
+    refused: Option<NoDrive>,
+}
+
+// How scanning a lost drive again ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Rescan {
+    Ready,
+    Stopped,
+    /// Why the drive must not be read on.
+    Refused(String),
+}
+
+impl<'a> HostKeyDisc<'a> {
+    /// `disc` as `drive` was scanned for it, if its bus encryption is removed with the host key.
+    pub(super) fn of(
+        disc: &'a libfreemkv::Disc,
+        drive: &libfreemkv::Drive,
+        opts: &'a dyn Fn() -> libfreemkv::ScanOptions,
+        lost: Arc<AtomicBool>,
+    ) -> Option<Self> {
+        let host_key = disc.aacs.as_ref().is_some_and(|a| a.bus_encryption)
+            && disc.bus_route(drive) == Some(libfreemkv::BusRoute::HostCert);
+        host_key.then_some(Self {
+            disc,
+            opts,
+            lost,
+            refused: None,
+        })
+    }
+
+    fn rescan(&self, drive: &mut libfreemkv::Drive, halt: &libfreemkv::Halt) -> Rescan {
+        let opts = libfreemkv::ScanOptions {
+            halt: Some(halt.clone()),
+            ..(self.opts)()
+        };
+        let scanned = libfreemkv::Disc::scan(drive, &opts);
+        if halt.is_cancelled() {
+            return Rescan::Stopped;
+        }
+        match scanned {
+            Ok(again) => self.verdict(&again, again.bus_route(drive)),
+            Err(e) => Rescan::Refused(format!("the scan failed (E{})", e.code())),
+        }
+    }
+
+    // Whether the drive that scanned as `again`, its bus barrier removed by `route`, reads the
+    // same disc as well as the first one did.
+    fn verdict(&self, again: &libfreemkv::Disc, route: Option<libfreemkv::BusRoute>) -> Rescan {
+        use libfreemkv::BusRoute::{Firmware, HostCert};
+        let hash = |disc: &libfreemkv::Disc| disc.aacs.as_ref().map(|a| a.disc_hash.clone());
+        if hash(again) != hash(self.disc) {
+            return Rescan::Refused("the drive holds another disc".into());
+        }
+        // A scan that no longer sees the bus encryption would not say that its key is missing.
+        let sees_it = again.aacs.as_ref().is_some_and(|a| a.bus_encryption);
+        match route {
+            Some(HostCert | Firmware(_)) if sees_it => Rescan::Ready,
+            _ => Rescan::Refused("the drive did not give its bus key again".into()),
+        }
+    }
+}
+
+/// Stands in for a drive that must not be read on: every read fails as on a dead bus, so a
+/// patch pass ends as it does when the drive is gone.
+struct NoDrive;
+
+impl libfreemkv::SectorSource for NoDrive {
+    fn read_sectors(
+        &mut self,
+        _lba: u32,
+        _count: u16,
+        _buf: &mut [u8],
+        _recovery: bool,
+    ) -> libfreemkv::Result<usize> {
+        Err(libfreemkv::Error::ScsiError {
+            opcode: 0x28,
+            status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
+            sense: None,
+        })
+    }
 }
 
 impl freemkv_engine::PassHost for ServerPassHost<'_> {
     fn reader(&mut self) -> &mut dyn libfreemkv::SectorSource {
-        &mut self.session.drive
+        match self.host_key.as_mut().and_then(|h| h.refused.as_mut()) {
+            Some(none) => none,
+            None => &mut self.session.drive,
+        }
     }
 
     // Pass 1 with transport-failure recovery: the Initio USB-SATA bridge crashes on damaged
@@ -84,6 +182,7 @@ impl freemkv_engine::PassHost for ServerPassHost<'_> {
                 &format!("drive spin-cycled (soft un-wedge, no eject) before pass {pass}"),
             );
         }
+        self.rescan_if_lost(pass);
     }
 }
 
@@ -166,6 +265,35 @@ fn log_patch_failure(device: &str, user_halt: &AtomicBool, pass: u32, e: &libfre
 }
 
 impl ServerPassHost<'_> {
+    // The last patch pass ended on a transport fault. libfreemkv may have reopened the drive
+    // underneath, but whatever authenticated it to the host is gone.
+    fn rescan_if_lost(&mut self, pass: u32) {
+        let Some(host_key) = &mut self.host_key else {
+            return;
+        };
+        if !host_key.lost.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        crate::server::log::device_log(
+            self.device,
+            &format!("PASS {pass}: the last pass lost the drive; scanning the disc again first"),
+        );
+        let halt = libfreemkv::Halt::from_arc(self.user_halt.clone());
+        host_key.refused = match host_key.rescan(&mut self.session.drive, &halt) {
+            // The engine sees a Stop itself, before this pass reads.
+            Rescan::Ready | Rescan::Stopped => None,
+            Rescan::Refused(why) => {
+                crate::server::log::device_log(
+                    self.device,
+                    &format!(
+                        "PASS {pass}: {why}. Its sectors would stay bus-encrypted, so no more is read from the drive in this rip"
+                    ),
+                );
+                Some(NoDrive)
+            }
+        };
+    }
+
     // Drop the stale drive, wait for the USB re-enumeration, re-open the drive at its
     // original path or a shifted sg number. `false` when it cannot be brought back.
     fn recover(&mut self, attempt: u32) -> bool {
@@ -290,6 +418,35 @@ impl ServerPassHost<'_> {
             tracing::warn!(device = %self.device, error = %e, "drive probe_disc failed (continuing)");
         }
 
+        if let Some(host_key) = &self.host_key {
+            crate::server::log::device_log(
+                self.device,
+                &format!(
+                    "Pass 1 attempt {attempt}: scanning the disc again, which sets up the removal of its bus encryption"
+                ),
+            );
+            match host_key.rescan(&mut drive, &recovery_halt) {
+                Rescan::Ready => {}
+                Rescan::Stopped => {
+                    crate::server::log::device_log(
+                        self.device,
+                        "Pass 1 cancelled (halt) during transport-failure recovery",
+                    );
+                    self.halted = true;
+                    return false;
+                }
+                Rescan::Refused(why) => {
+                    crate::server::log::device_log(
+                        self.device,
+                        &format!(
+                            "STRATEGY_FAILURE: transport_failure_recovery FAILED at the disc scan: {why}. Sectors read now would stay bus-encrypted, so the pass ends here; a new start goes on from what was read."
+                        ),
+                    );
+                    return false;
+                }
+            }
+        }
+
         self.session.drive = drive;
         self.session.device_path = p.to_string();
 
@@ -312,6 +469,8 @@ pub(super) struct ServerPassSink<'a> {
     pub(super) is_iso: bool,
     pub(super) mapfile: &'a std::path::Path,
     pub(super) user_halt: Arc<AtomicBool>,
+    /// A patch pass ended on a transport fault (see [`HostKeyDisc`]).
+    pub(super) lost: Arc<AtomicBool>,
     pass: AtomicU8,
     state: Mutex<PassProgressState>,
 }
@@ -335,6 +494,7 @@ impl<'a> ServerPassSink<'a> {
             is_iso,
             mapfile,
             user_halt,
+            lost: Arc::new(AtomicBool::new(false)),
             pass: AtomicU8::new(1),
             state: Mutex::new(PassProgressState::new()),
         }
@@ -431,6 +591,9 @@ impl<'a> ServerPassSink<'a> {
                 halted,
                 ..
             } => {
+                if wedged {
+                    self.lost.store(true, Ordering::Relaxed);
+                }
                 let exit_str = if halted {
                     " (halt)"
                 } else if wedged {

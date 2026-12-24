@@ -161,7 +161,8 @@ fn write(config_dir: &Path, links: &HashMap<PathBuf, Link>) -> std::io::Result<(
 #[cfg(test)]
 pub fn record(config_dir: &Path, mkv: &Path, iso: &Path) -> std::io::Result<()> {
     let stamp = Stamp::read(mkv).ok();
-    record_many(config_dir, &[(mkv, stamp)], iso, false, true)
+    let mkvs = [(mkv, stamp)];
+    record_many_from(config_dir, &mkvs, iso, false, true, iso_stamp(iso), true)
 }
 
 /// Forget that `mkv` was made from `iso`; a link to another ISO is left alone.
@@ -192,24 +193,6 @@ pub(super) fn forget_gone(
         write(config_dir, &links)?;
     }
     Ok(dropped)
-}
-
-fn record_many(
-    config_dir: &Path,
-    mkvs: &[(&Path, Option<Stamp>)],
-    iso: &Path,
-    episode: bool,
-    set_aside: bool,
-) -> std::io::Result<()> {
-    record_many_from(
-        config_dir,
-        mkvs,
-        iso,
-        episode,
-        set_aside,
-        iso_stamp(iso),
-        true,
-    )
 }
 
 /// Record a frozen job's original provenance, including when delivering an old artifact
@@ -284,9 +267,9 @@ pub fn record_delivery<'a>(
     )
 }
 
-/// [`record_delivery`] with each file's stamp as the delivery verified it (`None` for an
-/// ISO, or a file whose stamp is unknown). The batch carries no plan, so its MKVs are linked
-/// as episodes only when it holds more than one; a lone MKV is linked as a single title.
+/// [`record_delivery`] with each file's stamp as the delivery verified it (`None`: unknown).
+/// The batch carries no plan, so its MKVs are linked as episodes only when it holds more
+/// than one; a lone MKV is linked as a single title.
 pub fn record_delivery_stamped<'a>(
     config_dir: &str,
     delivered: impl IntoIterator<Item = (&'a str, Option<Stamp>)>,
@@ -301,16 +284,24 @@ pub fn record_delivery_stamped<'a>(
             .map(str::to_ascii_lowercase)
         {
             Some(e) if e == "mkv" => mkvs.push((p, stamp)),
-            Some(e) if e == "iso" => isos.push(p),
+            Some(e) if e == "iso" => isos.push((p, stamp)),
             _ => {}
         }
     }
-    if let [iso] = &isos[..]
+    if let [(iso, verified)] = &isos[..]
         && !mkvs.is_empty()
     {
         // A delivery holds its staging until its links are saved, so a damaged map is
         // reported for repair rather than set aside.
-        record_many(Path::new(config_dir), &mkvs, iso, mkvs.len() > 1, false)?;
+        let config_dir = Path::new(config_dir);
+        let iso_now = verified.or_else(|| iso_stamp(iso));
+        // A link without the ISO's stamp vouches for its file whatever disc is there later, so
+        // a file from an ISO nobody could look at is linked without proof that it is ours.
+        if iso_now.is_none() {
+            mkvs.iter_mut().for_each(|(_, stamp)| *stamp = None);
+        }
+        let episodes = mkvs.len() > 1;
+        record_many_from(config_dir, &mkvs, iso, episodes, false, iso_now, true)?;
     }
     Ok(())
 }
