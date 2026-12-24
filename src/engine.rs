@@ -2815,10 +2815,21 @@ fn run_extract_folder(
     sink: &UiSink,
     state: &Arc<RunState>,
 ) -> Result<String, String> {
-    let dest = extract_target(&req.dest_dir, label);
-    // A non-empty target means a previous extract (or another disc). Mirror the
-    // CLI's --force gate, but check the SUBDIR — a fresh one is never "not empty".
+    // A folder that holds something is a previous extract's, or another disc's: this one gets
+    // a number, with "Overwrite existing files" on too.
+    let own = sanitize_label(label);
+    let naming = number_names(req, vec![(0, own.clone())], None, Taken::default(), sink);
+    let own = naming.get(&0).unwrap_or(&own);
+    let target = format!("{}/", extract_target(&req.dest_dir, own).display());
+    let mut claim = Claim::new(
+        OutKind::DecryptedFolder,
+        &req.dest_dir,
+        (String::new(), target),
+    )
+    .map_err(|e| format!("{e}"))?;
+    let dest = std::path::PathBuf::from(claim.target.trim_end_matches('/'));
     folder_writable(&dest, req.force)?;
+    show_output(state, &dest);
     state
         .lines
         .lock()
@@ -2846,6 +2857,7 @@ fn run_extract_folder(
     };
     match extracted {
         Ok(res) => {
+            claim.keep();
             for f in &res.files {
                 if f.bytes_unreadable > 0 {
                     state
@@ -3489,6 +3501,9 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                     .into());
             }
             std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+            let ours = |map: &fe::Mapfile| unfinished_copy(map, &disc, req.raw);
+            let dest = free_image(&dest, &ours, sink);
+            show_output(state, &dest);
             state
                 .lines
                 .lock()
@@ -3503,6 +3518,14 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 ..gui_plan(req, &format!("iso://{}", dest.display()))
             };
             let lock = hold_iso_lock(&dest, state)?;
+            let image = match RunImage::claim(&dest, &ours) {
+                Ok(image) => image,
+                Err(e) => {
+                    let res = Err(e);
+                    release_iso_lock(lock, &res, false, &dest, state);
+                    return res;
+                }
+            };
             let with = fe::RunWith {
                 keys: Some(set),
                 held: Some(fe::Held::Disc {
@@ -3524,11 +3547,14 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                 .map_err(|e| failed_with("image decrypt failed", &e))
                 .and_then(|(result, names)| {
                     if recovery_produced_no_data(result.bytes_good) {
-                        let _ = std::fs::remove_file(&dest);
+                        if image.made {
+                            remove_staging_iso(&dest.to_string_lossy(), &disc.mapfile_for(&dest));
+                        }
                         return Err("No readable data — no image was written.".into());
                     }
                     Ok(summarize_image_decrypt(&result, &dest, names.as_ref()))
                 });
+            drop(image);
             release_iso_lock(lock, &res, halted, &dest, state);
             return res;
         }
@@ -3852,18 +3878,107 @@ fn recovery_job(source: &str, iso_path: &str, indices: &[usize]) -> fe::Job {
         .with_selection(fe::Selection::Titles(indices.to_vec()))
 }
 
-// `iso_path`, numbered past an image that has no mapfile: a finished copy, which staging would
-// truncate and then delete. One with a mapfile is an unfinished recovery, resumed as before.
-fn free_staging(iso_path: String, disc: &libfreemkv::Disc) -> String {
-    let stem = iso_path.strip_suffix(".iso").unwrap_or(&iso_path);
-    let usable = |path: &String| {
-        let path = std::path::Path::new(path);
-        std::fs::symlink_metadata(path).is_err() || disc.mapfile_for(path).exists()
+// ── Images ── The engine truncates an image it does not resume, and a title rip deletes its
+// staging. So a run writes only an image it makes, or one its mapfile proves it may go on with.
+
+// Whether `map` is of `disc`: the same size, the same disc hash and, where both have one, the
+// same Volume ID. A DVD has neither, so there the size decides.
+fn maps_disc(map: &fe::Mapfile, disc: &libfreemkv::Disc) -> bool {
+    let hash = disc.intrinsic_id().map(|hash| {
+        let hash = hash.trim().to_ascii_lowercase();
+        hash.strip_prefix("0x").unwrap_or(&hash).to_string()
+    });
+    let vid = disc.aacs_volume_id().map(|vid| fe::vid_fingerprint(&vid));
+    map.total_size() == disc.capacity_bytes
+        && map.disc_hash() == hash.as_deref()
+        && (vid.is_none() || map.vid_fingerprint().is_none_or(|of| Some(of) == vid))
+}
+
+// Whether `map` is a copy of `disc`, `raw` or decrypted, that was stopped or still has
+// sectors to retry: running it again finishes it in place.
+fn unfinished_copy(map: &fe::Mapfile, disc: &libfreemkv::Disc, raw: bool) -> bool {
+    maps_disc(map, disc)
+        && map.is_raw() == Some(raw)
+        && (map.scope().is_some() || map.stats().bytes_pending > 0)
+}
+
+// Whether `map` is an image a title rip staged: scoped, which no whole-disc copy is. A run
+// that will `keep` its image may also use a whole encrypted one, which it never deletes.
+fn staging_image(map: &fe::Mapfile, disc: &libfreemkv::Disc, keep: bool) -> bool {
+    maps_disc(map, disc) && map.is_raw() == Some(true) && (map.scope().is_some() || keep)
+}
+
+// `plain`, or it with the first number under which nothing is there, neither an image nor a
+// mapfile, or an image that is `ours` by its mapfile. Says so when it is numbered.
+fn free_image(
+    plain: &std::path::Path,
+    ours: &dyn Fn(&fe::Mapfile) -> bool,
+    sink: &UiSink,
+) -> std::path::PathBuf {
+    let dir = plain.parent().unwrap_or(std::path::Path::new(""));
+    let stem = plain.file_stem().unwrap_or_default().to_string_lossy();
+    let path = |n: u32| dir.join(format!("{}.iso", numbered(&stem, n)));
+    let usable = |n: &u32| {
+        let name = numbered(&stem, *n);
+        let there = |ext: &str| OutDir { dir, ext }.look(&name) == Look::Taken;
+        (!there("iso") && !there("iso.mapfile")) || goes_on(&path(*n), ours)
     };
-    (1..=u32::MAX)
-        .map(|n| format!("{}.iso", numbered(stem, n)))
-        .find(usable)
-        .unwrap_or_else(|| iso_path.clone())
+    let n = (1..=u32::MAX).find(usable).unwrap_or(u32::MAX);
+    if n > 1 {
+        let name = numbered(&stem, n);
+        fe::Sink::log(
+            sink,
+            fe::Level::Warn,
+            &format!(
+                "Nothing is replaced: {stem}.iso or its mapfile already exists. \
+                 Using a number instead: {name}.iso"
+            ),
+        );
+    }
+    path(n)
+}
+
+// Whether the image at `path` is there with a mapfile that makes it `ours`. A mapfile that
+// does not load proves nothing.
+fn goes_on(path: &std::path::Path, ours: &dyn Fn(&fe::Mapfile) -> bool) -> bool {
+    path.is_file() && fe::Mapfile::load(&fe::mapfile_path_for(path)).is_ok_and(|map| ours(&map))
+}
+
+/// The image a run writes, claimed under its lock: a new, empty one the engine may truncate,
+/// or one to go on with. Dropped while still empty, a new one is taken back.
+struct RunImage {
+    path: std::path::PathBuf,
+    /// This run made it, so this run may delete it.
+    made: bool,
+}
+
+impl RunImage {
+    fn claim(path: &std::path::Path, ours: &dyn Fn(&fe::Mapfile) -> bool) -> Result<Self, String> {
+        let made = match std::fs::File::create_new(path) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !goes_on(path, ours) {
+                    return Err(format!(
+                        "{} appeared after the rip began, and is not replaced. Start again.",
+                        path.display()
+                    ));
+                }
+                false
+            }
+            Err(e) => return Err(format!("{e}")),
+        };
+        let path = path.to_path_buf();
+        Ok(RunImage { path, made })
+    }
+}
+
+impl Drop for RunImage {
+    fn drop(&mut self) {
+        let empty = |path| std::fs::metadata(path).is_ok_and(|image| image.len() == 0);
+        if self.made && empty(&self.path) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 // Remove the staging ISO and its mapfile sidecar.
@@ -4086,11 +4201,6 @@ fn run_disc_scanning(
             .join(format!("{}.iso", sanitize_label(&label)))
             .to_string_lossy()
             .into_owned();
-        // An image already there that no rip left unfinished is not this rip's to stage over.
-        let iso_path = match want_iso {
-            true => iso_path,
-            false => free_staging(iso_path, &disc),
-        };
         // The user picked title NUMBERS against a scan; the re-scanned staged
         // image may list titles differently if damage dropped a playlist, so
         // `scanned_ids` lets the selection re-resolve by identity.
@@ -4117,7 +4227,25 @@ fn run_disc_scanning(
             fe::mkv_staging_scope(&disc, held_source(&mut session)?, &indices, req.keep_iso)
                 .map_err(|e| failed_with("recovery failed", &e))?
         };
-        let lock = hold_iso_lock(std::path::Path::new(&iso_path), state)?;
+        // The job above takes only what to read; this is where the image goes.
+        let ours = |map: &fe::Mapfile| match want_iso {
+            true => unfinished_copy(map, &disc, job.raw),
+            false => staging_image(map, &disc, req.keep_iso && staging.is_none()),
+        };
+        let image = free_image(std::path::Path::new(&iso_path), &ours, sink);
+        let iso_path = image.to_string_lossy().into_owned();
+        if want_iso {
+            show_output(state, &image);
+        }
+        let lock = hold_iso_lock(&image, state)?;
+        let image = match RunImage::claim(&image, &ours) {
+            Ok(image) => image,
+            Err(e) => {
+                let res = Err(e);
+                release_iso_lock(lock, &res, false, std::path::Path::new(&iso_path), state);
+                return res;
+            }
+        };
         if !want_iso {
             state.plan_titles(title_sizes(&disc, &indices));
             state.begin_read();
@@ -4181,8 +4309,11 @@ fn run_disc_scanning(
             // Title output: mux the selected titles from the recovered (encrypted, see
             // `recovery_raw`) ISO with this rip's set and the drive's scan.
             if recovery_produced_no_data(result.good_bytes) {
-                let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
-                remove_staging_iso(&iso_path, &map_path);
+                // A whole image that was there before is not this run's to delete.
+                if image.made || staging.is_some() {
+                    let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
+                    remove_staging_iso(&iso_path, &map_path);
+                }
                 return Err("Recovery produced no readable data — nothing to mux.".into());
             }
             let map_path = disc.mapfile_for(std::path::Path::new(&iso_path));
@@ -4215,6 +4346,7 @@ fn run_disc_scanning(
                 )
             })
         })();
+        drop(image);
         release_iso_lock(lock, &res, halted, std::path::Path::new(&iso_path), state);
         return res;
     }
@@ -4397,26 +4529,19 @@ fn mux_staged_titles(
             .collect(),
         mux: mux_opts(req),
     };
-    let claims = Mutex::new(std::collections::HashMap::<usize, Claim>::new());
-    let dest = |idx: usize| match claim_title(req, kind, label, idx, multi, &naming, state) {
-        Ok(claim) => {
-            let url = claim.url.clone();
-            let mut claims = claims.lock().unwrap_or_else(|e| e.into_inner());
-            claims.insert(idx, claim);
-            url
-        }
-        // No new file can be made there: the mux's own open fails the same way and says why.
-        Err(_) => title_dest(req, kind, label, idx, multi, &naming).0,
+    let claims = Mutex::new(std::collections::HashMap::<usize, std::io::Result<Claim>>::new());
+    let dest = |idx: usize| {
+        let claim = claim_title(req, kind, label, idx, multi, &naming, state);
+        // Without a claim the title must fail: no address at all is one no sink opens.
+        let url = (claim.as_ref()).map_or(String::new(), |claim| claim.url.clone());
+        let mut claims = claims.lock().unwrap_or_else(|e| e.into_inner());
+        claims.insert(idx, claim);
+        url
     };
     // The per-title report `mux_selected_titles` makes, from the engine's title events.
     struct Staged<'a> {
         ui: &'a UiSink,
-        req: &'a RipRequest,
-        kind: OutKind,
-        label: &'a str,
-        multi: bool,
-        naming: &'a std::collections::HashMap<usize, String>,
-        claims: &'a Mutex<std::collections::HashMap<usize, Claim>>,
+        claims: &'a Mutex<std::collections::HashMap<usize, std::io::Result<Claim>>>,
         written: AtomicUsize,
         partial: AtomicUsize,
     }
@@ -4436,17 +4561,19 @@ fn mux_staged_titles(
                 return;
             };
             // Dropped at the end of this event: a title that wrote nothing frees its name.
-            let mut claim = (self.claims.lock().unwrap_or_else(|e| e.into_inner())).remove(idx);
-            let (kind, label, naming) = (self.kind, self.label, self.naming);
-            let target = match &claim {
-                Some(claim) => claim.target.clone(),
-                None => title_dest(self.req, kind, label, *idx, self.multi, naming).1,
+            let claim = (self.claims.lock().unwrap_or_else(|e| e.into_inner())).remove(idx);
+            let mut claim = match claim {
+                Some(Ok(claim)) => Some(claim),
+                // Why there was none, not what the mux made of that.
+                Some(Err(e)) => return title_failed(&self.ui.0, *idx, &e),
+                None => None,
             };
             if let (Some(claim), Ok(o)) = (&mut claim, result)
                 && (o.completed || o.output_opened)
             {
                 claim.keep();
             }
+            let target = (claim.as_ref()).map_or("", |claim| claim.target.as_str());
             let mut lines = self.ui.0.lines.lock().unwrap_or_else(|e| e.into_inner());
             match result {
                 Ok(o) if o.halted && !o.output_opened => {
@@ -4462,7 +4589,7 @@ fn mux_staged_titles(
                 }
                 Ok(o) => {
                     lines.push(format!("title {} -> {target}", idx + 1));
-                    lines.extend(lossy_lines(o, &target));
+                    lines.extend(lossy_lines(o, target));
                     self.written.fetch_add(1, Ordering::Relaxed);
                     self.ui.0.titles_done.fetch_add(1, Ordering::Relaxed);
                 }
@@ -4472,11 +4599,6 @@ fn mux_staged_titles(
     }
     let staged = Staged {
         ui: sink,
-        req,
-        kind,
-        label,
-        multi,
-        naming: &naming,
         claims: &claims,
         written: AtomicUsize::new(0),
         partial: AtomicUsize::new(0),
@@ -4657,7 +4779,18 @@ fn number_names(
             };
             (n, String::new())
         }
-        OutKind::DecryptedFolder | OutKind::IsoImage => return Default::default(),
+        OutKind::DecryptedFolder => {
+            let held = |name: &str| {
+                let exact = dir.join(name);
+                match std::fs::symlink_metadata(&exact) {
+                    Ok(_) => folder_in_use(&exact),
+                    Err(_) => holds_in_any_case(dir, name),
+                }
+            };
+            (free(1, &held), String::new())
+        }
+        // An image is named with its mapfile: `free_image`.
+        OutKind::IsoImage => return Default::default(),
     };
     if n > 1 {
         let why = match taken.why.is_empty() {
@@ -4772,7 +4905,8 @@ impl Claim {
         use std::io::ErrorKind::AlreadyExists;
         let scheme = match kind {
             OutKind::File(scheme) | OutKind::Demux(scheme) => scheme,
-            OutKind::DecryptedFolder | OutKind::IsoImage => "",
+            OutKind::DecryptedFolder => "dir",
+            OutKind::IsoImage => "iso",
         };
         let file = matches!(kind, OutKind::File(_));
         if !file && std::path::Path::new(&target) == std::path::Path::new(dest_dir) {
@@ -4849,12 +4983,17 @@ fn claim_title(
     let dest = title_dest(req, kind, label, idx, multi, naming);
     let claim = Claim::new(kind, &req.dest_dir, dest)?;
     if matches!(kind, OutKind::File(_)) {
-        *state
-            .output_target
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(claim.target.clone());
+        show_output(state, std::path::Path::new(&claim.target));
     }
     Ok(claim)
+}
+
+// The progress page's output row: what the run really writes, number included.
+fn show_output(state: &RunState, path: &std::path::Path) {
+    *state
+        .output_target
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(path.to_string_lossy().into_owned());
 }
 
 // Why title `idx` was not written, in the run's log.
