@@ -652,8 +652,13 @@ fn metadata_changes_plan(st: &DiscState, metadata: &UserMetadata) -> bool {
     // An unknown detected type already reads as Movie; a TV plan also names its season.
     let resolved = MediaMetadata::resolve(&metadata.as_media(), None, &st.labels());
     let tv = metadata.media_type.is_tv();
-    let current_kind = st.resolved_media().kind.unwrap_or(st.media_type);
-    current_kind != metadata.media_type
+    // A stamped plan's kind is `media_type`; `resolved_media` already holds the correction.
+    // An uncorrected job plans from its labels too, which can make TV of a saved Movie.
+    let plan_kind = match &st.user_metadata {
+        Some(_) => st.media_type,
+        None => st.resolved_media().kind.unwrap_or(st.media_type),
+    };
+    plan_kind != metadata.media_type
         || (tv && st.tmdb_id != metadata.tmdb_id)
         || (tv && (st.season != resolved.season || st.disc_number != resolved.disc))
         || st.episode_start != metadata.episode_start

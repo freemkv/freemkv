@@ -10,6 +10,7 @@ Commands (all fail closed):
   release-lock-assert   third-party lock entries must equal between two locks
   fingerprint           print F for a workspace (diagnostic)
   launch-spec           the run-instances arguments for one EC2 leg, from the policy
+  docs-only             whether qa moved from --since to --head by documentation alone
 
 The design is qa-media-gate-design-v4.md (private notes); the policy is
 tests/media-gate-policy.json, which is itself a required input.
@@ -1400,6 +1401,21 @@ def plan(ws, policy, env, externals, request=gh_api, run=subprocess.run, canary_
 BRANCH_REFS = {'refs/heads/qa': 'qa', 'refs/heads/dev': 'dev'}
 
 
+# What the build workflows ignore on a push (their docs paths-ignore), as promote.yml's and
+# release-orchestrate.yml's DOCS_RE; test_media_workflows.py keeps every copy the same.
+DOCS_RE = re.compile(r'^(\.github/(release-notes|ISSUE_TEMPLATE)/.*|\.github/QA\.md|(CHANGELOG|CONTRIBUTING|CODE_OF_CONDUCT|GOVERNANCE|ROADMAP|RELEASE|TROUBLESHOOTING)\.md|fuzz/README\.md)$')
+
+
+def docs_only(since, head, request=gh_api):
+    """True when `head` is ahead of `since` by documentation alone. Such a push to qa starts no qa
+    run (qa.yml's paths-ignore), so it supersedes nothing: the run at `since` still tests the code.
+    The compare lists at most 300 files, so a full list may leave code out and is not docs only."""
+    cmp = request(f'repos/{OWNER}/freemkv/compare/{since}...{head}')
+    files = cmp.get('files') or []
+    return (cmp.get('status') == 'ahead' and 0 < len(files) < 300
+            and all(DOCS_RE.fullmatch(f['filename']) for f in files))
+
+
 def pin(ref, sha, requested, request=gh_api):
     """C for this run: the dispatched revisions (each on the branch) or the sibling branch tips.
     `ref` is the full GITHUB_REF: a workflow dispatched on a TAG named qa has GITHUB_REF_NAME "qa"
@@ -1429,7 +1445,8 @@ def pin(ref, sha, requested, request=gh_api):
             raise ValueError('could not read every sibling tip')
     superseded = False
     if branch == 'qa':
-        superseded = request(f'repos/{OWNER}/freemkv/git/ref/heads/qa')['object']['sha'] != sha
+        head = request(f'repos/{OWNER}/freemkv/git/ref/heads/qa')['object']['sha']
+        superseded = head != sha and not docs_only(sha, head, request)
     return revisions, superseded
 
 
@@ -1738,7 +1755,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     parser.add_argument('mode', choices=('guards', 'checkout', 'plan', 'restore', 'seal',
                                          'release-lock-assert', 'fingerprint', 'pin', 'externals',
-                                         'leg', 'record', 'verdict', 'launch-spec'))
+                                         'leg', 'record', 'verdict', 'launch-spec', 'docs-only'))
     parser.add_argument('--workspace', type=Path, default=Path.cwd())
     parser.add_argument('--plan-directory', type=Path, default=Path('media-plan'))
     parser.add_argument('--revisions')
@@ -1759,6 +1776,8 @@ def main(argv=None):
     parser.add_argument('--c-toolchain', default='')
     parser.add_argument('--legs', type=Path)
     parser.add_argument('--canary', type=Path, help="tests/media_canary.py's result (plan)")
+    parser.add_argument('--since', help="the run's own commit (docs-only)")
+    parser.add_argument('--head', help='the qa head now (docs-only)')
     args = parser.parse_args(argv)
     policy = load_policy(args.policy)
     ws = args.workspace
@@ -1784,6 +1803,9 @@ def main(argv=None):
             checkout(ws, revisions)
             _write_outputs({'revisions': json.dumps(revisions, sort_keys=True),
                             'superseded': str(superseded).lower()})
+            return 0
+        if args.mode == 'docs-only':
+            print(str(docs_only(args.since, args.head)).lower())
             return 0
         if args.mode == 'externals':
             current = json.loads(args.out.read_text()) if args.out.exists() else {}

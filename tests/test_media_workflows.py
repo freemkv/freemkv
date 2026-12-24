@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -697,6 +698,38 @@ class PromoteTests(GhHarness):
             got = self.rerun(self.rerun_routes(moved, {}))
             self.assertNotIn('workflow run qa.yml --repo freemkv/freemkv --ref qa', got)
             self.assertIn('workflow run qa.yml --repo freemkv/autorip --ref qa', got)
+
+
+class DocsOnlyFallbackTests(unittest.TestCase):
+    """The docs-only rule has several copies; a push one of them misjudges would block a release."""
+
+    @staticmethod
+    def functions(workflow):
+        text = (WORKFLOWS / workflow).read_text().split('          # runs_at <repo> <sha>:', 1)[1]
+        start = text.index('          docs_base() {')
+        return text[:text.index('\n          }\n', start)]
+
+    def test_promote_and_release_run_the_same_functions(self):
+        self.assertEqual(self.functions('promote.yml'), self.functions('release-orchestrate.yml'))
+        for workflow in ('promote.yml', 'release-orchestrate.yml'):
+            self.assertEqual((WORKFLOWS / workflow).read_text().count('docs_base() {'), 1, workflow)
+
+    def test_every_copy_of_the_docs_only_list_agrees(self):
+        import media_gate
+        listed = re.search(r"DOCS_RE='([^']+)'", self.functions('promote.yml')).group(1)
+        self.assertEqual(media_gate.DOCS_RE.pattern, listed)
+        folders = re.search(r'\\\.github/\(([^)]+)\)/\.\*', listed).group(1).split('|')
+        files = re.search(r'\((CHANGELOG[^)]+)\)\\\.md', listed).group(1).split('|')
+        want = {f'.github/{d}/**' for d in folders} | {f'{f}.md' for f in files}
+        for single in ('.github/QA.md', 'fuzz/README.md'):
+            self.assertIn(single.replace('.', r'\.'), listed)
+            want.add(single)
+        lists = {wf.name: set(re.findall(r"'([^']+)'", line)) for wf in WORKFLOWS.glob('*.yml')
+                 for line in wf.read_text().splitlines() if line.strip().startswith('paths-ignore: [')}
+        self.assertGreaterEqual(len(lists), 13)
+        for name, paths in lists.items():
+            with self.subTest(workflow=name):
+                self.assertEqual(paths, want)
 
 
 class UiGalleryWorkflowTests(unittest.TestCase):

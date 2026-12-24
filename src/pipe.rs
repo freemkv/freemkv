@@ -582,15 +582,18 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
                 }
             },
             "--default-audio-language" => match args.get(i + 1) {
-                Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
+                Some(v)
+                    if !is_url_token(v)
+                        && !crate::cli_entry::is_flag_token(v)
+                        && !v.trim().is_empty()
+                        && strings::is_presentation_language(v) =>
+                {
                     i += 1;
-                    if v.trim().is_empty() || !strings::is_presentation_language(v) {
-                        return Err(render_error(&strings::presentation_language_unknown(v)));
-                    }
                     f.default_audio_language = Some(
                         freemkv_engine::canonical_language_code(v).unwrap_or_else(|| v.to_string()),
                     );
                 }
+                // A value that is no language gets this too: it names the option at fault.
                 _ => {
                     return Err(strings::fmt(
                         "error.flag_needs_value",
