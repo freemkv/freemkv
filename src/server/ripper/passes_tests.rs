@@ -218,6 +218,33 @@ fn session_on(transport: libfreemkv::test_util::FakeTransport, path: &str) -> Dr
     }
 }
 
+// The host over `session`, whose drive the rip scanned `disc` on. `lost` is the sink's.
+fn host_on<'a>(
+    device: &'a str,
+    session: &'a mut DriveSession,
+    disc: &'a libfreemkv::Disc,
+    lost: &Arc<AtomicBool>,
+) -> ServerPassHost<'a> {
+    let opts = &libfreemkv::ScanOptions::default;
+    let bus = BusEncrypted::of(disc, &session.drive, opts, lost.clone());
+    ServerPassHost {
+        device,
+        device_path: "/nonexistent/first-path",
+        session,
+        halt: Arc::new(AtomicBool::new(false)),
+        user_halt: Arc::new(AtomicBool::new(false)),
+        delay_secs: 0,
+        attempt: 0,
+        gave_up: false,
+        halted: false,
+        bus,
+    }
+}
+
+fn never_lost() -> Arc<AtomicBool> {
+    Arc::new(AtomicBool::new(false))
+}
+
 #[test]
 fn a_transport_fault_whose_drive_cannot_be_found_again_gives_up() {
     use freemkv_engine::PassHost;
@@ -226,18 +253,9 @@ fn a_transport_fault_whose_drive_cannot_be_found_again_gives_up() {
         let path = "/nonexistent/recover-drive";
         let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
         let mut session = session_on(t, path);
-        let mut host = ServerPassHost {
-            device: &device,
-            device_path: path,
-            session: &mut session,
-            halt: Arc::new(AtomicBool::new(stopped)),
-            user_halt: Arc::new(AtomicBool::new(false)),
-            delay_secs: 0,
-            attempt: 0,
-            gave_up: false,
-            halted: false,
-            bus: None,
-        };
+        let disc = crate::ku_fixture::bd_image().scan();
+        let mut host = host_on(&device, &mut session, &disc, &never_lost());
+        host.halt = Arc::new(AtomicBool::new(stopped));
         let fault = libfreemkv::Error::ScsiError {
             opcode: 0x28,
             status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
@@ -265,18 +283,9 @@ fn a_spin_cycle_that_fails_before_a_patch_pass_settles_instead() {
     let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
     let t = t.rule(|cdb| cdb[0] == 0x1B, libfreemkv::test_util::FakeMode::Fault);
     let mut session = session_on(t, path);
-    let mut host = ServerPassHost {
-        device: &device,
-        device_path: path,
-        session: &mut session,
-        halt: Arc::new(AtomicBool::new(false)),
-        user_halt: Arc::new(AtomicBool::new(true)),
-        delay_secs: 0,
-        attempt: 0,
-        gave_up: false,
-        halted: false,
-        bus: None,
-    };
+    let disc = crate::ku_fixture::bd_image().scan();
+    let mut host = host_on(&device, &mut session, &disc, &never_lost());
+    host.user_halt = Arc::new(AtomicBool::new(true));
     let started = std::time::Instant::now();
     host.before_patch(2);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
@@ -305,18 +314,8 @@ fn a_transport_fault_whose_drive_returns_reopens_it_and_continues() {
         super::super::SCAN_DRIVE.with(|slot| {
             *slot.borrow_mut() = Some(libfreemkv::Drive::from_transport(Box::new(fresh)))
         });
-        let mut host = ServerPassHost {
-            device: &device,
-            device_path: path,
-            session: &mut session,
-            halt: Arc::new(AtomicBool::new(false)),
-            user_halt: Arc::new(AtomicBool::new(false)),
-            delay_secs: 0,
-            attempt: 0,
-            gave_up: false,
-            halted: false,
-            bus: None,
-        };
+        let disc = crate::ku_fixture::bd_image().scan();
+        let mut host = host_on(&device, &mut session, &disc, &never_lost());
         let fault = libfreemkv::Error::ScsiError {
             opcode: 0x28,
             status: libfreemkv::scsi::SCSI_STATUS_TRANSPORT_FAILURE,
@@ -423,22 +422,8 @@ fn a_patch_pass_never_reads_a_lost_drive_that_gives_no_bus_key() {
     let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
     let image = crate::ku_fixture::bd_image().img.image;
     let mut session = session_on(t.with_image(image), "/nonexistent/patch-lost");
-    let opts = libfreemkv::ScanOptions::default;
-    let lost = Arc::new(AtomicBool::new(false));
-    let bus = BusEncrypted::of(&first, &session.drive, &opts, lost.clone());
-    assert!(bus.is_some());
-    let mut host = ServerPassHost {
-        device: &device,
-        device_path: "/nonexistent/patch-lost",
-        session: &mut session,
-        halt: Arc::new(AtomicBool::new(false)),
-        user_halt: Arc::new(AtomicBool::new(false)),
-        delay_secs: 0,
-        attempt: 0,
-        gave_up: false,
-        halted: false,
-        bus,
-    };
+    let lost = never_lost();
+    let mut host = host_on(&device, &mut session, &first, &lost);
     let mut sector = [0u8; 2048];
     host.set_up_if_lost(2);
     assert!(
@@ -454,53 +439,81 @@ fn a_patch_pass_never_reads_a_lost_drive_that_gives_no_bus_key() {
     crate::server::log::forget_device(&device);
 }
 
-// The same with the drive's firmware unlocked: the pass goes on with a new handle that has the
-// unlock, or reads nothing. The held handle keeps the old unlock's name and cannot tell.
+fn serving(image: Vec<u8>) -> libfreemkv::test_util::FakeTransport {
+    let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
+    t.with_image(image)
+}
+
+// With libfreemkv's own rule: a drive that left the bus and came back without its setup fails
+// every read with E1000 until it is initialised. The next retry pass does that on the drive it
+// holds, and reads on only if the same disc is in it and nothing would be stored bus-encrypted.
 #[test]
-fn a_patch_pass_after_a_lost_firmware_unlock_reads_only_a_drive_unlocked_again() {
+fn a_drive_that_left_the_bus_is_set_up_again_before_the_next_patch_pass_reads_it() {
     use freemkv_engine::PassHost;
-    let image = || {
-        let (t, _fake) = libfreemkv::test_util::FakeTransport::new();
-        t.with_image(crate::ku_fixture::bd_image().img.image)
-    };
-    for unlocked_again in [true, false] {
-        let device = format!("patch-firmware-{unlocked_again}-{}", std::process::id());
-        let path = "/nonexistent/patch-firmware";
+    for (name, bus_encrypted, unlocked_again, other_disc, reads_on) in [
+        ("unlocked-again", true, true, false, true),
+        ("unlock-gone", true, false, false, false),
+        ("other-disc", true, true, true, false),
+        ("plain", false, true, false, true),
+        ("plain-unlock-gone", false, false, false, true),
+        ("plain-other-disc", false, true, true, false),
+    ] {
+        let device = format!("left-the-bus-{name}-{}", std::process::id());
+        let image = crate::ku_fixture::bd_image().img.image;
         let mut disc = crate::ku_fixture::bd_image().scan();
-        disc.aacs.as_mut().unwrap().bus_encryption = true;
-        let mut session = session_on(image(), path);
-        session.drive = crate::ku_fixture::unlocked_drive(image());
+        disc.aacs.as_mut().unwrap().bus_encryption = bus_encrypted;
+        let mut session = session_on(serving(image.clone()), "/nonexistent/first-path");
+        let (drive, returns) = crate::ku_fixture::held_drive(serving(image), true);
+        session.drive = drive;
         session.drive.init().unwrap();
-        let opts = libfreemkv::ScanOptions::default;
-        let lost = Arc::new(AtomicBool::new(true));
-        let bus = BusEncrypted::of(&disc, &session.drive, &opts, lost.clone());
-        assert!(bus.as_ref().is_some_and(|b| b.firmware));
-        let back = match unlocked_again {
-            true => crate::ku_fixture::unlocked_drive(image()),
-            false => libfreemkv::Drive::from_transport(Box::new(image())),
-        };
-        super::super::SCAN_DRIVE.with(|slot| *slot.borrow_mut() = Some(back));
-        let mut host = ServerPassHost {
-            device: &device,
-            device_path: path,
-            session: &mut session,
-            halt: Arc::new(AtomicBool::new(false)),
-            user_halt: Arc::new(AtomicBool::new(false)),
-            delay_secs: 0,
-            attempt: 0,
-            gave_up: false,
-            halted: false,
-            bus,
-        };
+        assert!(session.drive.unlocked_by().is_some(), "{name}");
+        // A plain disc's drive may leave the bus between two passes, where no pass notes it.
+        let lost = Arc::new(AtomicBool::new(bus_encrypted));
+        let mut host = host_on(&device, &mut session, &disc, &lost);
+        *returns.lock().unwrap() = Some(crate::ku_fixture::Back {
+            unlocked: unlocked_again,
+            disc: other_disc.then(|| serving(crate::ku_fixture::other_bd_image())),
+        });
+        let mut sector = [0u8; 2048];
+        let e = (host.reader().read_sectors(0, 1, &mut sector, false)).unwrap_err();
+        assert!(
+            matches!(e, libfreemkv::Error::DeviceNotFound { .. }),
+            "{name}: libfreemkv lets nothing be read before init: {e:?}"
+        );
         host.set_up_if_lost(3);
-        let opened = super::super::SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
-        assert!(opened.is_none(), "the held handle cannot tell");
-        assert!(!lost.load(Ordering::Relaxed));
-        let read = (host.reader()).read_sectors(0, 1, &mut [0u8; 2048], false);
-        assert_eq!(read.is_ok(), unlocked_again);
+        let read = host.reader().read_sectors(0, 1, &mut sector, false);
         let log = crate::server::log::get_device_log(&device, 100).join("\n");
-        let refused = log.contains("firmware could not be unlocked again");
-        assert_eq!(refused, !unlocked_again, "{log}");
+        assert_eq!(read.is_ok(), reads_on, "{name}: {read:?}\n{log}");
+        let refused = log.contains("no more is read from the drive");
+        assert_eq!(refused, !reads_on, "{name}: {log}");
         crate::server::log::forget_device(&device);
     }
+}
+
+// The same on the host-key route. The fixture has no certificate for a new session, so the
+// drive is refused in the end, but for that: the scan itself must be let through.
+#[test]
+fn a_lost_host_key_drive_is_initialised_before_it_is_scanned_again() {
+    use freemkv_engine::PassHost;
+    let device = format!("left-the-bus-host-key-{}", std::process::id());
+    let image = crate::ku_fixture::bd_image().img.image;
+    let disc = host_key_disc();
+    let mut session = session_on(serving(image.clone()), "/nonexistent/first-path");
+    let (mut drive, returns) = crate::ku_fixture::held_drive(serving(image), false);
+    let session_key = libfreemkv::sector::bus_removal::BusStage::AacsHostKey([7; 16]);
+    drive.set_bus_stage(session_key);
+    drive.set_bus_map(Default::default());
+    session.drive = drive;
+    let lost = Arc::new(AtomicBool::new(true));
+    let mut host = host_on(&device, &mut session, &disc, &lost);
+    *returns.lock().unwrap() = Some(crate::ku_fixture::Back {
+        unlocked: false,
+        disc: None,
+    });
+    host.set_up_if_lost(3);
+    let read = host.reader().read_sectors(0, 1, &mut [0u8; 2048], false);
+    let log = crate::server::log::get_device_log(&device, 100).join("\n");
+    assert!(read.is_err() && log.contains("no more is read"), "{log}");
+    assert!(!log.contains("the scan failed"), "{log}");
+    crate::server::log::forget_device(&device);
 }

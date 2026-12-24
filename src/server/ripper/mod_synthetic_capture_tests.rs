@@ -549,11 +549,16 @@ fn lost_mid_feature(t: FakeTransport, fx: &crate::ku_fixture::Fx) -> FakeTranspo
 }
 
 // The same for a drive whose firmware was unlocked: only while the unlock holds does the drive
-// remove the bus encryption itself, and one back from a USB reset may have lost it.
+// remove the bus encryption itself, and one back from a USB reset may have lost it. And the
+// path it came back at may by then be another drive's, with another disc.
 #[test]
-fn a_drive_back_without_its_firmware_unlock_is_not_read_on() {
+fn a_drive_back_without_its_firmware_unlock_or_its_disc_is_not_read_on() {
     let _guard = state_lock();
-    for (name, unlocked_again) in [("firmware-back", true), ("firmware-gone", false)] {
+    for (name, unlocked_again, same_disc) in [
+        ("firmware-back", true, true),
+        ("firmware-gone", false, true),
+        ("firmware-other-disc", true, false),
+    ] {
         let device = format!("synthetic-{name}-{}", std::process::id());
         let rip = synthetic_rip_in(
             name,
@@ -561,13 +566,15 @@ fn a_drive_back_without_its_firmware_unlock_is_not_read_on() {
             false,
             |t, _| t,
             |_, fx| {
-                let image = || FakeTransport::new().0.with_image(fx.img.image.clone());
-                let mut first = crate::ku_fixture::unlocked_drive(lost_mid_feature(image(), fx));
+                let serving = |image| FakeTransport::new().0.with_image(image);
+                let first = lost_mid_feature(serving(fx.img.image.clone()), fx);
+                let (mut first, _) = crate::ku_fixture::held_drive(first, true);
                 first.init().unwrap();
-                let back = match unlocked_again {
-                    true => crate::ku_fixture::unlocked_drive(image()),
-                    false => libfreemkv::Drive::from_transport(Box::new(image())),
+                let image = match same_disc {
+                    true => fx.img.image.clone(),
+                    false => crate::ku_fixture::other_bd_image(),
                 };
+                let (back, _) = crate::ku_fixture::held_drive(serving(image), unlocked_again);
                 SCAN_DRIVE.with(|slot| *slot.borrow_mut() = Some(back));
                 super::session::REDISCOVERED
                     .with(|slot| *slot.borrow_mut() = Some("/nonexistent/back-again".into()));
@@ -585,7 +592,7 @@ fn a_drive_back_without_its_firmware_unlock_is_not_read_on() {
             },
         );
         SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
-        if unlocked_again {
+        if unlocked_again && same_disc {
             assert_eq!(rip.row.status, "done", "{name}: {}", rip.row.last_error);
             assert!(rip.trace.contains("resuming from mapfile"), "{}", rip.trace);
             continue;
@@ -596,7 +603,8 @@ fn a_drive_back_without_its_firmware_unlock_is_not_read_on() {
         let stats = freemkv_engine::Mapfile::load(&maps[0]).unwrap().stats();
         assert!(stats.bytes_good > 0 && stats.bytes_pending > 0, "{stats:?}");
         assert!(
-            rip.trace.contains("new start goes on from what was read"),
+            rip.trace
+                .contains("press Resume to go on from what was read"),
             "{}",
             rip.trace
         );
@@ -650,7 +658,8 @@ fn a_drive_back_after_a_fault_goes_on_only_if_it_reads_the_disc_as_the_first_did
             assert_eq!(rip.row.status, "error", "{name}: {}", rip.trace);
             assert!(stats.bytes_pending > 0, "{name}: {stats:?}");
             assert!(
-                rip.trace.contains("new start goes on from what was read"),
+                rip.trace
+                    .contains("press Resume to go on from what was read"),
                 "{}",
                 rip.trace
             );

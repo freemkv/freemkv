@@ -8,6 +8,7 @@
 #![cfg_attr(not(feature = "server"), allow(dead_code))]
 
 use libfreemkv::aacs::mkb::AacsVersion;
+use libfreemkv::scsi::ScsiTransport as _;
 use libfreemkv::test_util::{BdFile, EncryptedBdImage, MemSource, encrypted_bd_image};
 use libfreemkv::{Disc, SectorSource};
 use std::path::{Path, PathBuf};
@@ -249,10 +250,49 @@ pub(crate) fn bd_image_langs(langs: &[&[u8; 3]]) -> Fx {
     fx
 }
 
-// A drive running freemkv firmware: it answers that firmware's own commands, `inner` the rest.
-struct FreemkvFirmware(libfreemkv::test_util::FakeTransport);
+/// How a [`held_drive`] comes back after it left the bus.
+pub(crate) struct Back {
+    /// Its firmware is still unlocked.
+    pub unlocked: bool,
+    /// What it serves then; `None`: the same as before.
+    pub disc: Option<libfreemkv::test_util::FakeTransport>,
+}
 
-impl libfreemkv::scsi::ScsiTransport for FreemkvFirmware {
+/// Set to `Some`: the drive left the bus and is back before its next command.
+pub(crate) type Returns = Arc<std::sync::Mutex<Option<Back>>>;
+
+// A drive as libfreemkv's transports show it. While `unlocked` it answers as freemkv firmware;
+// `serves` answers the rest. A return is told once, before a command, as SPC-4's reset report.
+struct HeldDrive {
+    serves: libfreemkv::test_util::FakeTransport,
+    unlocked: bool,
+    returns: Returns,
+}
+
+impl libfreemkv::scsi::ScsiTransport for HeldDrive {
+    fn prepare(
+        &mut self,
+        _timeout_ms: u32,
+        _halt: Option<&libfreemkv::Halt>,
+    ) -> libfreemkv::Result<()> {
+        let Some(back) = self.returns.lock().unwrap().take() else {
+            return Ok(());
+        };
+        self.unlocked = back.unlocked;
+        if let Some(disc) = back.disc {
+            self.serves = disc;
+        }
+        Err(libfreemkv::Error::ScsiError {
+            opcode: 0,
+            status: 2,
+            sense: Some(libfreemkv::scsi::ScsiSense {
+                sense_key: 6,
+                asc: 0x29,
+                ascq: 0,
+            }),
+        })
+    }
+
     fn execute(
         &mut self,
         cdb: &[u8],
@@ -260,9 +300,8 @@ impl libfreemkv::scsi::ScsiTransport for FreemkvFirmware {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
-        use libfreemkv::scsi::ScsiTransport as _;
-        let answer = self.0.execute(cdb, direction, data, timeout_ms)?;
-        if cdb.starts_with(&[0x3C, 0x0E, 0xC0, 0xDE]) {
+        let answer = self.serves.execute(cdb, direction, data, timeout_ms)?;
+        if self.unlocked && cdb.starts_with(&[0x3C, 0x0E, 0xC0, 0xDE]) {
             let identity = b"freemkv 0.9.2\xFF\xFF\x01\x01\xFF\xFF";
             let n = identity.len().min(data.len());
             data[..n].copy_from_slice(&identity[..n]);
@@ -271,9 +310,26 @@ impl libfreemkv::scsi::ScsiTransport for FreemkvFirmware {
     }
 }
 
-/// `transport` as a drive with freemkv firmware, which `Drive::init` finds unlocked.
-pub(crate) fn unlocked_drive(transport: libfreemkv::test_util::FakeTransport) -> libfreemkv::Drive {
-    libfreemkv::Drive::from_transport(Box::new(FreemkvFirmware(transport)))
+/// `serves` as a drive a test can take off the bus, its firmware `unlocked` or not.
+pub(crate) fn held_drive(
+    serves: libfreemkv::test_util::FakeTransport,
+    unlocked: bool,
+) -> (libfreemkv::Drive, Returns) {
+    let returns = Returns::default();
+    let drive = HeldDrive {
+        serves,
+        unlocked,
+        returns: returns.clone(),
+    };
+    (libfreemkv::Drive::from_transport(Box::new(drive)), returns)
+}
+
+/// [`bd_image`] with another title-key file, and so another disc hash; the rest is the same.
+pub(crate) fn other_bd_image() -> Vec<u8> {
+    let mut image = bd_image().img.image;
+    let key = (image.windows(16)).position(|w| w == [0xEE; 16]);
+    image[key.expect("the title-key file")] ^= 1;
+    image
 }
 
 /// A sidecar mapfile beside `iso`: fully recovered, this disc's hash and, with
