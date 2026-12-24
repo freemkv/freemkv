@@ -453,7 +453,7 @@ class ReleasePreflightTests(GhHarness):
         result, _ = self.preflight(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def media(self, routes, revisions):
+    def media(self, routes, revisions, version=''):
         """The preflight with the media gate on, the evidence artifact holding `revisions`."""
         jobs = ['compare', 'compare-known-answers', 'compare-real']
         jobs += [f'{job} ({os})' for job in ('suite', 'real-media')
@@ -464,7 +464,7 @@ class ReleasePreflightTests(GhHarness):
                   + run_block('release-orchestrate.yml', self.STEP))
         return self.gh(routes, script, env={
             'SKIP_MEDIA': 'false', 'NON_GATING': self.NON_GATING, 'PRERELEASE': 'false',
-            'REVISIONS': json.dumps(revisions)})[0]
+            'REVISIONS': json.dumps(revisions), 'VERSION': version})[0]
 
     def media_routes(self):
         routes = self.routes()
@@ -494,6 +494,85 @@ class ReleasePreflightTests(GhHarness):
             dict(green_runs('qa', (f'qa {e}',))[0], created_at='2026-09-03T00:00:00Z')]
         result = self.media(routes, {r: a for r in self.MEDIA_REPOS})
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    CASCADE = ('freemkv-unlock', 'libfreemkv', 'freemkv-keysources', 'freemkv-i18n', 'freemkv-engine',
+               'bdemu', 'freemkv')
+    BUMPED = ('CHANGELOG.md', 'Cargo.lock', 'Cargo.toml', 'README.md')
+
+    def tag_release(self, routes, repo, candidate='a' * 40, files=BUMPED):
+        # What the cascade leaves in `repo`: a bump commit on qa (its jobs skipped) under an annotated
+        # tag; dev and main wait for the end of the release.
+        bump, tag = 'b' * 40, '9' * 40
+        at = f'repos/freemkv/{repo}'
+        routes[f'{at}/git/ref/heads/qa'] = {'object': {'sha': bump}}
+        routes[f'{at}/compare/{bump}...{"a" * 40}'] = {'status': 'behind'}
+        routes[f'{at}/compare/{candidate}...{bump}'] = {'files': [{'filename': f} for f in files]}
+        routes[f'{at}/compare/{"a" * 40}...{bump}'] = {'files': [{'filename': f} for f in files]}
+        routes[f'{at}/commits?sha={bump}&per_page=30'] = [{'sha': s} for s in (bump, candidate, 'a' * 40)]
+        routes[f'{at}/actions/runs?head_sha={bump}&per_page=100'] = {
+            'workflow_runs': [dict(r, conclusion='skipped') for r in green_runs('qa', ('qa',))]}
+        routes[f'{at}/git/ref/tags/v1.7.8'] = {'object': {'type': 'tag', 'sha': tag}}
+        routes[f'{at}/git/tags/{tag}'] = {'object': {'type': 'commit', 'sha': bump}}
+        routes[f'{at}/commits/{bump}'] = {'sha': bump, 'parents': [{'sha': candidate}],
+                                         'files': [{'filename': f} for f in files]}
+        return routes
+
+    def test_a_release_interrupted_after_any_number_of_tags_resumes(self):
+        # The media evidence still names the candidates, which are now the tags' parents.
+        for count in range(len(self.CASCADE) + 1):
+            routes = self.media_routes()
+            for repo in self.CASCADE[:count]:
+                self.tag_release(routes, repo)
+            with self.subTest(tagged=count):
+                result = self.media(routes, {r: 'a' * 40 for r in self.MEDIA_REPOS}, version='1.7.8')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_tagged_docs_only_candidate_resumes_with_the_evidence_of_its_base(self):
+        a, e = 'a' * 40, 'e' * 40
+        for recorded in (a, e):
+            routes = self.docs_tip(self.media_routes(), 'libfreemkv')
+            self.tag_release(routes, 'libfreemkv', candidate=e)
+            revisions = dict({r: a for r in self.MEDIA_REPOS}, libfreemkv=recorded)
+            with self.subTest(recorded=recorded[:7]):
+                result = self.media(routes, revisions, version='1.7.8')
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_only_a_repos_own_release_point_skips_its_run_gate(self):
+        at = 'repos/freemkv/libfreemkv'
+        revisions = {r: 'a' * 40 for r in self.MEDIA_REPOS}
+        bump = 'b' * 40
+        parents = [{'sha': 'a' * 40}, {'sha': 'c' * 40}]
+        elsewhere = {'object': {'type': 'commit', 'sha': 'c' * 40}}
+        light = {'object': {'type': 'commit', 'sha': bump}}
+        files = [{'filename': 'Cargo.toml'}, {'filename': 'src/lib.rs'}]
+        cases = {
+            'no tag': ('git/ref/tags/v1.7.8', 404, 'has no run of: CI'),
+            'a lightweight tag': ('git/ref/tags/v1.7.8', light, 'has no run of: CI'),
+            'more than a bump': (f'commits/{bump}', {'parents': parents[:1], 'files': files}, 'has no run of: CI'),
+            'a merge': (f'commits/{bump}', {'parents': parents, 'files': files[:1]}, 'has no run of: CI'),
+            'a tag on another commit': (f'git/tags/{"9" * 40}', elsewhere, 'v1.7.8 is tagged, but not at qa'),
+            'an unreadable tag': ('git/ref/tags/v1.7.8', 502, 'cannot read tag v1.7.8'),
+            'an unreadable tag object': (f'git/tags/{"9" * 40}', 502, 'cannot read tag v1.7.8'),
+            'an unreadable commit': (f'commits/{bump}', 502, 'cannot read tag v1.7.8')}
+        for what, (path, answer, said) in cases.items():
+            routes = self.tag_release(self.media_routes(), 'libfreemkv')
+            routes[f'{at}/{path}'] = answer
+            with self.subTest(what):
+                result = self.media(routes, revisions, version='1.7.8')
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn(f'::error::libfreemkv: ', result.stdout)
+                self.assertIn(said, result.stdout)
+        with self.subTest('evidence of something else'):
+            result = self.media(self.tag_release(self.media_routes(), 'libfreemkv'),
+                                dict(revisions, libfreemkv='c' * 40), version='1.7.8')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('different candidate dependencies', result.stderr)
+        with self.subTest("freemkv's own tag cannot be read"):
+            routes = self.media_routes()
+            routes['repos/freemkv/freemkv/git/ref/tags/v1.7.8'] = 502
+            result = self.media(routes, revisions, version='1.7.8')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('::error::freemkv: cannot read tag v1.7.8', result.stdout)
 
     def test_only_the_latest_run_of_each_workflow_gates(self):
         routes = self.routes()
