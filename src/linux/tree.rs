@@ -39,8 +39,6 @@ pub(super) struct TitleTree {
     kids: Rc<RefCell<Vec<Vec<usize>>>>,
     bound: Rc<RefCell<Vec<Bound>>>,
     branches: Rc<RefCell<Vec<Vec<bool>>>>,
-    /// The row to bring into view after the next layout, of how many.
-    scroll_to: Rc<Cell<Option<(usize, usize)>>>,
 }
 
 impl Drop for TitleTree {
@@ -400,12 +398,11 @@ impl TitleTree {
             kids,
             bound,
             branches,
-            scroll_to: Rc::default(),
         }
     }
 
     /// The row list changed (not just ticks): rebuild the model, every row
-    /// expanded, and bring the first ticked row into view as the other shells do.
+    /// expanded, and start at the top as the other shells do.
     pub(super) fn rebuild(&self, rows: &[Row]) {
         *self.rows.borrow_mut() = rows.to_vec();
         let (roots, kids) = glue::tree_shape(rows);
@@ -462,31 +459,15 @@ impl TitleTree {
             pos += 1;
         }
 
-        // Start at the top, then scroll only as far as the core's chosen row needs (#108).
-        let first = crate::ui::first_visible_row(rows).unwrap_or(0);
-        let n = model.n_items();
-        let at = (0..n)
-            .find(|&p| shown(p).is_some_and(|(_, i)| i == first))
-            .unwrap_or(0) as usize;
+        // A new disc opens at the top (#108). The new model's height is only known once it is
+        // laid out, which can move the view: again after the next frame's paint.
         self.widget.vadjustment().set_value(0.0);
-        self.scroll_to.set((n > 0).then_some((at, n as usize)));
-        let pending = self.scroll_to.clone();
-        // `upper` is only right once the new model is laid out: wait for the
-        // next frame's after-paint, then read the latest pending target.
-        self.widget.add_tick_callback(move |w, clock| {
-            let (w, pending) = (w.clone(), pending.clone());
+        self.widget.add_tick_callback(|w, clock| {
+            let w = w.clone();
             let slot: Rc<Cell<Option<glib::SignalHandlerId>>> = Rc::default();
             let own = slot.clone();
             let id = clock.connect_after_paint(move |c| {
-                if let Some((at, n)) = pending.take() {
-                    let adj = w.vadjustment();
-                    if at == 0 {
-                        adj.set_value(0.0);
-                    } else {
-                        let bottom = adj.upper() * (at + 1) as f64 / n as f64;
-                        adj.set_value((bottom - adj.page_size()).max(0.0));
-                    }
-                }
+                w.vadjustment().set_value(0.0);
                 if let Some(id) = own.take() {
                     c.disconnect(id);
                 }

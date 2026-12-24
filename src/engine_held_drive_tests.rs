@@ -438,6 +438,21 @@ fn presence_asks_the_held_drive_and_the_disc_leaving_releases_it() {
     assert_eq!(fake.live_handles(), 0);
 }
 
+/// The ready screen's check of its drives, which can outlive the ready screen, asks the
+/// registry about another drive and leaves the one held for Start open.
+#[test]
+fn the_ready_screens_check_leaves_another_drives_hold_alone() {
+    let hold = DriveHold::new();
+    let (h, _, fake, _open) = media_hold(SRC);
+    hold.hold(h);
+    let other = disc_present_beside_hold_with(&hold, "disc:///dev/other", |_| Some(true));
+    assert_eq!(other, Some(true));
+    assert_eq!(fake.live_handles(), 1, "still held");
+    let never = |_: &str| -> Option<bool> { panic!("asked the registry while held") };
+    let same = disc_present_beside_hold_with(&hold, SRC, never);
+    assert_eq!(same, Some(true));
+}
+
 /// Close leaves the hold to its open's token (cancelled on Close, another Open, Quit) or to
 /// the lease the idle disc watch stops renewing; a newer hold replaces an older one.
 #[test]

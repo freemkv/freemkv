@@ -3,6 +3,7 @@
 
 use crate::strings::plural;
 use freemkv_engine as fe;
+use freemkv_engine::metadata::tmdb::{Episode as TmdbEpisode, TmdbResult};
 use libfreemkv::whole_disc::DecryptedNames;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -885,6 +886,79 @@ pub fn list_optical_drives() -> Vec<OpticalDrive> {
         .collect()
 }
 
+/// What the system lists as optical drives, one entry each, without a command to any of
+/// them: while it stays the same, no drive came or went. `None` where there is no such list,
+/// or where [`list_optical_drives`] costs no more (macOS reads the IOKit registry).
+#[cfg_attr(test, allow(dead_code))] // unit tests list no real drive
+pub(crate) fn optical_nodes() -> Option<Vec<String>> {
+    #[cfg(target_os = "linux")]
+    {
+        sysfs_optical_nodes(std::path::Path::new("/sys/class"))
+    }
+    #[cfg(windows)]
+    {
+        dos_optical_nodes()
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+// The optical (SCSI type 5) `sg*` nodes under `sys_class`, and the `sr*` without one: what
+// libfreemkv lists. Each resolved, as the same name on another bus address is a new drive.
+#[cfg(any(target_os = "linux", test))]
+fn sysfs_optical_nodes(sys_class: &std::path::Path) -> Option<Vec<String>> {
+    let (sg, block) = (
+        std::fs::read_dir(sys_class.join("scsi_generic")),
+        std::fs::read_dir(sys_class.join("block")),
+    );
+    if sg.is_err() && block.is_err() {
+        return None;
+    }
+    let sr = (block.into_iter().flatten().flatten()).filter(|e| {
+        let sg = e.path().join("device/scsi_generic");
+        e.file_name().to_string_lossy().starts_with("sr")
+            && !std::fs::read_dir(sg).is_ok_and(|mut nodes| nodes.next().is_some())
+    });
+    let mut nodes: Vec<String> = (sg.into_iter().flatten().flatten())
+        .chain(sr)
+        .map(|e| e.path())
+        .filter(|node| {
+            let kind = std::fs::read_to_string(node.join("device/type"));
+            kind.is_ok_and(|kind| kind.trim() == "5")
+        })
+        .map(|node| std::fs::canonicalize(&node).unwrap_or(node))
+        .map(|node| node.to_string_lossy().into_owned())
+        .collect();
+    nodes.sort();
+    Some(nodes)
+}
+
+// The `CdRomN` devices Windows knows.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+fn dos_optical_nodes() -> Option<Vec<String>> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryDosDeviceW(name: *const u16, target: *mut u16, max: u32) -> u32;
+    }
+    let mut names = vec![0u16; 64 * 1024];
+    // SAFETY: a null name lists every device into `names`, whose length is passed with it;
+    // the call keeps neither pointer.
+    let len = unsafe { QueryDosDeviceW(std::ptr::null(), names.as_mut_ptr(), names.len() as u32) };
+    names.truncate(len as usize);
+    let mut nodes: Vec<String> = (names.split(|&unit| unit == 0))
+        .map(String::from_utf16_lossy)
+        .filter(|name| {
+            let number = name.strip_prefix("CdRom");
+            number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        .collect();
+    nodes.sort();
+    (len > 0).then_some(nodes)
+}
+
 fn optical_drive(d: &libfreemkv::DriveInfo) -> OpticalDrive {
     let legacy = format!("{} {}", d.vendor.trim(), d.model.trim())
         .trim()
@@ -934,6 +1008,24 @@ fn disc_present_with(
         Some(verdict) => verdict,
         None => registry(source),
     }
+}
+
+/// [`disc_present`] for the ready screen's drives. Its check can still be running when a
+/// drive is opened, so it leaves a hold on another drive alone: that one is Start's.
+#[cfg_attr(test, allow(dead_code))] // unit tests list no real drive
+pub(crate) fn disc_present_beside_hold(source: &str) -> Option<bool> {
+    disc_present_beside_hold_with(&HOLD, source, registry_disc_present)
+}
+
+// `disc_present_beside_hold` over a hold and a registry probe (seams for the tests).
+#[cfg_attr(test, allow(dead_code))]
+fn disc_present_beside_hold_with(
+    hold: &DriveHold,
+    source: &str,
+    registry: impl FnOnce(&str) -> Option<bool>,
+) -> Option<bool> {
+    let held = hold.lock().presence(source, std::time::Instant::now());
+    held.unwrap_or_else(|| registry(source))
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -1114,26 +1206,11 @@ impl DriveHold {
     /// The held drive's answer for `source`: `None` when nothing is held for it (a hold on
     /// another source is released), so the registry answers. The disc leaving releases it.
     fn presence(&self, source: &str, now: std::time::Instant) -> Option<Option<bool>> {
-        use libfreemkv::DriveStatus as S;
         let mut slot = self.lock();
-        let Some(h) = slot.held.as_mut().filter(|h| h.source == source) else {
+        if slot.held.as_ref().is_some_and(|h| h.source != source) {
             slot.release();
-            let settling = slot.released.as_ref().is_some_and(|(s, at)| {
-                s == source && now.saturating_duration_since(*at) < HOLD_SETTLE
-            });
-            return settling.then_some(None);
-        };
-        match h.drive.drive_status() {
-            S::DiscPresent => {
-                h.renewed = now;
-                Some(Some(true))
-            }
-            S::NoDisc | S::TrayOpen => {
-                slot.release();
-                Some(Some(false))
-            }
-            S::NotReady | S::Unknown => Some(None),
         }
+        slot.presence(source, now)
     }
 
     /// The reaper's step for hold `serial`: release it once its open was cancelled or its lease
@@ -1152,6 +1229,29 @@ impl DriveHold {
 }
 
 impl HoldSlot {
+    // The held drive's answer for `source`, `None` when it is not the one held. The disc
+    // leaving releases it.
+    fn presence(&mut self, source: &str, now: std::time::Instant) -> Option<Option<bool>> {
+        use libfreemkv::DriveStatus as S;
+        let Some(h) = self.held.as_mut().filter(|h| h.source == source) else {
+            let settling = self.released.as_ref().is_some_and(|(s, at)| {
+                s == source && now.saturating_duration_since(*at) < HOLD_SETTLE
+            });
+            return settling.then_some(None);
+        };
+        match h.drive.drive_status() {
+            S::DiscPresent => {
+                h.renewed = now;
+                Some(Some(true))
+            }
+            S::NoDisc | S::TrayOpen => {
+                self.release();
+                Some(Some(false))
+            }
+            S::NotReady | S::Unknown => Some(None),
+        }
+    }
+
     // Dropping the drive closes its handle.
     fn release(&mut self) {
         if let Some(h) = self.held.take() {
@@ -1586,6 +1686,9 @@ struct Bars {
     current: Option<(usize, u64, f64)>,
     /// Observed mux throughput (bytes/s), kept across title boundaries for batch ETA.
     mux_bps: Option<f64>,
+    /// How long the whole staging read takes, estimated while the engine's own estimate is
+    /// still fine-grained: the conversion's time follows from it.
+    read_secs: Option<f64>,
 }
 
 /// A multi-pass run's staging read, as a percentage of the bottom bar (#103, #111); the
@@ -1750,14 +1853,26 @@ impl Bars {
         (secs.is_finite() && secs >= 0.0).then_some(secs.round() as u64)
     }
 
-    // Whole-batch remaining seconds for the bottom bar (#111): the engine's read ETA
-    // during a staging read, or the current title's ETA plus later titles at mux speed.
+    // What a staging read leaves of the batch: the engine's ETA for the read, plus the
+    // conversion, which takes the read's time in the proportion the bar gives them.
+    fn read_batch_eta(&mut self, eta: u64) -> u64 {
+        let left = 1.0 - self.read_frac().unwrap_or(1.0);
+        // Near the end a whole-second estimate says little about the whole read.
+        if eta >= 5 && left >= 0.05 {
+            self.read_secs = Some(eta as f64 / left);
+        }
+        let read = self.read_secs.unwrap_or(0.0);
+        (eta as f64 + read * (100.0 - READ_SHARE_PCT) / READ_SHARE_PCT).round() as u64
+    }
+
+    // Whole-batch remaining seconds for the bottom bar (#111): the staging read's and the
+    // conversion's, or the current title's ETA plus later titles at mux speed.
     fn batch_eta_secs(&mut self, p: &fe::Progress) -> Option<u64> {
         if self.sizes.is_empty() || self.sizes.iter().any(|&(_, s)| s == 0) {
             return None;
         }
         if self.read_slice().is_some() {
-            return p.eta_secs;
+            return p.eta_secs.map(|eta| self.read_batch_eta(eta));
         }
         if self.read.as_ref().is_some_and(|r| !r.over) {
             return None;
@@ -2514,9 +2629,10 @@ pub struct RipRequest {
     /// the disc/volume label, `{n}` the title number. Empty or placeholder-free
     /// falls back to `<label>_t<n>`.
     pub filename_template: String,
-    /// The disc details and episode roster that name (and, opted in, place) each title's
-    /// file. `None`: every title takes the filename template. The scan's title identities
-    /// are verified again before the roster's ordinal numbers are used.
+    /// What names (and, opted in, places) each title's file, a film's as much as a series':
+    /// the disc details, the TMDB match and the episode roster. `None`: every title takes
+    /// the filename template with the disc label. The scan's title identities are verified
+    /// again before the roster's ordinal numbers are used.
     pub tv_naming: Option<TvNamingRequest>,
     /// AACS decrypt thread count (the `decrypt_threads` setting). `0` = auto
     /// (the library sizes its pool itself); `>0` pins the pool to that many.
@@ -2550,6 +2666,8 @@ pub struct RipRequest {
     pub default_audio_language: Option<String>,
 }
 
+/// What names a rip's files, whatever its kind: a film's typed or matched title as much as a
+/// series' episodes. (The name is from when it covered episodes only.)
 #[derive(Clone, Default)]
 pub struct TvNamingRequest {
     /// TMDB key for what the app had no answer to at Start; empty asks TMDB nothing. TMDB
@@ -3157,7 +3275,7 @@ fn mux_selected_titles(
     // Demux fans a single title straight into the dest dir but gives each title
     // of a multi-title rip its own subdir so their track files never collide.
     let multi = demux_needs_subdirs(indices.len());
-    let naming = tv_naming_plan(req, disc, &label, sink);
+    let naming = naming_plan(req, disc, &label, sink);
 
     std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
 
@@ -4093,7 +4211,7 @@ fn run_disc_scanning(
     }
 
     let multi = demux_needs_subdirs(indices.len());
-    let naming = tv_naming_plan(req, &disc, &label, sink);
+    let naming = naming_plan(req, &disc, &label, sink);
     // What each selected NUMBER refers to on THIS scan, banked before the
     // drive is released. Each title below re-scans, so the index alone doesn't
     // prove the mux is about to read the title picked. See `verify_title_identity`.
@@ -4273,7 +4391,7 @@ fn mux_staged_titles(
     std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
     let kind = out_kind(&req.format);
     let multi = demux_needs_subdirs(indices.len());
-    let naming = tv_naming_plan(req, &opened.disc, label, sink);
+    let naming = naming_plan(req, &opened.disc, label, sink);
     let plan = fe::MuxPlan {
         titles: indices.to_vec(),
         explicit_selection: !req.titles.is_empty(),
@@ -4372,16 +4490,96 @@ fn mux_staged_titles(
     )
 }
 
-/// Each title's output name below `dest_dir`, without extension: episode names for a TV
-/// roster, and with "Organize into Movies/TV folders" every title under its library
-/// folders (`/`-separated). A title missing from the map takes the filename template.
-fn tv_naming_plan(
+/// What a disc is looked up on TMDB as: the typed name, else its own label, with a typed
+/// year the match must then agree with. Empty: nothing to look up.
+pub(crate) fn tmdb_query(
+    operator: &freemkv_engine::metadata::MediaMetadata,
+    volume_id: &str,
+) -> String {
+    let name = match operator.title.trim() {
+        "" => volume_id.trim(),
+        typed => typed,
+    };
+    match operator.year {
+        year @ 1000..=9999 if !name.is_empty() => format!("{name} ({year})"),
+        _ => name.to_string(),
+    }
+}
+
+/// The entry TMDB is sure `query` ([`tmdb_query`]) names: the disc page's lookup and the
+/// rip's own.
+pub(crate) fn tmdb_match(
+    client: &freemkv_engine::metadata::tmdb::Client,
+    query: &str,
+) -> Result<Option<TmdbResult>, freemkv_engine::metadata::tmdb::Problem> {
+    use freemkv_engine::metadata::tmdb;
+    match client.lookup(query) {
+        Ok(found) => Ok(found
+            .filter(|found| tmdb::is_confident_match(query, &found.title, found.year))
+            .map(clean_entry)),
+        Err(_) => Err(client.problem().unwrap_or(tmdb::Problem::Unreadable)),
+    }
+}
+
+/// Whether `found` may name a disc of the `chosen` Kind: a chosen one rules out the other.
+pub(crate) fn tmdb_kind_fits(
+    chosen: Option<freemkv_engine::metadata::MediaKind>,
+    found: &TmdbResult,
+) -> bool {
+    chosen.is_none_or(|kind| kind == found.media_type)
+}
+
+/// A TMDB entry with its texts made safe to show and to name files with. Anyone can edit
+/// them there: no control characters, and none that reorder or hide the text around them.
+pub(crate) fn clean_entry(mut found: TmdbResult) -> TmdbResult {
+    found.title = sanitize_display(&found.title);
+    found.overview = sanitize_display(&found.overview);
+    found
+}
+
+/// [`clean_entry`] for a season's episode names.
+pub(crate) fn clean_episodes(mut episodes: Vec<TmdbEpisode>) -> Vec<TmdbEpisode> {
+    for episode in &mut episodes {
+        episode.name = sanitize_display(&episode.name);
+    }
+    episodes
+}
+
+/// What a rip asks TMDB for itself: the sure match for a query, and a season's episodes by
+/// series id and season. A seam, so tests never reach the network.
+struct AskTmdb<'a> {
+    lookup: &'a dyn Fn(&str) -> Option<TmdbResult>,
+    season: &'a dyn Fn(u64, u16) -> Vec<TmdbEpisode>,
+}
+
+/// Each title's output name below `dest_dir`, without extension: a film's or disc's from
+/// its typed or matched title, a TV roster's episode names, and with "Organize into
+/// Movies/TV folders" every title under its library folders (`/`-separated). A title
+/// missing from the map takes the filename template with the disc label.
+fn naming_plan(
     req: &RipRequest,
     disc: &libfreemkv::Disc,
     label: &str,
     sink: &UiSink,
 ) -> std::collections::HashMap<usize, String> {
-    use freemkv_engine::metadata::{MediaKind, tmdb};
+    let key = req.tv_naming.as_ref().map_or("", |n| n.api_key.as_str());
+    let client = freemkv_engine::metadata::tmdb::Client::new(key, sink);
+    let ask = AskTmdb {
+        lookup: &|query| tmdb_match(&client, query).ok().flatten(),
+        season: &|id, season| clean_episodes(client.season_episodes(id, season)),
+    };
+    naming_plan_with(req, disc, label, sink, &ask)
+}
+
+// `naming_plan` over what answers for TMDB.
+fn naming_plan_with(
+    req: &RipRequest,
+    disc: &libfreemkv::Disc,
+    label: &str,
+    sink: &UiSink,
+    tmdb: &AskTmdb,
+) -> std::collections::HashMap<usize, String> {
+    use freemkv_engine::metadata::MediaKind;
     let Some(naming) = req.tv_naming.as_ref() else {
         return std::collections::HashMap::new();
     };
@@ -4403,18 +4601,13 @@ fn tv_naming_plan(
         naming.roster.clear();
     }
     // TMDB is optional: a confident match adds names, a title, a year and an unknown kind.
-    let client = tmdb::Client::new(&naming.api_key, sink);
     if ask && naming.found.is_none() {
-        let query = match (naming.operator.title.trim(), naming.operator.year) {
-            ("", _) => label.to_string(),
-            (typed, 0) => typed.to_string(),
-            (typed, year) => format!("{typed} ({year})"),
-        };
-        naming.found = client
-            .lookup(&query)
-            .ok()
-            .flatten()
-            .filter(|found| tmdb::is_confident_match(&query, &found.title, found.year));
+        // As the disc page decides it, so Start never names a disc the page would not.
+        let query = tmdb_query(&naming.operator, &disc.volume_id);
+        naming.found = Some(query)
+            .filter(|query| !query.is_empty())
+            .and_then(|query| (tmdb.lookup)(&query))
+            .filter(|found| tmdb_kind_fits(naming.operator.kind, found));
         if naming.found.is_none() {
             fe::Sink::log(
                 sink,
@@ -4432,26 +4625,29 @@ fn tv_naming_plan(
         let season = naming.meta(label).season.unwrap_or(1);
         let have = (naming.episodes.as_ref()).is_some_and(|(s, e)| *s == season && !e.is_empty());
         if ask && !have && found.media_type == MediaKind::Tv && !naming.roster.is_empty() {
-            naming.episodes = Some((season, client.season_episodes(found.tmdb_id, season)));
+            naming.episodes = Some((season, (tmdb.season)(found.tmdb_id, season)));
         }
     }
-    let plan = name_titles(
-        &naming,
-        &req.filename_template,
-        label,
-        &req.titles,
-        |names, also| {
-            let names = tv_names_if_free(names, &req.titles, &req.dest_dir, ext, also);
-            if names.is_empty() {
-                fe::Sink::log(
-                    sink,
-                    fe::Level::Warn,
-                    "An episode file with that name already exists; using the filename template",
-                );
-            }
-            names
-        },
-    );
+    let out = OutDir {
+        dir: std::path::Path::new(&req.dest_dir),
+        ext,
+    };
+    let template = &req.filename_template;
+    let plan = name_titles(&naming, template, label, &req.titles, Some(&out));
+    if plan.episodes_taken {
+        fe::Sink::log(
+            sink,
+            fe::Level::Warn,
+            "An episode file with that name already exists; using the filename template",
+        );
+    }
+    if plan.title_taken {
+        fe::Sink::log(
+            sink,
+            fe::Level::Warn,
+            "A file named after the title already exists; using the disc label in its place",
+        );
+    }
     if plan.overflow {
         fe::Sink::log(
             sink,
@@ -4498,21 +4694,37 @@ struct NamePlan {
     episodes: std::collections::HashMap<usize, (u16, u16, String)>,
     /// The episode numbers run past what is supported, so none was used.
     overflow: bool,
+    /// An episode's file is already there, so no title is named as an episode.
+    episodes_taken: bool,
+    /// A file named from the title would replace another, so the label names them instead.
+    title_taken: bool,
 }
 
-// The names `naming` gives `titles`, from what it holds: no network. `free` drops episode
-// names that are taken, given them and the other names the same episodes may be under.
+/// Where a rip writes its `{name}.{ext}` files, to see which names are taken.
+struct OutDir<'a> {
+    dir: &'a std::path::Path,
+    ext: &'a str,
+}
+
+impl OutDir<'_> {
+    // Anything but a clean "not there" counts as taken: a rip truncates what it opens.
+    fn holds(&self, stem: &str) -> bool {
+        let path = self.dir.join(format!("{stem}.{}", self.ext));
+        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    }
+}
+
+// The names `naming` gives `titles`, from what it holds: no network. With `out`, a run about
+// to write there, no name from a title takes an existing file's; a preview has none.
 fn name_titles(
     naming: &TvNamingRequest,
     template: &str,
     label: &str,
     titles: &[usize],
-    free: impl FnOnce(
-        std::collections::HashMap<usize, String>,
-        &[String],
-    ) -> std::collections::HashMap<usize, String>,
+    out: Option<&OutDir>,
 ) -> NamePlan {
     use freemkv_engine::metadata::{MediaKind, episode_numbers, tmdb};
+    use std::collections::HashMap;
     let meta = naming.meta(label);
     let roster = &naming.roster;
     let mut plan = NamePlan::default();
@@ -4547,7 +4759,14 @@ fn name_titles(
                     .into_iter()
                     .map(|(idx, leaf)| (idx, place(leaf)))
                     .collect();
-                plan.names = free(names, &also);
+                plan.names = match out {
+                    Some(out) => {
+                        let dir = out.dir.to_string_lossy();
+                        tv_names_if_free(names, titles, &dir, out.ext, &also)
+                    }
+                    None => names,
+                };
+                plan.episodes_taken = plan.names.is_empty();
                 plan.episodes = (roster.iter().copied())
                     .zip(tmdb::numbered_episode_names(roster.len(), episodes, first))
                     .map(|(idx, e)| (idx, (season, e.episode, e.name)))
@@ -4559,17 +4778,42 @@ fn name_titles(
     // Every other title takes the template, under the disc's better name when it has one,
     // and inside the library folders with those on. A movie ripped alone is then the
     // folder's `Title (Year)` file.
-    if naming.organize || naming.names_the_disc() {
-        let single = titles.len() == 1;
-        for &idx in titles {
-            plan.names.entry(idx).or_insert_with(|| {
-                let leaf = titled_basename(template, &meta.title, meta.year, idx + 1);
-                match naming.organize {
-                    true => library_path(&meta, &leaf, single),
-                    false => leaf,
-                }
-            });
-        }
+    let from_template = |of: &[usize], title: &str, year: u16, single: bool| {
+        let name = |&idx: &usize| {
+            let leaf = titled_basename(template, title, year, idx + 1);
+            match naming.organize {
+                true => (idx, library_path(&meta, &leaf, single)),
+                false => (idx, leaf),
+            }
+        };
+        of.iter().map(name).collect::<HashMap<usize, String>>()
+    };
+    let episodes: Vec<String> = (titles.iter())
+        .filter_map(|idx| plan.names.get(idx))
+        .map(|name| name.to_lowercase())
+        .collect();
+    // A template can spell an episode's name; case apart is one file on macOS and Windows.
+    let meets_an_episode = |names: &HashMap<usize, String>| {
+        (names.values()).any(|name| episodes.contains(&name.to_lowercase()))
+    };
+    let rest: Vec<usize> = (titles.iter().copied())
+        .filter(|idx| !plan.names.contains_key(idx))
+        .collect();
+    let mut names = from_template(&rest, &meta.title, meta.year, titles.len() == 1);
+    // Discs of one set share a title, not a label: rather than write over the last disc's
+    // files, the whole run goes back to the label.
+    let titled = meta.title.trim() != label.trim();
+    let taken = |name: &String| out.is_some_and(|out| out.holds(name));
+    if titled && (meets_an_episode(&names) || names.values().any(taken)) {
+        names = from_template(&rest, label, 0, false);
+        plan.title_taken = true;
+    }
+    if meets_an_episode(&names) {
+        // The label spells it too: only the template's own numbers tell every title apart.
+        plan.names = from_template(titles, label, 0, false);
+        plan.episodes.clear();
+    } else if naming.organize || naming.names_the_disc() {
+        plan.names.extend(names);
     }
     plan
 }
@@ -4584,8 +4828,8 @@ pub struct PlannedFiles {
     pub episodes: std::collections::HashMap<usize, String>,
 }
 
-/// Preview the names the rip will use. The disk is not read, so a taken episode name (which
-/// makes the rip fall back to the filename template) is not seen here.
+/// Preview the names the rip will use. It is drawn on the UI thread, so the disk is not read:
+/// a name that is already taken, which the rip then changes, is not seen here.
 pub fn planned_files(
     naming: Option<&TvNamingRequest>,
     format: &str,
@@ -4602,7 +4846,7 @@ pub fn planned_files(
         volume_id
     };
     let plan = naming.map_or_else(NamePlan::default, |naming| {
-        name_titles(naming, template, label, titles, |names, _| names)
+        name_titles(naming, template, label, titles, None)
     });
     let file = |idx: &usize| {
         let base = plan.names.get(idx).cloned();
@@ -4671,7 +4915,7 @@ fn legacy_episode_stems(count: usize, show: &str, season: u16, first: u16) -> Ve
 
 // Disc-order numbering is a guess: if any target (a `wanted` title's name, or an `also`
 // name such as `Show_S01E01`, as `{stem}.{ext}` or `{stem} - *.{ext}`) is taken, drop it
-// all for the label-keyed template rather than truncate or duplicate a file.
+// all for the filename template rather than truncate or duplicate a file.
 fn tv_names_if_free(
     names: std::collections::HashMap<usize, String>,
     wanted: &[usize],
@@ -4680,10 +4924,7 @@ fn tv_names_if_free(
     also: &[String],
 ) -> std::collections::HashMap<usize, String> {
     let dest = std::path::Path::new(dest_dir);
-    let exists = |stem: &str| {
-        let path = dest.join(format!("{stem}.{ext}"));
-        !matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-    };
+    let exists = |stem: &str| OutDir { dir: dest, ext }.holds(stem);
     // Whether `stem`'s folder holds `{leaf} - *.{ext}`.
     let named = |stem: &str| {
         let (dir, leaf) = match stem.rsplit_once('/') {

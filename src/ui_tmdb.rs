@@ -5,8 +5,8 @@
 //! numbered, unless the operator picks one from the search: that sets the Kind, as the Kind
 //! chooser does. Every request runs on a worker; [`App::poll_tmdb`] collects the answers.
 
-use super::{App, DetailField, DiscDetails, Effect, LogKind, Page, is_container, spawn_worker};
-use crate::engine::{PlannedFiles, tmdb_heading};
+use super::{App, DetailField, DiscDetails, Effect, LogKind, spawn_worker};
+use crate::engine::{clean_entry, clean_episodes, tmdb_heading};
 use crate::strings::{fmt_or, get_or};
 use freemkv_engine::metadata::tmdb::{self, Episode, Problem, TmdbResult};
 use freemkv_engine::metadata::{MediaKind, MediaMetadata};
@@ -17,6 +17,11 @@ use std::time::{Duration, Instant};
 
 /// How long typing in Name or Year must pause before the new name is looked up.
 const TYPING_PAUSE: Duration = Duration::from_millis(800);
+
+/// How long the first request TMDB failed to answer waits to be asked again by itself; each
+/// failure in a row doubles it, [`RETRY_DOUBLINGS`] times at most (to about five minutes).
+const RETRY_PAUSE: Duration = Duration::from_secs(10);
+const RETRY_DOUBLINGS: u32 = 5;
 
 /// How many results the search window lists.
 pub const SEARCH_RESULTS: usize = 8;
@@ -45,6 +50,18 @@ pub(super) enum Answer {
     KeyAccepted,
 }
 
+impl Answer {
+    // Everything TMDB says passes here once, before the App holds it.
+    fn cleaned(self) -> Self {
+        match self {
+            Answer::Match(found) => Answer::Match(found.map(clean_entry)),
+            Answer::Search(found) => Answer::Search(found.into_iter().map(clean_entry).collect()),
+            Answer::Season(episodes) => Answer::Season(clean_episodes(episodes)),
+            answer @ (Answer::Poster(_) | Answer::KeyAccepted) => answer,
+        }
+    }
+}
+
 type Asked = Result<Answer, Problem>;
 
 /// Asks TMDB with an API key: a seam, so tests never reach the network.
@@ -65,12 +82,7 @@ fn ask_tmdb(key: &str, ask: &Ask) -> Asked {
         None => Ok(answer),
     };
     match ask {
-        Ask::Match(query) => match client.lookup(query) {
-            Ok(found) => Ok(Answer::Match(found.filter(|found| {
-                tmdb::is_confident_match(query, &found.title, found.year)
-            }))),
-            Err(_) => Err(client.problem().unwrap_or(Problem::Unreadable)),
-        },
+        Ask::Match(query) => crate::engine::tmdb_match(&client, query).map(Answer::Match),
         Ask::Search(query) => answered(Answer::Search(client.search(query, SEARCH_RESULTS))),
         Ask::Season(id, season) => answered(Answer::Season(client.season_episodes(*id, *season))),
         Ask::Poster(result) => Ok(Answer::Poster(tmdb::poster(result))),
@@ -106,6 +118,13 @@ pub(super) struct Matcher {
     /// The last season fetched, empty when TMDB had none.
     episodes: Option<(u64, u16, Vec<Episode>)>,
     season: Option<(u64, u16, Receiver<Asked>)>,
+    /// The last season TMDB failed to answer for, and why.
+    season_failed: Option<(u64, u16, Problem)>,
+    /// When what TMDB failed to answer is asked again, and how often in a row it failed.
+    retry_at: Option<Instant>,
+    failures: u32,
+    /// What it failed with, once the log has said so.
+    failing: Option<Problem>,
     /// Fetched posters; `None` for an entry without one.
     posters: HashMap<EntryId, Option<Poster>>,
     poster_queue: VecDeque<TmdbResult>,
@@ -135,6 +154,10 @@ impl Default for Matcher {
             lookup: None,
             episodes: None,
             season: None,
+            season_failed: None,
+            retry_at: None,
+            failures: 0,
+            failing: None,
             posters: HashMap::new(),
             poster_queue: VecDeque::new(),
             poster: None,
@@ -154,6 +177,25 @@ impl Matcher {
             || self.poster.is_some()
             || self.key_check.is_some()
             || self.search.as_ref().is_some_and(|s| s.asked.is_some())
+    }
+
+    /// [`busy`](Self::busy), or a request TMDB failed to answer waits to be asked again.
+    pub(super) fn waiting(&self) -> bool {
+        self.busy() || self.retry_at.is_some()
+    }
+
+    // TMDB answered: whatever fails next starts from the shortest pause again.
+    fn answered(&mut self) {
+        (self.retry_at, self.failures, self.failing) = (None, 0, None);
+    }
+
+    // TMDB failed to answer: ask again by itself later. A rejected key waits for a new one.
+    // Whether this is news: a retry that fails like the last try is not.
+    fn failed(&mut self, problem: Problem) -> bool {
+        let pause = RETRY_PAUSE * 2u32.pow(self.failures.min(RETRY_DOUBLINGS));
+        self.failures = self.failures.saturating_add(1);
+        self.retry_at = (problem != Problem::BadKey).then(|| Instant::now() + pause);
+        self.failing.replace(problem) != Some(problem)
     }
 
     /// Forget the source; the key test and its verdict are the Settings window's.
@@ -294,25 +336,9 @@ impl App {
         self.settings.tmdb_auto && !self.tmdb_key().is_empty()
     }
 
-    // The open source is a disc with titles: what the details row shows for.
-    fn tmdb_applies(&self) -> bool {
-        self.pick_scan.as_ref().is_some_and(|s| s.title_count > 0)
-            && !self.source.is_empty()
-            && !is_container(&self.source)
-    }
-
-    // What the disc is looked up as: its name, with a typed year that must then agree.
+    // What the disc is looked up as, by the rule the rip's own lookup follows.
     fn tmdb_query(&self) -> String {
-        let name = match self.details.name.trim() {
-            "" => self.disc_label.trim(),
-            name => name,
-        };
-        match self.details.year.trim().parse::<u16>() {
-            Ok(year) if (1000..=9999).contains(&year) && !name.is_empty() => {
-                format!("{name} ({year})")
-            }
-            _ => name.to_string(),
-        }
+        crate::engine::tmdb_query(&self.details.operator(&self.disc_label), &self.disc_label)
     }
 
     // The entry naming this disc: the operator's pick while Name and Year still say so, else
@@ -329,7 +355,7 @@ impl App {
         };
         picked
             .or_else(found)
-            .filter(|e| d.kind.is_none_or(|kind| kind == e.media_type))
+            .filter(|e| crate::engine::tmdb_kind_fits(d.kind, e))
     }
 
     // The season the match's episode names are wanted for; `None` for anything but a series.
@@ -343,16 +369,35 @@ impl App {
         Some((entry.tmdb_id, meta.season.unwrap_or(1)))
     }
 
+    // Why TMDB did not answer what the disc as it stands is still named by: its lookup, or
+    // its match's episode names. `None` while that is being asked again.
+    fn tmdb_failure(&self) -> Option<Problem> {
+        if self.tmdb_entry().is_some() {
+            let (id, season, problem) = self.tmdb.season_failed?;
+            let wanted = self.tmdb_season() == Some((id, season));
+            return (wanted && self.tmdb.season.is_none()).then_some(problem);
+        }
+        if self.tmdb.due.is_some() || self.tmdb.lookup.is_some() {
+            return None;
+        }
+        match &self.tmdb.looked_up {
+            Some((query, Outcome::Failed(problem))) if *query == self.tmdb_query() => {
+                Some(*problem)
+            }
+            _ => None,
+        }
+    }
+
     // Run one question on a worker.
     fn ask_tmdb(&self, ask: Ask) -> Option<Receiver<Asked>> {
         let (run, key) = (self.tmdb.ask, self.tmdb_key().to_string());
-        spawn_worker("tmdb", move || run(&key, &ask)).ok()
+        spawn_worker("tmdb", move || run(&key, &ask).map(Answer::cleaned)).ok()
     }
 
     // `Redraw`, plus the timer while an answer is still to come.
     fn tmdb_effects(&self) -> Vec<Effect> {
         let mut fx = vec![Effect::Redraw];
-        if self.tmdb.busy() {
+        if self.tmdb.waiting() {
             fx.push(Effect::StartTicking);
         }
         fx
@@ -369,7 +414,7 @@ impl App {
         self.tmdb.due = None;
         self.tmdb.lookup = None;
         let query = self.tmdb_query();
-        if self.tmdb_auto() && self.tmdb_applies() && !query.is_empty() {
+        if self.tmdb_auto() && self.has_disc_titles() && !query.is_empty() {
             self.tmdb.lookup = self
                 .ask_tmdb(Ask::Match(query.clone()))
                 .map(|rx| (query, rx));
@@ -377,7 +422,8 @@ impl App {
     }
 
     /// The details changed: a new name is looked up once typing pauses, and a series'
-    /// season may need its episode names.
+    /// season may need its episode names. What TMDB failed to answer is asked again then too,
+    /// unless it asked for fewer requests.
     pub(super) fn tmdb_edited(&mut self, field: DetailField) -> Vec<Effect> {
         if matches!(field, DetailField::Name | DetailField::Year) {
             let query = self.tmdb_query();
@@ -385,8 +431,14 @@ impl App {
                 || (self.tmdb.looked_up.as_ref()).is_some_and(|(of, _)| *of == query);
             // An answer still out is for the old name.
             self.tmdb.lookup = None;
-            let wanted = !known && self.tmdb_auto() && self.tmdb_applies() && !query.is_empty();
+            let wanted = !known && self.tmdb_auto() && self.has_disc_titles() && !query.is_empty();
             self.tmdb.due = wanted.then(|| Instant::now() + TYPING_PAUSE);
+        }
+        match self.tmdb_failure() {
+            None => {}
+            Some(Problem::Busy) if self.tmdb.retry_at.is_some() => {}
+            Some(Problem::Busy) => self.tmdb.retry_at = Some(Instant::now() + RETRY_PAUSE),
+            Some(_) => self.tmdb.retry_at = Some(Instant::now() + TYPING_PAUSE),
         }
         self.tmdb_follow();
         self.tmdb_effects()
@@ -400,8 +452,23 @@ impl App {
             return;
         }
         self.tmdb.looked_up = None;
+        // A season asked for with the old key says nothing about the new one.
+        (self.tmdb.season, self.tmdb.season_failed) = (None, None);
+        self.tmdb.answered();
         self.tmdb_look_up();
         self.tmdb_follow();
+    }
+
+    // Ask again for what TMDB failed to answer, if the disc is still named by it.
+    fn tmdb_retry(&mut self) {
+        self.tmdb.retry_at = None;
+        if self.tmdb_failure().is_none() {
+            return;
+        }
+        self.tmdb.season_failed = None;
+        if self.tmdb_entry().is_none() {
+            self.tmdb_look_up();
+        }
     }
 
     // Fetch what the match in force still lacks: its season's episode names and its poster.
@@ -412,7 +479,10 @@ impl App {
         if let Some((id, season)) = wanted {
             let have = matches!(self.tmdb.episodes, Some((i, s, _)) if (i, s) == (id, season));
             let asked = matches!(self.tmdb.season, Some((i, s, _)) if (i, s) == (id, season));
-            if !have && !asked {
+            // Every answer comes by here: a failure waits for `tmdb_retry`.
+            let failed =
+                matches!(self.tmdb.season_failed, Some((i, s, _)) if (i, s) == (id, season));
+            if !have && !asked && !failed {
                 self.tmdb.season = self
                     .ask_tmdb(Ask::Season(id, season))
                     .map(|rx| (id, season, rx));
@@ -442,10 +512,16 @@ impl App {
 
     /// Collect whatever TMDB has answered since the last tick.
     pub(super) fn poll_tmdb(&mut self) -> Vec<Effect> {
-        if !self.tmdb.busy() {
+        if !self.tmdb.waiting() {
             return Vec::new();
         }
         let mut moved = false;
+        // A rip under way took its names at Start.
+        let retry = self.tmdb.retry_at.is_some_and(|at| Instant::now() >= at);
+        if retry && !self.running() {
+            self.tmdb_retry();
+            moved = true;
+        }
         if self.tmdb.due.is_some_and(|due| Instant::now() >= due) {
             self.tmdb_look_up();
             moved = true;
@@ -461,12 +537,7 @@ impl App {
         if let Some(asked) = answer
             && let Some((id, season, _)) = self.tmdb.season.take()
         {
-            // Without names the episodes keep their numbers; Start asks once more.
-            let episodes = match asked {
-                Ok(Answer::Season(episodes)) => episodes,
-                _ => Vec::new(),
-            };
-            self.tmdb.episodes = Some((id, season, episodes));
+            self.tmdb_season_answered(id, season, asked);
             moved = true;
         }
         let answer = (self.tmdb.poster.as_ref()).and_then(|(_, rx)| take_answer(rx));
@@ -489,16 +560,41 @@ impl App {
         vec![Effect::Redraw]
     }
 
+    // Without names the episodes keep their numbers; Start asks once more.
+    fn tmdb_season_answered(&mut self, id: u64, season: u16, asked: Asked) {
+        let problem = match asked {
+            Ok(Answer::Season(episodes)) => {
+                self.tmdb.episodes = Some((id, season, episodes));
+                self.tmdb.season_failed = None;
+                self.tmdb.answered();
+                return;
+            }
+            Ok(_) => Problem::Unreadable,
+            Err(problem) => problem,
+        };
+        self.tmdb.season_failed = Some((id, season, problem));
+        if self.tmdb.failed(problem) {
+            self.say(LogKind::Notice, &problem_text(problem));
+        }
+    }
+
     fn tmdb_looked_up(&mut self, query: String, asked: Asked) {
         let outcome = match asked {
             Ok(Answer::Match(Some(found))) => Outcome::Found(found),
             Ok(_) => Outcome::Unsure,
             Err(problem) => Outcome::Failed(problem),
         };
+        let news = match &outcome {
+            Outcome::Failed(problem) => self.tmdb.failed(*problem),
+            _ => {
+                self.tmdb.answered();
+                true
+            }
+        };
         self.tmdb.looked_up = Some((query, outcome));
         // The disc page says it too, but only while it is up.
         let line = self.tmdb_status();
-        if !line.is_empty() {
+        if news && !line.is_empty() {
             let kind = match self.tmdb_entry() {
                 Some(_) => LogKind::Result,
                 None => LogKind::Notice,
@@ -509,18 +605,28 @@ impl App {
 
     // The disc page's line on the match.
     fn tmdb_status(&self) -> String {
+        let failure = self.tmdb_failure();
         if let Some(entry) = self.tmdb_entry() {
-            return fmt_or(
+            let line = fmt_or(
                 "gui.tmdb.matched",
                 "Matched on TMDB: {entry}",
                 &[("entry", &entry_line(entry))],
             );
+            // Its episode names are missing: why.
+            return match failure {
+                Some(problem) => format!("{line}. {}", problem_text(problem)),
+                None => line,
+            };
         }
         if self.tmdb.due.is_some() || self.tmdb.lookup.is_some() {
             return get_or("gui.tmdb.searching", "Searching TMDB…");
         }
         match &self.tmdb.looked_up {
             Some((_, Outcome::Failed(problem))) => problem_text(*problem),
+            // TMDB was sure, but of the kind the operator ruled out: show what it found.
+            Some((query, Outcome::Found(found))) if *query == self.tmdb_query() => {
+                format!("TMDB: {}", entry_line(found))
+            }
             Some(_) => get_or(
                 "gui.tmdb.unsure",
                 "No sure match on TMDB. Search to pick one.",
@@ -535,13 +641,8 @@ impl App {
         (self.tmdb_status(), poster)
     }
 
-    /// Whether the match says the disc is a series, for a disc whose Kind is Auto.
-    pub(super) fn tmdb_says_tv(&self) -> bool {
-        self.tmdb_entry().is_some_and(|e| e.media_type.is_tv())
-    }
-
     /// Put the match into what a rip is named from. The key goes along only for what is not
-    /// known yet: a lookup still out, or a season without its episode names.
+    /// known yet: a lookup still out or that failed, or a season without its episode names.
     pub(super) fn tmdb_naming(&self, naming: &mut crate::engine::TvNamingRequest) {
         naming.found = self.tmdb_entry().cloned();
         let season = self.tmdb_season();
@@ -551,7 +652,8 @@ impl App {
             }
             _ => None,
         };
-        let pending = self.tmdb.due.is_some() || self.tmdb.lookup.is_some();
+        let pending =
+            self.tmdb.due.is_some() || self.tmdb.lookup.is_some() || self.tmdb_failure().is_some();
         let nameless = season.is_some()
             && (naming.episodes.as_ref()).is_none_or(|(_, episodes)| episodes.is_empty());
         if (naming.found.is_none() && pending && self.tmdb_auto()) || nameless {
@@ -559,29 +661,11 @@ impl App {
         }
     }
 
-    /// The files Start would write for the ticked titles; empty off the disc page.
-    pub(super) fn planned_files(&self) -> PlannedFiles {
-        if self.page != Page::Titles || !self.tmdb_applies() {
-            return PlannedFiles::default();
-        }
-        let ticked = self.tree.ticked_titles();
-        if ticked.is_empty() {
-            return PlannedFiles::default();
-        }
-        crate::engine::planned_files(
-            self.naming_request(&ticked).as_ref(),
-            &self.effective_format(),
-            &self.settings.filename_template,
-            &self.disc_label,
-            &ticked,
-        )
-    }
-
     // ── the search window ──
 
     /// Open the search for the disc's name, searching at once when there is a key.
     pub(super) fn open_tmdb_search(&mut self) -> Vec<Effect> {
-        if !self.tmdb_applies() {
+        if !self.has_disc_titles() {
             return vec![Effect::Redraw];
         }
         let name = tmdb::clean_title(match self.details.name.trim() {
@@ -650,12 +734,13 @@ impl App {
     /// Use the search's result `index` for this disc: its name, year and kind.
     pub fn pick_tmdb(&mut self, index: usize) -> Vec<Effect> {
         let entry = (self.tmdb.search.as_ref()).and_then(|s| s.results.get(index).cloned());
-        let Some(entry) = entry.filter(|_| self.tmdb_applies() && !self.running()) else {
+        let Some(entry) = entry.filter(|_| self.has_disc_titles() && !self.running()) else {
             return vec![Effect::Redraw];
         };
         self.close_tmdb_search();
         // The pick answers any lookup still out.
         (self.tmdb.due, self.tmdb.lookup) = (None, None);
+        (self.tmdb.retry_at, self.tmdb.season_failed) = (None, None);
         self.details.name = entry.title.trim().to_string();
         self.details.year = match entry.year {
             0 => String::new(),
@@ -682,7 +767,7 @@ impl App {
         let search = self.tmdb.search.as_ref()?;
         let row = |entry: &TmdbResult| SearchRow {
             heading: entry_line(entry),
-            overview: crate::strings::sanitize_display(entry.overview.trim()),
+            overview: entry.overview.trim().to_string(),
             poster: self.tmdb.poster_of(entry),
         };
         Some(SearchView {

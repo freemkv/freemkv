@@ -63,11 +63,14 @@ const ID_TREE_HEAD: u16 = 1015;
 const ID_PICK_TITLES: u16 = 1016;
 const ID_PICK_AUDIO: u16 = 1017;
 const ID_PICK_SUBS: u16 = 1018;
-/// The disc details row's Movie / TV choice, and its first text box (the rest follow).
+/// The disc details row's Movie / TV choice, and its first text box (the rest follow, up to
+/// 1024).
 const ID_DETAILS_KIND: u16 = 1019;
 const ID_DETAILS_EDIT: u16 = 1020;
 /// "Open folder…" on the empty page, beside "Open file or ISO…".
 const ID_OPEN_FOLDER_EMPTY: u16 = 1025;
+/// The disc page's "Search TMDB…" (`win_tmdb`).
+const ID_SEARCH_TMDB: u16 = 1026;
 
 // Menu command ids. `cmd_for` maps these to core commands, so the enable/
 // disable rule lives in `ui::blocked_while_running` and cannot disagree with
@@ -1610,21 +1613,14 @@ impl Shell {
             }
         }
         self.set_tree_redraw(true);
-        // Expanding above leaves the view parked on the LAST title: start at the
-        // top, then scroll only as far as the core's chosen row (first ticked) needs.
-        if let Some(h) = crate::ui::first_visible_row(rows).and_then(|i| handles[i].as_ref()) {
-            if let Some(top) = handles.iter().flatten().next() {
-                let _ = unsafe {
-                    self.tree.hwnd().SendMessage(msg::TvmSelectItem {
-                        action: co::TVGN::FIRSTVISIBLE,
-                        hitem: top,
-                    })
-                };
-            }
+        // Expanding above leaves the view parked on the LAST title: back to the core's
+        // first row, the top (#108).
+        if let Some(top) = crate::ui::first_visible_row(rows).and_then(|i| handles[i].as_ref()) {
             let _ = unsafe {
-                self.tree
-                    .hwnd()
-                    .SendMessage(msg::TvmEnsureVisible { hitem: h })
+                self.tree.hwnd().SendMessage(msg::TvmSelectItem {
+                    action: co::TVGN::FIRSTVISIBLE,
+                    hitem: top,
+                })
             };
         }
         let _ = self.tree.hwnd().InvalidateRect(None, true);

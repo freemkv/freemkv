@@ -1312,22 +1312,58 @@ fn is_disc_tree_dir(name: &std::ffi::OsStr) -> bool {
 /// root, the same rule the engine's `dir://` scan applies before it builds the
 /// image (libfreemkv's `dirimage` plan, which is not public); a `BDMV` or
 /// `VIDEO_TS` folder itself resolves to its parent, the root a user meant.
+#[allow(dead_code)] // the macOS binary compiles `ui` too, and opens through `resolve_source`
 pub fn disc_folder_root(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let holds_tree = std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries
-            .flatten()
-            .any(|e| is_disc_tree_dir(&e.file_name()) && e.path().is_dir())
-    });
-    if holds_tree {
-        return Some(dir.to_path_buf());
+    read_disc_folder_root(dir).ok().flatten()
+}
+
+// `disc_folder_root`, with the system's error when the folder could not be listed: it may
+// well be a disc folder then.
+fn read_disc_folder_root(dir: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    let mut unread = None;
+    match std::fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(e) if is_disc_tree_dir(&e.file_name()) && e.path().is_dir() => {
+                        return Ok(Some(dir.to_path_buf()));
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        unread = Some(e);
+                        break;
+                    }
+                }
+            }
+        }
+        Err(e) => unread = Some(e),
     }
     if dir.file_name().is_some_and(is_disc_tree_dir) {
-        return dir
+        return Ok(dir
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .map(std::path::Path::to_path_buf);
+            .map(std::path::Path::to_path_buf));
     }
-    None
+    unread.map_or(Ok(None), Err)
+}
+
+// The source a picked or dropped path opens as, or the Notice that refuses it. A local
+// folder must be a disc tree (it opens as `dir://`, BDMV / VIDEO_TS itself as its parent).
+// Drives, files and URLs pass through untouched.
+fn resolve_source(path: &str) -> Result<String, String> {
+    let dir = std::path::Path::new(path);
+    if crate::engine::is_disc_source(path) || !dir.is_dir() {
+        return Ok(path.to_owned());
+    }
+    match read_disc_folder_root(dir) {
+        Ok(Some(root)) => Ok(root.to_string_lossy().into_owned()),
+        Ok(None) => Err(not_disc_folder_notice()),
+        Err(e) => Err(crate::strings::fmt_or(
+            "gui.log.folder_unreadable",
+            "That folder could not be read: {error}",
+            &[("error", &e.to_string())],
+        )),
+    }
 }
 
 /// The Notice for a folder that [`disc_folder_root`] refuses.
@@ -1653,7 +1689,7 @@ pub fn blocked_while_running(cmd: &Cmd) -> bool {
     )
 }
 
-#[derive(PartialEq, Clone, Debug)]
+#[derive(PartialEq, Clone)]
 pub enum Cmd {
     /// The user picked an output format. Carries a `&'static str` borrowed
     /// from [`output_formats`], so an unrecognized title cannot enter the model.
@@ -1692,6 +1728,44 @@ pub enum Cmd {
     TestTmdb(String),
     /// The disc page's "Search TMDB…".
     SearchTmdb,
+}
+
+// By hand, so the key in `TestTmdb` never reaches a log; `Settings` hides its own.
+impl std::fmt::Debug for Cmd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Cmd::SetFormat(format) => return f.debug_tuple("SetFormat").field(format).finish(),
+            Cmd::CommitSettings(form) => {
+                return f.debug_tuple("CommitSettings").field(form).finish();
+            }
+            Cmd::UpdateKeydb { url, path } => {
+                let mut shown = f.debug_struct("UpdateKeydb");
+                return shown.field("url", url).field("path", path).finish();
+            }
+            Cmd::TestKeyserver(url) => return f.debug_tuple("TestKeyserver").field(url).finish(),
+            Cmd::TestTmdb(_) => "TestTmdb(<redacted>)",
+            Cmd::Open => "Open",
+            Cmd::OpenFolder => "OpenFolder",
+            Cmd::Close => "Close",
+            Cmd::SetOutput => "SetOutput",
+            Cmd::Run => "Run",
+            Cmd::Cancel => "Cancel",
+            Cmd::Eject => "Eject",
+            Cmd::SelectAll => "SelectAll",
+            Cmd::SelectNone => "SelectNone",
+            Cmd::Invert => "Invert",
+            Cmd::ClearLog => "ClearLog",
+            Cmd::ToggleLog => "ToggleLog",
+            Cmd::Settings => "Settings",
+            Cmd::About => "About",
+            Cmd::Docs => "Docs",
+            Cmd::CheckUpdates => "CheckUpdates",
+            Cmd::Quit => "Quit",
+            Cmd::QuitRequested => "QuitRequested",
+            Cmd::SearchTmdb => "SearchTmdb",
+        };
+        f.write_str(name)
+    }
 }
 
 /// Whether closing must first ask about the rip in flight. The latch keeps it
@@ -2438,6 +2512,13 @@ fn ordered_write(
     save(settings)
 }
 
+fn scan_worker_stopped() -> String {
+    crate::strings::get_or(
+        "gui.log.scan_worker_stopped",
+        "Source scan worker stopped before returning a result.",
+    )
+}
+
 // Run `job` on a named worker thread; its answer arrives on the returned channel.
 fn spawn_worker<T: Send + 'static>(
     name: &str,
@@ -2556,6 +2637,8 @@ pub struct App {
     /// there would show `Page::Progress` for a rip that is not happening, and
     /// a Cancel button wired to nothing.
     probe: Option<Arc<ProbeState>>,
+    /// A background open still checking its source: what it opens as, or the refusal.
+    resolving: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     opening: Option<std::sync::mpsc::Receiver<OpenedSource>>,
     /// An explicit drive open waiting for the probe to let go of the drive.
     pending: Option<PendingOpen>,
@@ -2603,8 +2686,12 @@ pub struct App {
     home_discovery: Option<(u64, bool, std::sync::mpsc::Receiver<Vec<HomeDrive>>)>,
     home_generation: u64,
     home_fn: fn() -> Vec<HomeDrive>,
-    /// When the ready screen last listed its drives; its watch lists them again every
-    /// `presence_every`. `None` until the launch's own listing answers.
+    home_nodes_fn: fn() -> Option<Vec<String>>,
+    home_present_fn: fn(&str) -> Option<bool>,
+    /// Shared with the listing's worker, which alone reads and writes it.
+    home_seen: Arc<HomeSeen>,
+    /// When the ready screen last looked at its drives; its watch looks again every
+    /// `presence_every`. `None` until the launch's own listing starts.
     home_at: Option<std::time::Instant>,
     /// A Settings write in flight, and whether its success is reported.
     saving: Option<(std::sync::mpsc::Receiver<Result<(), String>>, bool)>,
@@ -2686,7 +2773,7 @@ fn discover_home_drives() -> Vec<HomeDrive> {
     crate::engine::list_optical_drives()
         .into_iter()
         .map(|drive| {
-            let present = crate::engine::disc_present(&format!("disc://{}", drive.device));
+            let present = HOME_PRESENCE(&format!("disc://{}", drive.device));
             HomeDrive {
                 device: drive.device,
                 display: drive.display,
@@ -2697,10 +2784,55 @@ fn discover_home_drives() -> Vec<HomeDrive> {
         .collect()
 }
 
+/// What the ready screen's watch asks: the drives in full, the system's list of them, and
+/// whether one holds a disc. Values, so unit tests can swap in ones that touch no drive.
+#[derive(Clone, Copy)]
+struct HomeWatch {
+    list: fn() -> Vec<HomeDrive>,
+    nodes: fn() -> Option<Vec<String>>,
+    present: fn(&str) -> Option<bool>,
+}
+
+/// The ready screen's media check, which leaves alone a drive Open holds for Start.
+#[cfg(not(test))]
+const HOME_PRESENCE: fn(&str) -> Option<bool> = crate::engine::disc_present_beside_hold;
+#[cfg(test)]
+const HOME_PRESENCE: fn(&str) -> Option<bool> = tests::no_drive_presence;
+
 #[cfg(not(test))]
 const HOME_DISCOVERY: fn() -> Vec<HomeDrive> = discover_home_drives;
 #[cfg(test)]
 const HOME_DISCOVERY: fn() -> Vec<HomeDrive> = Vec::new;
+
+/// The system's list of optical drives. Unit tests have none, so they list every time.
+#[cfg(not(test))]
+const HOME_NODES: fn() -> Option<Vec<String>> = crate::engine::optical_nodes;
+#[cfg(test)]
+const HOME_NODES: fn() -> Option<Vec<String>> = || None;
+
+/// The system's drive list as the last full listing found it, and the `home_generation` of
+/// the drives that listing gave.
+type HomeSeen = Mutex<(u64, Option<Vec<String>>)>;
+
+impl HomeWatch {
+    // One pass over the ready screen's drives, `known` from the last one. Listing sends each
+    // drive an INQUIRY, so it is only for a drive that came, went or changed its disc.
+    fn pass(self, known: Vec<HomeDrive>, generation: u64, seen: &HomeSeen) -> Vec<HomeDrive> {
+        // Before the listing: a drive that arrives meanwhile is a change to the next pass.
+        let nodes = (self.nodes)();
+        let last = (generation, nodes.clone());
+        let same = nodes.is_some() && *seen.lock().unwrap_or_else(|e| e.into_inner()) == last;
+        let as_known = |d: &HomeDrive| (self.present)(&format!("disc://{}", d.device)) == d.present;
+        if same && known.iter().all(as_known) {
+            return known;
+        }
+        let drives = (self.list)();
+        // A drive the system has but the listing missed was not ready yet: list again.
+        let whole = nodes.filter(|nodes| nodes.len() <= drives.len());
+        *seen.lock().unwrap_or_else(|e| e.into_inner()) = (generation, whole);
+        drives
+    }
+}
 
 /// The launch probe's handoff: a worker thread writes the scan result once,
 /// and `App::tick` picks it up on the UI thread.
@@ -2859,9 +2991,18 @@ impl App {
         if self.home_discovery.is_some() || !self.source.is_empty() || self.opening() {
             return Vec::new();
         }
-        match spawn_worker("home-drives", self.home_fn) {
+        let watch = HomeWatch {
+            list: self.home_fn,
+            nodes: self.home_nodes_fn,
+            present: self.home_present_fn,
+        };
+        let (known, generation) = (self.home_drives.clone(), self.home_generation);
+        let seen = Arc::clone(&self.home_seen);
+        match spawn_worker("home-drives", move || watch.pass(known, generation, &seen)) {
             Ok(rx) => {
-                self.home_discovery = Some((self.home_generation, auto_open, rx));
+                // From here on the ready screen is watched, whatever this listing finds.
+                self.home_at = Some(std::time::Instant::now());
+                self.home_discovery = Some((generation, auto_open, rx));
                 vec![Effect::StartTicking]
             }
             Err(_) => Vec::new(),
@@ -2971,11 +3112,12 @@ impl App {
         fx
     }
 
-    // The ready screen's watch runs while it lists drives and nothing else uses them.
+    // The ready screen's watch runs from its first listing on, while nothing else uses the
+    // drives; an empty listing too, as the drive may only be off the bus for a moment.
     fn watching_home(&self) -> bool {
         self.page == Page::Empty
             && self.source.is_empty()
-            && !self.home_drives.is_empty()
+            && self.home_at.is_some()
             && self.run.is_none()
             && self.probe.is_none()
             && !self.opening()
@@ -3022,6 +3164,7 @@ impl App {
             vid_retry: false,
             open_refusal: None,
             probe: None,
+            resolving: None,
             opening: None,
             pending: None,
             open_token: None,
@@ -3047,6 +3190,9 @@ impl App {
             home_discovery: None,
             home_generation: 0,
             home_fn: HOME_DISCOVERY,
+            home_nodes_fn: HOME_NODES,
+            home_present_fn: HOME_PRESENCE,
+            home_seen: Arc::default(),
             home_at: None,
             saving: None,
             save_queued: None,
@@ -3342,7 +3488,7 @@ impl App {
         }
         let mut fx = self.save_settings(true);
         self.tmdb_settings_changed(&prior);
-        if self.tmdb.busy() {
+        if self.tmdb.waiting() {
             fx.push(Effect::StartTicking);
         }
         fx.push(Effect::Redraw);
@@ -3573,12 +3719,17 @@ impl App {
         if self.ejecting.is_some() {
             return vec![Effect::Redraw];
         }
-        let Some(path) = self.folder_source(path) else {
-            return vec![Effect::Redraw];
+        let path = match resolve_source(path) {
+            Ok(path) => path,
+            Err(notice) => {
+                self.say(LogKind::Notice, &notice);
+                return vec![Effect::Redraw];
+            }
         };
         let path = path.as_str();
         self.home_generation = self.home_generation.wrapping_add(1);
         self.home_discovery = None;
+        self.resolving = None;
         self.opening = None;
         if let Some(tok) = self.open_token.take() {
             tok.halt.cancel();
@@ -3590,22 +3741,57 @@ impl App {
         self.probe = None;
         self.pending = None;
         let mut fx = self.open_inner(path, false);
-        if self.watching_disc() {
+        // A failed open may have returned to the ready screen and its drives.
+        if self.watching_disc() || self.watching_home() {
             fx.push(Effect::StartTicking);
         }
         fx
     }
 
-    /// Scan and preflight away from the UI thread; tick applies the result.
+    /// Check the source, scan and preflight away from the UI thread; tick applies the result.
     #[cfg(any(target_os = "linux", test))]
     pub fn open_async(&mut self, path: &str) -> Vec<Effect> {
         if self.running() || self.opening() || self.ejecting.is_some() {
             return vec![];
         }
-        let Some(path) = self.folder_source(path) else {
-            return vec![Effect::Redraw];
+        // A drive or another URL is no folder.
+        if path.contains("://") {
+            return self.open_resolved(path);
+        }
+        // A path on a stalled mount can hold even this check for minutes.
+        let picked = path.to_owned();
+        match spawn_worker("resolve-source", move || resolve_source(&picked)) {
+            Ok(rx) => {
+                // A drive listing still out is dropped, and a refusal starts another.
+                self.home_generation = self.home_generation.wrapping_add(1);
+                self.home_discovery = None;
+                self.resolving = Some(rx);
+                vec![Effect::Redraw, Effect::StartTicking]
+            }
+            Err(e) => self.scan_not_started(&e),
+        }
+    }
+
+    // Collect a background open's source check: open it, or say why not and leave whatever is
+    // open as it is.
+    fn poll_resolving(&mut self) -> Vec<Effect> {
+        let resolved = match self.resolving.as_ref().map(|rx| rx.try_recv()) {
+            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
+            Some(Ok(resolved)) => resolved,
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Err(scan_worker_stopped()),
         };
-        let path = path.as_str();
+        self.resolving = None;
+        match resolved {
+            Ok(path) => self.open_resolved(&path),
+            Err(notice) => {
+                self.say(LogKind::Notice, &notice);
+                vec![Effect::Redraw]
+            }
+        }
+    }
+
+    // The background open of a source that passed its check.
+    fn open_resolved(&mut self, path: &str) -> Vec<Effect> {
         self.home_generation = self.home_generation.wrapping_add(1);
         self.home_discovery = None;
         if let Some(fx) = self.wait_for_probe(path, true) {
@@ -3614,23 +3800,6 @@ impl App {
         self.stop_opens();
         self.probe = None;
         self.spawn_open(path)
-    }
-
-    // The source a picked or dropped path opens as. A local folder must be a disc tree (it
-    // opens as `dir://`, BDMV / VIDEO_TS itself as its parent); any other folder is refused
-    // with a Notice (`None`). Drives, files and URLs pass through untouched.
-    fn folder_source(&mut self, path: &str) -> Option<String> {
-        let dir = std::path::Path::new(path);
-        if crate::engine::is_disc_source(path) || !dir.is_dir() {
-            return Some(path.to_owned());
-        }
-        match disc_folder_root(dir) {
-            Some(root) => Some(root.to_string_lossy().into_owned()),
-            None => {
-                self.say(LogKind::Notice, &not_disc_folder_notice());
-                None
-            }
-        }
     }
 
     // Park a drive open behind an outstanding probe; `poll_probe` resumes it.
@@ -3657,6 +3826,7 @@ impl App {
 
     // Cancel every open in flight: the source changing, the window closing, or Quit (§4.3).
     fn stop_opens(&mut self) {
+        self.resolving = None;
         if let Some((_, halt, _)) = self.recheck.take() {
             halt.cancel();
         }
@@ -3712,19 +3882,21 @@ impl App {
             });
         match spawned {
             Ok(_) => self.opening = Some(rx),
-            Err(e) => {
-                self.say(
-                    LogKind::Notice,
-                    &crate::strings::fmt_or(
-                        "gui.log.scan_not_started",
-                        "Could not start scanning the source: {detail}",
-                        &[("detail", &e.to_string())],
-                    ),
-                );
-                return vec![Effect::Redraw];
-            }
+            Err(e) => return self.scan_not_started(&e),
         }
         vec![Effect::Redraw, Effect::StartTicking]
+    }
+
+    fn scan_not_started(&mut self, e: &std::io::Error) -> Vec<Effect> {
+        self.say(
+            LogKind::Notice,
+            &crate::strings::fmt_or(
+                "gui.log.scan_not_started",
+                "Could not start scanning the source: {detail}",
+                &[("detail", &e.to_string())],
+            ),
+        );
+        vec![Effect::Redraw]
     }
 
     // Forget the open source (Close, or after its disc was ejected).
@@ -3987,7 +4159,7 @@ impl App {
     }
 
     pub fn opening(&self) -> bool {
-        self.opening.is_some() || self.pending.is_some()
+        self.resolving.is_some() || self.opening.is_some() || self.pending.is_some()
     }
 
     /// The selection bar's title choice: one of [`PICK_TITLES`]' modes.
@@ -4069,10 +4241,41 @@ impl App {
         let mut fx = self.repick();
         // The other kind may put a match in force, whose episode names are not here yet.
         self.tmdb_follow();
-        if self.tmdb.busy() {
+        if self.tmdb.waiting() {
             fx.push(Effect::StartTicking);
         }
         fx
+    }
+
+    // The open source is a disc or image with titles: one that has details to name it by.
+    fn has_disc_titles(&self) -> bool {
+        self.pick_scan.as_ref().is_some_and(|s| s.title_count > 0)
+            && !self.source.is_empty()
+            && !is_container(&self.source)
+    }
+
+    // The files Start would write for the ticked titles; empty off the disc page.
+    fn planned_files(&self) -> crate::engine::PlannedFiles {
+        let ticked = self.tree.ticked_titles();
+        if self.page != Page::Titles || !self.has_disc_titles() || ticked.is_empty() {
+            return Default::default();
+        }
+        self.files_for(self.naming_request(&ticked).as_ref(), &ticked)
+    }
+
+    // The files a rip of `titles` named by `naming` writes.
+    fn files_for(
+        &self,
+        naming: Option<&crate::engine::TvNamingRequest>,
+        titles: &[usize],
+    ) -> crate::engine::PlannedFiles {
+        crate::engine::planned_files(
+            naming,
+            &self.effective_format(),
+            &self.settings.filename_template,
+            &self.disc_label,
+            titles,
+        )
     }
 
     fn details_view(&self, files: &[String]) -> Option<DetailsView> {
@@ -4081,7 +4284,6 @@ impl App {
             return None;
         }
         let d = &self.details;
-        let resolved = d.resolved_kind(&self.disc_label);
         let auto = match DiscDetails::default().resolved_kind(&self.disc_label) {
             Some(freemkv_engine::metadata::MediaKind::Tv) => {
                 crate::strings::get_or("gui.details.auto_tv", "Auto (TV series)")
@@ -4116,9 +4318,7 @@ impl App {
                 crate::strings::get_or("gui.details.tv", "TV series"),
             ],
             kind_index: DETAIL_KINDS.iter().position(|k| *k == d.kind).unwrap_or(0),
-            numbering: resolved != Some(freemkv_engine::metadata::MediaKind::Movie),
-            tv: resolved == Some(freemkv_engine::metadata::MediaKind::Tv)
-                || (resolved.is_none() && self.tmdb_says_tv()),
+            numbering: d.numbering(),
         })
     }
 
@@ -4628,13 +4828,11 @@ impl App {
         self.run_dest = self.output_dir.clone();
         // Name the file the way the engine will, so the row matches reality.
         let tv_naming = self.naming_request(&titles);
-        let planned = crate::engine::planned_files(
-            tv_naming.as_ref(),
-            &self.effective_format(),
-            &self.settings.filename_template,
-            &self.disc_label,
-            &titles,
-        );
+        // A container is named after its own file, not by the disc details.
+        let planned = match is_container(&self.source) {
+            true => Default::default(),
+            false => self.files_for(tv_naming.as_ref(), &titles),
+        };
         let out_file = match planned.files.first() {
             Some(file) => format!("{}/{file}", self.output_dir),
             None => output_file_name(
@@ -4751,6 +4949,10 @@ impl App {
     // thread, from App::tick, and is where every model mutation the probe
     // implies happens — see ProbeState.
     fn poll_probe(&mut self) -> Vec<Effect> {
+        // An open whose source is still being checked decides first whether this result counts.
+        if self.resolving.is_some() {
+            return Vec::new();
+        }
         let Some(p) = self.probe.clone() else {
             return Vec::new();
         };
@@ -4812,6 +5014,7 @@ impl App {
     /// apply. All progress arithmetic is the engine's — never recomputed here.
     pub fn tick(&mut self) -> Vec<Effect> {
         let mut probe_fx = self.poll_home();
+        probe_fx.extend(self.poll_resolving());
         probe_fx.extend(self.poll_probe());
         probe_fx.extend(self.poll_eject());
         probe_fx.extend(self.poll_update());
@@ -4834,13 +5037,7 @@ impl App {
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     self.opening = None;
-                    self.say(
-                        LogKind::Notice,
-                        &crate::strings::get_or(
-                            "gui.log.scan_worker_stopped",
-                            "Source scan worker stopped before returning a result.",
-                        ),
-                    );
+                    self.say(LogKind::Notice, &scan_worker_stopped());
                     probe_fx.push(Effect::Redraw);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -4851,9 +5048,8 @@ impl App {
             // here would strand the result with nothing left to collect it.
             let mut fx = probe_fx;
             if !self.workers_out() {
-                // An idle disc, or the ready screen's drive list, keeps the tick for its
-                // watch, without a redraw per tick.
-                if self.presence.is_none() && !self.watching_disc() && !self.watching_home() {
+                // A watch keeps the tick, without a redraw per tick.
+                if !self.watching() {
                     fx.push(Effect::StopTicking);
                 }
             } else if fx.is_empty() {
@@ -4924,7 +5120,7 @@ impl App {
             // The rip may have ejected its disc: the watch asks on the next tick.
             self.presence_at = None;
             let mut fx = vec![Effect::Redraw];
-            if !self.workers_out() && self.presence.is_none() && !self.watching_disc() {
+            if !self.workers_out() && !self.watching() {
                 fx.push(Effect::StopTicking);
             }
             if self.settings.notify_when_rip_finished {
@@ -4942,6 +5138,15 @@ impl App {
             return fx;
         }
         vec![Effect::Redraw]
+    }
+
+    // Something the tick starts by itself: the watch over an idle disc or the ready screen's
+    // drives, or another try at what TMDB failed to answer.
+    fn watching(&self) -> bool {
+        self.presence.is_some()
+            || self.watching_disc()
+            || self.watching_home()
+            || self.tmdb.waiting()
     }
 
     // A worker whose answer only the tick collects is still out: the timer must keep running.
@@ -5337,12 +5542,18 @@ impl DiscDetails {
         .kind
     }
 
+    // Whether Season, Disc and First episode apply: for every Kind but Movie. The one rule for
+    // showing them, checking them at Start and naming by them.
+    fn numbering(&self) -> bool {
+        self.kind != Some(freemkv_engine::metadata::MediaKind::Movie)
+    }
+
     /// The operator's metadata for naming: the name only when changed from `label`, and
     /// each number that parses (Start refuses one that does not, see [`DiscDetails::bad_number`]).
     pub fn operator(&self, label: &str) -> freemkv_engine::metadata::MediaMetadata {
         let number = |s: &str| s.trim().parse::<u16>().ok();
         let name = self.name.trim();
-        let is_movie = self.kind == Some(freemkv_engine::metadata::MediaKind::Movie);
+        let numbering = self.numbering();
         freemkv_engine::metadata::MediaMetadata {
             title: if name == label.trim() {
                 String::new()
@@ -5351,11 +5562,11 @@ impl DiscDetails {
             },
             year: number(&self.year).unwrap_or(0),
             tmdb_id: 0,
-            season: (!is_movie).then(|| number(&self.season)).flatten(),
-            disc: (!is_movie)
+            season: numbering.then(|| number(&self.season)).flatten(),
+            disc: numbering
                 .then(|| number(&self.disc).filter(|n| *n > 0))
                 .flatten(),
-            episode_start: (!is_movie)
+            episode_start: numbering
                 .then(|| number(&self.first_episode).filter(|n| *n > 0))
                 .flatten(),
             kind: self.kind,
@@ -5365,7 +5576,6 @@ impl DiscDetails {
     /// The first number field holding something that is not a number it allows: Year and
     /// Season may be 0, Disc and First episode may not. `(field, text)`.
     pub fn bad_number(&self) -> Option<(DetailField, String)> {
-        let is_movie = self.kind == Some(freemkv_engine::metadata::MediaKind::Movie);
         [
             (DetailField::Year, true),
             (DetailField::Season, true),
@@ -5373,7 +5583,7 @@ impl DiscDetails {
             (DetailField::FirstEpisode, false),
         ]
         .into_iter()
-        .filter(|(field, _)| !is_movie || *field == DetailField::Year)
+        .filter(|(field, _)| self.numbering() || *field == DetailField::Year)
         .map(|(field, zero)| (field, self.get(field).trim(), zero))
         .find(|(_, text, zero)| {
             !text.is_empty() && !text.parse::<u16>().is_ok_and(|n| *zero || n > 0)
@@ -5417,12 +5627,9 @@ pub struct DetailsView {
     /// The Movie / TV choices (Auto first, naming what the label says) and the chosen one.
     pub kinds: Vec<String>,
     pub kind_index: usize,
-    /// Season, Disc and First episode apply: the kind is not Movie.
+    /// Season, Disc and First episode apply: the kind is not Movie. Every shell offers them
+    /// exactly then.
     pub numbering: bool,
-    /// The effective kind is TV (chosen, or Auto on a label that names a season or a disc
-    /// TMDB knows as a series): a shell that shows Season, Disc and First episode only for
-    /// TV reads this.
-    pub tv: bool,
     /// Where the TMDB match stands: matched, searching, not sure, or why TMDB did not
     /// answer. Empty with no key and nothing picked.
     pub tmdb: String,

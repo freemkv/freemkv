@@ -71,8 +71,9 @@ To sign off:
    replaces the gallery.
 3. When it is right, run the **ui-approve** workflow (Actions → ui-approve → Run workflow),
    with that commit's SHA, or a prefix of it, as `sha`. It copies the gallery's run into
-   `baseline/`, and later runs are diffed against it. If the gallery has moved on to a
-   newer run, the approval is refused.
+   `baseline/`, and later runs are diffed against it. A platform with no captures in that
+   run keeps its baseline, and the summary says so. If the gallery has moved on to a newer
+   run, the approval is refused.
 
 The branch is a single bot commit that holds only the latest run and the baseline, so it
 never grows a history. The diff tool is `tools/ui-review` (`cargo test --manifest-path

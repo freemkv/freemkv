@@ -1,12 +1,13 @@
 use super::{
-    DiscPlan, KeyConfig, OutKind, RipRequest, RunState, TitleIdentity, TvNamingRequest, UiSink,
-    damage_note, demux_needs_subdirs, disc_device, disc_raw_copy, episode_file_leaf, fe,
+    AskTmdb, DiscPlan, KeyConfig, OutKind, RipRequest, RunState, TitleIdentity, TvNamingRequest,
+    UiSink, damage_note, demux_needs_subdirs, disc_device, disc_raw_copy, episode_file_leaf, fe,
     image_or_dir_scheme, image_title_run, is_disc_source, is_stream_source, iso_recovery_result,
-    library_path, make_parent, mux_opts, out_kind, planned_files, recovery_plan,
-    recovery_produced_no_data, recovery_raw, run_disc_scanning, run_stream,
+    library_path, make_parent, mux_opts, naming_plan, naming_plan_with, out_kind, planned_files,
+    recovery_plan, recovery_produced_no_data, recovery_raw, run_disc_scanning, run_stream,
     should_delete_staging_iso, source_scheme, staging_not_kept_note, stream_selection_for,
-    title_basename, title_dest, title_options, title_plan, tv_names_from_roster, tv_names_if_free,
-    tv_naming_plan, verify_selection_identity, verify_title_identity, whole_image_gate,
+    sysfs_optical_nodes, title_basename, title_dest, title_options, title_plan, tmdb_kind_fits,
+    tmdb_query, tv_names_from_roster, tv_names_if_free, verify_selection_identity,
+    verify_title_identity, whole_image_gate,
 };
 use std::sync::Arc;
 
@@ -1785,7 +1786,7 @@ fn plan(
         ..Default::default()
     });
     let state = Arc::new(RunState::default());
-    tv_naming_plan(&r, &disc, label, &UiSink(state))
+    naming_plan(&r, &disc, label, &UiSink(state))
 }
 
 fn named(names: &std::collections::HashMap<usize, String>, idx: usize) -> &str {
@@ -2039,10 +2040,10 @@ fn a_roster_from_another_scan_names_no_episodes() {
     };
     let state = Arc::new(RunState::default());
     r.tv_naming = Some(naming(false));
-    let names = tv_naming_plan(&r, &disc, "SHOW", &UiSink(state.clone()));
+    let names = naming_plan(&r, &disc, "SHOW", &UiSink(state.clone()));
     assert_eq!(named(&names, 1), "Show_t2");
     r.tv_naming = Some(naming(true));
-    let names = tv_naming_plan(&r, &disc, "SHOW", &UiSink(state));
+    let names = naming_plan(&r, &disc, "SHOW", &UiSink(state));
     assert_eq!(named(&names, 1), "Show/Season 01/Show_t2");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -2089,7 +2090,7 @@ fn naming_applies_to_file_output_only() {
         ..Default::default()
     });
     let state = Arc::new(RunState::default());
-    assert!(tv_naming_plan(&r, &disc, "SHOW", &UiSink(state)).is_empty());
+    assert!(naming_plan(&r, &disc, "SHOW", &UiSink(state)).is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2173,7 +2174,7 @@ fn a_match_from_the_disc_page_names_the_rip_without_asking_tmdb() {
     };
     r.tv_naming = Some(naming.clone());
     let state = Arc::new(RunState::default());
-    let names = tv_naming_plan(&r, &disc, "DISC", &UiSink(state.clone()));
+    let names = naming_plan(&r, &disc, "DISC", &UiSink(state.clone()));
     assert_eq!(named(&names, 0), "Show S01E01 - Pilot");
     assert_eq!(named(&names, 1), "Show S01E02");
     let lines = state.lines.lock().unwrap().join("\n");
@@ -2210,7 +2211,7 @@ fn plan_logged(
         ..Default::default()
     });
     let state = Arc::new(RunState::default());
-    let names = tv_naming_plan(&r, &disc, label, &UiSink(state.clone()));
+    let names = naming_plan(&r, &disc, label, &UiSink(state.clone()));
     let lines = state.lines.lock().unwrap().clone();
     (names, lines)
 }
@@ -2308,4 +2309,90 @@ fn two_titles_of_one_run_never_share_a_file() {
     assert_eq!(shown.files[0], "Show S01E03.mkv");
     assert_eq!(shown.files[2], "DISC S01E03.mkv");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The lookup Start makes decides as the disc page does: the same question, a typed year in it
+// with the Name untouched, and no entry of the kind the operator ruled out.
+#[test]
+fn starts_own_lookup_follows_the_disc_pages_rules() {
+    use freemkv_engine::metadata::{MediaKind, MediaMetadata};
+    let operator = |title: &str, year| MediaMetadata {
+        title: title.into(),
+        year,
+        ..Default::default()
+    };
+    for (title, year, label, want) in [
+        ("", 1978, "GALACTICA_S1", "GALACTICA_S1 (1978)"),
+        ("Heat ", 1995, "DISC", "Heat (1995)"),
+        ("Heat", 0, "DISC", "Heat"),
+        ("Heat", 12, "DISC", "Heat"),
+        ("", 1995, " ", ""),
+    ] {
+        assert_eq!(tmdb_query(&operator(title, year), label), want);
+    }
+    let film = tmdb_entry("Fargo", 1996, MediaKind::Movie);
+    assert!(tmdb_kind_fits(None, &film) && tmdb_kind_fits(Some(MediaKind::Movie), &film));
+    assert!(!tmdb_kind_fits(Some(MediaKind::Tv), &film));
+
+    let dir = scratch_dir("start-lookup");
+    let mut disc = disc_of(4);
+    let mut r = req();
+    r.dest_dir = dir.to_string_lossy().into_owned();
+    r.titles = vec![0];
+    let asked = std::cell::RefCell::new(Vec::new());
+    let ask = AskTmdb {
+        lookup: &|query| {
+            asked.borrow_mut().push(query.to_string());
+            Some(tmdb_entry("Fargo", 1996, MediaKind::Movie))
+        },
+        season: &|_, _| Vec::new(),
+    };
+    let name = |r: &RipRequest, disc: &libfreemkv::Disc, label: &str| {
+        let sink = UiSink(Arc::new(RunState::default()));
+        named(&naming_plan_with(r, disc, label, &sink, &ask), 0).to_string()
+    };
+    for (kind, want) in [(None, "Fargo_t1"), (Some(MediaKind::Tv), "FARGO_t1")] {
+        disc.volume_id = "FARGO".into();
+        r.tv_naming = Some(TvNamingRequest {
+            api_key: "KEY".into(),
+            operator: MediaMetadata {
+                kind,
+                year: 1996,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(name(&r, &disc, "FARGO"), want, "{kind:?}");
+    }
+    assert_eq!(*asked.borrow(), ["FARGO (1996)", "FARGO (1996)"]);
+    // A disc without a label has nothing to be looked up as; "disc" is only its file name.
+    disc.volume_id.clear();
+    assert_eq!(name(&r, &disc, "disc"), "disc_t1");
+    assert_eq!(asked.borrow().len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The ready screen lists the drives again when this list changes: optical devices only, each
+// once, whether the kernel gives it an `sg` node, an `sr` node or both.
+#[test]
+fn the_systems_drive_list_names_each_optical_drive_once() {
+    let sys = scratch_dir("sysfs");
+    assert_eq!(sysfs_optical_nodes(&sys.join("none")), None);
+    let node = |path: &str, kind: &str| {
+        std::fs::create_dir_all(sys.join(path).join("device")).unwrap();
+        std::fs::write(sys.join(path).join("device/type"), format!("{kind}\n")).unwrap();
+    };
+    node("scsi_generic/sg0", "0");
+    node("scsi_generic/sg1", "5");
+    node("block/sda", "0");
+    node("block/sr0", "5");
+    std::fs::create_dir_all(sys.join("block/sr0/device/scsi_generic/sg1")).unwrap();
+    let one = sysfs_optical_nodes(&sys).expect("a list");
+    assert_eq!(one.len(), 1, "{one:?}");
+    assert!(one[0].ends_with("sg1"), "{one:?}");
+    // A drive with no `sg` node, as without the kernel's `sg` module.
+    node("block/sr1", "5");
+    let two = sysfs_optical_nodes(&sys).expect("a list");
+    assert_eq!(two.len(), 2, "{two:?}");
+    let _ = std::fs::remove_dir_all(&sys);
 }

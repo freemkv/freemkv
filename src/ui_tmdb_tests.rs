@@ -395,3 +395,54 @@ fn a_match_of_the_other_kind_is_named_not_denied() {
     );
     assert!(!line.contains("Matched on TMDB"), "{line}");
 }
+
+// What TMDB failed to answer is asked again by itself, each time after twice as long, up to
+// a limit; a rejected key is not. The log says it once.
+#[test]
+fn a_failed_request_is_retried_with_growing_pauses() {
+    let mut app = keyed("HEAT", "KEY");
+    app.tmdb.ask = offline;
+    app.tmdb_opened();
+    settle(&mut app);
+    for doublings in 0..RETRY_DOUBLINGS + 2 {
+        let pause = app.tmdb.retry_at.expect("another try") - Instant::now();
+        let most = RETRY_PAUSE * 2u32.pow(doublings.min(RETRY_DOUBLINGS));
+        assert!(pause <= most && pause > most / 2, "{pause:?} of {most:?}");
+        assert!(!app.tick().contains(&Effect::StopTicking), "the timer runs");
+        app.tmdb.retry_at = Some(Instant::now());
+        app.tick();
+        settle(&mut app);
+        assert_eq!(app.tmdb.failures, doublings + 2, "asked again");
+    }
+    let line = details(&app).tmdb;
+    assert_eq!(app.log.iter().filter(|l| l.text == line).count(), 1);
+    app.tmdb.ask = tmdb;
+    app.tmdb.retry_at = Some(Instant::now());
+    app.tick();
+    settle(&mut app);
+    assert!(app.tmdb_entry().is_some());
+    assert!(app.tmdb.retry_at.is_none() && app.tmdb.failures == 0);
+
+    let mut app = keyed("HEAT", "WRONG");
+    settle(&mut app);
+    assert!(app.tmdb.retry_at.is_none(), "a rejected key waits");
+}
+
+// "Too many requests": typing must not bring the next one forward.
+#[test]
+fn editing_does_not_hurry_a_busy_tmdb() {
+    let mut app = keyed("SAMURAI_CHAMPLOO_S1", "KEY");
+    app.tmdb.ask = busy_for_seasons;
+    app.settings.tmdb_api_key = "LIMITED".into();
+    app.tmdb_opened();
+    settle(&mut app);
+    let at = app.tmdb.retry_at.expect("another try");
+    app.set_detail(DetailField::FirstEpisode, "3");
+    assert_eq!(app.tmdb.retry_at, Some(at));
+    assert!(app.tmdb.season.is_none());
+    app.settings.tmdb_api_key = "KEY".into();
+    app.tmdb.retry_at = Some(Instant::now());
+    app.tick();
+    settle(&mut app);
+    assert!(app.tmdb.season_failed.is_none() && app.tmdb.episodes.is_some());
+}
