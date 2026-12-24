@@ -1004,9 +1004,10 @@ fn ui_state_from_inputs(inputs: &MuxInputs<'_>, total_bytes: u64) -> UiState {
 // copy.
 fn undelivered_streams_note(streams: &[usize]) -> String {
     format!(
-        "Mux completed but {} stream(s) could not be delivered into the output \
+        "Mux completed but {} {} could not be delivered into the output \
          (streams={:?}) — the file does not match the pre-mux plan",
         streams.len(),
+        crate::strings::plural(streams.len(), "stream", "streams"),
         streams
     )
 }

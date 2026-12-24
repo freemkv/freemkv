@@ -1369,13 +1369,6 @@ fn clear_probe_error(row: &mut RipState, presence: libfreemkv::DiscPresence) {
     }
 }
 
-/// Poll drives for disc insertion. Only triggers on state change
-/// (no disc → disc present), not on disc already being there.
-///
-/// autorip never touches hardware paths, sysfs, SCSI, or USB directly; the lib's
-/// `list_drives()` / `disc_presence(path)` do the platform enumeration and disc-presence probe
-/// (no internal recovery). autorip just iterates the snapshot, tracks logical state
-/// (idle/scanning/ripping/cooldown), and spawns rip threads.
 // The drives the poll loop watches; a test may stand in its own.
 fn poll_list_drives() -> Vec<libfreemkv::DriveInfo> {
     #[cfg(test)]
@@ -1404,6 +1397,13 @@ struct FakePoll {
 #[cfg(test)]
 static FAKE_POLL: std::sync::Mutex<Option<FakePoll>> = std::sync::Mutex::new(None);
 
+/// Poll drives for disc insertion. Only triggers on state change
+/// (no disc → disc present), not on disc already being there.
+///
+/// autorip never touches hardware paths, sysfs, SCSI, or USB directly; the lib's
+/// `list_drives()` / `disc_presence(path)` do the platform enumeration and disc-presence probe
+/// (no internal recovery). autorip just iterates the snapshot, tracks logical state
+/// (idle/scanning/ripping/cooldown), and spawns rip threads.
 pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
     // Re-enumerate drives every RESCAN_INTERVAL_SECS so a USB unplug+replug
     // (which may rename the device node) is detected without a container restart.
@@ -4102,9 +4102,10 @@ fn rip_disc_inner(
             crate::server::log::device_log(
                 device,
                 &format!(
-                    "Keep ISO is off: sweeping only the disc structure and the {} muxed title(s) \
+                    "Keep ISO is off: sweeping only the disc structure and the {} muxed {} \
                      — {:.1} GiB of {:.1} GiB.",
                     staged.len(),
+                    crate::strings::plural(staged.len(), "title", "titles"),
                     bytes_sweep as f64 / BYTES_PER_GIB,
                     bytes_total_disc as f64 / BYTES_PER_GIB,
                 ),

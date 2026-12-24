@@ -321,6 +321,9 @@ Labels are kept in the output: MKV track names and M2TS metadata headers carry t
 -s, --subtitles TRACKS
                     Keep these subtitle tracks (numbers or languages), or
                     all/none
+    --default-audio-language CODE
+                    Default audio track of an MKV, by language. Default: the
+                    disc's own default track.
     --presentation-language CODE
                     Prefer the version of the movie in this language
     --keydb PATH    KEYDB.cfg path for Blu-ray / UHD AACS keys

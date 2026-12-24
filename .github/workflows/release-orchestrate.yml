@@ -61,7 +61,7 @@ jobs:
           SKIP_MEDIA: ${{ inputs.skip_media }}
           PRERELEASE: ${{ inputs.prerelease }}
           VERSION: ${{ inputs.version }}
-          NON_GATING: '^(Dependabot Updates|CodeQL|Scorecard|pages-build-deployment|promote|release-orchestrate)$|^[a-z_]+ in /\. - Update #[0-9]+$'
+          NON_GATING: '^(Dependabot Updates|codeql|Scorecard|pages-build-deployment|promote|release-orchestrate)$|^[a-z_]+ in /.* - Update #[0-9]+$'
         run: |
           set -uo pipefail
           if [ "$SKIP_MEDIA" = true ]; then
@@ -97,29 +97,49 @@ jobs:
             grep -q 'HTTP 404' /tmp/ref.err && return 1 || return 2
           }
           ref_err() { echo "::error::$1: cannot read $2 ($(tr '\n' ' ' </tmp/ref.err))"; }
+          # promote.yml holds the same three functions; tests/test_media_workflows.py compares them.
+          # runs_at <repo> <sha>: every workflow run on that commit, as JSON. Fails when GitHub cannot
+          # be read (gh then prints the error body, so use the output only on success).
           runs_at() {
             gh api "repos/freemkv/$1/actions/runs?head_sha=$2&per_page=100" \
               -q '[.workflow_runs[] | {name, head_branch, status, conclusion, created_at}]'
           }
-          # The build workflows ignore a push that changes only these paths (their docs
-          # paths-ignore). Keep the lists in promote.yml and release-orchestrate.yml the same.
+          # ran_at <repo> <sha> <name-regex> <branch-regex>: 0 = such a run is on that commit, 1 = none
+          # is, 2 = GitHub could not be read.
+          ran_at() {
+            local found st=0
+            found=$(runs_at "$1" "$2") || return 2
+            jq -e --arg n "$3" --arg b "$4" 'any(.[]; (.name | test($n)) and (.head_branch // "" | test($b)))' \
+              <<<"$found" >/dev/null || st=$?
+            [ "$st" -le 1 ] || st=2
+            return "$st"
+          }
+          # A push that changes only these paths starts no build. This list has more copies, to change
+          # together: DOCS_RE in promote.yml, release-orchestrate.yml and tests/media_gate.py, and the
+          # docs paths-ignore of the build workflows, here (a test compares them) and in every sibling.
           DOCS_RE='^(\.github/(release-notes|ISSUE_TEMPLATE)/.*|\.github/QA\.md|(CHANGELOG|CONTRIBUTING|CODE_OF_CONDUCT|GOVERNANCE|ROADMAP|RELEASE|TROUBLESHOOTING)\.md|fuzz/README\.md)$'
-          # docs_base <repo> <sha> <name-regex>: the newest commit at or before <sha> that a
-          # workflow whose run name matches ran on (freemkv names its qa runs "qa <sha>"),
-          # when every change after it is documentation only. Fails otherwise.
+          # docs_base <repo> <sha> <name-regex> <branch-regex>: prints the newest commit at or before
+          # <sha> that such a run is on, when only documentation changed after it (freemkv names its
+          # qa runs "qa <sha>"). 1 = there is none, or more than documentation changed since; 2 = a
+          # read failed, which is never "there is none": the caller must refuse.
           docs_base() {
-            local c n files
-            for c in $(gh api "repos/freemkv/$1/commits?sha=$2&per_page=30" -q '.[].sha' 2>/dev/null); do
-              [[ "$c" =~ ^[0-9a-f]{40}$ ]] || return 1
-              n=$(gh api "repos/freemkv/$1/actions/runs?head_sha=$c&per_page=100" \
-                    -q "[.workflow_runs[] | select(.name | test(\"$3\"))] | length" 2>/dev/null) || return 1
-              if [ "$n" != 0 ]; then
-                if [ "$c" != "$2" ]; then
-                  files=$(gh api "repos/freemkv/$1/compare/$c...$2" -q '.files[].filename' 2>/dev/null) || return 1
-                  [ -n "$files" ] && ! grep -qvE "$DOCS_RE" <<<"$files" || return 1
-                fi
-                echo "$c"; return 0
-              fi
+            local c commits files st=0
+            ran_at "$@" || st=$?
+            [ "$st" -ne 0 ] || { echo "$2"; return 0; }
+            [ "$st" -eq 1 ] || return 2
+            commits=$(gh api "repos/freemkv/$1/commits?sha=$2&per_page=30" -q '.[].sha') || return 2
+            for c in $commits; do
+              [[ "$c" =~ ^[0-9a-f]{40}$ ]] || return 2
+              [ "$c" != "$2" ] || continue
+              st=0; ran_at "$1" "$c" "$3" "$4" || st=$?
+              [ "$st" -ne 1 ] || continue
+              [ "$st" -eq 0 ] || return 2
+              files=$(gh api "repos/freemkv/$1/compare/$c...$2" -q '.files[].filename') || return 2
+              # GitHub lists at most 300 files, so a full list may leave code out.
+              [ -n "$files" ] && [ "$(wc -l <<<"$files")" -lt 300 ] || return 1
+              st=0; grep -qvE "$DOCS_RE" <<<"$files" || st=$?
+              [ "$st" -eq 1 ] || return 1
+              echo "$c"; return 0
             done
             return 1
           }
@@ -131,20 +151,42 @@ jobs:
             # qa and dev runs of this exact sha gate: CI and the builds run on dev, which qa
             # fast-forwards to, and qa adds qa.yml (main's scheduled runs never gate). Only the
             # newest run of each workflow counts: a superseded or re-dispatched run must not gate.
-            # After a docs-only push CI (dev) or qa.yml (qa) has no run on the sha, so the
-            # runs of the last commit they ran on gate instead, as does its media evidence.
-            msha=$sha
+            # A docs-only push runs none of them, and a dispatch on it runs only one: so each
+            # required workflow is looked up on its own, at the last commit it ran on, and the
+            # runs there gate too. qa.yml and hash-matrix count on qa alone: on dev they are trials.
+            qbase=$sha; mbase=$sha
             if ! $resume; then
-            own=$(runs_at "$r" "$sha"); runs=$own
-            for wf in '^CI$' '^qa( |$)'; do
-              echo "$own" | jq -e --arg w "$wf" 'any(.[]; .name | test($w))' >/dev/null && continue
-              base=$(docs_base "$r" "$sha" "$wf") || continue
-              runs=$(jq -s 'add' <<<"$runs $(runs_at "$r" "$base")")
-              [ "$wf" = '^CI$' ] || msha=$base
+            runs=$(runs_at "$r" "$sha") || { echo "::error::$r: cannot read the runs of qa ${sha:0:7}"; fail=1; continue; }
+            required=(CI qa)
+            # A build workflow that never ran is as bad as one that failed: every
+            # target freemkv ships must have built green on this candidate.
+            if [ "$r" = freemkv ]; then
+              required+=(Release "Debian package" AppImage Flatpak Snap "Windows app" "RPM package" "Arch Linux package")
+              [ "$SKIP_MEDIA" = true ] || required+=(hash-matrix)
+            fi
+            absent=""; merged=" $sha "
+            for w in "${required[@]}"; do
+              case "$w" in
+                qa) re='^qa( |$)' on='^qa$' ;;
+                hash-matrix) re='^hash-matrix$' on='^qa$' ;;
+                *) re="^$w\$" on='^(qa|dev)$' ;;
+              esac
+              st=0; base=$(docs_base "$r" "$sha" "$re" "$on") || st=$?
+              [ "$st" -ne 1 ] || { absent="${absent:+$absent, }$w"; continue; }
+              [ "$st" -eq 0 ] || { echo "::error::$r: cannot read which commit $w last ran on, at or before qa ${sha:0:7}"; fail=1; continue 2; }
+              [ "$w" != qa ] || qbase=$base
+              [ "$w" != hash-matrix ] || mbase=$base
+              case "$merged" in *" $base "*) continue ;; esac
+              merged="$merged$base "
+              more=$(runs_at "$r" "$base") || { echo "::error::$r: cannot read the runs of ${base:0:7}"; fail=1; continue 2; }
+              runs=$(jq -s 'add' <<<"$runs $more")
               echo "  $r: ${sha:0:7} changes only docs since ${base:0:7}; the runs there gate"
             done
+            # Every qa.yml run is called "qa" here, so that a later commit's replaces an earlier one's.
             gating=$(echo "$runs" | jq --arg re "$NON_GATING" \
-                       '[.[] | select((.head_branch == "qa" or .head_branch == "dev") and (.name | test($re) | not))] | group_by(.name) | map(max_by(.created_at))')
+                       '[.[] | .name |= sub("^qa .*"; "qa")
+                         | select(.head_branch == "qa" or (.head_branch == "dev" and (.name | test("^(qa|hash-matrix)$") | not)))
+                         | select(.name | test($re) | not)] | group_by(.name) | map(max_by(.created_at))')
             [ "$(echo "$gating" | jq 'length')" != "0" ] || { echo "::error::$r: no qa run for ${sha:0:7}"; fail=1; continue; }
             [ "$(echo "$gating" | jq '[.[]|select(.status!="completed")]|length')" = "0" ] \
               || { echo "::error::$r: qa still running for ${sha:0:7}"; fail=1; continue; }
@@ -157,16 +199,8 @@ jobs:
               fi
               fail=1; continue
             fi
-            # A build workflow that never ran is as bad as one that failed: every
-            # target freemkv ships must have built green on this exact qa sha.
-            if [ "$r" = freemkv ]; then
-              absent=""
-              for w in CI Release "Debian package" AppImage Flatpak Snap "Windows app" \
-                       "RPM package" "Arch Linux package"; do
-                echo "$gating" | jq -e --arg w "$w" 'any(.[]; .name == $w)' >/dev/null || absent="${absent:+$absent, }$w"
-              done
-              [ -z "$absent" ] || { echo "::error::$r: qa ${sha:0:7} has no run of: $absent"; fail=1; continue; }
-            fi
+            # Whatever ran is green, but a required workflow never did.
+            [ -z "$absent" ] || { echo "::error::$r: qa ${sha:0:7} has no run of: $absent"; fail=1; continue; }
             fi  # resume
 
             # main COHERENCE (F1): main must be an ANCESTOR of the qa sha we are
@@ -199,7 +233,9 @@ jobs:
             fi
 
             echo "$r $sha" >> /tmp/qa-shas
-            echo "$r $msha" >> /tmp/media-shas
+            # The commits media evidence may name for this repo: freemkv's is the one hash-matrix ran on;
+            # hash-matrix records a sibling's qa tip, which documentation may have moved past its base.
+            if [ "$r" = freemkv ]; then echo "$r $mbase"; else echo "$r $qbase $sha"; fi >> /tmp/media-shas
             echo "  ok $r: qa ${sha:0:7} green, main and dev coherent"
           done
           [ "$fail" = "0" ] || { echo "::error::refusing to release — qa not green / main or dev not coherent across the set"; exit 1; }
@@ -216,10 +252,10 @@ jobs:
           python3 - <<'PYMEDIA'
           import json
           jobs = {j["name"]: j["conclusion"] for j in json.load(open("/tmp/media-jobs.json"))["jobs"]}
-          candidate = dict(line.split() for line in open("/tmp/media-shas") if line.strip())
+          candidate = {repo: commits for repo, *commits in (line.split() for line in open("/tmp/media-shas") if line.strip())}
           revisions = json.load(open("/tmp/media-evidence/revisions.json"))
           expected = {"freemkv", "libfreemkv", "freemkv-engine", "freemkv-keysources", "freemkv-i18n", "freemkv-unlock"}
-          if set(revisions) != expected or any(revisions[r] != candidate.get(r) for r in expected):
+          if set(revisions) != expected or any(revisions[r] not in candidate.get(r, []) for r in expected):
               raise SystemExit("Media evidence was built from different candidate dependencies; rerun hash-matrix on QA")
           required = {"compare", "compare-known-answers", "compare-real"}
           required.update(f"{job} ({os})" for job in ("suite", "real-media")
@@ -659,6 +695,14 @@ jobs:
             awk -v t="refs/tags/v$VERSION" '{c[$2]=$1} END {print (c[t "^{}"] != "" ? c[t "^{}"] : c[t])}' <<<"$refs"
           }
 
+          # tag_on_origin <dir>: whether v$VERSION is on origin. A failed read ends the run: taken for
+          # "not tagged", it would bump and push a repo that a resume must skip.
+          tag_on_origin() {
+            local commit
+            commit=$(remote_tag_commit "$1") || exit 1
+            [ -n "$commit" ]
+          }
+
           # at_release_point <dir> <rev> <tag-commit>: rev is the tagged commit, or the single
           # post-tag dependency-restore commit directly on it. Anything further is new work.
           at_release_point() {
@@ -1036,7 +1080,7 @@ jobs:
             # commit. A resume is the normal way this script is used after a late
             # failure, so the one step that could not survive one was the step that
             # broke every recovery.
-            if git -C "$LIBFREEMKV_DIR" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            if tag_on_origin "$LIBFREEMKV_DIR"; then
               ok "libfreemkv v$VERSION already tagged on origin — skipping (idempotent resume)"
               return 0
             fi
@@ -1169,7 +1213,7 @@ jobs:
             for c in freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n freemkv-engine; do
               dir="$CANONICAL_ROOT/$c"
               lock="$dir/Cargo.lock"
-              if git -C "$dir" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+              if tag_on_origin "$dir"; then
                 ok "$c: v$VERSION already tagged — lock check skipped (resume)"
                 continue
               fi
@@ -1499,7 +1543,7 @@ jobs:
           release_unlock() {
             local name="freemkv-unlock"
             local dir="$FREEMKV_UNLOCK_DIR"
-            if git -C "$dir" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            if tag_on_origin "$dir"; then
               ok "$name v$VERSION already tagged on origin — skipping (idempotent resume)"
               return 0
             fi
@@ -1530,7 +1574,7 @@ jobs:
           release_i18n() {
             local name="freemkv-i18n"
             local dir="$CANONICAL_ROOT/$name"
-            if git -C "$dir" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            if tag_on_origin "$dir"; then
               ok "$name v$VERSION already tagged on origin — skipping (idempotent resume)"
               return 0
             fi
@@ -1552,7 +1596,7 @@ jobs:
           release_keysources() {
             local name="freemkv-keysources"
             local dir="$CANONICAL_ROOT/$name"
-            if git -C "$dir" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            if tag_on_origin "$dir"; then
               ok "$name v$VERSION already tagged on origin — skipping (idempotent resume)"
               return 0
             fi
@@ -1582,7 +1626,7 @@ jobs:
           release_engine() {
             local name="freemkv-engine"
             local dir="$CANONICAL_ROOT/$name"
-            if git -C "$dir" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            if tag_on_origin "$dir"; then
               ok "$name v$VERSION already tagged on origin — skipping (idempotent resume)"
               return 0
             fi
@@ -1615,7 +1659,7 @@ jobs:
           release_binary() {
             local name="$1"
             local dir="$CANONICAL_ROOT/$name"
-            if git -C "$dir" ls-remote --exit-code --tags origin "v$VERSION" >/dev/null 2>&1; then
+            if tag_on_origin "$dir"; then
               ok "$name v$VERSION already tagged on origin — skipping (idempotent resume)"
               return 0
             fi

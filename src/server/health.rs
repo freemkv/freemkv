@@ -1544,7 +1544,8 @@ fn sweep_probes(dir: &Path, leftovers: &[PathBuf]) {
     }
     if removed > 0 {
         crate::server::log::syslog(&format!(
-            "Removed {removed} leftover write-test file(s) (.freemkv-probe-*) from {}",
+            "Removed {removed} leftover write-test {} (.freemkv-probe-*) from {}",
+            crate::strings::plural(removed, "file", "files"),
             dir.display()
         ));
     }

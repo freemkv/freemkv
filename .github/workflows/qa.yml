@@ -306,9 +306,16 @@ jobs:
           if [ "$REF" = refs/heads/qa ]; then
             head=$(gh api "repos/$REPO/git/ref/heads/qa" -q .object.sha)
             if [ "$head" != "$SHA" ]; then
-              echo "::error title=Superseded::qa moved to ${head:0:12}; this run proves nothing and launches nothing"
-              gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
-              exit 1
+              # A docs-only push starts no qa run, so it supersedes nothing: this run still counts.
+              docs=$(python3 freemkv/tests/media_gate.py docs-only --since "$SHA" --head "$head") \
+                || { printf '%s\n' "$docs"; exit 1; }
+              if [ "$docs" = true ]; then
+                echo "qa moved to ${head:0:12} by documentation only; this is still the candidate"
+              else
+                echo "::error title=Superseded::qa moved to ${head:0:12}; this run proves nothing and launches nothing"
+                gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" || true
+                exit 1
+              fi
             fi
           fi
       - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0

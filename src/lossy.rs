@@ -6,14 +6,6 @@
 //! but not carried). Declared by both crate roots so the CLI's `pipe` and
 //! the GUI's `engine` render one answer instead of two.
 
-/// Every line a finished mux must add when the file is not everything that was
-/// asked for. Empty when nothing was lost.
-///
-/// `target` is the destination as the user asked for it, because the loss line
-/// names the file it happened to. This is a warning on a still-successful rip,
-/// not a failure. The dropped-bytes line reuses `dir.file_lossy`; the
-/// undelivered-streams header uses a container-agnostic `mux.undelivered_header`
-/// (English fallback until the catalog ships it), since loss isn't mp4-specific.
 /// The "N streams could not be delivered" header, singular for one stream.
 pub fn undelivered_header(n: usize) -> String {
     let count = n.to_string();
@@ -32,6 +24,14 @@ pub fn undelivered_header(n: usize) -> String {
     }
 }
 
+/// Every line a finished mux must add when the file is not everything that was
+/// asked for. Empty when nothing was lost.
+///
+/// `target` is the destination as the user asked for it, because the loss line
+/// names the file it happened to. This is a warning on a still-successful rip,
+/// not a failure. The dropped-bytes line reuses `dir.file_lossy`; the
+/// undelivered-streams header uses a container-agnostic `mux.undelivered_header`
+/// (English fallback until the catalog ships it), since loss isn't mp4-specific.
 pub fn lossy_lines(outcome: &libfreemkv::MuxOutcome, target: &str) -> Vec<String> {
     let mut lines = Vec::new();
     if !outcome.undelivered_streams.is_empty() {

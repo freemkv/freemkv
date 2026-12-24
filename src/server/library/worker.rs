@@ -1231,7 +1231,7 @@ fn remux_planned_with_scan(
                 if sink.landing_source_changed()
                     || (staged.is_none()
                         && deliver::kept_of(&e).is_some()
-                        && source_stamp_changed(&job.iso, job.source_stamp)) =>
+                        && check_source_stamp(&job.iso, job.source_stamp).is_err()) =>
             {
                 if let Err(error) = keep_unproven_staged(sink, job.id, &output.id, &e) {
                     sink.lib
@@ -1242,6 +1242,13 @@ fn remux_planned_with_scan(
                 sink.lib
                     .queue
                     .finish_output(job.id, &output.id, OutputState::Failed);
+                // An ISO that could not be looked at is a storage fault a Retry waits on, not a
+                // replaced source to review.
+                if !sink.landing_source_changed()
+                    && !source_stamp_changed(&job.iso, job.source_stamp)
+                {
+                    return cancelled_ending(sink).unwrap_or(Ending::Failed(e));
+                }
                 return Ending::Failed(source_review());
             }
             Err(_) if let Some(changed) = sink.landing_refused() => {

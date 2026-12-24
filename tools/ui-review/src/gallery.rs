@@ -64,7 +64,8 @@ pub fn safe_name(s: &str) -> bool {
 }
 
 /// Replace the run in `site` with the artifacts in `shots`, compare it with the baseline and
-/// write the gallery. Returns the job summary and the report.
+/// write the gallery. Returns the job summary and the report. A run with no captures is an
+/// error: publishing it would only lose the run shown now.
 pub fn publish(
     shots: &Path,
     site: &Path,
@@ -73,6 +74,9 @@ pub fn publish(
 ) -> io::Result<(String, Report)> {
     clear_run(site)?;
     copy_run(shots, site)?;
+    if scan(site, &NOT_A_PLATFORM)?.is_empty() {
+        return Err(io::Error::other("the run has no captures to publish"));
+    }
     finish(site, info, opt)
 }
 

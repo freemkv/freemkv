@@ -22,10 +22,12 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: write
-    # Shared with ci.yml's ui-gallery: one writer of the branch at a time.
+    # Shared with ci.yml's ui-gallery: one writer of the branch at a time. queue: max keeps every
+    # waiting job; by default a newer gallery run would cancel an approval waiting its turn.
     concurrency:
       group: ui-screenshots
       cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,21 +36,29 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
+      # First, so that no dependency's build script runs beside a token.
+      - name: Build the review tool
+        run: cargo build --release --locked -q --manifest-path freemkv/tools/ui-review/Cargo.toml
       - name: Check out the ui-screenshots branch
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          url="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          git clone -q --depth 1 --branch ui-screenshots --single-branch "$url" site
+          url="https://github.com/${GITHUB_REPOSITORY}.git"
+          # git asks this helper when it needs the token, which is so never in the URL, an
+          # argument or site/.git/config.
+          auth='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git -c credential.helper="$auth" clone -q --depth 1 --branch ui-screenshots --single-branch "$url" site
       - name: Make the gallery's run the baseline
         env:
           SHA: ${{ inputs.sha }}
         run: |
           set -euo pipefail
-          cargo run --release -q --manifest-path freemkv/tools/ui-review/Cargo.toml -- approve \
+          freemkv/tools/ui-review/target/release/ui-review approve \
             --site site --sha "$SHA" --summary "$GITHUB_STEP_SUMMARY"
       - name: Publish as one bot commit
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           export GIT_AUTHOR_NAME='github-actions[bot]'
@@ -58,4 +68,5 @@ jobs:
           git -C site add -A
           tree=$(git -C site write-tree)
           commit=$(git -C site commit-tree "$tree" -m "Approve the UI screenshots of ${approved:0:12}")
-          git -C site push -q --force origin "$commit:refs/heads/ui-screenshots"
+          auth='!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f'
+          git -C site -c credential.helper="$auth" push -q --force origin "$commit:refs/heads/ui-screenshots"
