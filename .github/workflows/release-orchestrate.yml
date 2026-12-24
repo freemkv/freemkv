@@ -146,30 +146,38 @@ jobs:
             done
             return 1
           }
-          # release_point <repo> <qa-sha>: whether this release already tagged the repo, in a run that
-          # stopped before freemkv's tag. 0 = yes: v$VERSION is an annotated tag on <qa-sha>, which only
-          # bumps the version; prints its parent, the candidate that passed this gate. 1 = no: there
-          # is no such tag, or the commit is not a plain bump, so its own runs decide. 2 = a read
-          # failed. 3 = v$VERSION is on another commit.
+          # release_point <repo> <qa-sha>: how far this release got in the repo, in a run that stopped
+          # before freemkv's tag. 0 = done: v$VERSION is an annotated tag on <qa-sha>, a plain version
+          # bump. 4 = <qa-sha> is that bump, but there is no tag: the run stopped between the two
+          # pushes. Both print its parent, the candidate. 1 = neither: the commit's own runs decide.
+          # 2 = a read failed. 3 = v$VERSION is on another commit.
           BUMP_RE='^(Cargo\.(toml|lock)|CHANGELOG\.md|README\.md|macos/Info\.plist|packaging/flatpak/[^/]+\.metainfo\.xml)$'
           release_point() {
-            local out kind commit parent files st=0
-            out=$(gh api "repos/freemkv/$1/git/ref/tags/v$VERSION" -q '"\(.object.type) \(.object.sha)"' 2>/tmp/ref.err) \
-              || { grep -q 'HTTP 404' /tmp/ref.err && return 1 || return 2; }
-            read -r kind commit <<<"$out"
-            if [ "$kind" = tag ]; then
-              commit=$(gh api "repos/freemkv/$1/git/tags/$commit" -q .object.sha) || return 2
+            local out kind commit subject parent files found=0 st=0
+            if out=$(gh api "repos/freemkv/$1/git/ref/tags/v$VERSION" -q '"\(.object.type) \(.object.sha)"' 2>/tmp/ref.err); then
+              read -r kind commit <<<"$out"
+              if [ "$kind" = tag ]; then
+                commit=$(gh api "repos/freemkv/$1/git/tags/$commit" -q .object.sha) || return 2
+              fi
+              [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 2
+              [ "$commit" = "$2" ] || return 3
+              [ "$kind" = tag ] || return 1
+            else
+              grep -q 'HTTP 404' /tmp/ref.err || return 2
+              commit=$2; found=4
             fi
-            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 2
-            [ "$commit" = "$2" ] || return 3
-            [ "$kind" = tag ] || return 1
-            # First line: the parents. Then one changed file per line, as git_commit_push_tag stages them.
-            out=$(gh api "repos/freemkv/$1/commits/$commit" -q '([.parents[].sha] | join(" ")), .files[].filename') || return 2
+            # The subject, the parents, then one changed file per line, as git_commit_push_tag commits them.
+            out=$(gh api "repos/freemkv/$1/commits/$commit" \
+                    -q '(.commit.message // "" | split("\n")[0] // ""), ([.parents[].sha] | join(" ")), .files[].filename') || return 2
+            subject=${out%%$'\n'*}; out=${out#*$'\n'}
             parent=${out%%$'\n'*}; files=${out#*$'\n'}
+            # Without the tag, only the subject says which release the bump belongs to.
+            [ "$found" -eq 0 ] || [[ "$subject" == "v$VERSION: bump version"* ]] || return 1
             [[ "$parent" =~ ^[0-9a-f]{40}$ ]] && [ "$files" != "$out" ] || return 1
             grep -qvE "$BUMP_RE" <<<"$files" || st=$?
             [ "$st" -eq 1 ] || return 1
             echo "$parent"
+            return "$found"
           }
           for r in freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n \
                    freemkv-engine bdemu freemkv; do
@@ -177,31 +185,33 @@ jobs:
             [ "$st" -ne 2 ] || { ref_err "$r" qa; fail=1; continue; }
             [ -n "$sha" ] || { echo "::error::$r has no qa branch"; fail=1; continue; }
             # A release that stopped partway left this repo at its bump commit, which has no builds of
-            # its own (CI runs on dev, and dev moves last). Its candidate passed the gate below before
-            # the tag was cut, so only branch coherence and the media evidence are checked again.
+            # its own (CI runs on dev, and dev moves last). Once tagged, its candidate has passed the gate
+            # below, so only branch coherence and the media evidence are checked again. Not tagged yet, the
+            # candidate goes through the whole gate as it did the first time.
             cand=$sha; point=1
             if ! $resume && [ "$PRERELEASE" != true ] && [ -n "${VERSION:-}" ]; then
               point=0; cand=$(release_point "$r" "$sha") || point=$?
               case "$point" in
                 0) echo "  $r: v$VERSION is already tagged at ${sha:0:7}, from candidate ${cand:0:7}" ;;
                 1) cand=$sha ;;
+                4) echo "  $r: v$VERSION is pushed at ${sha:0:7} but not tagged; its candidate ${cand:0:7} gates" ;;
                 3) echo "::error::$r: v$VERSION is tagged, but not at qa ${sha:0:7}: release what qa holds now as a new version"; fail=1; continue ;;
                 *) echo "::error::$r: cannot read tag v$VERSION or its commit"; fail=1; continue ;;
               esac
             fi
-            # qa and dev runs of this exact sha gate: CI and the builds run on dev, which qa
+            # qa and dev runs of the candidate gate: CI and the builds run on dev, which qa
             # fast-forwards to, and qa adds qa.yml (main's scheduled runs never gate). Only the
             # newest run of each workflow counts: a superseded or re-dispatched run must not gate.
             # A docs-only push runs none of them, and a dispatch on it runs only one: so each
             # required workflow is looked up on its own, at the last commit it ran on, and the
             # runs there gate too. qa.yml and hash-matrix count on qa alone: on dev they are trials.
-            qbase=$sha; mbase=$sha
+            qbase=$cand; mbase=$cand
             if [ "$point" -eq 0 ]; then
               st=0; qbase=$(docs_base "$r" "$cand" '^qa( |$)' '^qa$') || st=$?
               [ "$st" -le 1 ] || { echo "::error::$r: cannot read which commit qa last ran on, at or before ${cand:0:7}"; fail=1; continue; }
               [ "$st" -eq 0 ] || qbase=$cand
             elif ! $resume; then
-            runs=$(runs_at "$r" "$sha") || { echo "::error::$r: cannot read the runs of qa ${sha:0:7}"; fail=1; continue; }
+            runs=$(runs_at "$r" "$cand") || { echo "::error::$r: cannot read the runs of qa ${cand:0:7}"; fail=1; continue; }
             required=(CI qa)
             # A build workflow that never ran is as bad as one that failed: every
             # target freemkv ships must have built green on this candidate.
@@ -209,35 +219,35 @@ jobs:
               required+=(Release "Debian package" AppImage Flatpak Snap "Windows app" "RPM package" "Arch Linux package")
               [ "$SKIP_MEDIA" = true ] || required+=(hash-matrix)
             fi
-            absent=""; merged=" $sha "
+            absent=""; merged=" $cand "
             for w in "${required[@]}"; do
               case "$w" in
                 qa) re='^qa( |$)' on='^qa$' ;;
                 hash-matrix) re='^hash-matrix$' on='^qa$' ;;
                 *) re="^$w\$" on='^(qa|dev)$' ;;
               esac
-              st=0; base=$(docs_base "$r" "$sha" "$re" "$on") || st=$?
+              st=0; base=$(docs_base "$r" "$cand" "$re" "$on") || st=$?
               [ "$st" -ne 1 ] || { absent="${absent:+$absent, }$w"; continue; }
-              [ "$st" -eq 0 ] || { echo "::error::$r: cannot read which commit $w last ran on, at or before qa ${sha:0:7}"; fail=1; continue 2; }
+              [ "$st" -eq 0 ] || { echo "::error::$r: cannot read which commit $w last ran on, at or before qa ${cand:0:7}"; fail=1; continue 2; }
               [ "$w" != qa ] || qbase=$base
               [ "$w" != hash-matrix ] || mbase=$base
               case "$merged" in *" $base "*) continue ;; esac
               merged="$merged$base "
               more=$(runs_at "$r" "$base") || { echo "::error::$r: cannot read the runs of ${base:0:7}"; fail=1; continue 2; }
               runs=$(jq -s 'add' <<<"$runs $more")
-              echo "  $r: ${sha:0:7} changes only docs since ${base:0:7}; the runs there gate"
+              echo "  $r: ${cand:0:7} changes only docs since ${base:0:7}; the runs there gate"
             done
             # Every qa.yml run is called "qa" here, so that a later commit's replaces an earlier one's.
             gating=$(echo "$runs" | jq --arg re "$NON_GATING" \
                        '[.[] | .name |= sub("^qa .*"; "qa")
                          | select(.head_branch == "qa" or (.head_branch == "dev" and (.name | test("^(qa|hash-matrix)$") | not)))
                          | select(.name | test($re) | not)] | group_by(.name) | map(max_by(.created_at))')
-            [ "$(echo "$gating" | jq 'length')" != "0" ] || { echo "::error::$r: no qa run for ${sha:0:7}"; fail=1; continue; }
+            [ "$(echo "$gating" | jq 'length')" != "0" ] || { echo "::error::$r: no qa run for ${cand:0:7}"; fail=1; continue; }
             [ "$(echo "$gating" | jq '[.[]|select(.status!="completed")]|length')" = "0" ] \
-              || { echo "::error::$r: qa still running for ${sha:0:7}"; fail=1; continue; }
+              || { echo "::error::$r: qa still running for ${cand:0:7}"; fail=1; continue; }
             bad=$(echo "$gating" | jq -r '[.[]|select(.conclusion!="success" and .conclusion!="skipped")|.name]|unique|join(", ")')
             if [ -n "$bad" ]; then
-              echo "::error::$r: qa ${sha:0:7} not green ($bad)"
+              echo "::error::$r: qa ${cand:0:7} not green ($bad)"
               # A qa push only reuses media evidence; without it the media is pending until the sign-off.
               if [ "$r" = freemkv ] && [[ ", $bad, " == *", qa, "* ]]; then
                 echo "::error::freemkv: if qa.yml's media verdict is waived (final sign-off pending), run the sign-off: gh workflow run qa.yml --repo freemkv/freemkv --ref qa -f sign_off=true"
@@ -245,7 +255,7 @@ jobs:
               fail=1; continue
             fi
             # Whatever ran is green, but a required workflow never did.
-            [ -z "$absent" ] || { echo "::error::$r: qa ${sha:0:7} has no run of: $absent"; fail=1; continue; }
+            [ -z "$absent" ] || { echo "::error::$r: qa ${cand:0:7} has no run of: $absent"; fail=1; continue; }
             fi  # resume
 
             # main COHERENCE (F1): main must be an ANCESTOR of the qa sha we are
