@@ -1103,11 +1103,16 @@ fn the_list_of_sidecars_names_every_file_the_engine_leaves() {
     let log = lines(&st);
     assert!(res.is_ok(), "{res:?} {log:?}");
     let (image, _) = only_image(dir.path());
-    let root = std::fs::OpenOptions::new().write(true).open(&image).is_ok();
-    // Root writes a read-only file all the same.
-    if root {
+    let writable = |p: &std::path::Path| std::fs::OpenOptions::new().write(true).open(p).is_ok();
+    // Root writes a read-only file all the same, and then the engine leaves no undo.
+    let probes = TempDir::new("sidecars-root");
+    let probe = probes.path().join("probe");
+    std::fs::write(&probe, "").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o444)).unwrap();
+    if writable(&probe) {
         return;
     }
+    assert!(!writable(&image), "the image was never made read-only");
     let name = image.to_string_lossy().into_owned();
     let mut left: Vec<String> = (files_under(dir.path()).iter())
         .filter(|p| **p != image)

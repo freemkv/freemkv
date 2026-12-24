@@ -157,9 +157,13 @@ fn a_title_stopped_in_the_middle_keeps_its_partial_file() {
             matches!(c[0], 0x28 | 0xA8) && (start + count / 2..start + count).contains(&lba());
         let begun = || !files_under(&written).is_empty();
         if late && !stop.cancel.load(Ordering::SeqCst) && begun() {
-            // The titles' writer runs beside the reads: let it open the file and catch up,
-            // and then let the Stop reach the mux before another sector comes.
-            std::thread::sleep(std::time::Duration::from_secs(2));
+            // The titles' writer runs beside the reads: wait until it has written to the file the
+            // run reserved, then let the Stop reach the mux before another sector comes.
+            let empty = |p: &std::path::PathBuf| std::fs::metadata(p).is_ok_and(|m| m.len() == 0);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while files_under(&written).iter().all(empty) && std::time::Instant::now() < until {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
             stop.cancel.store(true, Ordering::SeqCst);
             std::thread::sleep(std::time::Duration::from_secs(2));
         }
