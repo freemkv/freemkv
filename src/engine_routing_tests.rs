@@ -2189,3 +2189,123 @@ fn a_match_from_the_disc_page_names_the_rip_without_asking_tmdb() {
     assert_eq!(shown.files[0], "Show S02E01.mkv");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// The names of a run of `titles` with its log, for a disc of 4 titles: `plan` with a template.
+fn plan_logged(
+    dir: &std::path::Path,
+    label: &str,
+    operator: freemkv_engine::metadata::MediaMetadata,
+    (roster, titles): (&[usize], &[usize]),
+    template: &str,
+) -> (std::collections::HashMap<usize, String>, Vec<String>) {
+    let disc = disc_of(4);
+    let mut r = req();
+    r.dest_dir = dir.to_string_lossy().into_owned();
+    r.titles = titles.to_vec();
+    r.title_ids = disc.titles.iter().map(TitleIdentity::of).collect();
+    r.filename_template = template.into();
+    r.tv_naming = Some(TvNamingRequest {
+        roster: roster.to_vec(),
+        operator,
+        ..Default::default()
+    });
+    let state = Arc::new(RunState::default());
+    let names = tv_naming_plan(&r, &disc, label, &UiSink(state.clone()));
+    let lines = state.lines.lock().unwrap().clone();
+    (names, lines)
+}
+
+// Writes each planned file, as an earlier rip into `dir` would have left it.
+fn write_planned(dir: &std::path::Path, names: &std::collections::HashMap<usize, String>) {
+    for name in names.values() {
+        let path = dir.join(format!("{name}.mkv"));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "first").unwrap();
+    }
+}
+
+// Two discs of one film match one TMDB entry: the second must not write over the first. Its
+// files all go back to the disc label, the ones whose title name is still free included.
+#[test]
+fn a_second_disc_of_the_same_title_never_targets_the_first_discs_files() {
+    let film = freemkv_engine::metadata::MediaMetadata {
+        title: "The Green Mile".into(),
+        year: 1999,
+        kind: Some(freemkv_engine::metadata::MediaKind::Movie),
+        ..Default::default()
+    };
+    for (organize, folder) in [(false, ""), (true, "The Green Mile (1999)/")] {
+        let dir = scratch_dir("same-title");
+        let label = "THE_GREEN_MILE_D1";
+        let first = plan(&dir, label, film.clone(), &[], &[0, 1], organize);
+        assert_eq!(named(&first, 0), format!("{folder}The Green Mile_t1"));
+        write_planned(&dir, &first);
+        let label = "THE_GREEN_MILE_D2";
+        let second = plan(&dir, label, film.clone(), &[], &[1, 2], organize);
+        assert_eq!(named(&second, 1), format!("{folder}THE_GREEN_MILE_D2_t2"));
+        assert_eq!(named(&second, 2), format!("{folder}THE_GREEN_MILE_D2_t3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    // Ripped alone into the library, a movie is its folder's file, unless that is taken.
+    let dir = scratch_dir("same-title-alone");
+    let first = plan(&dir, "THE_GREEN_MILE_D1", film.clone(), &[], &[0], true);
+    write_planned(&dir, &first);
+    let second = plan(&dir, "THE_GREEN_MILE_D2", film, &[], &[0], true);
+    assert_eq!(
+        named(&second, 0),
+        "The Green Mile (1999)/THE_GREEN_MILE_D2_t1"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// The extras beside a series' episodes, and the titles whose episode names are taken, are
+// named from the title too.
+#[test]
+fn extras_and_taken_episodes_never_replace_a_file_named_after_the_show() {
+    let dir = scratch_dir("extras");
+    std::fs::write(dir.join("Show_t4.mkv"), "first").unwrap();
+    let mut show = tv_meta("Show");
+    show.episode_start = Some(5);
+    let names = plan(&dir, "SHOW_B", show, &[0, 1], &[0, 1, 3], false);
+    assert_eq!(named(&names, 0), "Show S01E05", "a free episode name stays");
+    assert_eq!(named(&names, 3), "SHOW_B_t4");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let dir = scratch_dir("taken-twice");
+    for taken in ["Show S01E01.mkv", "Show_t1.mkv"] {
+        std::fs::write(dir.join(taken), "first").unwrap();
+    }
+    let (names, log) = plan_logged(&dir, "SHOW_C", tv_meta("Show"), (&[0, 1], &[0, 1]), "");
+    assert_eq!(named(&names, 0), "SHOW_C_t1");
+    assert_eq!(named(&names, 1), "SHOW_C_t2");
+    let said = log.iter().filter(|l| l.contains("disc label")).count();
+    assert_eq!(said, 1, "{log:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A template can spell an episode's name for a title that is no episode.
+#[test]
+fn two_titles_of_one_run_never_share_a_file() {
+    let dir = scratch_dir("one-run");
+    let template = "{title} S01E0{n}";
+    let mut show = tv_meta("Show");
+    show.episode_start = Some(3);
+    let run = (&[0, 1][..], &[0, 1, 2][..]);
+    let (names, _) = plan_logged(&dir, "DISC", show.clone(), run, template);
+    assert_eq!(named(&names, 0), "Show S01E03");
+    assert_eq!(named(&names, 2), "DISC S01E03");
+    // The label can spell it as well: then no title is named as an episode.
+    let (names, _) = plan_logged(&dir, "Show", show.clone(), run, template);
+    let distinct: std::collections::HashSet<_> = names.values().collect();
+    assert_eq!((names.len(), distinct.len()), (3, 3), "{names:?}");
+    // The preview says the same.
+    let naming = TvNamingRequest {
+        roster: vec![0, 1],
+        operator: show,
+        ..Default::default()
+    };
+    let shown = planned_files(Some(&naming), "MKV", template, "DISC", &[0, 1, 2]);
+    assert_eq!(shown.files[0], "Show S01E03.mkv");
+    assert_eq!(shown.files[2], "DISC S01E03.mkv");
+    let _ = std::fs::remove_dir_all(&dir);
+}
