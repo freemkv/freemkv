@@ -154,10 +154,10 @@ fn an_image_extracts_its_decrypted_folder() {
     assert_extracted(&fx, &out, &res, &st);
 }
 
-// A folder that already holds something is never unpacked into, "Overwrite existing files"
-// or not: the disc gets a folder of its own.
+// A folder that already holds something: the disc gets a numbered one of its own, or with
+// "Overwrite existing files" on is unpacked into it, leaving files the disc does not have.
 #[test]
-fn a_second_decrypted_folder_is_numbered() {
+fn a_second_decrypted_folder_is_numbered_or_written_into() {
     let fx = bd_image(&[Some(K1)], 1);
     for force in [false, true] {
         let dir = TempDir::new("cov-second-folder");
@@ -176,16 +176,21 @@ fn a_second_decrypted_folder_is_numbered() {
         for file in &first {
             std::fs::write(file, b"mine").unwrap();
         }
+        let folder = std::fs::read_dir(&out).unwrap().next().unwrap().unwrap();
+        let notes = folder.path().join("notes.txt");
+        std::fs::write(&notes, b"mine").unwrap();
         rip();
         for file in &first {
-            assert_eq!(std::fs::read(file).unwrap(), b"mine", "{}", file.display());
+            let kept = std::fs::read(file).unwrap() == b"mine";
+            assert_eq!(kept, !force, "force {force}: {}", file.display());
         }
-        assert_eq!(files_under(&out).len(), first.len() * 2);
+        assert_eq!(std::fs::read(&notes).unwrap(), b"mine");
         let folders: Vec<_> = (std::fs::read_dir(&out).unwrap().flatten())
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(folders.len(), 2, "{folders:?}");
-        assert!(folders.iter().any(|f| f.ends_with(" (2)")), "{folders:?}");
+        assert_eq!(folders.len(), if force { 1 } else { 2 }, "{folders:?}");
+        let numbered = folders.iter().any(|f| f.ends_with(" (2)"));
+        assert_eq!(numbered, !force, "{folders:?}");
     }
 }
 

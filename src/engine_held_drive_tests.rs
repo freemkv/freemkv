@@ -607,6 +607,65 @@ fn a_second_whole_disc_image_is_numbered() {
     }
 }
 
+/// The same with "Overwrite existing files" on: `{label}.iso` is replaced, whatever it is.
+#[test]
+fn overwrite_on_replaces_a_whole_disc_image() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let other = bd_image(&[Some(K1), Some(K2)], 2);
+    for (what, disc, raw, mapped) in [
+        ("the other kind", &fx, true, true),
+        ("another disc", &other, true, true),
+        ("no mapfile", &fx, true, false),
+    ] {
+        let dir = TempDir::new("overwrite-image");
+        let (res, st) = drive_rip(&fx, dir.path(), |_| {});
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let (image, _) = only_image(dir.path());
+        if !mapped {
+            std::fs::remove_file(fe::mapfile_path_for(&image)).unwrap();
+        }
+        let (res, st) = drive_rip(disc, dir.path(), |r| {
+            r.raw = raw;
+            r.force = true;
+        });
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        only_image(dir.path());
+        assert!(
+            std::fs::read(&image).unwrap() == disc.img.image,
+            "{what}: not replaced"
+        );
+    }
+}
+
+/// The switch is about the disc's own files: a title rip never stages over an image that is
+/// there, on or off, whether it is a finished copy or has no mapfile to say what it is.
+#[test]
+fn overwrite_on_never_lets_a_title_rip_touch_an_image() {
+    let fx = bd_image(&[Some(K1)], 1);
+    for (raw, mapped) in [(false, true), (true, true), (false, false)] {
+        let what = format!("raw {raw}, mapfile {mapped}");
+        let dir = TempDir::new("overwrite-staging");
+        let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = raw);
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let (image, _) = only_image(dir.path());
+        if !mapped {
+            std::fs::remove_file(fe::mapfile_path_for(&image)).unwrap();
+        }
+        let before = std::fs::read(&image).unwrap();
+        for _ in 0..2 {
+            let (res, st) = drive_rip(&fx, dir.path(), |r| {
+                to_titles(r);
+                r.force = true;
+            });
+            assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+            only_image(dir.path());
+            assert!(std::fs::read(&image).unwrap() == before, "{what}");
+            // The title itself is replaced the second time.
+            assert_eq!(named(dir.path(), "mkv").len(), 1, "{what}");
+        }
+    }
+}
+
 /// A copy that was stopped is finished in place, under its own name.
 #[test]
 fn an_unfinished_whole_disc_image_is_resumed() {

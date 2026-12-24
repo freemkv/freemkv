@@ -509,6 +509,111 @@ fn a_second_rip_to_track_files_never_replaces_the_first_ones() {
     }
 }
 
+// ── "Overwrite existing files" on: the disc's own names replace what is there ──
+
+// Whether `name` under `out` still holds what `mark_earlier` put there.
+fn is_earlier(out: &std::path::Path, name: &str) -> bool {
+    std::fs::read(out.join(name)).is_ok_and(|now| now == EARLIER)
+}
+
+#[test]
+fn overwrite_on_replaces_the_files_of_the_same_disc() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for format in ["MKV", "Selected titles → separate track files"] {
+        for titles in [vec![0, 1], vec![0]] {
+            let dir = TempDir::new("overwrite-same");
+            let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+            let mut r = req(&iso, &out, titles);
+            r.format = format.into();
+            r.force = true;
+            rip_two(&r);
+            let first = mark_earlier(&out);
+            let log = rip_two(&r);
+            assert_eq!(names_in(&out), first, "{format}: {log:?}");
+            for name in &first {
+                assert!(!is_earlier(&out, name), "{format}: {name} {log:?}");
+            }
+        }
+    }
+}
+
+// Two discs of one film: the title's file is the other disc's, so it stays whatever the
+// switch says; only a file under this disc's own label is replaced.
+#[test]
+fn overwrite_on_replaces_the_label_s_file_and_never_the_title_s() {
+    use freemkv_engine::metadata::{MediaKind, tmdb::TmdbResult};
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let label = match fx.disc.volume_id.as_str() {
+        "" => "disc".to_string(),
+        id => sanitize_label(id),
+    };
+    let other_case = match label == label.to_uppercase() {
+        true => label.to_lowercase(),
+        false => label.to_uppercase(),
+    };
+    // The title's file, and the file this disc writes beside it.
+    for (title, own) in [
+        ("The Film", format!("{label}_t1.mkv")),
+        // The label's own name is that file in another case: still the other disc's.
+        (other_case.as_str(), format!("{label}_t1 (2).mkv")),
+    ] {
+        let dir = TempDir::new("overwrite-film");
+        let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+        std::fs::create_dir_all(&out).unwrap();
+        let theirs = format!("{title}_t1.mkv");
+        std::fs::write(out.join(&theirs), EARLIER).unwrap();
+        let mut r = req(&iso, &out, vec![0]);
+        r.force = true;
+        r.tv_naming = Some(TvNamingRequest {
+            found: Some(TmdbResult {
+                title: title.into(),
+                year: 2000,
+                poster_url: String::new(),
+                overview: String::new(),
+                media_type: MediaKind::Movie,
+                tmdb_id: 1,
+            }),
+            ..Default::default()
+        });
+        for again in [false, true] {
+            if again {
+                assert!(!is_earlier(&out, &own), "{own}");
+                std::fs::write(out.join(&own), EARLIER).unwrap();
+            }
+            let log = rip_two(&r);
+            let mut want = vec![theirs.clone(), own.clone()];
+            want.sort();
+            assert_eq!(names_in(&out), want, "{log:?}");
+            assert!(is_earlier(&out, &theirs), "{theirs} {log:?}");
+            assert!(!is_earlier(&out, &own), "{own} {log:?}");
+        }
+    }
+}
+
+// An image to an ISO: with the switch on, `{label}.iso` is written anew.
+#[test]
+fn overwrite_on_replaces_a_decrypted_image() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("overwrite-iso");
+    let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+    let mut r = req(&iso, &out, Vec::new());
+    r.format = "Whole disc → ISO image".into();
+    r.force = true;
+    rip_two(&r);
+    let images = || -> Vec<String> {
+        let mut names = names_in(&out);
+        names.retain(|n| n.ends_with(".iso"));
+        names
+    };
+    let first = images();
+    let whole = std::fs::read(out.join(&first[0])).unwrap();
+    let _ = std::fs::remove_file(fe::mapfile_path_for(&out.join(&first[0])));
+    std::fs::write(out.join(&first[0]), EARLIER).unwrap();
+    let log = rip_two(&r);
+    assert_eq!(images(), first, "{log:?}");
+    assert!(std::fs::read(out.join(&first[0])).unwrap() == whole);
+}
+
 // An image decrypted to an ISO again: the first result stays, with its mapfile or without.
 #[test]
 fn a_second_decrypted_image_is_numbered() {

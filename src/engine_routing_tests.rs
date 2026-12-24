@@ -969,6 +969,78 @@ fn a_container_never_replaces_a_file_that_is_already_there() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// "Overwrite existing files" on: the container's own name is replaced, the same name in
+// another case is somebody else's, and a rip stopped before it writes leaves the file alone.
+#[test]
+fn overwrite_on_replaces_a_containers_own_file_only() {
+    let dir = scratch_dir("container-overwrite");
+    let (src, out) = (dir.join("clip.mpg"), dir.join("out"));
+    crate::lossy::mpg_source_fixture(&src);
+    std::fs::create_dir_all(&out).unwrap();
+    let convert = |format: &str, stop: bool| {
+        let mut r = req();
+        r.source = src.to_string_lossy().into_owned();
+        r.dest_dir = out.to_string_lossy().into_owned();
+        r.format = format.into();
+        r.force = true;
+        let state = Arc::new(RunState::default());
+        state
+            .cancel
+            .store(stop, std::sync::atomic::Ordering::SeqCst);
+        run_stream(&r, &UiSink(state.clone()), &state)
+    };
+    let text = |name: &str| std::fs::read(out.join(name)).unwrap();
+    for name in ["clip_t1.mpg", "CLIP_t1.m2ts"] {
+        std::fs::write(out.join(name), "earlier").unwrap();
+    }
+    let _ = convert("Selected titles → MPG", true);
+    assert_eq!(text("clip_t1.mpg"), b"earlier", "stopped");
+    assert!(convert("Selected titles → MPG", false).is_ok());
+    assert_ne!(text("clip_t1.mpg"), b"earlier");
+    assert!(convert("Selected titles → M2TS", false).is_ok());
+    assert_eq!(text("CLIP_t1.m2ts"), b"earlier");
+    let files = files_in(&out);
+    assert!(files.contains(&"clip_t1 (2).m2ts".to_string()), "{files:?}");
+    assert_eq!(files.len(), 3, "{files:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// With the switch on, episodes replace their own files when the disc says which episodes it
+// holds. A disc that does not is taken for the first one, and must not replace that one's.
+#[test]
+fn overwrite_on_replaces_episodes_only_when_their_numbers_are_the_discs_own() {
+    let names = |force: bool, disc: Option<u16>, first: Option<u16>| {
+        let dir = scratch_dir("overwrite-episodes");
+        for taken in ["Show S01E01.mkv", "Show_t4.mkv"] {
+            std::fs::write(dir.join(taken), "earlier").unwrap();
+        }
+        let scan = disc_of(4);
+        let mut r = req();
+        r.dest_dir = dir.to_string_lossy().into_owned();
+        r.titles = vec![0, 1, 3];
+        r.title_ids = scan.titles.iter().map(TitleIdentity::of).collect();
+        r.force = force;
+        let mut operator = tv_meta("Show");
+        (operator.disc, operator.episode_start) = (disc, first);
+        r.tv_naming = Some(TvNamingRequest {
+            roster: vec![0, 1],
+            operator,
+            ..Default::default()
+        });
+        let state = Arc::new(RunState::default());
+        let names = naming_plan(&r, &scan, "SHOW_B", &UiSink(state));
+        let _ = std::fs::remove_dir_all(&dir);
+        [0, 1, 3].map(|idx| named(&names, idx).to_string())
+    };
+    // The extra's title name is taken, so it goes back to the label either way.
+    let own = ["Show S01E01", "Show S01E02", "SHOW_B_t4"];
+    assert_eq!(names(true, Some(1), None), own);
+    assert_eq!(names(true, None, Some(1)), own);
+    let labels = ["SHOW_B_t1", "SHOW_B_t2", "SHOW_B_t4"];
+    assert_eq!(names(true, None, None), labels);
+    assert_eq!(names(false, Some(1), None), labels);
+}
+
 // A run that ended before it wrote anything leaves its name free: started again, it is not
 // numbered. MP4 cannot hold the clip's MPEG-2.
 #[test]
