@@ -299,7 +299,6 @@ impl libfreemkv::scsi::ScsiTransport for HeldDrive {
         data: &mut [u8],
         timeout_ms: u32,
     ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
-        use libfreemkv::scsi::ScsiTransport as _;
         let answer = self.serves.execute(cdb, direction, data, timeout_ms)?;
         if self.unlocked && cdb.starts_with(&[0x3C, 0x0E, 0xC0, 0xDE]) {
             let identity = b"freemkv 0.9.2\xFF\xFF\x01\x01\xFF\xFF";
