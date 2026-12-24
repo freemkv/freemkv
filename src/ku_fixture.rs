@@ -249,6 +249,33 @@ pub(crate) fn bd_image_langs(langs: &[&[u8; 3]]) -> Fx {
     fx
 }
 
+// A drive running freemkv firmware: it answers that firmware's own commands, `inner` the rest.
+struct FreemkvFirmware(libfreemkv::test_util::FakeTransport);
+
+impl libfreemkv::scsi::ScsiTransport for FreemkvFirmware {
+    fn execute(
+        &mut self,
+        cdb: &[u8],
+        direction: libfreemkv::scsi::DataDirection,
+        data: &mut [u8],
+        timeout_ms: u32,
+    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
+        use libfreemkv::scsi::ScsiTransport as _;
+        let answer = self.0.execute(cdb, direction, data, timeout_ms)?;
+        if cdb.starts_with(&[0x3C, 0x0E, 0xC0, 0xDE]) {
+            let identity = b"freemkv 0.9.2\xFF\xFF\x01\x01\xFF\xFF";
+            let n = identity.len().min(data.len());
+            data[..n].copy_from_slice(&identity[..n]);
+        }
+        Ok(answer)
+    }
+}
+
+/// `transport` as a drive with freemkv firmware, which `Drive::init` finds unlocked.
+pub(crate) fn unlocked_drive(transport: libfreemkv::test_util::FakeTransport) -> libfreemkv::Drive {
+    libfreemkv::Drive::from_transport(Box::new(FreemkvFirmware(transport)))
+}
+
 /// A sidecar mapfile beside `iso`: fully recovered, this disc's hash and, with
 /// `vidfp`, a Volume ID fingerprint (all a J6 mapfile holds of the VID).
 pub(crate) fn write_sidecar(fx: &Fx, iso: &Path, vidfp: bool) -> PathBuf {

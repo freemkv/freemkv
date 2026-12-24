@@ -531,6 +531,78 @@ fn a_sweep_whose_drive_faults_and_cannot_be_found_again_fails() {
     assert!(files_ending(&rip.job_path, ".mkv").is_empty());
 }
 
+// `t` losing its bus on every read of a sector in the middle of the fixture's clip.
+fn lost_mid_feature(t: FakeTransport, fx: &crate::ku_fixture::Fx) -> FakeTransport {
+    let (start, sectors) = fx.img.files[3];
+    let bad = start + sectors / 2;
+    t.rule(
+        move |cdb| {
+            if cdb[0] != 0x28 {
+                return false;
+            }
+            let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
+            let len = u32::from(u16::from_be_bytes([cdb[7], cdb[8]]));
+            lba <= bad && bad < lba + len.max(1)
+        },
+        libfreemkv::test_util::FakeMode::Fault,
+    )
+}
+
+// The same for a drive whose firmware was unlocked: only while the unlock holds does the drive
+// remove the bus encryption itself, and one back from a USB reset may have lost it.
+#[test]
+fn a_drive_back_without_its_firmware_unlock_is_not_read_on() {
+    let _guard = state_lock();
+    for (name, unlocked_again) in [("firmware-back", true), ("firmware-gone", false)] {
+        let device = format!("synthetic-{name}-{}", std::process::id());
+        let rip = synthetic_rip_in(
+            name,
+            true,
+            false,
+            |t, _| t,
+            |_, fx| {
+                let image = || FakeTransport::new().0.with_image(fx.img.image.clone());
+                let mut first = crate::ku_fixture::unlocked_drive(lost_mid_feature(image(), fx));
+                first.init().unwrap();
+                let back = match unlocked_again {
+                    true => crate::ku_fixture::unlocked_drive(image()),
+                    false => libfreemkv::Drive::from_transport(Box::new(image())),
+                };
+                SCAN_DRIVE.with(|slot| *slot.borrow_mut() = Some(back));
+                super::session::REDISCOVERED
+                    .with(|slot| *slot.borrow_mut() = Some("/nonexistent/back-again".into()));
+                let mut session = take_session(&device).unwrap();
+                session.drive = first;
+                let disc = session.disc.as_mut().unwrap();
+                disc.aacs.as_mut().unwrap().bus_encryption = true;
+                let route = disc.bus_route(&session.drive);
+                assert_eq!(route, Some(libfreemkv::BusRoute::Firmware("freemkv")));
+                store_session(&device, session);
+            },
+            |c| {
+                c.max_retries = 1;
+                c.transport_recovery_delay_secs = 0;
+            },
+        );
+        SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+        if unlocked_again {
+            assert_eq!(rip.row.status, "done", "{name}: {}", rip.row.last_error);
+            assert!(rip.trace.contains("resuming from mapfile"), "{}", rip.trace);
+            continue;
+        }
+        assert_eq!(rip.row.status, "error", "{name}: {}", rip.trace);
+        let maps = files_ending(&rip.job_path, ".mapfile");
+        assert_eq!(maps.len(), 1, "{name}: what was read stays resumable");
+        let stats = freemkv_engine::Mapfile::load(&maps[0]).unwrap().stats();
+        assert!(stats.bytes_good > 0 && stats.bytes_pending > 0, "{stats:?}");
+        assert!(
+            rip.trace.contains("new start goes on from what was read"),
+            "{}",
+            rip.trace
+        );
+    }
+}
+
 // A drive lost mid-sweep comes back as a new one, on which the disc was never scanned. Where the
 // first one read through the AACS host key, only a scan makes the new one remove the bus
 // encryption: this one has no host certificate to do it with, so nothing more is read from it.
@@ -543,21 +615,7 @@ fn a_drive_back_after_a_fault_goes_on_only_if_it_reads_the_disc_as_the_first_did
             name,
             true,
             false,
-            |t, fx| {
-                let (start, sectors) = fx.img.files[3];
-                let bad = start + sectors / 2;
-                t.rule(
-                    move |cdb| {
-                        if cdb[0] != 0x28 {
-                            return false;
-                        }
-                        let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
-                        let len = u32::from(u16::from_be_bytes([cdb[7], cdb[8]]));
-                        lba <= bad && bad < lba + len.max(1)
-                    },
-                    libfreemkv::test_util::FakeMode::Fault,
-                )
-            },
+            lost_mid_feature,
             |_, fx| {
                 let (fresh, _) = FakeTransport::new();
                 let fresh = fresh.with_image(fx.img.image.clone());
