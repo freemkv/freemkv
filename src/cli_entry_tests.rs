@@ -567,3 +567,16 @@ fn key_auth_token_value_consumed() {
         v(&["disc://", "mkv://out.mkv"])
     );
 }
+
+// The README says its Flags list is the one `freemkv help` prints.
+#[test]
+fn the_readme_lists_every_flag_that_takes_a_value() {
+    let flags = include_str!("../README.md")
+        .split("## Flags")
+        .nth(1)
+        .and_then(|section| section.split("```").nth(1))
+        .unwrap();
+    for flag in super::VALUE_FLAGS {
+        assert!(flags.contains(flag), "README.md's Flags list lacks {flag}");
+    }
+}

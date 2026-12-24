@@ -83,6 +83,12 @@ while rest:
     elif path is None:
         path = arg
 route = routes.get(path if method == 'GET' else f'{method} {path}')
+# {"sequence": [...]} answers each read in turn; the last answer stays.
+if isinstance(route, dict) and "sequence" in route:
+    answers = route["sequence"]
+    route = answers[0]
+    routes[path] = {"sequence": answers[1:] or answers}
+    json.dump(routes, open(os.environ["FAKE_GH_ROUTES"], "w"))
 if route is None or isinstance(route, int):
     status = route or 404
     # Real gh prints the error body to stdout, the summary to stderr.
@@ -104,6 +110,22 @@ def idle(workflow):
 # Every workflow that builds a shipped freemkv target; preflight requires each on the qa sha.
 FREEMKV_BUILDS = ('CI', 'Release', 'Debian package', 'AppImage', 'Flatpak', 'Snap', 'Windows app',
                   'RPM package', 'Arch Linux package')
+
+
+# Runs that say nothing about the code: static analysis and Dependabot's own update jobs, under
+# the names GitHub gives them (a grouped or a docker update names more than "/.").
+BOT_RUNS = ('codeql', 'cargo in /. - Update #1799678191', 'docker in /docker - Update #1799678208',
+            'cargo in / for sha2, zip, flate2 - Update #1799678914')
+
+
+def fallback_functions():
+    """The file promote's check step leaves for its promote step; '' where there is none."""
+    text = (WORKFLOWS / 'promote.yml').read_text()
+    opening = "<<'DOCS_FALLBACK'\n"
+    if opening not in text:
+        return ''
+    body = text.split(opening, 1)[1].split('\n          DOCS_FALLBACK\n', 1)[0]
+    return '\n'.join(line[10:] for line in body.split('\n')) + '\n'
 
 
 def green_runs(branch, names=('CI', 'qa')):
@@ -232,6 +254,7 @@ class ReleasePreflightTests(GhHarness):
                 routes[f'repos/freemkv/{r}/git/ref/heads/{branch}'] = {'object': {'sha': qa}}
             names = ('qa',) + FREEMKV_BUILDS if r == 'freemkv' else ('CI', 'qa')
             routes[f'repos/freemkv/{r}/actions/runs?head_sha={qa}&per_page=100'] = {'workflow_runs': green_runs('qa', names)}
+            routes[f'repos/freemkv/{r}/commits?sha={qa}&per_page=30'] = [{'sha': qa}]
         return routes
 
     def preflight(self, routes, prerelease='false'):
@@ -341,6 +364,136 @@ class ReleasePreflightTests(GhHarness):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('not green (leak-guard)', result.stdout)
 
+    def docs_tip(self, routes, repo, files=('CHANGELOG.md',)):
+        # `repo`'s qa moved a -> e with a push of `files`; only a guard ran on e.
+        a, e = 'a' * 40, 'e' * 40
+        routes[f'repos/freemkv/{repo}/git/ref/heads/qa'] = {'object': {'sha': e}}
+        routes[f'repos/freemkv/{repo}/compare/{e}...{a}'] = {'status': 'behind'}
+        routes[f'repos/freemkv/{repo}/commits?sha={e}&per_page=30'] = [{'sha': e}, {'sha': a}]
+        routes[f'repos/freemkv/{repo}/compare/{a}...{e}'] = {'files': [{'filename': f} for f in files]}
+        routes[f'repos/freemkv/{repo}/actions/runs?head_sha={e}&per_page=100'] = {
+            'workflow_runs': green_runs('dev', ('leak-guard',))}
+        return routes
+
+    def test_a_failed_read_of_the_fallback_refuses_a_sibling(self):
+        a, e = 'a' * 40, 'e' * 40
+        runs = f'repos/freemkv/libfreemkv/actions/runs?head_sha={a}&per_page=100'
+        good = self.routes()[runs]
+        broken = {'commit list': (f'repos/freemkv/libfreemkv/commits?sha={e}&per_page=30', 502),
+                  'compare': (f'repos/freemkv/libfreemkv/compare/{a}...{e}', 502),
+                  'base runs': (runs, 502),
+                  'base runs, second read': (runs, {'sequence': [good, 502]})}
+        result, _ = self.preflight(self.docs_tip(self.routes(), 'libfreemkv'))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for what, (key, answer) in broken.items():
+            routes = self.docs_tip(self.routes(), 'libfreemkv')
+            routes[key] = answer
+            with self.subTest(what):
+                result, _ = self.preflight(routes)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('::error::libfreemkv: cannot read', result.stdout)
+
+    def test_a_sibling_without_ci_or_qa_evidence_is_refused(self):
+        result, _ = self.preflight(self.docs_tip(self.routes(), 'libfreemkv', ['src/lib.rs']))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('libfreemkv: qa eeeeeee has no run of: CI, qa', result.stdout)
+        # A qa.yml run dispatched on dev (a timing trial) is not the qa evidence.
+        routes = self.routes()
+        key = f"repos/freemkv/libfreemkv/actions/runs?head_sha={'a' * 40}&per_page=100"
+        routes[key] = {'workflow_runs': green_runs('dev')}
+        result, _ = self.preflight(routes)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('libfreemkv: qa aaaaaaa has no run of: qa', result.stdout)
+
+    def redispatched_docs_tip(self):
+        # C ran CI and the dev builds, D1 the qa ones; D2 is docs only, with qa.yml and
+        # hash-matrix dispatched on it. D1's own qa run ended red, waiting for its sign-off.
+        c, d1, d2 = 'c' * 40, '1' * 40, '2' * 40
+        routes = self.routes()
+        for branch in ('qa', 'dev'):
+            routes[f'repos/freemkv/freemkv/git/ref/heads/{branch}'] = {'object': {'sha': d2}}
+        routes[f"repos/freemkv/freemkv/compare/{d2}...{'a' * 40}"] = {'status': 'behind'}
+        routes[f'repos/freemkv/freemkv/commits?sha={d2}&per_page=30'] = [{'sha': s} for s in (d2, d1, c)]
+        for base in (c, d1):
+            routes[f'repos/freemkv/freemkv/compare/{base}...{d2}'] = {'files': [{'filename': 'CHANGELOG.md'}]}
+        qa_only = ('Flatpak', 'Snap')
+        runs = {c: green_runs('dev', [n for n in FREEMKV_BUILDS if n not in qa_only]),
+                d1: green_runs('qa', (f'qa {d1}', 'hash-matrix') + qa_only),
+                d2: green_runs('dev', ('leak-guard',)) + green_runs('qa', (f'qa {d2}', 'hash-matrix'))}
+        runs[d1][0]['conclusion'] = 'failure'
+        for run in runs[d2]:
+            run['created_at'] = '2026-09-03T00:00:00Z'
+        for sha, found in runs.items():
+            routes[f'repos/freemkv/freemkv/actions/runs?head_sha={sha}&per_page=100'] = {'workflow_runs': found}
+        return routes
+
+    def test_each_required_workflow_falls_back_on_its_own(self):
+        c, d1, d2 = 'c' * 40, '1' * 40, '2' * 40
+        result, _ = self.preflight(self.redispatched_docs_tip())
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        routes = self.redispatched_docs_tip()
+        runs = routes[f'repos/freemkv/freemkv/actions/runs?head_sha={d1}&per_page=100']['workflow_runs']
+        next(r for r in runs if r['name'] == 'Snap')['conclusion'] = 'failure'
+        result, _ = self.preflight(routes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('not green (Snap)', result.stdout)
+        routes = self.redispatched_docs_tip()
+        routes[f'repos/freemkv/freemkv/compare/{c}...{d2}'] = {'files': [{'filename': 'src/main.rs'}]}
+        result, _ = self.preflight(routes)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('freemkv: qa 2222222 has no run of: CI, Release', result.stdout)
+
+    def test_bot_and_codeql_runs_never_gate(self):
+        routes = self.routes()
+        for r in ('freemkv', 'libfreemkv'):
+            key = f"repos/freemkv/{r}/actions/runs?head_sha={'a' * 40}&per_page=100"
+            routes[key]['workflow_runs'] += [
+                dict(run, conclusion='failure') for run in green_runs('dev', BOT_RUNS)]
+        result, _ = self.preflight(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def media(self, routes, revisions):
+        """The preflight with the media gate on, the evidence artifact holding `revisions`."""
+        jobs = ['compare', 'compare-known-answers', 'compare-real']
+        jobs += [f'{job} ({os})' for job in ('suite', 'real-media')
+                 for os in ('ubuntu-latest', 'macos-latest', 'windows-latest')]
+        routes['repos/freemkv/freemkv/actions/runs/77/jobs?per_page=100'] = {
+            'jobs': [{'name': n, 'conclusion': 'success'} for n in jobs]}
+        script = ('mkdir -p /tmp/media-evidence\nprintf %s "$REVISIONS" > /tmp/media-evidence/revisions.json\n'
+                  + run_block('release-orchestrate.yml', self.STEP))
+        return self.gh(routes, script, env={
+            'SKIP_MEDIA': 'false', 'NON_GATING': self.NON_GATING, 'PRERELEASE': 'false',
+            'REVISIONS': json.dumps(revisions)})[0]
+
+    def media_routes(self):
+        routes = self.routes()
+        key = f"repos/freemkv/freemkv/actions/runs?head_sha={'a' * 40}&per_page=100"
+        routes[key]['workflow_runs'] += [dict(green_runs('qa', ('hash-matrix',))[0], id=77)]
+        return routes
+
+    MEDIA_REPOS = ('freemkv', 'libfreemkv', 'freemkv-engine', 'freemkv-keysources', 'freemkv-i18n',
+                   'freemkv-unlock')
+
+    def test_media_evidence_at_a_siblings_docs_only_tip_or_its_base_is_accepted(self):
+        # hash-matrix records each sibling's qa tip, which may have moved by documentation only.
+        a, e = 'a' * 40, 'e' * 40
+        for recorded, ok in ((e, True), (a, True), ('b' * 40, False)):
+            routes = self.docs_tip(self.media_routes(), 'freemkv-unlock')
+            revisions = dict({r: a for r in self.MEDIA_REPOS}, **{'freemkv-unlock': recorded})
+            with self.subTest(recorded=recorded[:7]):
+                result = self.media(routes, revisions)
+                self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
+                if not ok:
+                    self.assertIn('different candidate dependencies', result.stderr)
+
+    def test_a_sign_off_on_a_docs_only_tip_keeps_the_media_run_before_it(self):
+        a, e = 'a' * 40, 'e' * 40
+        routes = self.docs_tip(self.media_routes(), 'freemkv')
+        routes[f'repos/freemkv/freemkv/actions/runs?head_sha={e}&per_page=100']['workflow_runs'] += [
+            dict(green_runs('qa', (f'qa {e}',))[0], created_at='2026-09-03T00:00:00Z')]
+        result = self.media(routes, {r: a for r in self.MEDIA_REPOS})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_only_the_latest_run_of_each_workflow_gates(self):
         routes = self.routes()
         key = f"repos/freemkv/freemkv/actions/runs?head_sha={'a' * 40}&per_page=100"
@@ -424,6 +577,64 @@ class PromoteTests(GhHarness):
         result, _ = self.check(routes)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def docs_dev(self, base_runs):
+        # freemkv's dev moved d -> f by documentation only; `base_runs` are d's.
+        d, f = 'd' * 40, 'f' * 40
+        routes = self.routes()
+        routes['repos/freemkv/freemkv/git/ref/heads/dev'] = {'object': {'sha': f}}
+        routes[f"repos/freemkv/freemkv/compare/{'a' * 40}...{f}"] = {'status': 'ahead'}
+        routes[f"repos/freemkv/freemkv/compare/{f}...{'a' * 40}"] = {'status': 'behind'}
+        routes[f'repos/freemkv/freemkv/contents/Cargo.toml?ref={f}'] = routes[f'repos/freemkv/freemkv/contents/Cargo.toml?ref={d}']
+        routes[f'repos/freemkv/freemkv/commits?sha={f}&per_page=30'] = [{'sha': f}, {'sha': d}]
+        routes[f'repos/freemkv/freemkv/compare/{d}...{f}'] = {'files': [{'filename': 'CHANGELOG.md'}]}
+        routes[f'repos/freemkv/freemkv/actions/runs?head_sha={f}&per_page=100'] = {'workflow_runs': green_runs('dev', ('leak-guard',))}
+        routes[f'repos/freemkv/freemkv/actions/runs?head_sha={d}&per_page=100'] = base_runs
+        return routes
+
+    def test_a_failed_read_of_the_fallback_refuses_the_promotion(self):
+        good = {'workflow_runs': green_runs('dev')}
+        self.assertEqual(self.check(self.docs_dev(good))[0].returncode, 0)
+        for what, answer in (('first read', 502), ('second read', {'sequence': [good, 502]})):
+            with self.subTest(what):
+                result, _ = self.check(self.docs_dev(answer))
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('::error::freemkv: cannot read', result.stdout)
+
+    def test_only_the_base_commits_dev_runs_gate_a_docs_only_push(self):
+        # The base was promoted already: its qa run is red until the sign-off, hash-matrix still runs.
+        pending = [dict(green_runs('qa', ('qa ' + 'd' * 40,))[0], conclusion='failure'),
+                   dict(green_runs('qa', ('hash-matrix',))[0], status='in_progress', conclusion=None)]
+        result, _ = self.check(self.docs_dev({'workflow_runs': green_runs('dev') + pending}))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        red = [dict(r, conclusion='failure') if r['name'] == 'CI' else r for r in green_runs('dev')]
+        result, _ = self.check(self.docs_dev({'workflow_runs': red + pending}))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('is not green (CI)', result.stdout)
+        # CI on some other branch at the base is not dev's CI.
+        result, _ = self.check(self.docs_dev({'workflow_runs': green_runs('feature')}))
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('freemkv: no CI run for dev', result.stdout)
+
+    def test_bot_and_codeql_runs_never_gate(self):
+        routes = self.routes()
+        routes[f"repos/freemkv/freemkv/actions/runs?head_sha={'d' * 40}&per_page=100"]['workflow_runs'] += [
+            dict(run, conclusion='failure') for run in green_runs('dev', BOT_RUNS)]
+        result, _ = self.check(routes)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_failed_read_of_when_a_repo_moved_stops_the_promote(self):
+        moved = {r: '2026-09-01T00:00:00Z' for r in REPOS}
+        moved.update(libfreemkv='2026-09-02T00:00:00Z', freemkv=None)
+        sha = format(REPOS.index('freemkv'), 'x') * 40
+        for key in (f'repos/freemkv/freemkv/commits?sha={sha}&per_page=30',
+                    f'repos/freemkv/freemkv/actions/runs?head_sha={sha}&per_page=100'):
+            with self.subTest(key):
+                routes = self.rerun_routes(moved, {'freemkv': '2026-09-01T00:00:00Z'})
+                routes[key] = 502
+                result = self.rerun(routes, ok=False)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn('::error::freemkv: cannot read', result.stdout)
+
     def rerun_routes(self, moved, last):
         routes = {}
         for r in REPOS:
@@ -431,6 +642,8 @@ class PromoteTests(GhHarness):
             routes[f'repos/freemkv/{r}/git/ref/heads/qa'] = {'object': {'sha': sha}}
             routes[f'repos/freemkv/{r}/actions/runs?head_sha={sha}&branch=qa&per_page=100'] = {
                 'workflow_runs': [{'created_at': moved[r]}] if moved.get(r) else []}
+            routes[f'repos/freemkv/{r}/actions/runs?head_sha={sha}&per_page=100'] = {'workflow_runs': []}
+            routes[f'repos/freemkv/{r}/commits?sha={sha}&per_page=30'] = [{'sha': sha}]
             for wf in ('qa.yml', 'hash-matrix.yml'):
                 base = f'repos/freemkv/{r}/actions/workflows/{wf}/runs?branch=qa&per_page=1'
                 routes[base] = {'workflow_runs': [{'id': 1, 'created_at': last.get(r, moved.get(r))}]}
@@ -441,7 +654,8 @@ class PromoteTests(GhHarness):
     def rerun(self, routes, ready=(), ok=True):
         step = run_block('promote.yml', 'Promote dev → qa, in dependency order')
         shas = ''.join(f"{r} {'d' * 40} {'ready' if r in ready else 'already'}\n" for r in REPOS)
-        result, log = self.gh(routes, step, env={'REPOS': ' '.join(REPOS)}, files={'shas': shas})
+        result, log = self.gh(routes, step, env={'REPOS': ' '.join(REPOS)},
+                              files={'shas': shas, 'docs-fallback.sh': fallback_functions()})
         if not ok:
             return result
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -485,6 +699,84 @@ class PromoteTests(GhHarness):
             self.assertIn('workflow run qa.yml --repo freemkv/autorip --ref qa', got)
 
 
+class UiGalleryWorkflowTests(unittest.TestCase):
+    """The ui-screenshots branch: never replaced on a failed read, never published empty."""
+
+    CHECKOUT = 'Check out the ui-screenshots branch (created on first use)'
+
+    def checkout(self, ls_remote):
+        # git is stood in for: ls-remote exits as told, clone and init say they ran.
+        fake = ('git() { case " $* " in *" ls-remote "*) return "$LS_REMOTE" ;; '
+                '*" clone "*) echo CLONED ;; *" init "*) echo CREATED ;; esac; }\n')
+        env = dict(os.environ, LS_REMOTE=str(ls_remote), GH_TOKEN='t', GITHUB_REPOSITORY='o/r')
+        return subprocess.run(['bash', '-e', '-c', fake + run_block('ci.yml', self.CHECKOUT)],
+                              capture_output=True, text=True, env=env)
+
+    def test_only_a_missing_branch_starts_a_new_one(self):
+        for code, said in ((0, 'CLONED'), (2, 'CREATED')):
+            with self.subTest(code=code):
+                result = self.checkout(code)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.split(), [said])
+        for code in (1, 128):
+            with self.subTest(code=code):
+                result = self.checkout(code)
+                self.assertNotEqual(result.returncode, 0, 'a failed read is not a missing branch')
+                self.assertNotIn('CREATED', result.stdout)
+
+    def test_one_platforms_captures_land_in_its_own_folder(self):
+        gallery = (WORKFLOWS / 'ci.yml').read_text().split('\n  ui-gallery:\n', 1)[1]
+        for platform in ('linux', 'windows'):
+            self.assertRegex(gallery, rf'pattern: gui-gate-{platform}\n +path: shots/gui-gate-{platform}\n'
+                                      r' +merge-multiple: true')
+
+    def test_a_waiting_approval_is_not_cancelled_by_a_newer_gallery(self):
+        for wf in ('ci.yml', 'ui-approve.yml'):
+            self.assertRegex((WORKFLOWS / wf).read_text(),
+                             r'group: ui-screenshots\n +cancel-in-progress: false\n +queue: max\n')
+
+    def test_the_review_tool_is_built_before_any_token_and_locked(self):
+        for wf, first in (('ci.yml', self.CHECKOUT), ('ui-approve.yml', 'Check out the ui-screenshots branch')):
+            text = (WORKFLOWS / wf).read_text()
+            with self.subTest(wf=wf):
+                build = text.index('cargo build --release --locked')
+                self.assertLess(build, text.index(f'- name: {first}'))
+                self.assertNotIn('x-access-token:', text)
+                self.assertNotIn('cargo run', text[build:].split('\n  freemkv-key-drift:', 1)[0])
+
+
+class SupersededTests(GhHarness):
+    def newest(self, files):
+        # The launch job's check, for a run on a while qa has moved on to b.
+        a, b = 'a' * 40, 'b' * 40
+        routes = {'repos/freemkv/freemkv/git/ref/heads/qa': {'object': {'sha': b}},
+                  f'repos/freemkv/freemkv/compare/{a}...{b}':
+                      {'status': 'ahead', 'files': [{'filename': f} for f in files]}
+                      if files else 502}
+        bin_dir = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, bin_dir)
+        (bin_dir / 'gh').write_text(f'#!/bin/sh\nexec "{sys.executable}" "$FAKE_GH" "$@"\n')
+        (bin_dir / 'gh').chmod(0o755)
+        step = run_block('qa.yml', 'Still the newest candidate').replace(
+            'freemkv/tests/', f'{Path(__file__).parent}/')
+        return self.gh(routes, step, env={
+            'REF': 'refs/heads/qa', 'SHA': a, 'REPO': 'freemkv/freemkv', 'RUN_ID': '5',
+            'PATH': f"{bin_dir}{os.pathsep}{os.environ['PATH']}"})
+
+    def test_a_docs_only_push_does_not_supersede_the_run_before_it(self):
+        result, log = self.newest(['CHANGELOG.md', '.github/release-notes/1.8.13.md'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn('/cancel', log)
+
+    def test_a_code_push_supersedes_and_a_failed_read_cancels_nothing(self):
+        result, log = self.newest(['CHANGELOG.md', 'src/main.rs'])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('actions/runs/5/cancel', log)
+        result, log = self.newest([])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('/cancel', log)
+
+
 class CascadeHelperTests(unittest.TestCase):
     PRELUDE = ('say() { echo "$*"; }; ok() { echo "$*"; }; warn() { echo "$*" >&2; }\n'
                'err() { echo "$*" >&2; }; die() { err "$*"; exit 1; }\n')
@@ -501,6 +793,31 @@ class CascadeHelperTests(unittest.TestCase):
         subprocess.run(['git', 'clone', '-q', str(remote), str(checkout)], check=True, capture_output=True)
         git_in(checkout, 'checkout', '-q', '-b', 'qa')
         return checkout
+
+    def test_an_unreadable_origin_is_not_an_untagged_repo(self):
+        checkout = self.repo()
+        checkout = checkout.rename(checkout.parent / 'freemkv-i18n')
+        git_in(checkout, 'commit', '-q', '--allow-empty', '-m', 'release')
+        helpers = embedded("          # remote_tag_commit <dir>: the commit v$VERSION points to on origin ('' if no tag).\n",
+                           '\n          # qa.yml stamps')
+        steps = ('bump_cargo_toml_version bump_macos_plist_version bump_readme_version date_changelog_heading '
+                 'regenerate_lockfile run_security_gate git_commit_push_tag')
+        body = ('VERSION=1.7.8 DRY_RUN=false CANONICAL_ROOT="$1"\n' + helpers
+                + f'\nfor f in {steps}; do eval "$f() {{ echo TOUCHED; }}"; done\n'
+                + cascade_function('release_i18n') + '\nrelease_i18n\n')
+        result = self.bash(body, str(checkout.parent))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('TOUCHED', result.stdout, 'an untagged repo is released')
+        git_in(checkout, 'tag', '-a', 'v1.7.8', '-m', 'v1.7.8')
+        git_in(checkout, 'push', '-q', 'origin', 'v1.7.8')
+        result = self.bash(body, str(checkout.parent))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('TOUCHED', result.stdout, 'a tagged repo is skipped')
+        git_in(checkout, 'remote', 'set-url', 'origin', str(checkout.parent / 'gone.git'))
+        result = self.bash(body, str(checkout.parent))
+        self.assertNotEqual(result.returncode, 0, 'the tag could not be looked up')
+        self.assertNotIn('TOUCHED', result.stdout)
+        self.assertNotRegex(WORKFLOW.read_text(), r'if git -C \S+ ls-remote --exit-code')
 
     def test_missing_changelog_heading_explains_itself(self):
         checkout = self.repo()

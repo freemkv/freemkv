@@ -671,4 +671,29 @@ mod tests {
         assert!(index.contains("Nothing changed."), "{index}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // A run with nothing to show (no artifact, or files laid out where nothing reads them)
+    // is an error, so CI never pushes an empty gallery over a good one.
+    #[test]
+    fn a_run_with_no_captures_is_refused() {
+        let root = scratch("empty");
+        let (site, good) = (root.join("site"), root.join("good"));
+        shoot(&good, "en-100", "about", 5);
+        let opt = Options::default();
+        publish(&good, &site, &info("1111"), opt).unwrap();
+
+        let none = root.join("none");
+        std::fs::create_dir_all(&none).unwrap();
+        assert!(publish(&none, &site, &info("2222"), opt).is_err());
+
+        let flat = root.join("flat");
+        std::fs::create_dir_all(flat.join("en-100")).unwrap();
+        std::fs::copy(
+            good.join("gui-gate-linux/en-100/about.png"),
+            flat.join("en-100/about.png"),
+        )
+        .unwrap();
+        assert!(publish(&flat, &site, &info("3333"), opt).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

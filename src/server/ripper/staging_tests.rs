@@ -3197,3 +3197,110 @@ fn metadata_edits_refuse_zero_numbers_reset_jobs_delivered_jobs_and_missing_stat
     std::fs::write(dir.join(STATE_FILE), b"{ torn").unwrap();
     assert!(save_user_metadata(dir, tv_metadata(Some(1), None, None)).is_err());
 }
+
+fn titled(title: &str, kind: MediaKind) -> UserMetadata {
+    UserMetadata {
+        title: title.into(),
+        year: 2020,
+        media_type: kind,
+        episode_start: None,
+        season: None,
+        disc: None,
+        tmdb_id: 10,
+        poster_url: String::new(),
+        overview: String::new(),
+    }
+}
+
+// Stamp the plan the rip built from `kind`, with `count` outputs, as the capture does.
+fn stamp_plan(st: &mut DiscState, kind: MediaKind, count: usize) {
+    st.outputs = (1..=count)
+        .map(|n| Output {
+            filename: format!("out-{n}.mkv"),
+            ..Default::default()
+        })
+        .collect();
+    st.tmdb_id = 10;
+    st.stamp_resolved(&MediaMetadata {
+        kind: Some(kind),
+        ..MediaMetadata::default()
+    });
+}
+
+// A Movie correction saved while the TV plan is still being built (its season is being
+// fetched) must rebuild that plan once the sweep start stamps it, and at the hand-off.
+#[test]
+fn a_movie_correction_saved_before_the_tv_plan_is_stamped_replans() {
+    let disc = tmpdir();
+    begin_capture(&disc, 3, "identity").unwrap();
+    save_user_metadata(&disc, titled("Film", MediaKind::Movie)).unwrap();
+    assert!(!read_state(&disc).unwrap().replan_required, "no plan yet");
+
+    start_sweep(&disc, |s| {
+        s.iso_path = "capture.iso".into();
+        stamp_plan(s, MediaKind::Tv, 3);
+    })
+    .unwrap();
+    let st = read_state(&disc).unwrap();
+    assert!(
+        st.replan_required,
+        "the episode plan is not the corrected one"
+    );
+    assert_eq!(st.media_type, MediaKind::Movie);
+    assert_eq!(st.title, "Film");
+
+    mark_handoff(&disc, true, |s| stamp_plan(s, MediaKind::Tv, 3)).unwrap();
+    let st = read_state(&disc).unwrap();
+    assert!(st.replan_required);
+    assert_eq!(
+        st.state,
+        StagingState::Ripped,
+        "episodes must not be filed under the film"
+    );
+}
+
+#[test]
+fn a_hand_off_that_stamps_a_tv_plan_over_a_movie_correction_replans() {
+    let disc = tmpdir();
+    begin_capture(&disc, 3, "identity").unwrap();
+    save_user_metadata(&disc, titled("Film", MediaKind::Movie)).unwrap();
+    mark_handoff(&disc, true, |s| stamp_plan(s, MediaKind::Tv, 3)).unwrap();
+    let st = read_state(&disc).unwrap();
+    assert!(st.replan_required);
+    assert_eq!(st.state, StagingState::Ripped);
+}
+
+#[test]
+fn a_plan_made_for_the_corrected_kind_is_not_rebuilt() {
+    for (kind, count) in [(MediaKind::Movie, 1), (MediaKind::Tv, 3)] {
+        let disc = tmpdir();
+        begin_capture(&disc, 3, "identity").unwrap();
+        save_user_metadata(&disc, titled("Right", kind)).unwrap();
+        start_sweep(&disc, |s| stamp_plan(s, kind, count)).unwrap();
+        assert!(!read_state(&disc).unwrap().replan_required, "{kind:?}");
+        mark_handoff(&disc, true, |s| stamp_plan(s, kind, count)).unwrap();
+        let st = read_state(&disc).unwrap();
+        assert!(!st.replan_required, "{kind:?}");
+        assert_eq!(st.state, StagingState::Done, "{kind:?}");
+    }
+}
+
+// An uncorrected job plans TV from its label even where the saved kind still reads Movie.
+#[test]
+fn a_first_movie_correction_replans_a_plan_its_label_made_tv() {
+    let disc = tmpdir();
+    let mut st = DiscState::new(StagingState::Ripped);
+    st.max_retries = 3;
+    st.iso_path = "capture.iso".into();
+    st.disc_label = "SHOW_SEASON_1_DISC_1".into();
+    stamp_plan(&mut st, MediaKind::Movie, 3);
+    assert_eq!(
+        st.resolved_media().kind,
+        Some(MediaKind::Tv),
+        "fixture invariant: the label names a season"
+    );
+    write_state(&disc, &st);
+    fs::write(disc.join("capture.iso"), b"image").unwrap();
+    save_user_metadata(&disc, titled("Film", MediaKind::Movie)).unwrap();
+    assert!(read_state(&disc).unwrap().replan_required);
+}
