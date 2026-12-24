@@ -61,6 +61,31 @@ fn a_second_live_rip_is_numbered() {
     assert!(second.is_file(), "{:?} {log:?}", files_under(&out));
 }
 
+// Off a drive the library names track files after the disc, not the playlist: they are known
+// again all the same, and the second rip's go to a numbered folder.
+#[test]
+fn a_second_live_rip_to_track_files_is_numbered() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("cov2-tracks");
+    let out = dir.path().join("out");
+    let r = req(&out, "Selected titles → separate track files", vec![0]);
+    let (res, log, _) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    let first = files_under(&out);
+    assert!(!first.is_empty(), "{log:?}");
+    for file in &first {
+        std::fs::write(file, b"an earlier rip").unwrap();
+    }
+    let (res, log, _) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    for file in &first {
+        assert_eq!(std::fs::read(file).unwrap(), b"an earlier rip", "{file:?}");
+    }
+    let new = files_under(&out).len() - first.len();
+    assert_eq!(new, files_under(&out.join("t01 (2)")).len(), "{log:?}");
+    assert!(new > 0, "{log:?}");
+}
+
 // A drive serving `image`, scanned with no key call.
 fn session(image: Vec<u8>, raw: bool) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
     let (t, _fake) = FakeTransport::new();

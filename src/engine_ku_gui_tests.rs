@@ -539,7 +539,7 @@ fn overwrite_on_replaces_the_files_of_the_same_disc() {
     }
 }
 
-// The library names tracks after the playlist, and `00800.mpls` is on many a disc: in a folder
+// From an image the library names tracks after the playlist, and many discs have a `00800.mpls`: in a folder
 // that is not named after this one they may be another's, so there the switch changes nothing.
 #[test]
 fn overwrite_on_never_replaces_the_tracks_of_another_disc() {
