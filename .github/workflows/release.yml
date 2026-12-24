@@ -465,7 +465,7 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'armv7-unknown-linux-musleabihf'
         run: |
           set -euo pipefail
-          curl -fsSLo cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
+          curl -fsSL --connect-timeout 20 --max-time 180 --retry 3 --retry-all-errors -o cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
           echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
           tar xzf cross.tar.gz cross
           sudo mv cross /usr/local/bin/
