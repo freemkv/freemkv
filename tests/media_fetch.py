@@ -11,10 +11,6 @@
       its upload's part boundaries, so its S3 ETag is recomputed from the bytes as they
       arrive; a single-part object's MD5 ETag is checked by one read of the file.
 
-  media_fetch.py url --bucket B --manifest fixtures.json --keys KEY
-      Print a GET address for one pinned object, valid for the role's session: a big image is
-      read in place (.github/scripts/open-disc.sh) instead of copied.
-
 Only s3:GetObject is needed (HeadObject and ranged GETs); s3:GetObjectVersion as well
 once the bucket is versioned. Needs boto3 (tests/media-fetch-requirements.txt).
 """
@@ -48,7 +44,7 @@ def client(region, workers):
     import boto3
     from botocore.config import Config
     return boto3.client('s3', region_name=region, config=Config(
-        signature_version='s3v4', s3={'addressing_style': 'virtual'}, max_pool_connections=workers + 8, retries={'max_attempts': 5, 'mode': 'standard'},
+        max_pool_connections=workers + 8, retries={'max_attempts': 5, 'mode': 'standard'},
         read_timeout=120, connect_timeout=20))
 
 
@@ -213,18 +209,9 @@ def fetch(s3, bucket, manifest, dest, workers=96, log=print):
     return report
 
 
-def address(s3, bucket, manifest, key, seconds=3600):
-    """A presigned GET for `key`, once the object is proven to be the pinned one."""
-    pin = manifest[key]
-    head = s3.head_object(Bucket=bucket, Key=key, IfMatch=pin['etag'])
-    if head['ContentLength'] != pin['size']:
-        raise Precondition(f'{key}: {head["ContentLength"]} bytes in S3, pinned {pin["size"]}')
-    return s3.generate_presigned_url('get_object', Params={'Bucket': bucket, 'Key': key}, ExpiresIn=seconds)
-
-
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    p.add_argument('mode', choices=('resolve', 'fetch', 'url'))
+    p.add_argument('mode', choices=('resolve', 'fetch'))
     p.add_argument('--bucket', required=True)
     p.add_argument('--region', default=os.environ.get('AWS_REGION', 'auto'))
     p.add_argument('--keys', nargs='+', default=list(DEFAULT_KEYS))
@@ -244,9 +231,6 @@ def main(argv=None):
             print(text, end='')
             return 0
         manifest = json.loads(args.manifest.read_text())
-        if args.mode == 'url':
-            args.out.write_text(address(s3, args.bucket, manifest, args.keys[0]))
-            return 0
         report = fetch(s3, args.bucket, manifest, args.dest, args.workers)
     except Exception as exc:  # noqa: BLE001 — one clear error line for the job log
         text = ' '.join(str(exc).splitlines())

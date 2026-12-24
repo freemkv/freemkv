@@ -1,15 +1,20 @@
 #!/usr/bin/env bash
-# open-disc.sh <image> <address file>: shows an image in object storage as an ordinary file, read over HTTPS.
-# The suite patches a few units of bd.iso and puts them back: writes stay in a local overlay, never in the store.
+# open-disc.sh <bucket/key> <image>: shows an image in the store as an ordinary file, read over the network
+# with many requests under way at once. The suite patches a few units of bd.iso and puts them back: writes
+# stay in a local overlay, never in the store. The store's settings come as RCLONE_CONFIG_DISCS_*.
 set -euo pipefail
-image="$1" dir=$(dirname "$1") log="$RUNNER_TEMP/open-disc.log"
-mkdir -p "$dir"
-setsid nbdfuse "$image" [ nbdkit --exit-with-parent -t 64 --filter=cow curl "$(cat "$2")" connections=64 timeout=300 ] \
-  >"$log" 2>&1 </dev/null &
-for _ in $(seq 60); do [ -s "$image" ] && break; sleep 1; done
-[ -s "$image" ] || { sed -E 's#https?://[^ ]*#<address>#g' "$log"; echo "::error title=Disc not opened::$(basename "$image")"; exit 1; }
-# One request takes some 60 ms to the store and back, so a sequential read needs many under way at once.
-dev=$(mountpoint -d "$dir")
-echo 65536 | sudo tee "/sys/class/bdi/$dev/read_ahead_kb" >/dev/null
-echo 512 | sudo tee "/sys/fs/fuse/connections/${dev#*:}/max_background" >/dev/null || true
-echo "$(basename "$image"): $(stat -c %s "$image") bytes; reading 2 GiB: $(dd if="$image" of=/dev/null bs=4M count=512 2>&1 | tail -1)"
+version=v1.76.1 arch=$(dpkg --print-architecture) store="$RUNNER_TEMP/store" log="$RUNNER_TEMP/open-disc.log"
+case "$arch" in
+  amd64) sum=4518e2fe43af85d241153f03e85e0fc16f52d89c07425fc500cfa23b8b59d108 ;;
+  arm64) sum=9265560cfed1f2aad3f1db645cc807df1d635e7d0db276343f1f5d3dd94b9163 ;;
+esac
+curl -fsS --retry 3 -o "$RUNNER_TEMP/rclone.deb" "https://downloads.rclone.org/$version/rclone-$version-linux-$arch.deb"
+echo "$sum  $RUNNER_TEMP/rclone.deb" | sha256sum -c -
+sudo apt-get install -y -qq "$RUNNER_TEMP/rclone.deb" fuse3 nbdkit libnbd-bin >/dev/null
+mkdir -p "$store" "$(dirname "$2")"
+rclone mount "discs:$(dirname "$1")" "$store" --read-only --vfs-cache-mode off --vfs-read-chunk-size 8M \
+  --vfs-read-chunk-size-limit 8M --vfs-read-chunk-streams 16 --buffer-size 0 --no-modtime --daemon --log-file "$log"
+setsid nbdfuse "$2" [ nbdkit --exit-with-parent --filter=cow file "$store/$(basename "$1")" ] >>"$log" 2>&1 </dev/null &
+for _ in $(seq 60); do [ -s "$2" ] && break; sleep 1; done
+[ -s "$2" ] || { tail -5 "$log"; echo "::error title=Disc not opened::$(basename "$2")"; exit 1; }
+echo "$(basename "$2"): $(stat -c %s "$2") bytes; reading 1 GiB: $(dd if="$2" of=/dev/null bs=4M skip=256 count=256 2>&1 | tail -1)"

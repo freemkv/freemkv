@@ -29,6 +29,7 @@ SKIPS = {
     'uhd': ('UHD main-title rip (no fixture', 'A2 UHD m2ts DTS (needs'),
 }
 # What every leg of one run must agree on before their answers count as one.
+REFERENCE_TARGET = 'x86_64-unknown-linux-musl'  # the build the pinned answers come from
 SAME = ('schema', 'run_id', 'target', 'version', 'revisions', 'lock_sha256', 'binary_sha256', 'fixtures',
         'harness', 'hash_method', 'rustc', 'ffmpeg')
 
@@ -181,11 +182,14 @@ def historical_manifest(bucket, spec, target, identity, destination):
     if sha256(destination) != digest:
         raise ValueError(f'historical SHA-256 mismatch: {key}')
     report = json.loads(destination.read_text())
-    for field in ('schema', 'target', 'fixtures', 'harness', 'hash_method', 'rustc', 'ffmpeg'):
-        if report.get(field) != identity[field]:
+    # The compiler must be the same release; the machine it ran on may differ, as the target may.
+    compiler = lambda text: [line for line in str(text).splitlines() if not line.startswith('host: ')]
+    for field in ('schema', 'fixtures', 'harness', 'hash_method', 'rustc', 'ffmpeg'):
+        old, new = report.get(field), identity[field]
+        if (compiler(old) != compiler(new)) if field == 'rustc' else (old != new):
             raise ValueError(f'historical {field} differs for {spec["version"]} {target}; '
                              'create a new pinned media history epoch before comparing')
-    if (report.get('version') != spec['version'] or
+    if (report.get('version') != spec['version'] or report.get('target') != target or
             report.get('revisions') != spec['revisions'] or
             report.get('suite_exit') != 0 or not report.get('artifacts')):
         raise ValueError(f'invalid historical result: {key}')
@@ -295,7 +299,7 @@ def compare_with_history(args, discs, every_disc):
     comparisons = {}
     for entry in history:
         old_version = entry['version']
-        old = historical_manifest(args.bucket, entry, candidate['target'], candidate,
+        old = historical_manifest(args.bucket, entry, REFERENCE_TARGET, candidate,
                                   args.out / old_version / 'manifest.json')['artifacts']
         expected = entry['expected_differences']
         if not every_disc:

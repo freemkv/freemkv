@@ -144,8 +144,8 @@ hashes as the last release": Windows is covered by the hosted `ci.yml` and
 | `cli-matrix (linux)` | puts the four answers together and compares them with the pinned release manifests |
 
 **One leg per disc.** An image and its rip together need up to 110 GB, more than
-a machine can lend. A leg opens its image in place over HTTPS (`open-disc.sh`), so
-only the rip is on disk, and ends itself before it uses too much of it
+a machine can lend. A leg copies a DVD or HD DVD image, but reads a Blu-ray or UHD
+image in place over the network (`open-disc.sh`), so that only the rip is on disk, and ends itself before it uses too much of it
 (`disk-watch.sh`). The suite names every check it skips for a missing disc;
 `media_history.py` accepts a leg only if it skipped exactly the other discs'
 checks, so together the legs skip nothing. The checks without a disc run in every
@@ -179,7 +179,10 @@ and release-profile suites, the Windows build, CLI integration, the GUI gate)
 is green. The legs start after `plan-media` and `build-cli`, on the qa sign-off
 dispatch, never on a push. `trial=true` (qa or dev) runs them without recording
 evidence, history or tags, all of them or some:
-`gh workflow run qa.yml --ref dev -f trial=true -f discs='["dvd"]'`.
+`gh workflow run qa.yml --ref dev -f trial=true -f discs='["dvd"]'`. With
+`-f machine=ubuntu-24.04` (or `ubuntu-24.04-arm`) a trial runs on GitHub's machines.
+The legs run the arm64 CLI; the pinned answers were made with the x86_64 one, so a
+green comparison also says that the two agree.
 
 **Release comparisons run the candidate once.** `tests/media-baseline.json`
 pins SHA-256 digests for the historical manifests in the same bucket as the

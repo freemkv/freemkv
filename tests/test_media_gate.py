@@ -656,7 +656,7 @@ class Evidence:
         for leg in mg.legs(policy):
             job = next(j for j in self.jobs if j['name'] == mg.leg_job(leg))
             job.update(runner_name=self.ev['legs'][leg]['runner_name'],
-                       labels=['self-hosted', 'linux-x86', 'dispatch:ram=6G'])
+                       labels=['self-hosted', 'linux-arm', 'dispatch:ram=6G'])
         self.error = None
         self.tags = None
         # What run RUN_ID's own plan-media uploaded: the candidate it planned (no legs yet).
@@ -761,7 +761,7 @@ class DecideTests(unittest.TestCase):
             'record failed': lambda e: e.job('record-media-evidence').update(conclusion='cancelled'),
             'rogue runner': lambda e: [e.job('disc (bd)').update(runner_name='GitHub Actions 12'),
                                        e.ev['legs']['bd'].update(runner_name='GitHub Actions 12')],
-            'another machine class': lambda e: e.job('disc (bd)').update(labels=['self-hosted', 'linux-arm']),
+            'another machine class': lambda e: e.job('disc (bd)').update(labels=['self-hosted', 'linux-x86']),
             'rustc != TC': lambda e: e.ev['legs']['bd'].update(rustc_release='1.98.2'),
             'gnu target': lambda e: e.ev['legs']['bd'].update(target='x86_64-unknown-linux-gnu'),
             'no C toolchain': lambda e: e.ev['legs']['bd'].pop('c_toolchain'),

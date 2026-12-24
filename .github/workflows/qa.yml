@@ -38,10 +38,10 @@ on:
         description: 'With trial: only these discs, as JSON, e.g. ["dvd"].'
         type: string
         default: ''
-      hosted:
-        description: With trial, on GitHub's machines instead of our own.
-        type: boolean
-        default: false
+      machine:
+        description: 'With trial: a GitHub machine instead of our own, ubuntu-24.04 or ubuntu-24.04-arm.'
+        type: string
+        default: ''
       skip_media:
         description: Skip the full discs. qa is red if it was required (unproven).
         type: boolean
@@ -94,7 +94,7 @@ jobs:
           path: freemkv
           persist-credentials: false
       - name: Some of the discs are a trial only
-        if: (inputs.discs != '' || inputs.hosted) && !inputs.trial
+        if: (inputs.discs != '' || inputs.machine != '') && !inputs.trial
         run: |
           echo "::error title=Not a trial::a sign-off needs every disc, on our own machine."
           exit 1
@@ -255,13 +255,14 @@ jobs:
   build-cli:
     needs: [plan-media]
     if: needs.plan-media.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    # The processor of the legs' machine.
+    runs-on: ${{ inputs.trial && inputs.machine || 'ubuntu-24.04-arm' }}
     timeout-minutes: 30
     permissions:
       contents: read
       actions: write
     env:
-      TARGET: x86_64-unknown-linux-musl
+      TARGET: ${{ inputs.trial && inputs.machine == 'ubuntu-24.04' && 'x86_64' || 'aarch64' }}-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: freemkv, persist-credentials: false }
@@ -295,7 +296,7 @@ jobs:
       - name: Provision the build toolchain
         run: |
           set -euo pipefail
-          sudo apt-get update -qq && sudo apt-get install -y -qq build-essential musl-tools
+          bash freemkv/.github/scripts/install-linux-deps.sh build-essential musl-tools
           bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml "$TARGET"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: media-plan, path: media-plan }
@@ -365,11 +366,11 @@ jobs:
     if: needs.plan-media.outputs.run == 'true'
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.trial && inputs.hosted && '4' || '1') }}
+      max-parallel: ${{ fromJSON(inputs.trial && inputs.machine && '4' || '1') }}
       matrix:
         disc: ${{ fromJSON(inputs.trial && inputs.discs || needs.plan-media.outputs.legs) }}
     # Our own machine, and never for a pull request: this workflow runs on pushes to qa and by hand.
-    runs-on: ${{ fromJSON(inputs.trial && inputs.hosted && '["ubuntu-24.04"]' || '["self-hosted","linux-x86","dispatch:ram=6G","dispatch:cpu=4"]') }}
+    runs-on: ${{ fromJSON(inputs.trial && inputs.machine && format('["{0}"]', inputs.machine) || '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]') }}
     timeout-minutes: 90
     permissions:
       contents: read
@@ -381,8 +382,7 @@ jobs:
       - name: Tools
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg python3 python3-venv libbluray-bin nbdkit libnbd-bin
+          bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin
           ffprobe -version | head -1
           bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
           python3 -m venv "$RUNNER_TEMP/venv"
@@ -400,8 +400,9 @@ jobs:
           set -euo pipefail
           mkdir ci
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:HARNESS_KEY -in media-cli/suite.enc | tar -C ci -xz
-      # The planned pins: the small files are copied and verified, the image is opened in place.
-      - name: Fetch the small fixtures and open the disc
+      # The planned pins. The small files and the images that fit are copied and verified; a Blu-ray or
+      # a UHD disc is read in place, so that only its rip takes disk.
+      - name: Get the disc
         env:
           B: ${{ secrets.FMKV_DISCS_BUCKET }}
           AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
@@ -409,15 +410,21 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
           AWS_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          RCLONE_CONFIG_DISCS_TYPE: s3
+          RCLONE_CONFIG_DISCS_PROVIDER: Cloudflare
+          RCLONE_CONFIG_DISCS_ENDPOINT: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          RCLONE_CONFIG_DISCS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          RCLONE_CONFIG_DISCS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
         run: |
           set -euo pipefail
-          jq -e '.inputs.externals.fixtures | select(has("error") | not)' media-plan/evidence.json > fixtures.json
-          jq 'with_entries(select(.value.size < 1000000000))' fixtures.json > small.json
-          fetch() { "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py "$@" --bucket "$B"; }
-          fetch fetch --manifest small.json --dest isos
-          (umask 077; fetch url --manifest fixtures.json --keys "$DISC.iso" --out "$RUNNER_TEMP/address")
-          sed 's/^/::add-mask::/' "$RUNNER_TEMP/address"; echo
-          bash freemkv/.github/scripts/open-disc.sh "$PWD/isos/disc/$DISC.iso" "$RUNNER_TEMP/address"
+          jq -e --arg disc "$DISC.iso" '.inputs.externals.fixtures | select(has("error") | not)
+            | with_entries(select(.value.size < 1000000000 or (.key == $disc and .value.size < 20000000000)))' \
+            media-plan/evidence.json > copy.json
+          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest copy.json --dest isos --workers 32
+          mkdir -p isos/disc
+          if [ -f "isos/$DISC.iso" ]; then mv "isos/$DISC.iso" isos/disc/; else
+            bash freemkv/.github/scripts/open-disc.sh "$B/$DISC.iso" "$PWD/isos/disc/$DISC.iso"
+          fi
       - name: Run the CLI acceptance suite on this disc
         env:
           FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
@@ -440,7 +447,7 @@ jobs:
           FMKV_BD_DAMAGE_PATCH="$I/bd-aacs-damage.patch.json" FMKV_KEYDB="$I/keydb.cfg" \
             python3 freemkv/tests/media_history.py --disc "$DISC" --binary media-cli/freemkv \
               --harness ci/scripts/cli-acceptance.sh --plan-directory media-plan \
-              --target x86_64-unknown-linux-musl --out "answers/$DISC"
+              --target "$(jq -r .target media-cli/build.json)" --out "answers/$DISC"
           rc=$?
           kill "$watch" 2>/dev/null
           echo "most disk used by this leg: $(cat "$RUNNER_TEMP/peak") GiB"

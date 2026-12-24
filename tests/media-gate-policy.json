@@ -36,7 +36,7 @@
   "closure_roots": ["ureq", "mimalloc", "libc", "tempfile"],
   "closure_skip": ["freemkv-unlock", "freemkv-i18n"],
   "runner_name_re": "^dispatcher-[0-9a-f]{12}-[0-9]+$",
-  "runner_labels": ["self-hosted", "linux-x86"],
+  "runner_labels": ["self-hosted", "linux-arm"],
   "discs": ["dvd", "hddvd", "bd", "uhd"],
   "harness": {"repository": "freemkv/freemkv-ci", "sha": "d84cebe85373b0fdbd21d1cc75eff9705004f9b9"},
   "fixtures": {

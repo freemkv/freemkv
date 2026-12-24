@@ -1117,7 +1117,8 @@ def read_evidence(ref, request):
     return out + [tag]
 
 
-MEDIA_TARGET = 'x86_64-unknown-linux-musl'
+# What the legs run. Their answers do not depend on the processor: the pinned ones are x86_64's.
+MEDIA_TARGET = 'aarch64-unknown-linux-musl'
 
 
 def legs(policy):

@@ -90,9 +90,10 @@ class StructureTests(unittest.TestCase):
         disc = self.jobs['disc']
         # GitHub's machines only for a trial, which records nothing; else ours, one leg at a time,
         # so that other work on that machine comes in between.
-        hosted = 'fromJSON(inputs.trial && inputs.hosted && '
+        hosted = 'fromJSON(inputs.trial && inputs.machine && '
         self.assertEqual(disc['strategy']['max-parallel'], '${{ ' + hosted + "'4' || '1') }}")
-        ours = re.fullmatch(r"\$\{\{ " + re.escape(hosted) + r"'\[\"ubuntu-24\.04\"\]' \|\| '(.*)'\) \}\}", disc['runs-on'])
+        self.assertTrue(disc['runs-on'].startswith('${{ ' + hosted))
+        ours = re.search(r"\|\| '(\[.*\])'\) \}\}$", disc['runs-on'])
         self.assertTrue(set(POLICY['runner_labels']) <= set(json.loads(ours.group(1))))
         self.assertIn('needs.plan-media.outputs.legs', disc['strategy']['matrix']['disc'])
         self.assertLessEqual(disc['timeout-minutes'], 90)
@@ -100,13 +101,13 @@ class StructureTests(unittest.TestCase):
         self.assertEqual(others, {'disc'})
         self.assertNotIn('pull_request', self.qa[True], 'a stranger must never reach that machine')
 
-    def test_a_leg_watches_its_disk_and_opens_the_image_in_place(self):
+    def test_a_leg_watches_its_disk_and_reads_a_big_image_in_place(self):
         text = steps_text(self.jobs['disc'])
         for script in ('disk-watch.sh', 'open-disc.sh'):
             with self.subTest(script=script):
                 self.assertIn(f'.github/scripts/{script}', text)
                 self.assertEqual(mg.classify('freemkv', f'.github/scripts/{script}', POLICY), 'required')
-        self.assertIn('::add-mask::', text, 'the address of the image must not reach the public log')
+        self.assertIn('--read-only', (ROOT / '.github/scripts/open-disc.sh').read_text())
 
     def test_leg_uploads_survive_reruns(self):
         for job in ('build-cli', 'disc', 'cli-matrix'):
@@ -170,7 +171,7 @@ class StructureTests(unittest.TestCase):
         step = next(s for s in self.jobs['media-verdict']['steps'] if s.get('name') == 'Media verdict')
         self.assertEqual(step['env']['TRIAL'], '${{ inputs.trial }}')
         guard = next(s for s in self.jobs['plan-media']['steps'] if s.get('name') == 'Some of the discs are a trial only')
-        self.assertEqual(guard['if'], "(inputs.discs != '' || inputs.hosted) && !inputs.trial")
+        self.assertEqual(guard['if'], "(inputs.discs != '' || inputs.machine != '') && !inputs.trial")
         self.assertIn('exit 1', guard['run'])
         self.assertIn('-f sign_off=true', plan['env']['SKIP_REASON'])
 

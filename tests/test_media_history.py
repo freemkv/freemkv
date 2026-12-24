@@ -148,6 +148,14 @@ class ComparisonTests(unittest.TestCase):
                 dest = Path(directory) / 'manifest.json'
                 self.assertEqual(history.historical_manifest('bucket', spec, report['target'],
                                                              identity, dest)['artifacts'], report['artifacts'])
+                for rustc, same in (('rustc\nhost: aarch64-unknown-linux-gnu', True), ('rustc 2', False)):
+                    with self.subTest(rustc=rustc):
+                        other = dict(identity, rustc=rustc, target='arm')
+                        if same:
+                            history.historical_manifest('bucket', spec, report['target'], other, dest)
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'historical rustc differs'):
+                                history.historical_manifest('bucket', spec, report['target'], other, dest)
                 changed = dict(identity, ffmpeg='different ffmpeg')
                 with self.assertRaisesRegex(ValueError, 'historical ffmpeg differs'):
                     history.historical_manifest('bucket', spec, report['target'], changed, dest)
