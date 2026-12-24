@@ -1051,6 +1051,7 @@ fn close_releases_the_held_drive() {
 }
 
 // A fresh scan as [`fresh`]'s, off a drive that first shows `see` each command.
+#[cfg(unix)]
 fn seen(fx: &Fx, see: impl Fn(&[u8]) + Send + 'static) -> OpenScan {
     let (t, _fake) = FakeTransport::new();
     let sees = move |c: &[u8]| {

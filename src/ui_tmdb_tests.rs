@@ -544,6 +544,7 @@ fn a_pick_of_the_other_kind_gives_way_to_the_match() {
     app.tmdb_opened();
     settle(&mut app);
     app.dispatch(crate::ui::Cmd::SearchTmdb);
+    app.search_tmdb("Fargo");
     settle(&mut app);
     app.pick_tmdb(0);
     app.set_detail_kind(1);

@@ -2893,6 +2893,7 @@ fn start_fetches_the_episode_names_of_the_discs_season() {
         roster: vec![0, 1],
         ..Default::default()
     };
+    naming.operator.title = "Show".into();
     naming.operator.season = Some(2);
     let asked = std::cell::RefCell::new(Vec::new());
     let ask = AskTmdb {
