@@ -1,5 +1,5 @@
-//! The disc page's controls over the title tree: the details (Name, Year, and for TV
-//! Season, Disc and First episode, then the TMDB match and the file name, from
+//! The disc page's controls over the title tree: the details (Name, Year, and unless it is a
+//! Movie Season, Disc and First episode, then the TMDB match and the file name, from
 //! `DetailsView`), and one row of four equal choosers,
 //! Kind, Titles, Audio and Subtitles (Kind from `DetailsView`, the rest from `PickView`).
 //! Each chooser opens a popover below its own column, leaving the tree where it is. A choice
@@ -270,14 +270,14 @@ fn labelled(label: &str, entry: &gtk::Entry) -> gtk::Box {
 /// The square the match's poster is fitted into, in points.
 const POSTER: i32 = 56;
 
-/// The disc details: one line of Name and Year, then Season, Disc and First episode while the
-/// effective kind is TV; under it the TMDB match, its poster, the search button and the name
+/// The disc details: one line of Name and Year, then Season, Disc and First episode unless the
+/// Kind is Movie; under it the TMDB match, its poster, the search button and the name
 /// the rip will be saved under.
 pub(super) struct DetailsBar {
     pub widget: gtk::Box,
     entries: Vec<(DetailField, gtk::Entry)>,
-    /// Season, Disc and First episode, each with its label: shown only for TV.
-    tv_fields: Vec<gtk::Box>,
+    /// Season, Disc and First episode, each with its label: hidden for a Movie.
+    numbering: Vec<gtk::Box>,
     poster: gtk::Image,
     /// The poster shown, so it is decoded once.
     poster_shown: RefCell<Option<Poster>>,
@@ -331,12 +331,12 @@ impl DetailsBar {
         entries[0].1.set_hexpand(true);
         line.append(&name_field);
         line.append(&labelled(&year, &entries[1].1));
-        let tv_fields = vec![
+        let numbering = vec![
             labelled(&season, &entries[2].1),
             labelled(&disc, &entries[3].1),
             labelled(&first, &entries[4].1),
         ];
-        for f in &tv_fields {
+        for f in &numbering {
             line.append(f);
         }
 
@@ -364,7 +364,7 @@ impl DetailsBar {
         DetailsBar {
             widget,
             entries,
-            tv_fields,
+            numbering,
             poster,
             poster_shown: RefCell::default(),
             tmdb,
@@ -383,8 +383,8 @@ impl DetailsBar {
                 e.set_text(want);
             }
         }
-        for f in &self.tv_fields {
-            f.set_visible(v.tv);
+        for f in &self.numbering {
+            f.set_visible(v.numbering);
         }
         set_status(&self.tmdb, &v.tmdb, &v.tmdb);
         set_status(&self.saves_as, &v.saves_as, &v.files);

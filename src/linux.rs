@@ -614,18 +614,19 @@ impl Shell {
             };
             let p = path.to_string_lossy().into_owned();
             let me = me.clone();
-            if glue::is_openable_source(&path) {
-                glib::idle_add_local_once(move || me.open_path(&p));
-                true
-            } else {
-                glib::idle_add_local_once(move || {
+            // Whether it is a folder is asked off this thread: a stalled mount can hold it.
+            glib::spawn_future_local(async move {
+                let openable = gio::spawn_blocking(move || glue::is_openable_source(&path)).await;
+                if matches!(openable, Ok(true)) {
+                    me.open_path(&p);
+                } else {
                     me.say(
                         LogKind::Notice,
                         &crate::strings::fmt("gui.log.not_supported", &[("p", &p)]),
-                    )
-                });
-                false
-            }
+                    );
+                }
+            });
+            true
         });
         self.window.add_controller(drop);
     }

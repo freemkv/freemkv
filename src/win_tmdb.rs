@@ -6,8 +6,6 @@ use crate::ui::{DetailsView, Poster, SEARCH_RESULTS, SearchView};
 
 use std::cell::Cell;
 
-const ID_SEARCH_TMDB: u16 = 1026;
-
 fn rect(r: lay::Rect) -> w::RECT {
     w::RECT {
         left: r.x,
@@ -17,7 +15,8 @@ fn rect(r: lay::Rect) -> w::RECT {
     }
 }
 
-/// A poster decoded for painting; Windows' own picture loader reads TMDB's JPEGs.
+/// A poster decoded for painting. Windows' own picture loader reads JPEG, which TMDB serves
+/// nearly every poster as, but not PNG: such an entry shows without a poster here.
 #[derive(Default)]
 struct Picture {
     poster: Option<Poster>,

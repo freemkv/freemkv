@@ -647,12 +647,11 @@ impl TitlesSource {
                     ov.expandItem_expandChildren(Some(&obj), true);
                 }
                 collapse_closed_groups(ov, rows);
-                // `reloadData` keeps the old scroll offset: start at the top, then scroll only as
-                // far as the core's chosen row needs. AppKit keeps a row clear of the header itself.
+                // `reloadData` keeps the old scroll offset: start at the core's first row, the
+                // top (#108). AppKit keeps a row clear of the header itself.
                 if let Some(at) = crate::ui::first_visible_row(rows) {
                     let obj: Retained<AnyObject> =
                         Retained::cast_unchecked(NSNumber::new_usize(at));
-                    ov.scrollRowToVisible(0);
                     ov.scrollRowToVisible(ov.rowForItem(Some(&obj)));
                 }
             }

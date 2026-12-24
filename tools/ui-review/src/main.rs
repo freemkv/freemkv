@@ -15,8 +15,9 @@
 //!
 //! `publish`: `--shots` holds the downloaded artifacts (`gui-gate-linux/en-100/*.png`, …);
 //! `--site` is the branch's work tree, whose run is replaced and whose baseline is kept.
-//! `approve`: the run on the branch becomes the baseline; with `--sha`, only if it is that
-//! commit's run. `--summary` gets a Markdown summary (CI passes `$GITHUB_STEP_SUMMARY`).
+//! `approve`: the run on the branch becomes the baseline of the platforms it captured; with
+//! `--sha`, only if it is that commit's run. `--summary` gets a Markdown summary (CI passes
+//! `$GITHUB_STEP_SUMMARY`).
 //! A changed screen is reported, never an error: the exit code is for broken input only.
 
 mod diff;

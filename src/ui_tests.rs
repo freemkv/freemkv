@@ -4296,6 +4296,62 @@ fn tick_home_until(app: &mut App, done: impl Fn(&App) -> bool) -> bool {
     panic!("the ready screen never updated");
 }
 
+// While the system lists the same drives and each holds what it held, a pass only asks for
+// media; a changed disc or drive list makes it list them in full, once.
+#[test]
+fn the_ready_screens_watch_lists_drives_only_on_a_change() {
+    use std::sync::atomic::AtomicUsize;
+    static LISTED: AtomicUsize = AtomicUsize::new(0);
+    static LOADED: AtomicBool = AtomicBool::new(false);
+    static DRIVES: AtomicUsize = AtomicUsize::new(1);
+    static ANSWERING: AtomicUsize = AtomicUsize::new(1);
+    let watch = HomeWatch {
+        list: || {
+            LISTED.fetch_add(1, Ordering::SeqCst);
+            let mut drives = Vec::new();
+            for i in 0..ANSWERING.load(Ordering::SeqCst) {
+                let mut drive = an_empty_drive().remove(0);
+                drive.device = format!("/dev/sr{i}");
+                drive.present = Some(LOADED.load(Ordering::SeqCst));
+                drives.push(drive);
+            }
+            drives
+        },
+        nodes: || {
+            let drives = DRIVES.load(Ordering::SeqCst);
+            Some((0..drives).map(|i| format!("node{i}")).collect())
+        },
+        present: |source| {
+            assert!(source.starts_with("disc:///dev/sr"), "{source}");
+            Some(LOADED.load(Ordering::SeqCst))
+        },
+    };
+    let seen = HomeSeen::default();
+    let listed = || LISTED.swap(0, Ordering::SeqCst);
+    let mut known = watch.pass(Vec::new(), 0, &seen);
+    assert_eq!((known.len(), listed()), (1, 1));
+    for _ in 0..3 {
+        known = watch.pass(known, 0, &seen);
+    }
+    assert_eq!((known.len(), listed()), (1, 0), "nothing changed");
+    LOADED.store(true, Ordering::SeqCst);
+    known = watch.pass(known, 0, &seen);
+    assert_eq!((known[0].present, listed()), (Some(true), 1), "a new disc");
+    known = watch.pass(known, 0, &seen);
+    assert_eq!(listed(), 0);
+    // A drive the system knows before it answers is listed again until it does.
+    DRIVES.store(2, Ordering::SeqCst);
+    known = watch.pass(known, 0, &seen);
+    ANSWERING.store(2, Ordering::SeqCst);
+    known = watch.pass(known, 0, &seen);
+    assert_eq!((known.len(), listed()), (2, 2), "a new drive");
+    known = watch.pass(known, 0, &seen);
+    assert_eq!(listed(), 0);
+    // Opening or ejecting something since makes the last listing worthless.
+    watch.pass(known, 1, &seen);
+    assert_eq!(listed(), 1);
+}
+
 static HOME_PLUGGED: AtomicBool = AtomicBool::new(false);
 
 fn home_on_a_cable() -> Vec<HomeDrive> {

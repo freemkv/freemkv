@@ -80,8 +80,9 @@ pub fn publish(
     finish(site, info, opt)
 }
 
-/// Make the latest run in `site` the baseline, refusing when it is not the run `expect`
-/// (a commit SHA or its prefix) names. Returns the job summary.
+/// Make the latest run in `site` the baseline of the platforms it captured, refusing when it
+/// is not the run `expect` (a commit SHA or its prefix) names. A platform whose gate uploaded
+/// nothing keeps its baseline. Returns the job summary, with what the run was missing.
 pub fn approve(site: &Path, expect: Option<&str>, opt: Options) -> io::Result<String> {
     let info = read_run(&site.join("run.txt"))?;
     if let Some(want) = expect.filter(|w| !w.is_empty())
@@ -97,10 +98,18 @@ pub fn approve(site: &Path, expect: Option<&str>, opt: Options) -> io::Result<St
         return Err(io::Error::other("the branch holds no run to approve"));
     }
     let baseline = site.join(BASELINE);
-    if baseline.exists() {
-        std::fs::remove_dir_all(&baseline)?;
-    }
+    let before = scan(&baseline, &[])?;
+    let dropped: Vec<Key> = (captures(&before, &baseline).into_iter())
+        .map(|(key, _)| key)
+        .filter(|(platform, name, variant)| {
+            run.contains_key(platform) && !capture_path(site, platform, variant, name).exists()
+        })
+        .collect();
     for (platform, by_name) in &run {
+        let old = baseline.join(platform);
+        if old.exists() {
+            std::fs::remove_dir_all(old)?;
+        }
         for (name, variants) in by_name {
             for variant in variants {
                 let from = capture_path(site, platform, variant, name);
@@ -111,7 +120,21 @@ pub fn approve(site: &Path, expect: Option<&str>, opt: Options) -> io::Result<St
         }
     }
     std::fs::write(baseline.join("approved.txt"), run_txt(&info))?;
-    let (summary, _) = finish(site, &info, opt)?;
+    let (mut summary, _) = finish(site, &info, opt)?;
+    for platform in before.keys().filter(|p| !run.contains_key(*p)) {
+        let _ = writeln!(
+            summary,
+            "\n{} was not in this run: its approved baseline is kept.",
+            platform_title(platform)
+        );
+    }
+    if !dropped.is_empty() {
+        summary.push_str("\nNot in this run, so no longer in the baseline:\n\n");
+        for ((platform, name), variants) in by_screen(&dropped) {
+            let (platform, variants) = (platform_title(&platform), variants.join(", "));
+            let _ = writeln!(summary, "- {platform} · {name} ({variants})");
+        }
+    }
     Ok(summary)
 }
 
