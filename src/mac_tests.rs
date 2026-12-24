@@ -156,6 +156,8 @@ fn every_action_selector_this_shell_defines_is_wired_to_something() {
     // anything a user can reach, and the tests' own assembled needles
     // are not declarations.
     let src = &src[..src.find("#[cfg(test)]").unwrap_or(src.len())];
+    // The TMDB row and window build their controls in a file of their own.
+    let controls = format!("{src}{}", include_str!("mac_tmdb.rs"));
     let decl = format!("{}{}", "#[unsafe(me", "thod(on");
 
     let mut orphans = Vec::new();
@@ -167,7 +169,7 @@ fn every_action_selector_this_shell_defines_is_wired_to_something() {
         let name = &rest[..end];
         // Built at run time for the same reason as `decl`.
         let target = format!("{}{}{}", "sel!(on", name, ":)");
-        if !src.contains(&target) {
+        if !controls.contains(&target) {
             orphans.push(format!("on{name}:"));
         }
     }

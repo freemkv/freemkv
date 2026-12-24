@@ -13,7 +13,7 @@ use std::cell::RefCell;
 
 #[path = "ui_tmdb.rs"]
 mod tmdb_match;
-pub use tmdb_match::{Poster, SEARCH_RESULTS, SearchRow, SearchView, TmdbLabels, tmdb_labels};
+pub use tmdb_match::{Poster, SEARCH_RESULTS, SearchView, tmdb_labels};
 
 // ── the title tree ────────────────────────────────────────────────────────
 
