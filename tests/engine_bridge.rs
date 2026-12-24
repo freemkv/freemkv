@@ -233,39 +233,14 @@ fn every_title_is_distinguishable_and_indices_are_canonical() {
     assert!(idx.windows(2).all(|w| w[0] < w[1]), "indices out of order");
 }
 
+// A decrypted-folder rip extracts into a per-disc SUBDIR, never into the output folder itself
+// (which once collided with ~/Movies).
 #[test]
-fn decrypted_folder_extraction_guards_a_populated_subdir() {
-    // A decrypted-folder rip extracts into a per-disc SUBDIR (never dest_dir
-    // itself, which once collided with ~/Movies). --force gates that subdir
-    // only when populated; ordinary file output is never gated.
-    let base = std::env::temp_dir().join(format!("fmkv_force_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&base);
-
-    // The target is a per-disc subdir, not the destination itself.
+fn a_decrypted_folder_has_a_subfolder_of_its_own() {
     assert_eq!(
         engine::extract_target("/out", "MOVIE_LABEL"),
         std::path::Path::new("/out/MOVIE_LABEL"),
     );
-
-    // A fresh (missing) subdir is always writable.
-    let fresh = base.join("BRAND_NEW");
-    assert!(
-        engine::folder_writable(&fresh, false).is_ok(),
-        "a fresh subdir must accept an extraction"
-    );
-
-    // A populated subdir needs force.
-    std::fs::create_dir_all(&fresh).unwrap();
-    std::fs::write(fresh.join("existing.txt"), b"x").unwrap();
-    assert!(
-        engine::folder_writable(&fresh, false).is_err(),
-        "unpacking into a populated subdir needs --force"
-    );
-    assert!(
-        engine::folder_writable(&fresh, true).is_ok(),
-        "force overrides it"
-    );
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 // The key strip must never claim a key the disc doesn't have: a VID-only

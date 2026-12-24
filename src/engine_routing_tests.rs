@@ -2739,3 +2739,256 @@ fn an_image_has_its_own_mapfile_wherever_a_replacement_stops() {
         }
     }
 }
+
+// Nothing says beforehand what the library will call a container's tracks, so any that are in
+// the folder count: a second conversion leaves them, edited or not, and takes a folder.
+#[test]
+fn a_second_conversion_to_track_files_never_replaces_the_first_ones() {
+    let dir = scratch_dir("container-tracks");
+    let (src, out) = (dir.join("clip.mpg"), dir.join("out"));
+    crate::lossy::mpg_source_fixture(&src);
+    let tracks = || convert(&src, &out, "Selected titles → separate track files", false);
+    let (res, state) = tracks();
+    assert!(res.is_ok(), "{res:?} {:?}", state.lines.lock().unwrap());
+    let first = files_in(&out);
+    assert!(!first.is_empty());
+    for name in &first {
+        std::fs::write(out.join(name), "edited").unwrap();
+    }
+    let (res, state) = tracks();
+    assert!(res.is_ok(), "{res:?} {:?}", state.lines.lock().unwrap());
+    for name in &first {
+        let now = std::fs::read(out.join(name)).unwrap();
+        assert!(now == b"edited", "{name} was replaced");
+    }
+    assert_eq!(files_in(&out.join("t01 (2)")), first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A disc of one title with a track of every kind, called `playlist` on the disc.
+fn disc_with_tracks(playlist: &str) -> libfreemkv::Disc {
+    use libfreemkv::{Codec, LabelQualifier, Stream, SubtitleStream, VideoStream};
+    let subtitle = |pid, codec| {
+        Stream::Subtitle(SubtitleStream {
+            pid,
+            codec,
+            language: "eng".into(),
+            forced: false,
+            qualifier: LabelQualifier::None,
+            codec_data: None,
+        })
+    };
+    let mut disc = disc_of(1);
+    disc.volume_id = "FILM".into();
+    let title = &mut disc.titles[0];
+    title.playlist = playlist.into();
+    title.streams = vec![
+        Stream::Video(VideoStream {
+            pid: 0x1011,
+            codec: Codec::Mpeg2,
+            resolution: libfreemkv::Resolution::R576i,
+            frame_rate: libfreemkv::FrameRate::F25,
+            hdr: libfreemkv::HdrFormat::Sdr,
+            color_space: libfreemkv::ColorSpace::Bt470bg,
+            display_aspect: None,
+            secondary: false,
+            label: Default::default(),
+            measured_cicp: None,
+        }),
+        Stream::Audio(libfreemkv::AudioStream {
+            pid: 0x1100,
+            codec: Codec::Ac3,
+            channels: libfreemkv::AudioChannels::Stereo,
+            language: "eng".into(),
+            sample_rate: libfreemkv::SampleRate::S48,
+            secondary: false,
+            purpose: libfreemkv::LabelPurpose::Normal,
+            label: Default::default(),
+        }),
+        subtitle(0x1200, Codec::Pgs),
+        subtitle(0x20, Codec::DvdSub),
+    ];
+    title.codec_privates = vec![None; title.streams.len()];
+    title.chapters = vec![libfreemkv::disc::Chapter {
+        time_secs: 0.0,
+        name: "1".into(),
+    }];
+    disc
+}
+
+// `holds_tracks` keeps a copy of the library's naming: every file the library itself writes for
+// a title's tracks is known by its name alone.
+#[test]
+fn every_file_the_library_writes_for_a_title_is_known_as_its_track() {
+    for playlist in ["00800.mpls", "A:B?.MPLS", ""] {
+        let disc = disc_with_tracks(playlist);
+        let dir = scratch_dir("library-tracks");
+        let out = dir.join("out");
+        let url = format!("demux://{}/", out.display());
+        let mut sink = libfreemkv::output(&url, &disc.titles[0], None).expect("the track sink");
+        for (track, pts) in [(0, 1_000_000_000), (1, 1_010_000_000)] {
+            let frame = libfreemkv::PesFrame {
+                track,
+                pts,
+                keyframe: true,
+                data: vec![0x55; 64],
+                duration_ns: None,
+                discard_padding_ns: 0,
+                source: None,
+                coding: None,
+            };
+            sink.write(&frame).expect("a frame");
+        }
+        sink.finish().expect("the tracks");
+        let files = files_in(&out);
+        // Video, audio, PGS, VobSub's two files and the chapters.
+        assert_eq!(files.len(), 6, "{files:?}");
+        assert!(files.iter().any(|f| f.contains("DELAY")), "{files:?}");
+        for file in &files {
+            let alone = dir.join("alone");
+            let _ = std::fs::remove_dir_all(&alone);
+            std::fs::create_dir_all(&alone).unwrap();
+            std::fs::write(alone.join(file), "").unwrap();
+            let known = super::holds_tracks(&alone, Some(&disc), Some(0));
+            assert!(known, "{playlist:?}: {file}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// The library names tracks after the playlist and never after the disc.
+#[test]
+fn a_file_named_after_the_label_is_not_taken_for_a_track() {
+    let disc = disc_with_tracks("00800.mpls");
+    let dir = scratch_dir("label-tracks");
+    std::fs::write(dir.join("FILM t00 AVC.h264"), "").unwrap();
+    assert!(!super::holds_tracks(&dir, Some(&disc), Some(0)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Pressed before the disc page had an answer, Start fetches the match's episode names for
+// itself: of the season the disc is, and only when the page did not already have them.
+#[test]
+fn start_fetches_the_episode_names_of_the_discs_season() {
+    use freemkv_engine::metadata::{MediaKind, tmdb::Episode};
+    let dir = scratch_dir("start-season");
+    let disc = disc_of(4);
+    let mut r = req();
+    r.dest_dir = dir.to_string_lossy().into_owned();
+    r.titles = vec![0, 1];
+    r.title_ids = disc.titles.iter().map(TitleIdentity::of).collect();
+    let named_pilot = || {
+        vec![Episode {
+            number: 1,
+            name: "Pilot".into(),
+            runtime_min: 0,
+        }]
+    };
+    let mut naming = TvNamingRequest {
+        api_key: "KEY".into(),
+        roster: vec![0, 1],
+        ..Default::default()
+    };
+    naming.operator.season = Some(2);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let ask = AskTmdb {
+        lookup: &|_| Some(tmdb_entry("Show", 2004, MediaKind::Tv)),
+        season: &|id, season| {
+            asked.borrow_mut().push((id, season));
+            named_pilot()
+        },
+    };
+    let names = |r: &RipRequest| {
+        let sink = UiSink(Arc::new(RunState::default()));
+        naming_plan_with(r, &disc, "DISC", &sink, &ask)
+    };
+    r.tv_naming = Some(naming.clone());
+    let own = names(&r);
+    assert_eq!(named(&own, 0), "Show S02E01 - Pilot");
+    assert_eq!(named(&own, 1), "Show S02E02");
+    assert_eq!(*asked.borrow(), [(7, 2)]);
+    naming.found = Some(tmdb_entry("Show", 2004, MediaKind::Tv));
+    naming.episodes = Some((2, named_pilot()));
+    r.tv_naming = Some(naming);
+    assert_eq!(named(&names(&r), 0), "Show S02E01 - Pilot");
+    assert_eq!(asked.borrow().len(), 1, "asked for what the page had");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// Two discs of one film, the second labelled exactly like the film. A name with the year in
+// it, or the library's, does not come from that label: the first disc's file stays, and the
+// second goes by its label. Only a name the label gives by itself is the disc's own.
+#[test]
+fn a_label_equal_to_the_title_does_not_make_the_titles_file_the_discs_own() {
+    use freemkv_engine::metadata::MediaKind;
+    let heat = || Some(tmdb_entry("Heat", 1995, MediaKind::Movie));
+    let year = "{title} ({year})";
+    let library = "Heat (1995)/Heat (1995)";
+    for (found, organize, template, taken, off, on) in [
+        (heat(), true, "", library, "Heat (1995)/Heat_t1", None),
+        (heat(), true, year, library, "Heat (1995)/Heat_t1", None),
+        (heat(), false, year, "Heat (1995)_t1", "Heat_t1", None),
+        // The label's own names: numbered, or replaced with the switch on.
+        (heat(), false, "", "Heat_t1", "Heat_t1 (2)", Some("Heat_t1")),
+        (
+            None,
+            true,
+            "",
+            "Heat/Heat",
+            "Heat/Heat (2)",
+            Some("Heat/Heat"),
+        ),
+    ] {
+        for force in [false, true] {
+            let what = format!("{taken}, organize {organize}, force {force}");
+            let dir = scratch_dir("label-is-title");
+            let theirs = dir.join(format!("{taken}.mkv"));
+            std::fs::create_dir_all(theirs.parent().unwrap()).unwrap();
+            std::fs::write(&theirs, "first").unwrap();
+            let mut disc = disc_of(4);
+            disc.volume_id = "Heat".into();
+            let mut r = req();
+            r.dest_dir = dir.to_string_lossy().into_owned();
+            r.titles = vec![0];
+            r.filename_template = template.into();
+            r.force = force;
+            r.tv_naming = Some(TvNamingRequest {
+                found: found.clone(),
+                organize,
+                ..Default::default()
+            });
+            let state = Arc::new(RunState::default());
+            let names = naming_plan(&r, &disc, "Heat", &UiSink(state.clone()));
+            let want = on.filter(|_| force);
+            assert_eq!(named(&names, 0), want.unwrap_or(off), "{what}");
+            let replaces = state.replaces.lock().unwrap();
+            assert_eq!(replaces.len(), usize::from(want.is_some()), "{what}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+}
+
+// A name the system will not look for gives way like a taken one, but the log says what the
+// system said, not that such a file exists.
+#[cfg(unix)]
+#[test]
+fn a_name_the_system_refuses_is_not_called_taken() {
+    let dir = scratch_dir("refused-name");
+    // Longer than any file system takes.
+    let title = "x".repeat(300);
+    let refused = std::fs::symlink_metadata(dir.join(format!("{title}_t1.mkv"))).unwrap_err();
+    let film = freemkv_engine::metadata::MediaMetadata {
+        title: title.clone(),
+        ..Default::default()
+    };
+    // The film's name, and an episode's.
+    for (operator, episodes) in [(film, 0), (tv_meta(&title), 1)] {
+        let run = (&[0][..episodes], &[0][..]);
+        let (names, log) = plan_logged(&dir, "DISC", operator, run, "");
+        assert_eq!(named(&names, 0), "DISC_t1", "{log:?}");
+        assert!(!log.iter().any(|l| l.contains("already")), "{log:?}");
+        let said = log.iter().filter(|l| l.contains(&refused.to_string()));
+        assert_eq!(said.count(), 1, "{log:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

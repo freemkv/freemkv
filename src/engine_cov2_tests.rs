@@ -87,7 +87,18 @@ fn rip(
         counted.set(counted.get() + 1);
         session(reopen.clone(), false)
     };
-    TEST_REOPEN.with(|t| *t.borrow_mut() = Some(Box::new(open)));
+    let (res, log) = rip_opening(r, first, &st, Box::new(open));
+    (res, log, asked.get())
+}
+
+// [`rip`] into the run `st`, each title's reopen answered by `open`.
+fn rip_opening(
+    r: &RipRequest,
+    first: &Fx,
+    st: &Arc<RunState>,
+    open: Box<TestReopen>,
+) -> (Result<String, String>, Vec<String>) {
+    TEST_REOPEN.with(|t| *t.borrow_mut() = Some(open));
     let image = first.img.image.clone();
     let scan = move |_: libfreemkv::DeviceTarget,
                      _: Option<libfreemkv::DriveCredentials>,
@@ -95,12 +106,62 @@ fn rip(
     let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_sources(f, || {
-            run_disc_scanning(r, &UiSink(st.clone()), &st, None, scan)
+            run_disc_scanning(r, &UiSink(st.clone()), st, None, scan)
         })
     }));
     TEST_REOPEN.with(|t| *t.borrow_mut() = None);
     let res = res.unwrap_or_else(|p| std::panic::resume_unwind(p));
-    (res, lines(&st), asked.get())
+    (res, lines(st))
+}
+
+// Stopped while its file is being written, a title off the drive leaves what it has: the file
+// stays, and the log and the result say so.
+#[test]
+fn a_title_stopped_in_the_middle_keeps_its_partial_file() {
+    let fx = bd_image_sized(&[(Some(K1), 1600)], 1);
+    let dir = TempDir::new("cov2-partial");
+    let out = dir.path().join("out");
+    let r = req(&out, "MKV", vec![0]);
+    let st = Arc::new(RunState::default());
+    let (start, count) = fx.clip(0);
+    let (stop, written) = (st.clone(), out.clone());
+    // Stop is pressed at the first read of the clip's second half.
+    let halfway = move |c: &[u8]| {
+        let lba = || u32::from_be_bytes([c[2], c[3], c[4], c[5]]);
+        let late =
+            matches!(c[0], 0x28 | 0xA8) && (start + count / 2..start + count).contains(&lba());
+        let begun = || !files_under(&written).is_empty();
+        if late && !stop.cancel.load(Ordering::SeqCst) && begun() {
+            // The titles' writer runs beside the reads: let it open the file and catch up,
+            // and then let the Stop reach the mux before another sector comes.
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            stop.cancel.store(true, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_secs(2));
+        }
+        false
+    };
+    let (t, _fake) = FakeTransport::new();
+    let t = t.with_image(fx.img.image.clone());
+    let mut drive = Some(t.rule(halfway, libfreemkv::test_util::FakeMode::Fault));
+    let open = move || {
+        let t = drive.take().expect("one reopen");
+        let mut s =
+            libfreemkv::DiscSession::from_drive(libfreemkv::Drive::from_transport(Box::new(t)));
+        s.scan(libfreemkv::ScanOptions::default())?;
+        Ok(s)
+    };
+    let (res, log) = rip_opening(&r, &fx, &st, Box::new(open));
+    assert!(st.cancel.load(Ordering::SeqCst), "never read: {res:?}");
+    let files = files_under(&out);
+    assert_eq!(files.len(), 1, "{files:?} {res:?} {log:?}");
+    let kept = format!(
+        "title 1 cancelled — partial output kept: {}/{}",
+        out.display(),
+        files[0].file_name().unwrap().to_string_lossy()
+    );
+    assert!(log.contains(&kept), "{log:?}");
+    let text = res.expect("a Stop is no failure");
+    assert!(text.contains("1 partial file kept"), "{text}");
 }
 
 // `fx`'s image with one byte of its title-key file changed: the same layout, another disc.

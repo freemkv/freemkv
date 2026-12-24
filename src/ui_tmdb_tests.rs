@@ -13,6 +13,15 @@ fn entry(title: &str, year: u16, kind: MediaKind, id: u64) -> TmdbResult {
     }
 }
 
+// The start of a PNG of that size, up to its header; `tag` tells two apart.
+fn png(width: u32, height: u32, tag: u8) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+    png.extend(width.to_be_bytes());
+    png.extend(height.to_be_bytes());
+    png.push(tag);
+    png
+}
+
 // A TMDB with two entries: the film "Heat" and the series "Samurai Champloo".
 fn tmdb(key: &str, ask: &Ask) -> Asked {
     if key != "KEY" {
@@ -32,7 +41,7 @@ fn tmdb(key: &str, ask: &Ask) -> Asked {
             runtime_min: 23,
         }]),
         Ask::Season(..) => Answer::Season(Vec::new()),
-        Ask::Poster(e) => Answer::Poster(Some(vec![u8::from(e.media_type.is_tv())])),
+        Ask::Poster(e) => Answer::Poster(Some(png(154, 231, u8::from(e.media_type.is_tv())))),
         Ask::Key => Answer::KeyAccepted,
     })
 }
@@ -73,7 +82,7 @@ fn opening_a_disc_matches_it_and_names_its_file() {
     settle(&mut app);
     let d = details(&app);
     assert_eq!(d.tmdb, "Matched on TMDB: Heat (1995) · Movie");
-    assert_eq!(d.poster, Some(Arc::new(vec![0])));
+    assert_eq!(d.poster, Some(Arc::new(png(154, 231, 0))));
     assert_eq!(d.saves_as, "Saves as Heat_t1.mkv");
     assert_eq!((d.name.as_str(), d.year.as_str()), ("HEAT", ""));
     assert!(app.log.iter().any(|l| l.text == d.tmdb), "logged");
@@ -183,8 +192,8 @@ fn a_result_picked_from_the_search_sets_name_year_and_kind() {
     );
     assert_eq!(search.results[1].overview, "About Samurai Champloo.");
     // The film and the series share TMDB's number 1 and still have their own posters.
-    assert_eq!(search.results[0].poster, Some(Arc::new(vec![0])));
-    assert_eq!(search.results[1].poster, Some(Arc::new(vec![1])));
+    assert_eq!(search.results[0].poster, Some(Arc::new(png(154, 231, 0))));
+    assert_eq!(search.results[1].poster, Some(Arc::new(png(154, 231, 1))));
     app.pick_tmdb(1);
     assert!(app.view().search.is_none(), "the window is done");
     let d = details(&app);
@@ -489,4 +498,80 @@ fn editing_does_not_hurry_a_busy_tmdb() {
     app.tick();
     settle(&mut app);
     assert!(app.tmdb.season_failed.is_none() && app.tmdb.episodes.is_some());
+}
+
+// The answer to a season request for the name before an edit says nothing about the new name:
+// the retry its failed lookup waits for stays, whether that answer is names or a failure.
+#[test]
+fn a_late_season_answer_leaves_the_new_names_retry_alone() {
+    for late in [Ok(Answer::Season(Vec::new())), Err(Problem::BadKey)] {
+        let mut app = matched("SAMURAI_CHAMPLOO_S1");
+        let (tx, rx) = std::sync::mpsc::channel();
+        (app.tmdb.episodes, app.tmdb.season) = (None, Some((1, 1, rx)));
+        app.tmdb.ask = offline;
+        app.set_detail(DetailField::Name, "HEATX");
+        app.tmdb.due = Some(Instant::now());
+        let until = Instant::now() + Duration::from_secs(10);
+        while app.tmdb.retry_at.is_none() {
+            assert!(Instant::now() < until, "the lookup never failed");
+            app.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let at = app.tmdb.retry_at;
+        tx.send(late).unwrap();
+        app.tick();
+        assert!(app.tmdb.season.is_none(), "answered");
+        assert_eq!((app.tmdb.retry_at, app.tmdb.failures), (at, 1));
+        assert!(details(&app).tmdb.contains("Could not reach TMDB"));
+    }
+}
+
+// The film "Fargo", and the series of that name in the search.
+fn fargo(_: &str, ask: &Ask) -> Asked {
+    Ok(match ask {
+        Ask::Match(_) => Answer::Match(Some(entry("Fargo", 1996, MediaKind::Movie, 1))),
+        Ask::Search(_) => Answer::Search(vec![entry("Fargo", 2014, MediaKind::Tv, 2)]),
+        Ask::Season(..) => Answer::Season(Vec::new()),
+        _ => Answer::Poster(None),
+    })
+}
+
+// A pick the Kind rules out does not stand in the way of the sure match of the right kind.
+#[test]
+fn a_pick_of_the_other_kind_gives_way_to_the_match() {
+    let mut app = keyed("DISC_1", "KEY");
+    app.tmdb.ask = fargo;
+    app.tmdb_opened();
+    settle(&mut app);
+    app.dispatch(crate::ui::Cmd::SearchTmdb);
+    settle(&mut app);
+    app.pick_tmdb(0);
+    app.set_detail_kind(1);
+    app.set_detail(DetailField::Year, "");
+    settle(&mut app);
+    assert_eq!(app.tmdb_entry().map(|e| e.year), Some(1996));
+    let line = details(&app).tmdb;
+    assert_eq!(line, "Matched on TMDB: Fargo (1996) · Movie");
+    // Back to the series, the pick is what names the disc again.
+    app.set_detail_kind(2);
+    assert_eq!(app.tmdb_entry().map(|e| e.year), Some(2014));
+}
+
+fn huge_poster(_: &str, ask: &Ask) -> Asked {
+    match ask {
+        Ask::Poster(_) => Ok(Answer::Poster(Some(png(16_000, 16_000, 0)))),
+        ask => tmdb("KEY", ask),
+    }
+}
+
+// A small file can hold a picture of a gigabyte: no window is given one to decode.
+#[test]
+fn a_poster_of_a_monstrous_size_is_not_shown() {
+    let mut app = keyed("HEAT", "KEY");
+    app.tmdb.ask = huge_poster;
+    app.tmdb_opened();
+    settle(&mut app);
+    let d = details(&app);
+    assert_eq!(d.tmdb, "Matched on TMDB: Heat (1995) · Movie");
+    assert_eq!(d.poster, None);
 }

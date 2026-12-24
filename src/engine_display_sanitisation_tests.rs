@@ -410,3 +410,17 @@ fn chapter_rows_name_only_what_the_disc_names_and_time_each_chapter() {
 fn the_hostile_payload_is_actually_unsafe() {
     assert!(HOSTILE.chars().any(is_unsafe_display_char));
 }
+
+/// The label the Name box starts with, "Saves as" and the files are made of is as clean as the
+/// one the log and the disc row show; a name typed over it still tells apart from it.
+#[test]
+fn the_label_the_files_are_named_after_is_clean_too() {
+    let sc = scanned_from_disc(&hostile_disc(), String::new());
+    assert!(!sc.volume_id.is_empty());
+    let dirty = |s: &str| s.chars().any(is_unsafe_display_char);
+    assert!(!dirty(&sc.volume_id), "{:?}", sc.volume_id);
+    let shown = super::planned_files(None, "MKV", "", &sc.volume_id, &[0]);
+    assert!(!dirty(&shown.files[0]), "{:?}", shown.files);
+    let details = crate::ui::DiscDetails::for_label(&sc.volume_id);
+    assert!(details.operator(&sc.volume_id).title.is_empty());
+}

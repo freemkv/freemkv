@@ -2844,3 +2844,18 @@ fn a_bad_default_audio_language_shows_the_value_too() {
         "{err}"
     );
 }
+
+// Parsed flags can end up in a log line or a failed assertion: `--key-auth`'s value cannot.
+#[test]
+fn parsed_flags_never_print_the_key_token() {
+    let args = ["--key-url", "https://keys.example", "--key-auth", "s3cret"];
+    let flags = parse_flags(&args.map(String::from)).expect("valid flags");
+    let keys = KeyConfig {
+        key_auth: flags.key_auth.clone(),
+        ..Default::default()
+    };
+    assert_eq!(keys.key_auth.as_deref(), Some("s3cret"));
+    for shown in [format!("{flags:?}"), format!("{keys:?}")] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+}

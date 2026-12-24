@@ -787,6 +787,7 @@ fn a_read_only_image_and_its_mapfile_stay_as_they_were() {
         let after = (std::fs::read(&image).unwrap(), std::fs::read(&map).unwrap());
         assert!(before == after, "{:?}", lines(&st));
         assert_eq!(named(dir.path(), "mapfile").len(), 1);
+        assert!(named(dir.path(), "lock").is_empty(), "nothing to guard");
     }
     std::fs::set_permissions(&image, writable).unwrap();
 }
@@ -851,6 +852,7 @@ fn a_stopped_replacement_that_read_nothing_keeps_nothing() {
     assert!(!text.contains("kept"), "{text}");
     let kept = crate::strings::get("stop.progress_kept");
     assert!(!log.contains(&kept), "{log:?}");
+    assert!(named(dir.path(), "lock").is_empty(), "nothing to guard");
 }
 
 /// A crash can leave the earlier image under the name it waited under. The next run says what
@@ -1046,4 +1048,207 @@ fn close_releases_the_held_drive() {
         body.contains("crate::engine::release_held_drive();"),
         "{body}"
     );
+}
+
+// A fresh scan as [`fresh`]'s, off a drive that first shows `see` each command.
+fn seen(fx: &Fx, see: impl Fn(&[u8]) + Send + 'static) -> OpenScan {
+    let (t, _fake) = FakeTransport::new();
+    let sees = move |c: &[u8]| {
+        see(c);
+        false
+    };
+    let t = t
+        .with_image(fx.img.image.clone())
+        .rule(sees, FakeMode::Fault);
+    Box::new(move |_, _, raw| {
+        let drive = libfreemkv::Drive::from_transport(Box::new(t));
+        let mut s = libfreemkv::DiscSession::from_drive(drive);
+        s.scan(libfreemkv::ScanOptions {
+            raw_copy: raw,
+            ..Default::default()
+        })?;
+        Ok(s)
+    })
+}
+
+/// A replaced image moves with the files `SIDECARS` lists, and a removed one takes them along:
+/// the list names every file the engine really leaves beside an image, its undo of the name
+/// change included.
+#[cfg(unix)]
+#[test]
+fn the_list_of_sidecars_names_every_file_the_engine_leaves() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("sidecars");
+    // Once the copy has the image open it is made read-only: the name change that follows can
+    // then neither be written nor taken back, and the engine keeps its undo.
+    let (out, full) = (dir.path().to_path_buf(), fx.img.image.len() as u64);
+    let protect = move |c: &[u8]| {
+        let mut files = files_under(&out);
+        files.retain(|p| is_read(c) && p.extension() == Some("iso".as_ref()));
+        files.retain(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == full));
+        for image in files {
+            let read_only = std::fs::Permissions::from_mode(0o444);
+            let _ = std::fs::set_permissions(image, read_only);
+        }
+    };
+    let r = req(dir.path());
+    let st = Arc::new(RunState::default());
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let res = with_sources(f, || {
+        let scan = seen(&fx, protect);
+        run_disc_scanning(&r, &UiSink(st.clone()), &st, None, scan)
+    });
+    let log = lines(&st);
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    let (image, _) = only_image(dir.path());
+    let root = std::fs::OpenOptions::new().write(true).open(&image).is_ok();
+    // Root writes a read-only file all the same.
+    if root {
+        return;
+    }
+    let name = image.to_string_lossy().into_owned();
+    let mut left: Vec<String> = (files_under(dir.path()).iter())
+        .filter(|p| **p != image)
+        .map(|p| p.to_string_lossy().replacen(&name, "", 1))
+        .collect();
+    left.sort();
+    let mut listed = SIDECARS.map(String::from);
+    listed.sort();
+    assert_eq!(left, listed, "{res:?} {log:?}");
+}
+
+// Gives `fx`'s disc `label`, in 16-bit characters: the volume identifier of every Primary
+// Volume Descriptor (ECMA-167 3/10.1), a d-string whose last byte is its length.
+fn relabel(fx: &mut Fx, label: &str) {
+    let mut id = vec![16u8];
+    id.extend(label.encode_utf16().flat_map(u16::to_be_bytes));
+    let mut changed = 0;
+    for sector in fx.img.image.chunks_mut(2048) {
+        if sector[..2] == [1, 0] && sector[24..].starts_with(b"\x08FIXTURE_DISC") {
+            sector[24..56].fill(0);
+            sector[24..24 + id.len()].copy_from_slice(&id);
+            sector[55] = id.len() as u8;
+            changed += 1;
+        }
+    }
+    assert!(changed > 0, "the fixture has no volume identifier");
+}
+
+/// A label can hold characters that hide, or turn round the text after them. No image and no
+/// title file gets one into its name.
+#[test]
+fn a_label_puts_no_invisible_character_into_a_file_name() {
+    let mut fx = bd_image(&[Some(K1)], 1);
+    relabel(&mut fx, "HE\u{202e}A\u{200b}T");
+    let dir = TempDir::new("invisible-label");
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    assert_eq!(only_image(dir.path()).1, "HEAT");
+    let (res, st) = drive_rip(&fx, dir.path(), to_titles);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    assert_eq!(named(dir.path(), "mkv"), ["HEAT_t1.mkv"]);
+}
+
+/// A version before that one left a stopped copy under the label as the disc has it. It is
+/// still gone on with, where it is.
+#[test]
+fn a_stopped_copy_under_the_labels_old_name_is_still_resumed() {
+    const LABEL: &str = "HE\u{202e}AT";
+    let mut fx = bd_image(&[Some(K1)], 1);
+    relabel(&mut fx, LABEL);
+    let dir = TempDir::new("old-label");
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    let (image, _) = only_image(dir.path());
+    let old = dir.path().join(format!("{LABEL}.iso"));
+    if image != old {
+        std::fs::rename(&image, &old).unwrap();
+        std::fs::rename(fe::mapfile_path_for(&image), fe::mapfile_path_for(&old)).unwrap();
+    }
+    let whole = without_clip(&fx, &old, fe::SectorStatus::NonTried);
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    assert_eq!(only_image(dir.path()).0, old);
+    assert!(std::fs::read(&old).unwrap() == whole, "not finished");
+}
+
+// Whether `res` and the line `st` has on title 1 both give `kind` as the reason, in words.
+fn says_why(res: Result<String, String>, st: &Arc<RunState>, kind: std::io::ErrorKind) {
+    let why = describe_failure(None, kind);
+    let text = res.expect_err("the title has no file");
+    assert!(text.contains(&why), "{text}");
+    let log = lines(st);
+    let line = log.iter().find(|l| l.starts_with("Title 1: "));
+    assert_eq!(line, Some(&format!("Title 1: {why}")), "{log:?}");
+}
+
+/// A title of a multi-pass rip whose file cannot be made ends with the system's reason, on the
+/// result page and in the log.
+#[test]
+fn a_staged_title_whose_file_cannot_be_made_says_why() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("no-file");
+    // No file system takes this name.
+    let long = "x".repeat(400);
+    let (res, st) = drive_rip(&fx, dir.path(), |r| {
+        to_titles(r);
+        r.filename_template = long.clone();
+    });
+    let refused = std::fs::File::create_new(dir.path().join(format!("{long}_t1.mkv")));
+    says_why(res, &st, refused.unwrap_err().kind());
+}
+
+/// The same for a library folder that somebody else made and this user may not write to.
+#[cfg(unix)]
+#[test]
+fn a_library_folder_without_permission_is_named_as_the_reason() {
+    use freemkv_engine::metadata::{MediaKind, tmdb::TmdbResult};
+    use std::os::unix::fs::PermissionsExt;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("no-permission");
+    let folder = dir.path().join("Heat (1995)");
+    std::fs::create_dir(&folder).unwrap();
+    let mode = |m| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o555);
+    // Root writes there all the same.
+    if std::fs::File::create(folder.join("probe")).is_ok() {
+        return;
+    }
+    let (res, st) = drive_rip(&fx, dir.path(), |r| {
+        to_titles(r);
+        r.tv_naming = Some(TvNamingRequest {
+            found: Some(TmdbResult {
+                title: "Heat".into(),
+                year: 1995,
+                poster_url: String::new(),
+                overview: String::new(),
+                media_type: MediaKind::Movie,
+                tmdb_id: 1,
+            }),
+            organize: true,
+            ..Default::default()
+        });
+    });
+    mode(0o755);
+    says_why(res, &st, std::io::ErrorKind::PermissionDenied);
+}
+
+/// A drive's bring-up and scan can take a minute on a damaged disc. Those a rip makes need a
+/// live drive, so this reads the wiring: none is out of the Stop button's reach.
+#[test]
+fn every_scan_a_rip_makes_listens_to_stop() {
+    for (name, src) in [
+        ("engine.rs", include_str!("engine.rs")),
+        ("rip_keys.rs", include_str!("rip_keys.rs")),
+    ] {
+        let code = src.lines().filter(|l| !l.trim_start().starts_with("//"));
+        for line in code {
+            let mut scans = line.split(concat!("fe::", "open_scan")).skip(1);
+            assert!(
+                scans.all(|rest| rest.starts_with("_with")),
+                "{name}: {line}"
+            );
+        }
+    }
 }
