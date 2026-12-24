@@ -791,6 +791,90 @@ fn a_read_only_image_and_its_mapfile_stay_as_they_were() {
     std::fs::set_permissions(&image, writable).unwrap();
 }
 
+/// A Stop before anything was read brings the image that was to be replaced back, and no text
+/// speaks of a partial ISO or of progress that was kept: the ISO there is the earlier one.
+#[test]
+fn a_stopped_replacement_that_read_nothing_keeps_nothing() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("replace-nothing");
+    let (res, st) = drive_rip(&fx, dir.path(), |_| {});
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    let (image, _) = only_image(dir.path());
+    let map = fe::mapfile_path_for(&image);
+    let before = (std::fs::read(&image).unwrap(), std::fs::read(&map).unwrap());
+
+    let mut r = req(dir.path());
+    (r.raw, r.force, r.multipass, r.max_passes) = (true, true, true, 1);
+    let st = Arc::new(RunState::default());
+    // Stop is pressed at the first sector the new copy wants, and no sector can be read.
+    let (stop, aside) = (st.clone(), image.with_extension("replaced.iso"));
+    let copying = move |c: &[u8]| {
+        let copying = is_read(c) && aside.exists();
+        if copying {
+            stop.cancel.store(true, Ordering::SeqCst);
+        }
+        copying
+    };
+    let unreadable = libfreemkv::scsi::ScsiSense {
+        sense_key: 0x03,
+        asc: 0x11,
+        ascq: 0x00,
+    };
+    let mode = FakeMode::Sense {
+        sense: unreadable,
+        progress: None,
+    };
+    let (t, _fake) = FakeTransport::new();
+    let t = t.with_image(fx.img.image.clone()).rule(copying, mode);
+    let scan: OpenScan = Box::new(move |_, _, raw| {
+        let drive = libfreemkv::Drive::from_transport(Box::new(t));
+        let mut s = libfreemkv::DiscSession::from_drive(drive);
+        s.scan(libfreemkv::ScanOptions {
+            raw_copy: raw,
+            ..Default::default()
+        })?;
+        Ok(s)
+    });
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let res = with_sources(f, || {
+        run_disc_scanning(&r, &UiSink(st.clone()), &st, None, scan)
+    });
+    let log = lines(&st);
+    assert!(
+        st.cancel.load(Ordering::SeqCst),
+        "never read: {res:?} {log:?}"
+    );
+    let after = (std::fs::read(&image).unwrap(), std::fs::read(&map).unwrap());
+    assert!(before == after, "{res:?} {log:?}");
+    only_image(dir.path());
+    let text = res.expect_err("nothing was copied");
+    assert!(!text.contains("kept"), "{text}");
+    let kept = crate::strings::get("stop.progress_kept");
+    assert!(!log.contains(&kept), "{log:?}");
+}
+
+/// A crash can leave the earlier image under the name it waited under. The next run says what
+/// it is and leaves it alone.
+#[test]
+fn a_left_over_replaced_image_is_named_and_left_alone() {
+    let fx = bd_image(&[Some(K1)], 1);
+    for force in [false, true] {
+        let dir = TempDir::new("left-over");
+        let (res, st) = drive_rip(&fx, dir.path(), |_| {});
+        assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+        let (image, _) = only_image(dir.path());
+        let left = image.with_extension("replaced.iso");
+        let name = left.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(!lines(&st).iter().any(|l| l.contains(&name)));
+        std::fs::write(&left, b"an earlier image").unwrap();
+        let (res, st) = drive_rip(&fx, dir.path(), |r| r.force = force);
+        assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+        let said = lines(&st).iter().filter(|l| l.contains(&name)).count();
+        assert_eq!(said, 1, "force {force}: {:?}", lines(&st));
+        assert_eq!(std::fs::read(&left).unwrap(), b"an earlier image");
+    }
+}
+
 /// "Keep ISO" may take the raw image that is there for its own: it is only read, or its
 /// missing sectors are filled in. It is not emptied and not deleted, with the switch on or off.
 #[test]
