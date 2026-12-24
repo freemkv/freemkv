@@ -108,6 +108,8 @@ class StructureTests(unittest.TestCase):
                 self.assertIn(f'.github/scripts/{script}', text)
                 self.assertEqual(mg.classify('freemkv', f'.github/scripts/{script}', POLICY), 'required')
         self.assertIn('--read-only', (ROOT / '.github/scripts/open-disc.sh').read_text())
+        get = next(s for s in self.jobs['disc']['steps'] if s.get('name') == 'Get the disc')
+        self.assertIn("|| '40M'", get['env']['RCLONE_BWLIMIT'], 'others use that line too')
 
     def test_leg_uploads_survive_reruns(self):
         for job in ('build-cli', 'disc', 'cli-matrix'):

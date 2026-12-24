@@ -382,6 +382,7 @@ jobs:
       - name: Tools
         run: |
           set -euo pipefail
+          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh "$([ "$DISC" = uhd ] && echo 56 || echo 38)" "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
           bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin
           ffprobe -version | head -1
           bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
@@ -400,8 +401,8 @@ jobs:
           set -euo pipefail
           mkdir ci
           openssl enc -d -aes-256-cbc -pbkdf2 -pass env:HARNESS_KEY -in media-cli/suite.enc | tar -C ci -xz
-      # The planned pins. The small files and the images that fit are copied and verified; a Blu-ray or
-      # a UHD disc is read in place, so that only its rip takes disk.
+      # The planned pins: the small files are copied and verified. The disc comes over a line that others
+      # use too, so on our own machines it takes less than half of it.
       - name: Get the disc
         env:
           B: ${{ secrets.FMKV_DISCS_BUCKET }}
@@ -410,6 +411,7 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
           AWS_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          RCLONE_BWLIMIT: ${{ inputs.trial && inputs.machine && 'off' || '40M' }}
           RCLONE_CONFIG_DISCS_TYPE: s3
           RCLONE_CONFIG_DISCS_PROVIDER: Cloudflare
           RCLONE_CONFIG_DISCS_ENDPOINT: ${{ secrets.FMKV_DISCS_ENDPOINT }}
@@ -417,14 +419,10 @@ jobs:
           RCLONE_CONFIG_DISCS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
         run: |
           set -euo pipefail
-          jq -e --arg disc "$DISC.iso" '.inputs.externals.fixtures | select(has("error") | not)
-            | with_entries(select(.value.size < 1000000000 or (.key == $disc and .value.size < 20000000000)))' \
-            media-plan/evidence.json > copy.json
-          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest copy.json --dest isos --workers 32
-          mkdir -p isos/disc
-          if [ -f "isos/$DISC.iso" ]; then mv "isos/$DISC.iso" isos/disc/; else
-            bash freemkv/.github/scripts/open-disc.sh "$B/$DISC.iso" "$PWD/isos/disc/$DISC.iso"
-          fi
+          jq -e '.inputs.externals.fixtures | select(has("error") | not) | with_entries(select(.value.size < 1000000000))' \
+            media-plan/evidence.json > small.json
+          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest small.json --dest isos
+          bash freemkv/.github/scripts/open-disc.sh "$B/$DISC.iso" "$PWD/isos/disc/$DISC.iso"
       - name: Run the CLI acceptance suite on this disc
         env:
           FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
@@ -436,7 +434,6 @@ jobs:
             exit 1
           fi
           chmod +x media-cli/freemkv
-          bash freemkv/.github/scripts/disk-watch.sh 56 "$RUNNER_TEMP/peak" & watch=$!
           export TMPDIR="$RUNNER_TEMP" FMKV_PYTHON=/usr/bin/python3 I="$PWD/isos"
           FMKV_MEDIA_CHECKS="$PWD/freemkv/tests/media_checks.py" \
           FMKV_DVD_ISO="$I/disc/dvd.iso" FMKV_BD_ISO="$I/disc/bd.iso" \
@@ -449,8 +446,7 @@ jobs:
               --harness ci/scripts/cli-acceptance.sh --plan-directory media-plan \
               --target "$(jq -r .target media-cli/build.json)" --out "answers/$DISC"
           rc=$?
-          kill "$watch" 2>/dev/null
-          echo "most disk used by this leg: $(cat "$RUNNER_TEMP/peak") GiB"
+          cat "$RUNNER_TEMP/disk.log"; echo "most disk used by this leg: $(cat "$RUNNER_TEMP/peak") GiB"
           exit $rc
       - name: Leg identity
         run: |

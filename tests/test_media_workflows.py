@@ -1089,16 +1089,18 @@ class SuiteDiagnosticsTests(unittest.TestCase):
 
     def test_a_failed_disc_still_reports_its_disk_and_its_exit(self):
         files = {'media-cli/freemkv': '',
-                 'freemkv/tests/media_history.py': 'print("  FAIL dvd remux", flush=True)\nraise SystemExit(3)\n',
-                 'freemkv/.github/scripts/disk-watch.sh': 'exec sleep 60\n'}
+                 'media-cli/build.json': '{"target": "t"}',
+                 'freemkv/tests/media_history.py': 'print("  FAIL dvd remux", flush=True)\nraise SystemExit(3)\n'}
         scratch = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, scratch)
         (Path(scratch) / 'peak').write_text('41\n')
+        (Path(scratch) / 'disk.log').write_text('::error title=Too much disk::\n')
         env = {'FMKV_KEY_URL': 'u', 'FMKV_KEY_AUTH': 'a', 'DISC': 'dvd', 'RUNNER_TEMP': scratch}
         result, _ = self.run_suite('qa.yml', 'Run the CLI acceptance suite on this disc', 'linux', files, env)
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn('FAIL dvd remux', result.stdout)
         self.assertIn('most disk used by this leg: 41 GiB', result.stdout)
+        self.assertIn('Too much disk', result.stdout)
 
     def test_hash_matrix_suite_failure_still_records(self):
         files = {'freemkv/tests/cli-integration.sh': 'echo "h  a.mkv" >> "$FMKV_HASHES"\nexit 4\n'}
