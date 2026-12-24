@@ -691,6 +691,142 @@ fn an_unfinished_whole_disc_image_is_resumed() {
     assert!(std::fs::read(&image).unwrap() == whole, "not finished");
 }
 
+// Leaves the raw `image` as a copy that never got title 1's clip, `status` in its mapfile. Its
+// last byte is changed, so that an image read again from the start shows. What it holds once
+// the clip is read into it.
+fn without_clip(fx: &Fx, image: &std::path::Path, status: fe::SectorStatus) -> Vec<u8> {
+    let (start, count) = fx.clip(0);
+    let (at, len) = (start as usize * 2048, count as usize * 2048);
+    let mut whole = std::fs::read(image).unwrap();
+    assert!(at + len < whole.len(), "the last byte is not the clip's");
+    *whole.last_mut().unwrap() ^= 0xFF;
+    let mut part = whole.clone();
+    part[at..at + len].fill(0);
+    std::fs::write(image, part).unwrap();
+    let mut map = fe::Mapfile::load(&fe::mapfile_path_for(image)).unwrap();
+    map.record(at as u64, len as u64, status).unwrap();
+    map.flush().unwrap();
+    whole
+}
+
+/// Unreadable sectors are unfinished work, not a finished copy: with the switch on or off
+/// another run keeps what was read, and with passes to spare it reads the rest.
+#[test]
+fn an_image_with_unreadable_sectors_is_gone_on_with_in_place() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for (force, passes) in [(false, 0), (true, 0), (false, 2), (true, 2)] {
+        let what = format!("force {force}, passes {passes}");
+        let dir = TempDir::new("unreadable-image");
+        let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let (image, _) = only_image(dir.path());
+        let whole = without_clip(&fx, &image, fe::SectorStatus::Unreadable);
+        let damaged = std::fs::read(&image).unwrap();
+        let (res, st) = drive_rip(&fx, dir.path(), |r| {
+            r.raw = true;
+            r.force = force;
+            r.multipass = passes > 0;
+            r.max_passes = passes;
+        });
+        only_image(dir.path());
+        let want = if passes > 0 { whole } else { damaged };
+        assert!(
+            std::fs::read(&image).unwrap() == want,
+            "{what}: {res:?} {:?}",
+            lines(&st)
+        );
+        let map = fe::Mapfile::load(&fe::mapfile_path_for(&image)).unwrap();
+        assert_eq!(map.stats().bytes_unreadable == 0, passes > 0, "{what}");
+    }
+}
+
+/// An unfinished image has its full length from the start. A shorter file beside its mapfile
+/// is something else, which the engine would empty: it is numbered past.
+#[test]
+fn an_image_shorter_than_its_mapfile_is_not_gone_on_with() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("short-image");
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    let (image, label) = only_image(dir.path());
+    without_clip(&fx, &image, fe::SectorStatus::NonTried);
+    std::fs::write(&image, b"something else").unwrap();
+    let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    assert_eq!(std::fs::read(&image).unwrap(), b"something else");
+    let images = [format!("{label} (2).iso"), format!("{label}.iso")];
+    assert_eq!(named(dir.path(), "iso"), images);
+}
+
+/// An image to be replaced that cannot be written stays, with its own mapfile.
+#[test]
+fn a_read_only_image_and_its_mapfile_stay_as_they_were() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("read-only-image");
+    let (res, st) = drive_rip(&fx, dir.path(), |_| {});
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    let (image, _) = only_image(dir.path());
+    let map = fe::mapfile_path_for(&image);
+    let before = (std::fs::read(&image).unwrap(), std::fs::read(&map).unwrap());
+    let writable = std::fs::metadata(&image).unwrap().permissions();
+    let mut read_only = writable.clone();
+    read_only.set_readonly(true);
+    std::fs::set_permissions(&image, read_only).unwrap();
+    // Root writes it all the same.
+    if std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .is_err()
+    {
+        let (res, st) = drive_rip(&fx, dir.path(), |r| {
+            r.raw = true;
+            r.force = true;
+        });
+        assert!(res.is_err(), "{res:?} {:?}", lines(&st));
+        only_image(dir.path());
+        let after = (std::fs::read(&image).unwrap(), std::fs::read(&map).unwrap());
+        assert!(before == after, "{:?}", lines(&st));
+        assert_eq!(named(dir.path(), "mapfile").len(), 1);
+    }
+    std::fs::set_permissions(&image, writable).unwrap();
+}
+
+/// "Keep ISO" may take the raw image that is there for its own: it is only read, or its
+/// missing sectors are filled in. It is not emptied and not deleted, with the switch on or off.
+#[test]
+fn a_kept_raw_image_is_only_read_or_filled_in() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for (force, damaged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("force {force}, damaged {damaged}");
+        let dir = TempDir::new("kept-image");
+        let (res, st) = drive_rip(&fx, dir.path(), |r| r.raw = true);
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        let (image, _) = only_image(dir.path());
+        let whole = without_clip(&fx, &image, fe::SectorStatus::Unreadable);
+        if !damaged {
+            let map = fe::mapfile_path_for(&image);
+            std::fs::write(&image, &whole).unwrap();
+            let mut map = fe::Mapfile::load(&map).unwrap();
+            let len = whole.len() as u64;
+            map.record(0, len, fe::SectorStatus::Finished).unwrap();
+            map.flush().unwrap();
+        }
+        let (res, st) = drive_rip(&fx, dir.path(), |r| {
+            to_titles(r);
+            r.keep_iso = true;
+            r.max_passes = 2;
+            r.force = force;
+        });
+        assert!(res.is_ok(), "{what}: {res:?} {:?}", lines(&st));
+        only_image(dir.path());
+        assert!(
+            std::fs::read(&image).unwrap() == whole,
+            "{what}: read again from the start"
+        );
+        assert_eq!(named(dir.path(), "mkv").len(), 1, "{what}");
+    }
+}
+
 /// The ready screen's check of its drives, which can outlive the ready screen, asks the
 /// registry about another drive and leaves the one held for Start open.
 #[test]

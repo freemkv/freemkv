@@ -1005,10 +1005,10 @@ fn overwrite_on_replaces_a_containers_own_file_only() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// With the switch on, episodes replace their own files when the disc says which episodes it
-// holds. A disc that does not is taken for the first one, and must not replace that one's.
+// An episode is named after the show and numbered by a guess, so a file of that name can be
+// another disc's: the label takes over, whatever the switch and the disc details say.
 #[test]
-fn overwrite_on_replaces_episodes_only_when_their_numbers_are_the_discs_own() {
+fn a_taken_episode_name_goes_to_the_label_with_the_switch_on_too() {
     let names = |force: bool, disc: Option<u16>, first: Option<u16>| {
         let dir = scratch_dir("overwrite-episodes");
         for taken in ["Show S01E01.mkv", "Show_t4.mkv"] {
@@ -1032,13 +1032,38 @@ fn overwrite_on_replaces_episodes_only_when_their_numbers_are_the_discs_own() {
         let _ = std::fs::remove_dir_all(&dir);
         [0, 1, 3].map(|idx| named(&names, idx).to_string())
     };
-    // The extra's title name is taken, so it goes back to the label either way.
-    let own = ["Show S01E01", "Show S01E02", "SHOW_B_t4"];
-    assert_eq!(names(true, Some(1), None), own);
-    assert_eq!(names(true, None, Some(1)), own);
-    let labels = ["SHOW_B_t1", "SHOW_B_t2", "SHOW_B_t4"];
-    assert_eq!(names(true, None, None), labels);
-    assert_eq!(names(false, Some(1), None), labels);
+    for force in [false, true] {
+        for (disc, first) in [(Some(1), None), (None, Some(1)), (None, None)] {
+            assert_eq!(
+                names(force, disc, first),
+                ["SHOW_B_t1", "SHOW_B_t2", "SHOW_B_t4"],
+                "{force} {disc:?} {first:?}"
+            );
+        }
+    }
+}
+
+// A disc folder is not unpacked into itself: that would replace the files it is reading.
+#[test]
+fn a_disc_folder_is_never_unpacked_into_itself() {
+    let dir = scratch_dir("folder-itself");
+    std::fs::create_dir_all(dir.join("DISC/BDMV")).unwrap();
+    std::fs::write(dir.join("DISC/BDMV/index.bdmv"), "disc").unwrap();
+    let mut r = req();
+    r.format = "Whole disc → decrypted folder".into();
+    assert!(matches!(out_kind(&r.format), OutKind::DecryptedFolder));
+    r.dest_dir = dir.to_string_lossy().into_owned();
+    for source in ["DISC", "DISC/BDMV/../BDMV"] {
+        for force in [false, true] {
+            r.source = dir.join(source).to_string_lossy().into_owned();
+            r.force = force;
+            let sink = UiSink(Arc::new(RunState::default()));
+            let own = vec![(0, "DISC".to_string())];
+            let names = super::number_names(&r, own, None, super::Taken::default(), &sink);
+            assert_eq!(named(&names, 0), "DISC (2)", "{source} {force}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // A run that ended before it wrote anything leaves its name free: started again, it is not
