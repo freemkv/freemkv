@@ -919,6 +919,77 @@ fn a_container_rip_never_overwrites_its_own_source() {
     assert_eq!(kept, before, "the source was rewritten");
 }
 
+// The result and log of converting the MPG `src` to `format` in `out`.
+fn convert(
+    src: &std::path::Path,
+    out: &std::path::Path,
+    format: &str,
+    stop: bool,
+) -> (Result<String, String>, Arc<RunState>) {
+    let mut r = req();
+    r.source = src.to_string_lossy().into_owned();
+    r.dest_dir = out.to_string_lossy().into_owned();
+    r.format = format.into();
+    let state = Arc::new(RunState::default());
+    state
+        .cancel
+        .store(stop, std::sync::atomic::Ordering::SeqCst);
+    (run_stream(&r, &UiSink(state.clone()), &state), state)
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<String> {
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let mut names: Vec<String> = entries
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+// A container takes its own name, which a disc's title or another container may have had, in
+// another case too. The progress page shows the name it got.
+#[test]
+fn a_container_never_replaces_a_file_that_is_already_there() {
+    let dir = scratch_dir("container-numbered");
+    let (src, out) = (dir.join("gladiator.mpg"), dir.join("out"));
+    crate::lossy::mpg_source_fixture(&src);
+    std::fs::create_dir_all(&out).unwrap();
+    std::fs::write(out.join("Gladiator_t1.mpg"), "earlier").unwrap();
+    for n in [2, 3] {
+        let (res, state) = convert(&src, &out, "Selected titles → MPG", false);
+        assert!(res.is_ok(), "{res:?}");
+        let name = format!("gladiator_t1 ({n}).mpg");
+        assert!(files_in(&out).contains(&name), "{:?}", files_in(&out));
+        let shown = state.output_target.lock().unwrap().clone();
+        assert!(shown.is_some_and(|t| t.ends_with(&name)));
+    }
+    assert_eq!(files_in(&out).len(), 3);
+    let kept = std::fs::read_to_string(out.join("Gladiator_t1.mpg")).unwrap();
+    assert_eq!(kept, "earlier");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A run that ended before it wrote anything leaves its name free: started again, it is not
+// numbered. MP4 cannot hold the clip's MPEG-2.
+#[test]
+fn a_run_that_wrote_nothing_leaves_its_name_free() {
+    let dir = scratch_dir("name-free");
+    let (src, out) = (dir.join("clip.mpg"), dir.join("out"));
+    crate::lossy::mpg_source_fixture(&src);
+    let (failed, _) = convert(&src, &out, "Selected titles → MP4", false);
+    assert!(failed.is_err(), "{failed:?}");
+    let (stopped, _) = convert(&src, &out, "Selected titles → MPG", true);
+    assert!(
+        files_in(&out).is_empty(),
+        "{:?} {stopped:?}",
+        files_in(&out)
+    );
+    let (done, _) = convert(&src, &out, "Selected titles → MPG", false);
+    assert!(done.is_ok(), "{done:?}");
+    assert_eq!(files_in(&out), ["clip_t1.mpg"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // D4 parity: a mux that fails before its output opens prints no pre-mux note, in the GUI
 // as in the CLI (pipe.rs `a_mux_that_fails_before_open_prints_no_note`).
 #[test]

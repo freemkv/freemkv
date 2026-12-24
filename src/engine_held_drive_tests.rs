@@ -438,6 +438,43 @@ fn presence_asks_the_held_drive_and_the_disc_leaving_releases_it() {
     assert_eq!(fake.live_handles(), 0);
 }
 
+/// A multi-pass rip stages an image beside its titles and deletes it afterwards. An image of
+/// that name that no rip left unfinished is somebody's: neither written over nor deleted.
+#[test]
+fn staging_never_touches_an_image_that_was_already_there() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let calls = Calls::default();
+    let (held, set, _fake) = open(&fx, &calls);
+    let label = match held.disc.volume_id.as_str() {
+        "" => "disc".to_string(),
+        id => sanitize_label(id),
+    };
+    let dir = TempDir::new("held-staging");
+    let image = dir.path().join(format!("{label}.iso"));
+    std::fs::write(&image, b"a whole-disc copy").unwrap();
+    let mut r = req(dir.path());
+    r.format = "MKV".into();
+    r.multipass = true;
+    r.titles = vec![0];
+    r.seed = Some(set);
+    let st = Arc::new(RunState::default());
+    let f = factory(&[(Answer::Keydb, &[K1, K2])], &calls);
+    let res = with_sources(f, || {
+        run_disc_scanning(&r, &UiSink(st.clone()), &st, Some(held), |_, _, _| {
+            panic!("Start opened the drive")
+        })
+    });
+    assert!(res.is_ok(), "{res:?} {:?}", lines(&st));
+    assert_eq!(std::fs::read(&image).unwrap(), b"a whole-disc copy");
+    let left = files_under(dir.path());
+    let count = |ext: &str| {
+        let is = |p: &&std::path::PathBuf| p.extension() == Some(ext.as_ref());
+        left.iter().filter(is).count()
+    };
+    assert_eq!(count("iso"), 1, "its own staging is gone: {left:?}");
+    assert_eq!(count("mkv"), 1, "{left:?}");
+}
+
 /// The ready screen's check of its drives, which can outlive the ready screen, asks the
 /// registry about another drive and leaves the one held for Start open.
 #[test]

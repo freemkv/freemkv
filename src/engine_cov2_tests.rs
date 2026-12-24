@@ -42,6 +42,25 @@ fn lines(st: &Arc<RunState>) -> Vec<String> {
     st.lines.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+// A title muxed live off the drive never replaces the file of an earlier rip.
+#[test]
+fn a_second_live_rip_is_numbered() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("cov2-numbered");
+    let out = dir.path().join("out");
+    let r = req(&out, "MKV", vec![0]);
+    let (res, log, _) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    let first = files_under(&out).pop().expect("the title");
+    std::fs::write(&first, b"an earlier rip").unwrap();
+    let (res, log, _) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    assert_eq!(std::fs::read(&first).unwrap(), b"an earlier rip");
+    let stem = first.file_stem().unwrap().to_string_lossy();
+    let second = out.join(format!("{stem} (2).mkv"));
+    assert!(second.is_file(), "{:?} {log:?}", files_under(&out));
+}
+
 // A drive serving `image`, scanned with no key call.
 fn session(image: Vec<u8>, raw: bool) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
     let (t, _fake) = FakeTransport::new();
