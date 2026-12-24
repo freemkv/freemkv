@@ -369,8 +369,9 @@ jobs:
       max-parallel: ${{ fromJSON(inputs.trial && inputs.machine && '4' || '1') }}
       matrix:
         disc: ${{ fromJSON(inputs.trial && inputs.discs || needs.plan-media.outputs.legs) }}
+    # The labels say what a leg needs; a machine without that much free disk does not take it.
     # Our own machine, and never for a pull request: this workflow runs on pushes to qa and by hand.
-    runs-on: ${{ fromJSON(inputs.trial && inputs.machine && format('["{0}"]', inputs.machine) || '["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4"]') }}
+    runs-on: ${{ fromJSON(inputs.trial && inputs.machine && format('["{0}"]', inputs.machine) || format('["self-hosted","linux-arm","dispatch:ram=6G","dispatch:cpu=4","dispatch:disk={0}"]', matrix.disc == 'uhd' && '55G' || '38G')) }}
     timeout-minutes: 90
     permissions:
       contents: read

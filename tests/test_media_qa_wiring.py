@@ -93,8 +93,10 @@ class StructureTests(unittest.TestCase):
         hosted = 'fromJSON(inputs.trial && inputs.machine && '
         self.assertEqual(disc['strategy']['max-parallel'], '${{ ' + hosted + "'4' || '1') }}")
         self.assertTrue(disc['runs-on'].startswith('${{ ' + hosted))
-        ours = re.search(r"\|\| '(\[.*\])'\) \}\}$", disc['runs-on'])
-        self.assertTrue(set(POLICY['runner_labels']) <= set(json.loads(ours.group(1))))
+        ours = json.loads(re.search(r"\|\| format\('(\[.*\])', ", disc['runs-on']).group(1))
+        self.assertTrue(set(POLICY['runner_labels']) <= set(ours))
+        self.assertIn('dispatch:disk={0}', ours)
+        self.assertIn("matrix.disc == 'uhd' && '55G' || '38G'", disc['runs-on'])
         self.assertIn('needs.plan-media.outputs.legs', disc['strategy']['matrix']['disc'])
         self.assertLessEqual(disc['timeout-minutes'], 90)
         others = {n for n, j in self.jobs.items() if 'self-hosted' in (j.get('runs-on') or [])}
