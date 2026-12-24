@@ -103,11 +103,14 @@ impl<'a> DriveSetup<'a> {
     fn verdict(&self, again: &libfreemkv::Disc, route: Option<libfreemkv::BusRoute>) -> Rescan {
         use libfreemkv::BusRoute::{Firmware, HostCert};
         let hash = |disc: &libfreemkv::Disc| disc.aacs.as_ref().map(|a| a.disc_hash.clone());
-        // Without AACS there is no hash: the label and the size then tell discs apart.
-        if hash(again) != hash(self.disc)
-            || again.volume_id != self.disc.volume_id
-            || again.capacity_sectors != self.disc.capacity_sectors
-        {
+        let (was, is) = (self.disc.capacity_sectors, again.capacity_sectors);
+        let same = match (hash(self.disc), hash(again)) {
+            (Some(was), Some(is)) => was == is,
+            // Without AACS, or with its key file unread this once, the label and the size tell;
+            // a drive that did not say gives the size 0.
+            _ => again.volume_id == self.disc.volume_id && (was == is || was == 0 || is == 0),
+        };
+        if !same {
             return Rescan::Refused("the drive holds another disc".into());
         }
         // A scan that no longer sees the bus encryption would not say that its key is missing.
@@ -284,10 +287,11 @@ impl ServerPassHost<'_> {
             return; // The engine ends the pass before it reads.
         }
         let drive = &mut self.session.drive;
-        // E1000 is libfreemkv's answer for a drive that came back without its setup.
+        // E1000 is libfreemkv's answer for a drive that came back without its setup. Sector 256,
+        // the UDF anchor, is one the scan has read.
         let needed = (lost && self.setup.bus_encrypted)
             || matches!(
-                drive.read(0, 1, &mut [0u8; 2048], false),
+                drive.read(256, 1, &mut [0u8; 2048], false),
                 Err(libfreemkv::Error::DeviceNotFound { .. })
             );
         if !needed {
