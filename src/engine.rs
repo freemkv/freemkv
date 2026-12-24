@@ -3988,7 +3988,7 @@ fn goes_on(path: &std::path::Path, ours: &dyn Fn(&fe::Mapfile) -> bool) -> bool 
 // What the engine keeps beside an image: its mapfile, and the undo of its name change.
 const SIDECARS: [&str; 2] = [".mapfile", ".names-undo"];
 
-fn sidecar(image: &std::path::Path, ext: &str) -> std::path::PathBuf {
+fn beside(image: &std::path::Path, ext: &str) -> std::path::PathBuf {
     let mut path = image.as_os_str().to_os_string();
     path.push(ext);
     path.into()
@@ -4011,18 +4011,18 @@ fn remove_image(image: &std::path::Path) -> std::io::Result<()> {
     remove_if_there(image)?;
     SIDECARS
         .iter()
-        .try_for_each(|ext| remove_if_there(&sidecar(image, ext)))
+        .try_for_each(|ext| remove_if_there(&beside(image, ext)))
 }
 
 // Copies the sidecars of the image `from` to where `to` will have them, onto disk.
 fn copy_sidecars(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     use std::io::Write;
     for ext in SIDECARS {
-        let bytes = match std::fs::read(sidecar(from, ext)) {
+        let bytes = match std::fs::read(beside(from, ext)) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             bytes => bytes?,
         };
-        let to = sidecar(to, ext);
+        let to = beside(to, ext);
         if std::fs::read(&to).is_ok_and(|there| there == bytes) {
             continue;
         }
@@ -4065,7 +4065,7 @@ fn set_aside(place: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
         std::fs::OpenOptions::new().write(true).open(place)?;
     }
     let free = |image: &std::path::PathBuf| {
-        !is_there(image) && !SIDECARS.iter().any(|ext| is_there(&sidecar(image, ext)))
+        !is_there(image) && !SIDECARS.iter().any(|ext| is_there(&beside(image, ext)))
     };
     let mut names = (1..=u32::MAX).map(|n| waiting_name(place, n));
     let kept = names.find(free).ok_or(std::io::ErrorKind::AlreadyExists)?;
