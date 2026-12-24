@@ -5138,9 +5138,9 @@ fn number_names(
     }
 }
 
-/// Whether a run's track files replace what has their names. The library names them after the
-/// playlist, and many discs have a `00800.mpls`: so only with "Overwrite existing files" on, in
-/// an output folder that itself is named after this disc, or this container.
+/// Whether a run's track files replace what has their names. From an image the library can name
+/// them after the playlist, and many discs have a `00800.mpls`: so only with "Overwrite existing
+/// files" on, in an output folder that itself is named after this disc, or this container.
 fn tracks_replace(req: &RipRequest, label: &str) -> bool {
     let folder = std::path::Path::new(&req.dest_dir).file_name();
     req.force && folder.is_some_and(|folder| folder == sanitize_label(label).as_str())
@@ -5171,15 +5171,16 @@ fn holds_tracks(
         };
         name.chars().map(safe).collect::<String>().to_lowercase() + " "
     };
-    // The title's playlist, or "title" for one without.
-    let known: Option<String> = disc.map(|disc| {
+    // Its meta title, its volume id or the title's playlist, by the source; "title" without any.
+    let bases: Option<Vec<String>> = disc.map(|disc| {
         let title = idx.and_then(|idx| disc.titles.get(idx));
-        let playlist = title.map_or("", |title| title.playlist.as_str());
-        base(if playlist.is_empty() {
-            "title"
-        } else {
-            playlist
-        })
+        (disc.meta_title.iter())
+            .chain([&disc.volume_id])
+            .chain(title.map(|title| &title.playlist))
+            .filter(|name| !name.is_empty())
+            .map(|name| base(name))
+            .chain([base("title")])
+            .collect()
     });
     let numbered_track = |name: &str| {
         name.match_indices(" t").any(|(at, _)| {
@@ -5193,7 +5194,8 @@ fn holds_tracks(
         .flatten()
         .any(|e| {
             let name = e.file_name().to_string_lossy().to_lowercase();
-            let ours = (known.as_ref()).is_none_or(|base| name.starts_with(base));
+            let ours =
+                (bases.as_ref()).is_none_or(|all| all.iter().any(|base| name.starts_with(base)));
             ours && (name.ends_with(" chapters.xml") || numbered_track(&name))
         })
 }

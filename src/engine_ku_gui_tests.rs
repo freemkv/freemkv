@@ -539,8 +539,9 @@ fn overwrite_on_replaces_the_files_of_the_same_disc() {
     }
 }
 
-// From an image the library names tracks after the playlist, and many discs have a `00800.mpls`: in a folder
-// that is not named after this one they may be another's, so there the switch changes nothing.
+// From an image the library names tracks after the playlist, and many discs have a `00800.mpls`:
+// in a folder that is not named after this one they may be another's, so the switch changes
+// nothing there.
 #[test]
 fn overwrite_on_never_replaces_the_tracks_of_another_disc() {
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
