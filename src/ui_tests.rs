@@ -5576,7 +5576,7 @@ fn a_folder_holding_a_disc_tree_opens_as_itself() {
         std::fs::create_dir(root.path().join(tree)).unwrap();
         let path = root.path().to_str().unwrap();
         assert_eq!(
-            disc_folder_root(root.path()).as_deref(),
+            read_disc_folder_root(root.path()).unwrap().as_deref(),
             Some(root.path()),
             "{tree}"
         );
@@ -5614,7 +5614,7 @@ fn a_folder_that_is_not_a_disc_tree_is_refused_with_a_notice() {
     std::fs::create_dir(root.path().join("Movies")).unwrap();
     // A FILE named BDMV is not a disc tree.
     std::fs::write(root.path().join("BDMV"), b"").unwrap();
-    assert_eq!(disc_folder_root(root.path()), None);
+    assert_eq!(read_disc_folder_root(root.path()).unwrap(), None);
     let path = root.path().to_str().unwrap();
     let notice = not_disc_folder_notice();
     let mut app = App::new();
@@ -5742,4 +5742,38 @@ fn a_container_rip_shows_the_file_it_writes() {
     }
     let shown = &app.info.as_ref().expect("the rip started").output_file;
     assert_eq!(*shown, format!("{}/Movie_t1.m2ts", out.path().display()));
+}
+
+// A share that has stalled can hold the check of a dropped folder for minutes. Close does not
+// wait for it, and the answer that comes in the end opens nothing.
+#[test]
+fn closing_while_the_folder_is_still_being_checked_drops_the_open() {
+    let mut app = App::new();
+    app.scan = recorded_open;
+    let (answer, rx) = std::sync::mpsc::channel();
+    app.resolving = Some(rx);
+    assert!(app.opening());
+    app.dispatch(Cmd::Close);
+    assert!(!app.opening(), "still waiting for the share");
+    let _ = answer.send(Ok("/m/Disc".to_string()));
+    app.tick();
+    assert!(!app.opening(), "the closed folder opened by itself");
+    assert!(app.source.is_empty());
+}
+
+// Start's look for the disc's drive (the Retry after E7034) is a command to every drive: the
+// rip's worker does it, and the button answers at once, drive or no drive.
+#[test]
+fn the_insert_the_disc_retry_does_not_list_the_drives_itself() {
+    let out = tempfile::tempdir().unwrap();
+    let mut app = opened(samurai("DISC"));
+    app.vid_retry = true;
+    app.output_dir = out.path().display().to_string();
+    app.dispatch(Cmd::Run);
+    let run = app
+        .run
+        .clone()
+        .expect("the rip starts, and looks for itself");
+    run.cancel.store(true, Ordering::SeqCst);
+    assert_eq!(app.page, Page::Progress);
 }

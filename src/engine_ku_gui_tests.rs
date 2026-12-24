@@ -516,13 +516,15 @@ fn is_earlier(out: &std::path::Path, name: &str) -> bool {
     std::fs::read(out.join(name)).is_ok_and(|now| now == EARLIER)
 }
 
+// Track files too, in a folder named after the disc.
 #[test]
 fn overwrite_on_replaces_the_files_of_the_same_disc() {
     let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let label = sanitize_label(&fx.disc.volume_id);
     for format in ["MKV", "Selected titles → separate track files"] {
         for titles in [vec![0, 1], vec![0]] {
             let dir = TempDir::new("overwrite-same");
-            let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+            let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join(&label));
             let mut r = req(&iso, &out, titles);
             r.format = format.into();
             r.force = true;
@@ -535,6 +537,62 @@ fn overwrite_on_replaces_the_files_of_the_same_disc() {
             }
         }
     }
+}
+
+// The library names tracks after the playlist, and `00800.mpls` is on many a disc: in a folder
+// that is not named after this one they may be another's, so there the switch changes nothing.
+#[test]
+fn overwrite_on_never_replaces_the_tracks_of_another_disc() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for titles in [vec![0, 1], vec![0]] {
+        let dir = TempDir::new("overwrite-tracks");
+        let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+        let mut r = req(&iso, &out, titles);
+        r.format = "Selected titles → separate track files".into();
+        r.force = true;
+        rip_two(&r);
+        let earlier = mark_earlier(&out);
+        let log = rip_two(&r);
+        let new = added(&out, &earlier);
+        assert!(!new.is_empty(), "{log:?}");
+        assert!(new.iter().all(|n| n.contains(" (2)/")), "{new:?}");
+    }
+}
+
+// The progress page's output row is the folder the tracks go to, number included.
+#[test]
+fn a_track_rip_shows_the_folder_it_writes() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("shown-tracks");
+    let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+    let mut r = req(&iso, &out, vec![0]);
+    r.format = "Selected titles → separate track files".into();
+    for folder in ["", "t01 (2)/"] {
+        let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+        let (done, st) = with_sources(f, || run(&r));
+        assert!(done.is_ok(), "{done:?}");
+        let shown = st.output_target.lock().unwrap().clone();
+        let want = format!("{}/{folder} (per-track files)", out.display());
+        assert_eq!(shown, Some(want));
+    }
+}
+
+// A title whose file cannot be made: the log gives the system's reason, not a code of no error.
+#[test]
+fn a_title_whose_file_cannot_be_made_says_why_in_the_log() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("no-file");
+    let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+    let mut r = req(&iso, &out, vec![0]);
+    // No file system takes this name.
+    r.filename_template = "x".repeat(400);
+    let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+    let (done, st) = with_sources(f, || run(&r));
+    assert!(done.is_err(), "{done:?}");
+    let refused = std::fs::File::create_new(out.join(format!("{}_t1.mkv", r.filename_template)));
+    let why = describe_failure(None, refused.unwrap_err().kind());
+    let log = st.lines.lock().unwrap().clone();
+    assert!(log.contains(&format!("Title 1: {why}")), "{log:?}");
 }
 
 // Two discs of one film: the title's file is the other disc's, so it stays whatever the

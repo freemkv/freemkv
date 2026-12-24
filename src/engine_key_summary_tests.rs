@@ -93,7 +93,7 @@ fn recovery_job_carries_the_picked_titles() {
 }
 
 #[test]
-fn removing_the_staging_iso_removes_its_mapfile() {
+fn removing_the_staging_iso_removes_its_sidecars() {
     let dir = std::env::temp_dir().join(format!("fmkv-stg-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let iso = dir.join("L.iso");
@@ -101,8 +101,11 @@ fn removing_the_staging_iso_removes_its_mapfile() {
     let map = d.mapfile_for(&iso);
     std::fs::write(&iso, b"x").unwrap();
     std::fs::write(&map, b"m").unwrap();
+    let undo = dir.join("L.iso.names-undo");
+    std::fs::write(&undo, b"u").unwrap();
     super::remove_staging_iso(iso.to_str().unwrap(), &map);
     assert!(!iso.exists() && !map.exists());
+    assert!(!undo.exists(), "the undo of its name change goes too");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -137,4 +140,24 @@ fn key_source_setting_controls_whether_the_online_service_is_used() {
     let online = super::key_params(&cfg("Online key service only"));
     assert!(online.key_url.is_some());
     assert!(online.online_only, "Online-only must set online_only");
+}
+
+// Key settings can end up in a log line or a failed assertion: their token cannot.
+#[test]
+fn key_settings_never_print_the_token() {
+    let keys = super::KeyConfig {
+        keyserver_url: "https://keys.example/decode".into(),
+        keyserver_token: "s3cret-token".into(),
+        ..Default::default()
+    };
+    let snapshot = super::KeySnapshot::of(&keys);
+    let settings = super::key_settings(&keys);
+    for shown in [
+        format!("{keys:?}"),
+        format!("{snapshot:?}"),
+        format!("{settings:?}"),
+    ] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+        assert!(shown.contains("https://keys.example/decode"), "{shown}");
+    }
 }

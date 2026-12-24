@@ -45,3 +45,19 @@ fn an_empty_url_or_token_asks_nothing_online() {
     };
     assert!(key_params(&k).key_auth.is_none());
 }
+
+// Whatever prints them, neither the settings nor the CLI's flags give the token away.
+#[test]
+fn the_key_token_is_never_printed() {
+    let settings = KeySettings {
+        key_auth: Some("s3cret-token".into()),
+        ..keys(KeyMode::Both)
+    };
+    let flags = CliKeys {
+        key_auth: Some("s3cret-token".into()),
+        ..Default::default()
+    };
+    for shown in [format!("{settings:?}"), format!("{flags:?}")] {
+        assert!(!shown.contains("s3cret"), "{shown}");
+    }
+}

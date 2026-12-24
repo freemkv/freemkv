@@ -332,3 +332,24 @@ fn the_default_audio_language_reaches_an_image_and_a_staged_mux() {
     let off_staged = rip(&dir.path().join("staged"), SRC, true);
     assert_eq!(off_staged, german_default(), "off a staged image");
 }
+
+// An extraction that fails says why in words, like the other whole-disc outputs.
+#[test]
+fn a_failed_extraction_is_explained() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("cov-folder-fails");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let out = dir.path().join("out");
+    let mut r = req(&iso.display().to_string(), &out, FOLDER);
+    // The disc's folder is there and may be written into, but a file has the name of its BDMV.
+    r.force = true;
+    let folder = out.join(sanitize_label(&fx.disc.volume_id));
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("BDMV"), b"mine").unwrap();
+    let st = Arc::new(RunState::default());
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let res = with_sources(f, || run_blocking(&r, &UiSink(st.clone()), &st));
+    let text = res.expect_err("BDMV cannot be made");
+    let why = explain(libfreemkv::error::E_DIR_WRITE_FAILED);
+    assert!(text.contains(&why), "{text}");
+}
