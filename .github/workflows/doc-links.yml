@@ -29,7 +29,7 @@ permissions:
 jobs:
   doc-links:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',doc-links,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',doc-links,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
