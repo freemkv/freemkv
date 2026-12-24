@@ -366,6 +366,176 @@ fn a_staged_mux_reuses_the_rips_set_and_the_drive_scan() {
     assert_eq!(files_under(&out).len(), 2);
 }
 
+// ── No rip replaces a file that is already there ──
+
+// Every file under `out`, relative and `/`-separated, in name order.
+fn names_in(out: &std::path::Path) -> Vec<String> {
+    let name = |p: std::path::PathBuf| {
+        let p = p.strip_prefix(out).unwrap().to_string_lossy().into_owned();
+        p.replace('\\', "/")
+    };
+    let mut names: Vec<String> = files_under(out).into_iter().map(name).collect();
+    names.sort();
+    names
+}
+
+const EARLIER: &[u8] = b"an earlier rip";
+
+// Marks every file under `out` as an earlier rip's, and lists them.
+fn mark_earlier(out: &std::path::Path) -> Vec<String> {
+    let names = names_in(out);
+    for name in &names {
+        std::fs::write(out.join(name), EARLIER).unwrap();
+    }
+    names
+}
+
+// The files under `out` beside `earlier`, all of which must still be the earlier rip's.
+fn added(out: &std::path::Path, earlier: &[String]) -> Vec<String> {
+    for name in earlier {
+        let now = std::fs::read(out.join(name)).unwrap_or_default();
+        assert_eq!(now, EARLIER, "{name} was replaced");
+    }
+    let mut names = names_in(out);
+    names.retain(|n| !earlier.contains(n));
+    names
+}
+
+// Rips `titles` of the two-title image `iso` into `out`; the run's log.
+fn rip_two(r: &RipRequest) -> Vec<String> {
+    let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+    let (done, st) = with_sources(f, || run(r));
+    done.expect("the rip");
+    st.lines.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+// The number is one for the whole run, and free for all of it: title 1's own name is free
+// the second time, title 2's is not.
+#[test]
+fn a_second_rip_of_a_disc_is_numbered_not_written_over_the_first() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("numbered");
+    let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+    let r = req(&iso, &out, vec![0, 1]);
+    rip_two(&r);
+    let first = names_in(&out);
+    let label = first[0]
+        .strip_suffix("_t1.mkv")
+        .expect("title 1")
+        .to_string();
+    assert_eq!(
+        first,
+        [format!("{label}_t1.mkv"), format!("{label}_t2.mkv")]
+    );
+    std::fs::remove_file(out.join(&first[0])).unwrap();
+    for n in [2, 3] {
+        let earlier = mark_earlier(&out);
+        let log = rip_two(&r);
+        let want = [1, 2].map(|t| format!("{label}_t{t} ({n}).mkv"));
+        assert_eq!(added(&out, &earlier), want, "{log:?}");
+        let said = log.iter().filter(|l| l.contains(&format!("({n})")));
+        let said: Vec<_> = said.filter(|l| l.contains("already exists")).collect();
+        assert_eq!(said.len(), 1, "said once: {log:?}");
+    }
+}
+
+// One disc's label can be the title another disc was named by, in another case: on macOS and
+// Windows that is the same file.
+#[test]
+fn a_label_that_is_an_earlier_discs_title_does_not_replace_it() {
+    use freemkv_engine::metadata::{MediaKind, tmdb::TmdbResult};
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let label = match fx.disc.volume_id.as_str() {
+        "" => "disc".to_string(),
+        id => sanitize_label(id),
+    };
+    let title = match label == label.to_uppercase() {
+        true => label.to_lowercase(),
+        false => label.to_uppercase(),
+    };
+    assert_ne!(title, label);
+    let found = TmdbResult {
+        title: title.clone(),
+        year: 2000,
+        poster_url: String::new(),
+        overview: String::new(),
+        media_type: MediaKind::Movie,
+        tmdb_id: 1,
+    };
+    // Matched on TMDB as the first disc was, and not matched at all.
+    for found in [Some(found), None] {
+        let dir = TempDir::new("same-but-case");
+        let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join(format!("{title}_t1.mkv")), EARLIER).unwrap();
+        let mut r = req(&iso, &out, vec![0]);
+        r.tv_naming = Some(TvNamingRequest {
+            found,
+            ..Default::default()
+        });
+        let log = rip_two(&r);
+        let new = added(&out, &[format!("{title}_t1.mkv")]);
+        assert_eq!(new, [format!("{label}_t1 (2).mkv")], "{log:?}");
+    }
+}
+
+// Track files are named by the library, so a title's folder carries the number; a title
+// whose tracks go straight into the output folder gets a folder then.
+#[test]
+fn a_second_rip_to_track_files_never_replaces_the_first_ones() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("numbered-tracks");
+    let iso = fx.write(dir.path(), "disc.iso");
+    for (titles, folders) in [
+        (vec![0, 1], vec!["t01 (2)", "t02 (2)"]),
+        (vec![0], vec!["t01 (2)"]),
+    ] {
+        let out = dir.path().join(format!("out{}", titles.len()));
+        let mut r = req(&iso, &out, titles);
+        r.format = "Selected titles → separate track files".into();
+        rip_two(&r);
+        let earlier = mark_earlier(&out);
+        assert!(!earlier.is_empty() && earlier.iter().all(|n| !n.contains("(2)")));
+        let log = rip_two(&r);
+        let mut used: Vec<String> = (added(&out, &earlier).iter())
+            .map(|n| {
+                n.split_once('/')
+                    .map_or("", |(folder, _)| folder)
+                    .to_string()
+            })
+            .collect();
+        used.dedup();
+        assert_eq!(used, folders, "{log:?}");
+    }
+}
+
+// The titles of a multi-pass rip, muxed from its staged image, follow the same rule.
+#[test]
+fn a_second_staged_mux_is_numbered_too() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("numbered-staged");
+    let (iso, out) = (fx.write(dir.path(), "staged.iso"), dir.path().join("out"));
+    let r = req(&iso, &out, vec![0, 1]);
+    let path = iso.display().to_string();
+    let mux = || {
+        let scope = libfreemkv::keys::KeyScope::Titles(vec![0, 1]);
+        let from = [(Answer::Keydb, &[K1, K2][..])];
+        let set = resolve(&fx, scope, &from, &Calls::default()).unwrap();
+        let st = Arc::new(RunState::default());
+        let sink = UiSink(st.clone());
+        let done = with_sources(factory(&from, &Calls::default()), || {
+            mux_staged_titles(&r, &path, rescan(&fx), set, &[0, 1], "DISC", &sink, &st)
+        });
+        done.expect("both titles mux");
+    };
+    mux();
+    let earlier = mark_earlier(&out);
+    assert_eq!(earlier, ["DISC_t1.mkv", "DISC_t2.mkv"]);
+    mux();
+    let new = added(&out, &earlier);
+    assert_eq!(new, ["DISC_t1 (2).mkv", "DISC_t2 (2).mkv"]);
+}
+
 /// FT2 (§2.5): a raw disc→ISO rip with auto_eject ejects on the scan's own handle once
 /// the read is done: the one open is the scan, and LoEj reaches that handle.
 #[test]

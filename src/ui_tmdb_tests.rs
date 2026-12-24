@@ -292,6 +292,38 @@ fn a_failed_season_request_is_said_and_asked_again_with_a_new_key() {
     assert!(!d.tmdb.contains("too many requests"), "{}", d.tmdb);
 }
 
+// A disc matched as a series whose season request was refused as one too many.
+fn without_its_season() -> App {
+    let mut app = keyed("SAMURAI_CHAMPLOO_S1", "KEY");
+    app.tmdb.ask = busy_for_seasons;
+    app.settings.tmdb_api_key = "LIMITED".into();
+    app.tmdb_opened();
+    settle(&mut app);
+    app
+}
+
+// A failure whose retry was overtaken is not the last word on a season: a new lookup that
+// ends at the same series, or a Kind that rules it out for a while, asks for it again.
+#[test]
+fn a_failed_season_is_asked_again_once_tmdb_answers() {
+    let mut app = without_its_season();
+    app.settings.tmdb_api_key = "KEY".into();
+    app.set_detail(DetailField::Name, "SAMURAI CHAMPLOO");
+    settle(&mut app);
+    let d = details(&app);
+    assert!(d.saves_as.contains("Tempestuous"), "{}", d.saves_as);
+
+    let mut app = without_its_season();
+    app.set_detail_kind(1);
+    app.tmdb.retry_at = Some(Instant::now());
+    app.tick();
+    app.settings.tmdb_api_key = "KEY".into();
+    app.set_detail_kind(0);
+    settle(&mut app);
+    let d = details(&app);
+    assert!(d.saves_as.contains("Tempestuous"), "{}", d.saves_as);
+}
+
 // The answer to a season request made with the key before the last one is not waited for.
 #[test]
 fn a_season_answer_for_the_old_key_is_dropped() {

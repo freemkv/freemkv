@@ -4391,6 +4391,31 @@ fn a_failed_open_that_returns_to_the_ready_screen_restarts_its_watch() {
     assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
 }
 
+// Started with a file that does not open, the app lands on the ready screen without ever
+// having listed its drives: it lists them then, for a refused folder too.
+#[test]
+fn a_launch_with_a_file_that_fails_to_open_still_shows_the_drives() {
+    let not_a_disc = tempfile::tempdir().unwrap();
+    let folder = not_a_disc.path().to_str().unwrap();
+    for (path, background) in [
+        ("/m/Damaged.iso", false),
+        ("/m/Damaged.iso", true),
+        (folder, false),
+        (folder, true),
+    ] {
+        let mut app = App::new();
+        app.settings.startup_mode = String::new();
+        app.home_fn = an_empty_drive;
+        app.scan = drive_busy;
+        let fx = match background {
+            true => app.open_async(path),
+            false => app.open(path),
+        };
+        assert!(fx.contains(&Effect::StartTicking), "{path}: {fx:?}");
+        tick_home_until(&mut app, |a| !a.home_drives.is_empty());
+    }
+}
+
 // The ready screen's listing may still run when a drive is opened: its media check must not
 // be the one that lets go of the drive Open holds for Start.
 #[test]
@@ -5522,7 +5547,7 @@ fn a_folder_that_is_not_a_disc_tree_is_refused_with_a_notice() {
     let notice = not_disc_folder_notice();
     let mut app = App::new();
     app.scan = recorded_open;
-    assert_eq!(app.open(path), vec![Effect::Redraw]);
+    assert!(app.open(path).contains(&Effect::Redraw));
     assert!(scanned_paths().is_empty(), "a refused folder was scanned");
     assert!(app.source.is_empty());
     assert!(
