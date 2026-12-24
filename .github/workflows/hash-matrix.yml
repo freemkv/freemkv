@@ -252,7 +252,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     permissions:
-      id-token: write   # OIDC; nothing else is needed
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -285,31 +284,19 @@ jobs:
       - name: Record the libfreemkv sha
         shell: bash
         run: echo "LF_SHA=$(git -C libfreemkv rev-parse --short HEAD)" >> "$GITHUB_ENV"
-      - name: Are the fixture credentials available?
-        id: creds
-        shell: bash
-        env:
-          FMKV_FIXTURES_ROLE: ${{ secrets.FMKV_FIXTURES_ROLE }}
-          FMKV_FIXTURES_S3: ${{ secrets.FMKV_FIXTURES_S3 }}
-        run: |
-          if [ -n "$FMKV_FIXTURES_ROLE" ] && [ -n "$FMKV_FIXTURES_S3" ]; then
-            echo "have=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "have=false" >> "$GITHUB_OUTPUT"
-            echo "::error::Required DVD fixture credentials are missing"
-            exit 1
-          fi
-      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
-        if: steps.creds.outputs.have == 'true'
-        with:
-          role-to-assume: ${{ secrets.FMKV_FIXTURES_ROLE }}
-          aws-region: ${{ vars.FMKV_FIXTURES_REGION }}
+      # The 35 MB DVD image, from the private bucket of the test discs, with its read-only key.
       - name: Fetch the disc fixture
-        if: steps.creds.outputs.have == 'true'
         shell: bash
         env:
-          FMKV_FIXTURES_S3: ${{ secrets.FMKV_FIXTURES_S3 }}
-        run: aws s3 cp "$FMKV_FIXTURES_S3/dvd.iso" dvd.iso --quiet && ls -l dvd.iso
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+          AWS_REGION: auto
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+        run: |
+          [ -n "$AWS_SECRET_ACCESS_KEY" ] || { echo "::error::Required DVD fixture credentials are missing"; exit 1; }
+          aws s3 cp "s3://$B/ci-fixtures/dvd.iso" dvd.iso --quiet && ls -l dvd.iso
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       - name: Install media tools
@@ -327,17 +314,13 @@ jobs:
           esac
           ffmpeg -hide_banner -version | sed -n 1p
       - name: Exact toolchain (freemkv rust-version)
-        if: steps.creds.outputs.have == 'true'
         shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.creds.outputs.have == 'true'
         with: { workspaces: freemkv }
       - run: cargo build --release --bin freemkv
-        if: steps.creds.outputs.have == 'true'
         working-directory: freemkv
       - name: Rip the fixture and hash the result
-        if: steps.creds.outputs.have == 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -351,7 +334,7 @@ jobs:
           printf '%s  dvd-out.mkv\nlibfreemkv=%s\n' "$H" "$LF_SHA" > "real-${{ matrix.os }}.txt"
           cat "real-${{ matrix.os }}.txt"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always() && steps.creds.outputs.have == 'true'
+        if: always()
         with:
           name: "matrix-real-${{ matrix.os }}"
           path: "real-${{ matrix.os }}.txt"
