@@ -642,6 +642,71 @@ fn a_second_decrypted_image_is_numbered() {
     }
 }
 
+// The app numbers its images, so the source can be one of the names a run would take. It is
+// never the output, called by its name or by a link to it.
+#[test]
+fn an_image_is_never_copied_into_itself() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for (force, linked) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("force {force}, linked {linked}");
+        let dir = TempDir::new("into-itself");
+        let (iso, out) = (fx.write(dir.path(), "disc.iso"), dir.path().join("out"));
+        let mut r = req(&iso, &out, Vec::new());
+        r.format = "Whole disc → ISO image".into();
+        r.raw = true;
+        rip_two(&r);
+        rip_two(&r);
+        let mut images = names_in(&out);
+        images.retain(|n| n.ends_with(".iso"));
+        let [second, first] = &images[..] else {
+            panic!("{what}: {images:?}")
+        };
+        let label = first.trim_end_matches(".iso");
+        assert_eq!(second, &format!("{label} (2).iso"), "{what}");
+        // With the switch on the plain name is taken only when it is spelled the same.
+        if force {
+            let other = match label == label.to_uppercase() {
+                true => label.to_lowercase(),
+                false => label.to_uppercase(),
+            };
+            for ext in ["iso", "iso.mapfile"] {
+                let (from, to) = (format!("{label}.{ext}"), format!("{other}.{ext}"));
+                std::fs::rename(out.join(from), out.join(to)).unwrap();
+            }
+        }
+        // As a stopped copy leaves it.
+        let second = out.join(second);
+        let map_path = fe::mapfile_path_for(&second);
+        let mut map = fe::Mapfile::load(&map_path).unwrap();
+        let (start, count) = fx.clip(1);
+        let (at, len) = (u64::from(start) * 2048, u64::from(count) * 2048);
+        map.record(at, len, fe::SectorStatus::NonTried).unwrap();
+        map.flush().unwrap();
+        drop(map);
+        let read = || {
+            (
+                std::fs::read(&second).unwrap(),
+                std::fs::read(&map_path).unwrap(),
+            )
+        };
+        let before = read();
+        let source = match linked {
+            true => {
+                let link = dir.path().join("link.iso");
+                std::fs::hard_link(&second, &link).unwrap();
+                link
+            }
+            false => second.clone(),
+        };
+        r.source = source.display().to_string();
+        r.force = force;
+        let log = rip_two(&r);
+        assert!(read() == before, "{what}: the source changed {log:?}");
+        let third = format!("{label} (3).iso");
+        assert!(names_in(&out).contains(&third), "{what}: {log:?}");
+    }
+}
+
 // The titles of a multi-pass rip, muxed from its staged image, follow the same rule.
 #[test]
 fn a_second_staged_mux_is_numbered_too() {
