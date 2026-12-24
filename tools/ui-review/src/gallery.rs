@@ -696,4 +696,31 @@ mod tests {
         assert!(publish(&flat, &site, &info("3333"), opt).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    // A run whose Windows gate uploaded nothing is approved for Linux alone: the Windows
+    // baseline stays, and the summary says it was not in the run.
+    #[test]
+    fn approving_a_partial_run_keeps_the_other_platforms_baseline() {
+        let root = scratch("partial");
+        let (site, full, linux) = (root.join("site"), root.join("a"), root.join("b"));
+        let opt = Options::default();
+        shoot(&full, "en-100", "about", 5);
+        std::fs::rename(full.join("gui-gate-linux"), full.join("gui-gate-windows")).unwrap();
+        shoot(&full, "en-100", "about", 5);
+        shoot(&full, "en-100", "rip-single", 5);
+        publish(&full, &site, &info("1111"), opt).unwrap();
+        approve(&site, None, opt).unwrap();
+
+        shoot(&linux, "en-100", "about", 30);
+        publish(&linux, &site, &info("2222"), opt).unwrap();
+        let summary = approve(&site, None, opt).unwrap();
+        assert!(site.join("baseline/windows/en-100/about.png").exists());
+        assert!(!site.join("baseline/linux/en-100/rip-single.png").exists());
+        let line = |what: &str| summary.lines().find(|l| l.contains(what));
+        let kept = line("Windows").expect("Windows is reported");
+        assert!(kept.contains("not in this run"), "{summary}");
+        let dropped = line("rip-single").expect("the dropped screen is reported");
+        assert!(dropped.contains("Linux"), "{summary}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
