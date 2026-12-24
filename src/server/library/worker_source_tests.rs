@@ -989,3 +989,181 @@ fn frozen_source_unreadable_at_the_landing_keeps_the_file_undecided() {
         .unwrap();
     assert_eq!(link.iso_stamp, job.source_stamp);
 }
+
+// A failed look before the mux is the share's fault, never "the source changed": its own error
+// is what the automatic retry goes by.
+#[cfg(unix)]
+#[test]
+fn an_iso_that_cannot_be_looked_at_before_a_mux_fails_with_the_looks_own_error() {
+    // Away before the titles are checked, while they are, and before the second output.
+    for stage in 0..3 {
+        let (_t, lib, dirs) = library_with(&["A"]);
+        let job = proven(&lib, &dirs, 2, false);
+        if stage == 0 {
+            hide_iso(&job.iso);
+        }
+        let mut calls = 0;
+        let ending = run(
+            &lib,
+            &dirs,
+            &job,
+            |iso| {
+                if stage == 1 {
+                    hide_iso(iso);
+                }
+                Ok(titles(2))
+            },
+            |r, _, _| {
+                calls += 1;
+                std::fs::write(&r.target, b"first complete output")?;
+                if stage == 2 {
+                    hide_iso(&job.iso);
+                }
+                Ok(None)
+            },
+        );
+        let Ending::Failed(e) = &ending else {
+            panic!("stage {stage}: an unreadable source was accepted: {ending:?}");
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "stage {stage}: {e}");
+        assert_eq!(calls, usize::from(stage == 2), "stage {stage}");
+        assert!(!job.output_targets()[1].exists(), "stage {stage}");
+    }
+}
+
+// The same before the old files of a correction go: none is removed, and the job finishes once
+// the ISO is back.
+#[cfg(unix)]
+#[test]
+fn an_iso_that_cannot_be_looked_at_before_retirement_holds_the_old_files_for_a_retry() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let job = proven(&lib, &dirs, 1, true);
+    let old = dirs.library.join("A/A.mkv");
+    super::super::super::links::record(&t.path().join("config"), &old, &job.iso).unwrap();
+    let mut aside = None;
+    let ending = run(
+        &lib,
+        &dirs,
+        &job,
+        |_| Ok(titles(1)),
+        |r, _, _| {
+            std::fs::write(&r.target, b"complete new output")?;
+            aside = Some(hide_iso(&job.iso));
+            Ok(None)
+        },
+    );
+    let retry = || {
+        run(
+            &lib,
+            &dirs,
+            &job,
+            |_| panic!("every output is done"),
+            |_, _, _| panic!("every output is done"),
+        )
+    };
+    // The first run, and a retry while the share is still away.
+    for ending in [ending, retry()] {
+        let Ending::Failed(e) = &ending else {
+            panic!("an unreadable source was accepted: {ending:?}");
+        };
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{e}");
+        assert!(old.exists());
+    }
+    unhide_iso(&job.iso, &aside.unwrap());
+    let ending = retry();
+    assert!(matches!(ending, Ending::Done { .. }), "{ending:?}");
+    assert!(!old.exists());
+    assert!(job.output_targets()[0].exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_iso_that_cannot_be_looked_at_while_planning_fails_with_the_looks_own_error() {
+    let (_t, lib, dirs) = library_with(&["A"]);
+    let iso = dirs.isos.as_ref().unwrap().join("A.iso");
+    let media = MediaMetadata {
+        kind: Some(MediaKind::Movie),
+        title: "Saved match A".into(),
+        ..Default::default()
+    };
+    (lib.match_store().unwrap())
+        .save(&iso, 0, media.clone())
+        .unwrap();
+    // As a Change match queues it: a match called stale would end the job here.
+    lib.queue.add_fresh(
+        vec![NewJob {
+            title: "A".into(),
+            iso: iso.clone(),
+            target: dirs.library.join("new.mkv"),
+            replace: false,
+        }],
+        true,
+    );
+    let mut job = lib.queue.claim_next().unwrap();
+    let stamp = planning_source_stamp(&iso).unwrap();
+    hide_iso(&iso);
+    let config = cfg(&dirs);
+    let looks = [
+        ("the stamp", planning_source_stamp(&iso).map(|_| ())),
+        (
+            "the saved match",
+            maybe_attach_tv_plan(&lib, &config, &mut job),
+        ),
+        (
+            "the corrected plan",
+            attach_corrected_plan_with_scan(
+                &lib,
+                &config,
+                &mut job,
+                (&media, None),
+                None,
+                stamp,
+                |_| panic!("an unreadable source must not be scanned"),
+            ),
+        ),
+    ];
+    for (what, result) in looks {
+        let e = result.expect_err(what);
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "{what}: {e}");
+    }
+    assert!(lib.queue.snapshot().jobs[0].plan.is_none());
+}
+
+// End to end: the job goes back to the queue and waits for the folder, with no word of a
+// changed source.
+#[cfg(unix)]
+#[test]
+fn a_remux_whose_iso_folder_refuses_the_look_waits_for_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let _g = crate::server::health::tests::LAST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (_t, lib, dirs) = library_with(&["A"]);
+    let job = proven(&lib, &dirs, 1, false);
+    let isos = dirs.isos.clone().unwrap();
+    let mode = |m| std::fs::set_permissions(&isos, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    let ignores_modes = std::fs::metadata(&job.iso).is_ok();
+    let lines = Lines(Mutex::new(Vec::new()));
+    if !ignores_modes {
+        let ending = run(
+            &lib,
+            &dirs,
+            &job,
+            |_| panic!("an unreadable source must not be scanned"),
+            |_, _, _| panic!("an unreadable source must not be muxed"),
+        );
+        finish(&lib, &job, ending, Duration::ZERO, &lines);
+    }
+    mode(0o755);
+    if ignores_modes {
+        return; // running as a user that ignores modes
+    }
+    let saved = lib.queue.snapshot().jobs[0].clone();
+    assert_eq!(saved.state, JobState::Queued, "{saved:?}");
+    assert_eq!(saved.attempts, 1);
+    assert!(saved.not_before.is_some());
+    assert!(saved.plan.is_some(), "the plan is kept");
+    let why = saved.failure.expect("the card says why it waits").message;
+    assert!(!why.contains("cannot prove its source"), "{why}");
+}

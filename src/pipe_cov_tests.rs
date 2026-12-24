@@ -220,7 +220,7 @@ fn a_loose_clip_without_its_key_is_refused_before_output() {
     assert!(!mkv.exists(), "{text}");
 }
 
-// `info -v`'s key status over a drive: no source holds the key, so there is no status.
+// `info -v`'s key status over a drive: none when no source holds the key, else the one key held.
 #[test]
 fn resolve_info_keys_over_a_fake_drive() {
     use libfreemkv::test_util::FakeTransport;
@@ -232,10 +232,12 @@ fn resolve_info_keys_over_a_fake_drive() {
         resolve_info_keys(&mut drive, &fx.disc, &None, &quiet)
     });
     assert!(none.is_none());
-    let _ = with_sources(
+    let held = with_sources(
         factory(&[(Answer::Keydb, &[K1])], &Calls::default()),
         || resolve_info_keys(&mut drive, &fx.disc, &None, &quiet),
-    );
+    )
+    .expect("the source holds the disc's key");
+    assert_eq!((held.proven, held.declared), (1, Some(1)), "{held:?}");
 }
 
 #[test]

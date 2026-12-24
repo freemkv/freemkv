@@ -258,6 +258,12 @@ fn files_ending(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> 
         .unwrap_or_default()
 }
 
+// How often the rip asked the drive to eject. The rip has let go of its fake drive by then and
+// the fixture's device path opens nothing, so each request logs its failure once.
+fn eject_requests(rip: &Rip) -> usize {
+    rip.trace.matches("eject command failed").count()
+}
+
 fn state_lock() -> std::sync::MutexGuard<'static, ()> {
     crate::server::mover::TEST_STATE_LOCK
         .lock()
@@ -335,6 +341,7 @@ fn a_single_pass_m2ts_rip_with_auto_eject_still_completes() {
     });
     assert_eq!(rip.row.status, "done", "{}", rip.row.last_error);
     assert_eq!(rip.live_handles, 0);
+    assert_eq!(eject_requests(&rip), 1, "{}", rip.trace);
 }
 
 #[test]
@@ -350,6 +357,7 @@ fn a_multipass_mkv_rip_hands_the_image_to_the_mux_worker() {
     assert_eq!(marker.max_retries, 1);
     assert!(marker.iso_path.ends_with(".iso"), "{}", marker.iso_path);
     assert!(std::path::Path::new(&marker.iso_path).exists());
+    assert_eq!(eject_requests(&rip), 0, "Auto eject is off");
 }
 
 #[test]
@@ -363,6 +371,7 @@ fn a_multipass_rip_keeping_its_iso_with_auto_eject_hands_off_and_ejects() {
     assert_eq!(rip.row.status, "done", "{}", rip.row.last_error);
     assert!(crate::server::muxer::read_marker(&rip.job_path).is_ok());
     assert_eq!(rip.live_handles, 0);
+    assert_eq!(eject_requests(&rip), 1, "{}", rip.trace);
 }
 
 #[test]
@@ -376,6 +385,7 @@ fn an_iso_rip_with_wipe_and_auto_eject_completes() {
     });
     assert_eq!(rip.row.status, "done", "{}", rip.row.last_error);
     assert!(!files_ending(&rip.job_path, ".iso").is_empty());
+    assert_eq!(eject_requests(&rip), 1, "{}", rip.trace);
 }
 
 #[test]
@@ -410,8 +420,33 @@ fn a_keyless_multipass_rip_captures_the_image_for_a_deferred_mux() {
         c.capture_without_keys = true;
         c.max_retries = 1;
     });
-    assert_ne!(rip.row.status, "ripping", "{}", rip.row.last_error);
-    assert!(!files_ending(&rip.job_path, ".iso").is_empty());
+    assert_eq!(rip.row.status, "done", "{}", rip.row.last_error);
+    let st = staging::read_state(&rip.job_path).expect("hand-off state");
+    assert_eq!(st.state, staging::StagingState::Ripped);
+    assert_eq!(
+        files_ending(&rip.job_path, ".iso"),
+        [std::path::PathBuf::from(&st.iso_path)]
+    );
+    let map = freemkv_engine::Mapfile::load(std::path::Path::new(&st.mapfile_path)).unwrap();
+    let stats = map.stats();
+    assert!(stats.bytes_good > 0);
+    assert_eq!(stats.bytes_unreadable, 0);
+
+    // The key arrives later: the mux worker makes the title from the image alone.
+    let fx = crate::ku_fixture::bd_image();
+    let hash = libfreemkv::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash);
+    let key: String = (crate::ku_fixture::K1.iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let keydb = rip.job_path.parent().unwrap().join("keydb.cfg");
+    std::fs::write(&keydb, format!("0x{hash} = ISO | U | 1-0x{key}\n")).unwrap();
+    rip.cfg.write().unwrap().keydb_path = Some(keydb.to_string_lossy().into_owned());
+    let marker = crate::server::muxer::read_marker(&rip.job_path).unwrap();
+    let (muxed, trace) = super::test_trace::traced(|| {
+        resume::remux_from_ripped_marker(&rip.cfg, &rip.job_path, &marker)
+    });
+    assert!(muxed.success, "{:?}\n{trace}", muxed.failure_reason);
+    assert_eq!(files_ending(&rip.job_path, ".mkv").len(), 1);
 }
 
 #[test]
@@ -528,6 +563,13 @@ fn a_refused_hand_off_without_keep_iso_prunes_the_image_after_the_inline_mux() {
     REFUSE_HANDOFF.with(|r| r.set(false));
     assert_eq!(rip.row.status, "done", "{}", rip.row.last_error);
     assert!(!files_ending(&rip.job_path, ".mkv").is_empty());
+    for gone in [".iso", ".mapfile", ".pruning"] {
+        assert_eq!(
+            files_ending(&rip.job_path, gone),
+            Vec::<std::path::PathBuf>::new()
+        );
+    }
+    assert_eq!(eject_requests(&rip), 1, "{}", rip.trace);
 }
 
 // A live single-pass mux whose drive dies mid-feature never reports a clean finish.

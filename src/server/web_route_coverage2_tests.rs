@@ -327,6 +327,32 @@ fn scan_and_rip_routes_start_a_worker_that_reports_a_missing_drive() {
     }
 }
 
+// Stop reaches a running scan through the device's Halt, as it reaches a rip. Without one it
+// can only wait, for a minute, while the scan's key retries sleep.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_scan_started_from_the_dashboard_can_be_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg = cfg_in(tmp.path());
+    let device = "zzcov2scanhalt";
+    row(device, "idle", "");
+    // A scan first reads the settings, so it waits here, running, until the test has looked.
+    let settings = cfg.write().unwrap();
+    let (code, body) = exchange_with("POST", "/api/scan/zzcov2scanhalt", b"", |request| {
+        handle_scan(request, &cfg, device)
+    });
+    let halt = ripper::device_halt(device);
+    drop(settings);
+    assert!(ripper::join_rip_thread(device, Duration::from_secs(60)).is_ok());
+    remove_row(device);
+    assert_eq!(code, 200, "{body}");
+    assert!(halt.is_some(), "Stop has nothing to cancel");
+    assert!(
+        ripper::device_halt(device).is_none(),
+        "a finished scan leaves no Halt for the next job to find"
+    );
+}
+
 #[test]
 fn scan_and_rip_routes_refuse_a_busy_drive() {
     let cfg = Arc::new(RwLock::new(Config::default()));
