@@ -2860,13 +2860,27 @@ fn every_file_the_library_writes_for_a_title_is_known_as_its_track() {
     }
 }
 
-// The library names tracks after the playlist and never after the disc.
+// The library names a title's tracks after the disc's meta title, its volume id or the playlist,
+// depending on the source and on what the disc has: each is known, another disc's is not.
 #[test]
-fn a_file_named_after_the_label_is_not_taken_for_a_track() {
-    let disc = disc_with_tracks("00800.mpls");
-    let dir = scratch_dir("label-tracks");
-    std::fs::write(dir.join("FILM t00 AVC.h264"), "").unwrap();
-    assert!(!super::holds_tracks(&dir, Some(&disc), Some(0)));
+fn tracks_are_known_by_every_name_the_library_may_give_them() {
+    let mut disc = disc_with_tracks("00800.mpls");
+    disc.meta_title = Some("Film: The Cut".into());
+    let dir = scratch_dir("track-names");
+    let known = |file: &str| {
+        let alone = dir.join("alone");
+        let _ = std::fs::remove_dir_all(&alone);
+        std::fs::create_dir_all(&alone).unwrap();
+        std::fs::write(alone.join(file), "").unwrap();
+        super::holds_tracks(&alone, Some(&disc), Some(0))
+    };
+    for base in ["Film_ The Cut", "FILM", "00800.mpls", "title"] {
+        assert!(known(&format!("{base} t00 AVC.h264")), "{base}");
+        assert!(known(&format!("{base} chapters.xml")), "{base}");
+    }
+    for other in ["OTHER t00 AVC.h264", "00801.mpls t00 AVC.h264", "FILM.mkv"] {
+        assert!(!known(other), "{other}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
