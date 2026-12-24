@@ -20,8 +20,8 @@
 - **Linux startup status line visibility (#110):** the `"freemkv X.Y.Z — ready"` startup message is no longer scrolled past an empty trailing newline or lost on initial map of the log pane. (app only: Linux GTK interface)
 - **Linux title-tree vertical connector alignment (#108):** branch connector lines now draw at the expander arrow's exact centre so they stay symmetrically aligned on both 1x and 2x HiDPI displays. (app only: Linux GTK interface)
 - **Correcting a disc to a movie as its rip starts:** a Movie correction saved while a TV disc's episode names were still being fetched kept the episode plan, so every episode was filed under the film. The titles are now planned again for the movie. (server only: the drive card's correction)
-- A new file kept in staging after a failed Library delivery no longer counts as made from its ISO when the ISO could not be read just then; it could have been replaced meanwhile. The remux can still be retried. (server only: the Library's delivery)
-- `--default-audio-language` with a value that is not a language now names that option instead of reporting an unknown presentation language. (CLI only: a rip flag)
+- When a Library delivery failed while the ISO could not be read either, as when one share holds both, the kept file was taken as made from that ISO without another look, although the ISO could have been replaced meanwhile. Retry now checks the ISO first: unchanged, the file is delivered and stays linked to it; changed, the job asks for a review; still unreadable, it can be retried again. (server only: the Library's delivery)
+- `--default-audio-language` with a value that is not a language now names that option and the value instead of reporting an unknown presentation language. (CLI only: a rip flag)
 - Three more log lines use a real singular and plural instead of "(s)". (server only: its log)
 
 ## [1.8.12] — 2026-12-18

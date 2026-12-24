@@ -430,12 +430,21 @@ fn planning_source_stamp(iso: &Path) -> std::io::Result<crate::server::util::Sta
     super::links::iso_stamp(iso).ok_or_else(source_review)
 }
 
-// True only when the ISO is proven missing or replaced, never on transient stat I/O errors.
-fn source_stamp_changed(iso: &Path, expected: Option<crate::server::util::Stamp>) -> bool {
-    let Some(expected) = expected else {
-        return true;
-    };
-    matches!(super::links::probe_iso_stamp(iso), Ok(actual) if actual != Some(expected))
+// What the source ISO's stamp says now. A missing ISO is changed; one that cannot be looked
+// at (its share is away) is neither, and only a later look can tell.
+enum SourceNow {
+    Same,
+    Changed,
+    Unreadable(std::io::Error),
+}
+
+fn source_now(iso: &Path, expected: Option<crate::server::util::Stamp>) -> SourceNow {
+    match super::links::probe_iso_stamp(iso) {
+        _ if expected.is_none() => SourceNow::Changed,
+        Ok(actual) if actual == expected => SourceNow::Same,
+        Ok(_) => SourceNow::Changed,
+        Err(e) => SourceNow::Unreadable(e),
+    }
 }
 
 fn check_source_stamp(
@@ -924,6 +933,7 @@ fn execute_staged(
     let retention_failure = || {
         sink.landing_source_changed()
             .then(|| source_review().to_string())
+            .or_else(|| sink.landing_source_unreadable())
             .or_else(|| sink.landing_unsaved())
     };
     deliver::remux_via_stage(request, sink, dir, id, &retention_failure, engine)
@@ -1181,6 +1191,29 @@ fn remux_planned_with_scan(
             .iter()
             .find(|p| p.id == output.id)
             .and_then(|p| p.staged.as_deref());
+        // Kept while its ISO could not be read: it lands only as the same ISO's file.
+        if staged.is_some()
+            && (current.outputs.iter()).any(|p| p.id == output.id && p.source_unchecked)
+        {
+            let refused = match source_now(&job.iso, job.source_stamp) {
+                SourceNow::Same => None,
+                SourceNow::Changed => Some(source_review()),
+                SourceNow::Unreadable(e) => {
+                    sink.lib
+                        .queue
+                        .finish_output(job.id, &output.id, OutputState::Failed);
+                    return Ending::Failed(e);
+                }
+            };
+            let settled =
+                (sink.lib.queue).settle_output_source(job.id, &output.id, refused.is_none());
+            if let Some(e) = settled.err().or(refused) {
+                sink.lib
+                    .queue
+                    .finish_output(job.id, &output.id, OutputState::Failed);
+                return Ending::Failed(e);
+            }
+        }
         let replace = match staged {
             Some(_) => false,
             None => match may_replace(&target, &owned) {
@@ -1225,15 +1258,22 @@ fn remux_planned_with_scan(
             .then(|| job.source_stamp.map(|stamp| (job.iso.clone(), stamp)))
             .flatten();
         sink.expect_landing(&target, &output.id, replaces, source_proof);
-        writing_app = match execute(&request, staged, ordinal) {
+        let result = execute(&request, staged, ordinal);
+        // A fresh file kept after its landing failed is this ISO's only while the ISO is the same.
+        let source = match &result {
+            Err(e) if staged.is_none() && deliver::kept_of(e).is_some() => {
+                source_now(&job.iso, job.source_stamp)
+            }
+            _ => SourceNow::Same,
+        };
+        let unreadable = sink.landing_source_unreadable().or(match &source {
+            SourceNow::Unreadable(e) => Some(e.to_string()),
+            _ => None,
+        });
+        writing_app = match result {
             Ok(app) => app,
-            Err(e)
-                if sink.landing_source_changed()
-                    || (staged.is_none()
-                        && deliver::kept_of(&e).is_some()
-                        && check_source_stamp(&job.iso, job.source_stamp).is_err()) =>
-            {
-                if let Err(error) = keep_unproven_staged(sink, job.id, &output.id, &e) {
+            Err(e) if sink.landing_source_changed() || matches!(source, SourceNow::Changed) => {
+                if let Err(error) = keep_refused_staged(sink, job.id, &output.id, &e, false) {
                     sink.lib
                         .queue
                         .finish_output(job.id, &output.id, OutputState::Failed);
@@ -1242,14 +1282,24 @@ fn remux_planned_with_scan(
                 sink.lib
                     .queue
                     .finish_output(job.id, &output.id, OutputState::Failed);
-                // An ISO that could not be looked at is a storage fault a Retry waits on, not a
-                // replaced source to review.
-                if !sink.landing_source_changed()
-                    && !source_stamp_changed(&job.iso, job.source_stamp)
-                {
-                    return cancelled_ending(sink).unwrap_or(Ending::Failed(e));
-                }
                 return Ending::Failed(source_review());
+            }
+            // The share is away, which a Retry waits on; it then looks at the ISO again.
+            Err(e) if let Some(why) = &unreadable => {
+                let kept = keep_refused_staged(sink, job.id, &output.id, &e, true);
+                sink.lib
+                    .queue
+                    .finish_output(job.id, &output.id, OutputState::Failed);
+                if let Err(error) = kept {
+                    return Ending::Failed(error);
+                }
+                // With nothing kept, `e` is only the stop this check caused.
+                let e = if deliver::kept_of(&e).is_some() {
+                    e
+                } else {
+                    std::io::Error::other(why.clone())
+                };
+                return cancelled_ending(sink).unwrap_or(Ending::Failed(e));
             }
             Err(_) if let Some(changed) = sink.landing_refused() => {
                 sink.lib
@@ -1378,30 +1428,38 @@ fn validate_frozen_titles(
 }
 
 // A newly source-refused artifact is kept, but may never inherit the plan's source
-// authority. If registration fails, preserve the pair for conservative orphan adoption.
-fn keep_unproven_staged(
+// authority; an `unchecked` one waits for its ISO to be readable. If registration fails,
+// preserve the pair for conservative orphan adoption.
+fn keep_refused_staged(
     sink: &JobSink<'_>,
     job_id: u64,
     output_id: &str,
     error: &std::io::Error,
+    unchecked: bool,
 ) -> std::io::Result<()> {
     let Some(kept) = deliver::kept_of(error) else {
         return Ok(());
     };
     let register = || {
         let info = deliver::read(&kept.path)?;
-        sink.lib.queue.retain_unproven_output(
-            job_id,
-            output_id,
-            StagedFile {
-                path: info.staged,
-                bytes: info.size,
-                attempts: info.attempts,
-            },
-        )
+        let staged = StagedFile {
+            path: info.staged,
+            bytes: info.size,
+            attempts: info.attempts,
+        };
+        if unchecked {
+            (sink.lib.queue).retain_unchecked_output(job_id, output_id, staged)
+        } else {
+            (sink.lib.queue).retain_unproven_output(job_id, output_id, staged)
+        }
+    };
+    let why = if unchecked {
+        "The source could not be read"
+    } else {
+        "The source changed"
     };
     register().map_err(|error: std::io::Error| std::io::Error::new(error.kind(), format!(
-        "The source changed and the new file did not land. The verified artifact is kept at {}, but its unproven source and delivery state could not be saved ({error}). Repair the config folder and restart to adopt it without source ownership.", kept.path.display()
+        "{why} and the new file did not land. The verified artifact is kept at {}, but its unproven source and delivery state could not be saved ({error}). Repair the config folder and restart to adopt it without source ownership.", kept.path.display()
     )))
 }
 
@@ -2356,6 +2414,8 @@ struct Landing {
     refused: bool,
     source: Option<(std::path::PathBuf, crate::server::util::Stamp)>,
     source_changed: bool,
+    /// Why the source could not be looked at just before the rename; nothing lands then either.
+    source_unreadable: Option<String>,
     /// Why the landing could not be recorded durably; it must not land then.
     unsaved: Option<String>,
     /// The new file's stamp as recorded durably just before the rename.
@@ -2378,6 +2438,7 @@ impl JobSink<'_> {
             refused: false,
             source,
             source_changed: false,
+            source_unreadable: None,
             unsaved: None,
             recorded: None,
         });
@@ -2403,6 +2464,11 @@ impl JobSink<'_> {
             .is_some_and(|l| l.source_changed)
     }
 
+    fn landing_source_unreadable(&self) -> Option<String> {
+        let landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
+        landing.as_ref().and_then(|l| l.source_unreadable.clone())
+    }
+
     // Whether the last check before landing found the replaced file changed.
     fn landing_refused(&self) -> Option<std::path::PathBuf> {
         let landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
@@ -2419,11 +2485,18 @@ impl JobSink<'_> {
         let Some(landing) = guard.as_mut() else {
             return;
         };
-        if let Some((iso, stamp)) = &landing.source
-            && check_source_stamp(iso, Some(*stamp)).is_err()
-        {
-            landing.source_changed = true;
-            return;
+        if let Some((iso, stamp)) = &landing.source {
+            match source_now(iso, Some(*stamp)) {
+                SourceNow::Same => {}
+                SourceNow::Changed => {
+                    landing.source_changed = true;
+                    return;
+                }
+                SourceNow::Unreadable(e) => {
+                    landing.source_unreadable = Some(e.to_string());
+                    return;
+                }
+            }
         }
         if let Some(captured) = landing.replaces {
             landing.refused = match super::owned::present(&landing.target) {
@@ -2648,6 +2721,7 @@ impl Sink for JobSink<'_> {
             || self.lib.stall_cancel.load(Ordering::SeqCst)
             || self.lib.cancelled(self.job_id)
             || self.landing_source_changed()
+            || self.landing_source_unreadable().is_some()
             || self.landing_refused().is_some()
             || self.landing_unsaved().is_some()
     }

@@ -139,6 +139,7 @@ fn a_change_match_console_names_its_iso_and_planned_files_not_its_queue_key() {
             staged: None,
             landing: None,
             source_unproven: false,
+            source_unchecked: false,
         })
         .collect();
     let planned = command_line(&job);
@@ -177,6 +178,7 @@ fn a_kept_file_console_names_its_iso_and_output_not_the_queue_key() {
             staged: (e == 2).then(|| kept.clone()),
             landing: None,
             source_unproven: false,
+            source_unchecked: false,
         })
         .collect();
     let planned = kept_line(&job, &kept);

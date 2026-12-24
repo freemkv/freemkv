@@ -80,10 +80,13 @@ jobs:
           # before it was tagged, and the cascade re-checks that every repo is still at its
           # release point, so only branch coherence is checked here.
           resume=false
-          if [ "$PRERELEASE" != true ] && [ -n "${VERSION:-}" ] \
-             && gh api "repos/freemkv/freemkv/git/ref/tags/v$VERSION" >/dev/null 2>&1; then
-            resume=true
-            echo "::notice::v$VERSION is already tagged: resuming (qa-green and media gates passed before the tags)"
+          if [ "$PRERELEASE" != true ] && [ -n "${VERSION:-}" ]; then
+            if tag_err=$(gh api "repos/freemkv/freemkv/git/ref/tags/v$VERSION" 2>&1 >/dev/null); then
+              resume=true
+              echo "::notice::v$VERSION is already tagged: resuming (qa-green and media gates passed before the tags)"
+            elif ! grep -q 'HTTP 404' <<<"$tag_err"; then
+              echo "::error::freemkv: cannot read tag v$VERSION ($(tr '\n' ' ' <<<"$tag_err"))"; exit 1
+            fi
           fi
           fail=0
           : > /tmp/qa-shas
@@ -143,11 +146,49 @@ jobs:
             done
             return 1
           }
+          # release_point <repo> <qa-sha>: whether this release already tagged the repo, in a run that
+          # stopped before freemkv's tag. 0 = yes: v$VERSION is an annotated tag on <qa-sha>, which only
+          # bumps the version; prints its parent, the candidate that passed this gate. 1 = no: there
+          # is no such tag, or the commit is not a plain bump, so its own runs decide. 2 = a read
+          # failed. 3 = v$VERSION is on another commit.
+          BUMP_RE='^(Cargo\.(toml|lock)|CHANGELOG\.md|README\.md|macos/Info\.plist|packaging/flatpak/[^/]+\.metainfo\.xml)$'
+          release_point() {
+            local out kind commit parent files st=0
+            out=$(gh api "repos/freemkv/$1/git/ref/tags/v$VERSION" -q '"\(.object.type) \(.object.sha)"' 2>/tmp/ref.err) \
+              || { grep -q 'HTTP 404' /tmp/ref.err && return 1 || return 2; }
+            read -r kind commit <<<"$out"
+            if [ "$kind" = tag ]; then
+              commit=$(gh api "repos/freemkv/$1/git/tags/$commit" -q .object.sha) || return 2
+            fi
+            [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || return 2
+            [ "$commit" = "$2" ] || return 3
+            [ "$kind" = tag ] || return 1
+            # First line: the parents. Then one changed file per line, as git_commit_push_tag stages them.
+            out=$(gh api "repos/freemkv/$1/commits/$commit" -q '([.parents[].sha] | join(" ")), .files[].filename') || return 2
+            parent=${out%%$'\n'*}; files=${out#*$'\n'}
+            [[ "$parent" =~ ^[0-9a-f]{40}$ ]] && [ "$files" != "$out" ] || return 1
+            grep -qvE "$BUMP_RE" <<<"$files" || st=$?
+            [ "$st" -eq 1 ] || return 1
+            echo "$parent"
+          }
           for r in freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n \
                    freemkv-engine bdemu freemkv; do
             st=0; sha=$(ref_sha "$r" qa) || st=$?
             [ "$st" -ne 2 ] || { ref_err "$r" qa; fail=1; continue; }
             [ -n "$sha" ] || { echo "::error::$r has no qa branch"; fail=1; continue; }
+            # A release that stopped partway left this repo at its bump commit, which has no builds of
+            # its own (CI runs on dev, and dev moves last). Its candidate passed the gate below before
+            # the tag was cut, so only branch coherence and the media evidence are checked again.
+            cand=$sha; point=1
+            if ! $resume && [ "$PRERELEASE" != true ] && [ -n "${VERSION:-}" ]; then
+              point=0; cand=$(release_point "$r" "$sha") || point=$?
+              case "$point" in
+                0) echo "  $r: v$VERSION is already tagged at ${sha:0:7}, from candidate ${cand:0:7}" ;;
+                1) cand=$sha ;;
+                3) echo "::error::$r: v$VERSION is tagged, but not at qa ${sha:0:7}: release what qa holds now as a new version"; fail=1; continue ;;
+                *) echo "::error::$r: cannot read tag v$VERSION or its commit"; fail=1; continue ;;
+              esac
+            fi
             # qa and dev runs of this exact sha gate: CI and the builds run on dev, which qa
             # fast-forwards to, and qa adds qa.yml (main's scheduled runs never gate). Only the
             # newest run of each workflow counts: a superseded or re-dispatched run must not gate.
@@ -155,7 +196,11 @@ jobs:
             # required workflow is looked up on its own, at the last commit it ran on, and the
             # runs there gate too. qa.yml and hash-matrix count on qa alone: on dev they are trials.
             qbase=$sha; mbase=$sha
-            if ! $resume; then
+            if [ "$point" -eq 0 ]; then
+              st=0; qbase=$(docs_base "$r" "$cand" '^qa( |$)' '^qa$') || st=$?
+              [ "$st" -le 1 ] || { echo "::error::$r: cannot read which commit qa last ran on, at or before ${cand:0:7}"; fail=1; continue; }
+              [ "$st" -eq 0 ] || qbase=$cand
+            elif ! $resume; then
             runs=$(runs_at "$r" "$sha") || { echo "::error::$r: cannot read the runs of qa ${sha:0:7}"; fail=1; continue; }
             required=(CI qa)
             # A build workflow that never ran is as bad as one that failed: every
@@ -233,9 +278,10 @@ jobs:
             fi
 
             echo "$r $sha" >> /tmp/qa-shas
-            # The commits media evidence may name for this repo: freemkv's is the one hash-matrix ran on;
-            # hash-matrix records a sibling's qa tip, which documentation may have moved past its base.
-            if [ "$r" = freemkv ]; then echo "$r $mbase"; else echo "$r $qbase $sha"; fi >> /tmp/media-shas
+            # The commits media evidence may name for this repo: freemkv's is the one hash-matrix ran on.
+            # A sibling's is its qa tip, which documentation may have moved past the commit its qa ran on,
+            # and a repo already tagged also has the candidate its tag was cut from.
+            if [ "$r" = freemkv ]; then echo "$r $mbase"; else echo "$r $qbase $cand $sha"; fi >> /tmp/media-shas
             echo "  ok $r: qa ${sha:0:7} green, main and dev coherent"
           done
           [ "$fail" = "0" ] || { echo "::error::refusing to release — qa not green / main or dev not coherent across the set"; exit 1; }

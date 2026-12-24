@@ -69,6 +69,10 @@ pub struct OutputProgress {
     /// ownership or permission to retire the source's old files.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub source_unproven: bool,
+    /// The ISO could not be read when the landing of the `staged` file failed: whether that file's
+    /// source is proven is decided by the stamp the ISO has on the next try.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_unchecked: bool,
 }
 
 /// One queued remux.
@@ -767,6 +771,7 @@ impl Queue {
                         staged: None,
                         landing,
                         source_unproven: output.source_unproven,
+                        source_unchecked: false,
                     }],
                     owned,
                 ))
@@ -910,6 +915,7 @@ impl Queue {
                     staged: None,
                     landing: None,
                     source_unproven: false,
+                    source_unchecked: false,
                 })
                 .collect();
             job.plan = Some(plan);
@@ -1007,6 +1013,27 @@ impl Queue {
         output_id: &str,
         staged: StagedFile,
     ) -> std::io::Result<()> {
+        self.retain_output(id, output_id, staged, false)
+    }
+
+    /// As [`Self::retain_unproven_output`], for a pair whose ISO could not be read: a retry
+    /// looks at the ISO again and settles it with [`Self::settle_output_source`].
+    pub(crate) fn retain_unchecked_output(
+        &self,
+        id: u64,
+        output_id: &str,
+        staged: StagedFile,
+    ) -> std::io::Result<()> {
+        self.retain_output(id, output_id, staged, true)
+    }
+
+    fn retain_output(
+        &self,
+        id: u64,
+        output_id: &str,
+        staged: StagedFile,
+        unchecked: bool,
+    ) -> std::io::Result<()> {
         let saved = self.mutate_durable(|f| {
             let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
                 return false;
@@ -1014,7 +1041,8 @@ impl Queue {
             let Some(output) = job.outputs.iter_mut().find(|o| o.id == output_id) else {
                 return false;
             };
-            output.source_unproven = true;
+            output.source_unchecked = unchecked;
+            output.source_unproven |= !unchecked;
             output.staged = Some(staged.path.clone());
             output.state = OutputState::Failed;
             job.set_staged(Some(staged));
@@ -1024,6 +1052,26 @@ impl Queue {
             return Err(std::io::Error::other("remux output no longer exists"));
         }
         Ok(())
+    }
+
+    /// The ISO answers again, so an unchecked output's source is `proven` or refused for good.
+    pub(crate) fn settle_output_source(
+        &self,
+        id: u64,
+        output_id: &str,
+        proven: bool,
+    ) -> std::io::Result<()> {
+        self.mutate_durable(|f| {
+            if let Some(output) = f
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id)
+                .and_then(|j| j.outputs.iter_mut().find(|o| o.id == output_id))
+            {
+                output.source_unchecked = false;
+                output.source_unproven |= !proven;
+            }
+        })
     }
 
     pub fn set_output_staged(&self, id: u64, output_id: &str, staged: Option<PathBuf>) {
@@ -1038,6 +1086,7 @@ impl Queue {
                 return ((), false);
             };
             output.staged = staged;
+            output.source_unchecked = false;
             ((), true)
         });
     }

@@ -124,6 +124,16 @@ pub fn presentation_language_unknown(value: &str) -> String {
     )
 }
 
+/// The refusal text for a value of `option` (as typed, `--flag`) that is not a language.
+#[allow(dead_code)]
+pub fn option_language_unknown(option: &str, value: &str) -> String {
+    fmt_or(
+        "error.option_language_unknown",
+        "Unknown language \"{value}\" for {option}. Use an ISO 639 language code such as en, de or fra.",
+        &[("option", option), ("value", &sanitize_display(value))],
+    )
+}
+
 /// A drive's `VENDOR MODEL (rev FW)`, control characters replaced. One form in every locale:
 /// the GUI saves [`drive_display`] as the preferred drive, so it must not change with language.
 // The GUI and server name drives; the CLI binary compiles this module but has none to show.

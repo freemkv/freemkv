@@ -138,6 +138,7 @@ fn a_kept_file_without_its_output_and_several_targets_names_no_destination() {
             staged: None,
             landing: None,
             source_unproven: false,
+            source_unchecked: false,
         })
         .collect();
     let kept = dir.path().join("stage/other.staged.mkv");

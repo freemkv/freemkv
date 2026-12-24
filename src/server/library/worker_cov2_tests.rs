@@ -398,6 +398,7 @@ fn a_change_match_with_every_file_in_place_says_to_run_it_again() {
         staged: None,
         landing: None,
         source_unproven: false,
+        source_unchecked: false,
     }];
     let done = safe_text(&job);
     job.outputs[0].state = OutputState::Pending;

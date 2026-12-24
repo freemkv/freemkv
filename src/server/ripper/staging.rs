@@ -670,7 +670,9 @@ fn apply_user_metadata(st: &mut DiscState) {
         return;
     }
     if let Some(metadata) = st.user_metadata.clone() {
-        if !st.outputs.is_empty() && metadata_changes_plan(st, &metadata) {
+        // A single pass keeps no image to plan from: its finished file takes the correction's name.
+        let has_image = st.max_retries != 0 || !st.iso_path.is_empty();
+        if has_image && !st.outputs.is_empty() && metadata_changes_plan(st, &metadata) {
             st.replan_required = true;
         }
         metadata.apply(st);
