@@ -17,9 +17,12 @@ concurrency:
 permissions:
   contents: read
 
+# Jobs listed in the variable CI_LINUX_ARM (ids, comma-separated, no spaces) run on our
+# own machines; the others, and every pull request from a fork, run on GitHub's.
+# The id of `coverage` is changelog-coverage.
 jobs:
   coverage:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',changelog-coverage,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Every unreleased CHANGELOG line names its front ends

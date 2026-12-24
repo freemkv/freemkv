@@ -24,10 +24,12 @@ concurrency:
 permissions:
   contents: read
 
+# Jobs listed in the variable CI_LINUX_ARM (ids, comma-separated, no spaces) run on our
+# own machines; the others, and every pull request from a fork, run on GitHub's.
 jobs:
   doc-links:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',doc-links,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
