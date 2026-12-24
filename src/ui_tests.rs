@@ -2800,7 +2800,8 @@ fn a_staged_three_title_read_shows_one_title_at_a_time() {
 }
 
 // #103, #111: during a staged read, the top bar gets its title's share of the read ETA
-// while the bottom bar shows the whole-read remaining time.
+// while the bottom bar shows the whole job's: the read left plus the conversion, which the
+// bar counts as 6% beside the read's 94%.
 #[test]
 fn a_staged_read_gives_the_top_bar_its_titles_share_of_the_eta() {
     let b = Bars::new(&[1000, 1000, 1000]);
@@ -2815,10 +2816,11 @@ fn a_staged_read_gives_the_top_bar_its_titles_share_of_the_eta() {
     // Half of the second title (500 bytes) of the 1500 the read has left: a third.
     let p = *b.st.prog.lock().unwrap();
     assert_eq!(p.eta_secs, Some(100));
-    assert_eq!(p.batch_eta_secs, Some(300));
+    // Half the read takes 300 s, so all of it 600 s and the conversion 600 * 6 / 94 s.
+    assert_eq!(p.batch_eta_secs, Some(338));
     let v = b.app.view();
     assert!(
-        v.caption_overall.contains("5:00"),
+        v.caption_overall.contains("5:38"),
         "expected overall remaining time in {:?}",
         v.caption_overall
     );
@@ -2883,7 +2885,8 @@ fn patch_passes_and_unknown_sizes_do_not_fabricate_batch_eta() {
         eta_secs: Some(200),
         ..Default::default()
     });
-    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(200));
+    // The read's 200 s, and 400 * 6 / 94 s of conversion.
+    assert_eq!(b.st.prog.lock().unwrap().batch_eta_secs, Some(226));
     b.st.progress(&freemkv_engine::Progress {
         pass: "patch-scrape".into(),
         bytes_done: 10,
@@ -2905,6 +2908,28 @@ fn patch_passes_and_unknown_sizes_do_not_fabricate_batch_eta() {
         ..Default::default()
     });
     assert_eq!(unknown.st.prog.lock().unwrap().batch_eta_secs, None);
+}
+
+// The end of the read is not the end of the job: the conversion still to come keeps its
+// time, without a spike from an engine estimate that rounds to a second.
+#[test]
+fn the_batch_time_left_at_the_end_of_a_read_is_the_conversions() {
+    let b = Bars::new(&[1000, 1000]);
+    b.st.begin_read();
+    let at = |bytes_done, eta| {
+        b.st.progress(&freemkv_engine::Progress {
+            pass: "sweep".into(),
+            bytes_done,
+            bytes_total: 2000,
+            eta_secs: Some(eta),
+            ..Default::default()
+        });
+        b.st.prog.lock().unwrap().batch_eta_secs
+    };
+    // 940 s of read: 60 s of conversion.
+    assert_eq!(at(1000, 470), Some(530));
+    assert_eq!(at(1998, 1), Some(61));
+    assert_eq!(at(2000, 0), Some(60));
 }
 
 #[test]
@@ -3191,15 +3216,12 @@ fn a_disc_removed_while_idle_on_its_titles_resets_to_the_start_screen() {
     assert_eq!(app.page, Page::Empty);
     assert_eq!(app.view().disc_present, Some(false));
     assert!(app.source.is_empty() && app.tree.arena.is_empty());
-    let mut stopped = false;
-    for _ in 0..200 {
-        if app.tick().contains(&Effect::StopTicking) {
-            stopped = true;
-            break;
-        }
+    // The ready screen it returns to watches for drives, even while there is none.
+    for _ in 0..50 {
+        let fx = app.tick();
+        assert!(!fx.contains(&Effect::StopTicking), "{fx:?}");
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(stopped, "discovery finishes before the idle timer stops");
 }
 
 #[test]
@@ -4272,6 +4294,55 @@ fn tick_home_until(app: &mut App, done: impl Fn(&App) -> bool) -> bool {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     panic!("the ready screen never updated");
+}
+
+static HOME_PLUGGED: AtomicBool = AtomicBool::new(false);
+
+fn home_on_a_cable() -> Vec<HomeDrive> {
+    match HOME_PLUGGED.load(Ordering::SeqCst) {
+        true => an_empty_drive(),
+        false => Vec::new(),
+    }
+}
+
+// #101: a drive that is not there at launch, or drops off the bus for a moment, shows once
+// it is back.
+#[test]
+fn a_drive_connected_after_an_empty_listing_shows_on_the_ready_screen() {
+    HOME_PLUGGED.store(false, Ordering::SeqCst);
+    let mut app = App::new();
+    app.settings.startup_mode = String::new();
+    app.home_fn = home_on_a_cable;
+    app.presence_every = std::time::Duration::ZERO;
+    app.discover_home();
+    tick_home_until(&mut app, |a| a.disc_present == Some(false));
+    for present in [true, false, true] {
+        HOME_PLUGGED.store(present, Ordering::SeqCst);
+        tick_home_until(&mut app, |a| a.home_drives.is_empty() != present);
+    }
+}
+
+// A failed open that falls back to the ready screen shows its drives: their watch needs the
+// timer, which an open file had stopped.
+#[test]
+fn a_failed_open_that_returns_to_the_ready_screen_restarts_its_watch() {
+    let mut app = launched_home(an_empty_drive);
+    app.source = "/m/Film.iso".into();
+    app.page = Page::Titles;
+    app.scan = drive_busy;
+    let fx = app.open("/m/Damaged.iso");
+    assert_eq!(app.page, Page::Empty);
+    assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
+}
+
+// The ready screen's listing may still run when a drive is opened: its media check must not
+// be the one that lets go of the drive Open holds for Start.
+#[test]
+fn the_ready_screens_listing_never_releases_a_held_drive() {
+    let src = include_str!("ui.rs").replace("\r\n", "\n");
+    let at = src.find("\nfn discover_home_drives(").expect("the listing");
+    let body = &src[at..at + src[at..].find("\n}\n").expect("end")];
+    assert!(!body.contains("engine::disc_present("), "{body}");
 }
 
 fn home_status(app: &App) -> String {
@@ -5407,7 +5478,115 @@ fn a_folder_that_is_not_a_disc_tree_is_refused_with_a_notice() {
     );
     // The background open (Linux, and every shell's drop) applies the same rule.
     let mut app = App::new();
-    assert_eq!(app.open_async(path), vec![Effect::Redraw]);
-    assert!(!app.opening());
+    app.open_async(path);
+    tick_until_opened(&mut app);
     assert!(logged(&app, &notice));
+}
+
+fn tick_until_opened(app: &mut App) {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while app.opening() {
+        assert!(std::time::Instant::now() < until, "the open never ended");
+        app.tick();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+}
+
+// A folder on a stalled mount must not hold the window: the background open answers at once
+// and refuses on a later tick, leaving the source that is open as it was.
+#[test]
+fn a_background_open_checks_the_folder_off_the_ui_thread() {
+    let root = tempfile::tempdir().unwrap();
+    let mut app = App::new();
+    app.source = "/m/Film.iso".into();
+    app.page = Page::Titles;
+    let fx = app.open_async(root.path().to_str().unwrap());
+    assert!(app.opening(), "checked before returning");
+    assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
+    assert!(!logged(&app, &not_disc_folder_notice()));
+    tick_until_opened(&mut app);
+    assert!(logged(&app, &not_disc_folder_notice()));
+    assert_eq!(app.source, "/m/Film.iso");
+    assert_eq!(app.page, Page::Titles);
+}
+
+// A folder that cannot be listed may well be the disc folder: say what the system said.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_read_reports_the_system_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = tempfile::tempdir().unwrap();
+    let locked = root.path().join("Disc");
+    std::fs::create_dir(&locked).unwrap();
+    let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    // Root reads any folder: nothing to test there.
+    let Err(e) = std::fs::read_dir(&locked) else {
+        return;
+    };
+    let mut app = App::new();
+    app.scan = recorded_open;
+    app.open(locked.to_str().unwrap());
+    mode(0o700);
+    assert!(logged(&app, &e.to_string()), "{:?}", app.log);
+    assert!(!logged(&app, &not_disc_folder_notice()));
+    assert!(scanned_paths().is_empty(), "a refused folder was scanned");
+}
+
+// The key the Settings form tests is a secret, in whatever prints the command.
+#[test]
+fn a_command_never_prints_the_tmdb_key() {
+    let shown = format!("{:?}", Cmd::TestTmdb("s3cret-key".into()));
+    assert!(shown.starts_with("TestTmdb"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
+// Season, Disc and First episode are shown exactly where they are checked and used: for every
+// Kind but Movie, on every platform.
+#[test]
+fn the_numbering_boxes_follow_one_rule_everywhere() {
+    for (name, src, shown) in [
+        (
+            "linux",
+            include_str!("linux/pick_bar.rs"),
+            "set_visible(v.numbering)",
+        ),
+        ("macos", include_str!("mac.rs"), "setEnabled(v.numbering)"),
+        (
+            "windows",
+            include_str!("windows.rs"),
+            "EnableWindow(v.numbering)",
+        ),
+    ] {
+        assert!(src.contains(shown), "{name} has a rule of its own");
+    }
+    let mut app = opened(samurai("SAMURAI_CHAMPLOO_VOL1"));
+    for kind in 0..DETAIL_KINDS.len() {
+        app.set_detail_kind(kind);
+        app.set_detail(DetailField::Season, "1-2");
+        let shown = app.view().details.unwrap().numbering;
+        assert_eq!(app.details.bad_number().is_some(), shown, "kind {kind}");
+        app.set_detail(DetailField::Season, "2");
+        let used = app.details.operator("SAMURAI_CHAMPLOO_VOL1").season;
+        assert_eq!(used.is_some(), shown, "kind {kind}");
+    }
+}
+
+// A container is named after its own file, in the output folder itself, whatever the disc
+// naming would say: the progress page shows the file the rip writes.
+#[test]
+fn a_container_rip_shows_the_file_it_writes() {
+    let out = tempfile::tempdir().unwrap();
+    let mut app = App::new();
+    app.apply_scan("/nonexistent/Movie.mkv", Ok(probe_scan()), false);
+    app.output_dir = out.path().display().to_string();
+    app.settings.filename_template = "{title}_t{n}".into();
+    app.settings.organize_library = true;
+    app.format = "Selected titles → M2TS".into();
+    app.dispatch(Cmd::Run);
+    if let Some(run) = &app.run {
+        run.cancel.store(true, Ordering::SeqCst);
+    }
+    let shown = &app.info.as_ref().expect("the rip started").output_file;
+    assert_eq!(*shown, format!("{}/Movie_t1.m2ts", out.path().display()));
 }
