@@ -396,17 +396,30 @@ fn a_drive_scanned_again_is_read_on_only_for_the_same_disc_with_its_bus_key() {
     let mut other = host_key_disc();
     other.aacs.as_mut().unwrap().disc_hash = "0".repeat(40);
     refused(&other, Some(HostCert), "another disc");
-    other.aacs = None;
-    refused(&other, None, "another disc");
-    let mut relabelled = host_key_disc();
-    relabelled.volume_id = "SEASON_2".into();
-    refused(&relabelled, Some(HostCert), "another disc");
+    // Right after a USB fault a scan can miss the size, or the key file and with it the hash:
+    // the same disc is not refused for that.
+    let mut hasty = host_key_disc();
+    hasty.capacity_sectors = 0;
+    assert_eq!(setup.verdict(&hasty, Some(HostCert)), Rescan::Ready);
     // Nothing to remove: only the disc itself counts.
     let plain = crate::ku_fixture::bd_image().scan();
     let setup = DriveSetup::of(&plain, &drive, &opts, never_lost());
     assert_eq!(setup.verdict(&plain, None), Rescan::Ready);
-    let changed = setup.verdict(&relabelled, None);
-    assert!(matches!(changed, Rescan::Refused(_)), "{changed:?}");
+    let hashless = |change: fn(&mut libfreemkv::Disc)| {
+        let mut disc = crate::ku_fixture::bd_image().scan();
+        disc.aacs = None;
+        change(&mut disc);
+        setup.verdict(&disc, None)
+    };
+    assert_eq!(hashless(|_| ()), Rescan::Ready);
+    assert_eq!(hashless(|disc| disc.capacity_sectors = 0), Rescan::Ready);
+    let another = [
+        hashless(|disc| disc.volume_id = "SEASON_2".into()),
+        hashless(|disc| disc.capacity_sectors += 1),
+    ];
+    for verdict in another {
+        assert!(matches!(verdict, Rescan::Refused(_)), "{verdict:?}");
+    }
 }
 
 #[test]
