@@ -60,10 +60,11 @@ jobs:
     if: >-
       needs.secrets.outputs.store == 'true' &&
       (github.ref_name == 'qa' || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',snap-store-login,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - run: bash .github/scripts/snapd-here.sh
       - name: Check the store credentials
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
@@ -387,7 +388,7 @@ jobs:
       needs.store-login.result == 'success' &&
       needs.secrets.outputs.store == 'true' && github.event_name == 'push' &&
       github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',snap-publish,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: read
     steps:
@@ -398,6 +399,7 @@ jobs:
         with: { name: snap-arm64, path: snap-package }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: src, persist-credentials: false }
+      - run: bash src/.github/scripts/snapd-here.sh
       - name: Upload and release to the store
         env:
           SNAPCRAFT_STORE_CREDENTIALS: ${{ secrets.SNAPCRAFT_STORE_CREDENTIALS }}
