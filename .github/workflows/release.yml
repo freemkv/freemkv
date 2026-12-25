@@ -172,6 +172,14 @@ jobs:
           persist-credentials: false
       # Rehearsal: build against the sibling crates' same branch (dev or qa), as
       # deb.yml does (the tag's pinned git deps exist only after the release tags them).
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        with: { tool: uv }
+      - name: A newer Python than Apple's, in this job's own folder
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        run: |
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python" UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/py" && echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
       - name: Pin sibling sources (rehearsal)
         if: (github.event_name == 'push' && github.ref_type == 'branch')
         shell: bash
@@ -412,6 +420,14 @@ jobs:
           git checkout "$SHA" -- .github/scripts/
       # Rehearsal: build against the sibling crates' same branch (dev or qa), as
       # deb.yml does (the tag's pinned git deps exist only after the release tags them).
+      - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        with: { tool: uv }
+      - name: A newer Python than Apple's, in this job's own folder
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        run: |
+          export UV_PYTHON_INSTALL_DIR="$RUNNER_TEMP/uv-python" UV_CACHE_DIR="$RUNNER_TEMP/uv-cache"
+          uv venv -q --python 3.12 "$RUNNER_TEMP/py" && echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
       - name: Pin sibling sources (rehearsal)
         if: (github.event_name == 'push' && github.ref_type == 'branch')
         shell: bash
