@@ -77,12 +77,13 @@ jobs:
 
   build:
     needs: packaging-tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',snap-build,') && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
+      - run: bash .github/scripts/snapd-here.sh
       - name: Snap toolchain must match Cargo.toml rust-version
         run: |
           set -euo pipefail
@@ -159,8 +160,11 @@ jobs:
   # Install and CLI checks: the release asset depends on these only.
   smoke:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',snap-smoke,') && '["self-hosted","linux-x86","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: src, persist-credentials: false }
+      - run: bash src/.github/scripts/snapd-here.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: snap-amd64, path: snap-package }
       - name: Install the snap
@@ -218,8 +222,11 @@ jobs:
   # gate publishing, not the GitHub release asset.
   review:
     needs: build
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',snap-review,') && '["self-hosted","linux-x86","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: src, persist-credentials: false }
+      - run: bash src/.github/scripts/snapd-here.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: snap-amd64, path: snap-package }
       - name: Install the snap
@@ -228,8 +235,6 @@ jobs:
           (cd snap-package && sha256sum -c freemkv-amd64.snap.sha256)
           sudo snap install --dangerous ./snap-package/freemkv-amd64.snap
           snap list freemkv
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { path: src, persist-credentials: false }
       - name: Desktop app claims its bus name and opens a window
         timeout-minutes: 5
         run: |
