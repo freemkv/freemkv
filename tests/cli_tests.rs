@@ -401,7 +401,8 @@ fn ripping_a_file_onto_itself_is_refused_end_to_end() {
         );
         assert!(
             combined.contains("overwrite the source"),
-            "expected the dest-is-source refusal for {scheme}://, got: {combined}"
+            "expected the dest-is-source refusal for {scheme}://, got ({}): {combined}",
+            out.status
         );
         // Contents, not existence — a truncated file still exists.
         assert_eq!(
