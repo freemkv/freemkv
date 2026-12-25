@@ -76,7 +76,9 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',flatpak-build,') && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-latest"') }}
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51@sha256:78d969b18225ae107ca29497bf09c4a3f791e5f1838a9a912a529d0024fb6210
-      options: --privileged
+      # The runtimes that come with the image lie on a volume: where the machine's overlay cannot rename their folders,
+      # as on some of GitHub's, flatpak could not update them ("Invalid cross-device link").
+      options: --privileged --volume flatpak-system:/var/lib/flatpak
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: flatpak-package, path: flatpak-package }
