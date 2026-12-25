@@ -36,7 +36,7 @@ on:
         default: true
 
 # Least privilege at the top; only the jobs that create/upload the GitHub
-# release (build, build-windows, cli-binaries) elevate to contents: write. The
+# release (publish-apps, publish-cli, build-windows) elevate to contents: write. The
 # tap and homepage jobs write to OTHER repos via a PAT (ORG_DISPATCH_TOKEN), so
 # they need no write on GITHUB_TOKEN here.
 permissions:
@@ -132,7 +132,7 @@ jobs:
   test:
     needs: verify
     if: github.ref_type == 'tag'
-    runs-on: macos-latest
+    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && '["self-hosted","mac-arm"]' || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Exact toolchain (rust-version)
@@ -151,9 +151,6 @@ jobs:
     # Already shipped for every macOS arch; a backfill never rebuilds it.
     # A dev or qa push rehearses it (built, bundled and verified, not uploaded).
     if: github.event_name == 'push'
-    # Uploads assets to the GitHub release.
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -164,8 +161,9 @@ jobs:
           - target: x86_64-apple-darwin
             asset: freemkv-x86_64-macos
 
-    # A dev push rehearses without signing keys, so our own Macs may do it; anything that signs stays on GitHub's.
-    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref_type == 'branch' && contains(format(',{0},', vars.CI_MAC_ARM), ',release-rehearsal,') && '["self-hosted","mac-arm"]' || '"macos-latest"') }}
+    # Our own Macs build it when CI_MAC_ARM lists release-mac. They are shared: before an Apple certificate is ever added
+    # to this repository, signing has to become a job of its own.
+    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && '["self-hosted","mac-arm"]' || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -339,6 +337,29 @@ jobs:
           fi
           rm -rf "$X"
 
+      - name: Hand over to publish-apps
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.asset }}
+          path: ${{ matrix.asset }}.zip*
+          if-no-files-found: error
+
+  publish-apps:
+    needs: build
+    if: always() && github.ref_type == 'tag'
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset: freemkv-aarch64-macos
+          - asset: freemkv-x86_64-macos
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',release-publish,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: 'release-${{ matrix.asset }}' }
       - name: Upload
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
@@ -346,6 +367,7 @@ jobs:
           files: |
             ${{ matrix.asset }}.zip
             ${{ matrix.asset }}.zip.sha256
+
 
   # ── Windows app (`gui` build), x86_64 + ARM64 ───────────────────────────────
   # windows-app.yml builds, verifies and installer-round-trips both arches (dev
@@ -392,16 +414,14 @@ jobs:
 
   cli-binaries:
     needs: [verify, cli-plan]
-    # Uploads assets to the GitHub release.
-    permissions:
-      contents: write
     strategy:
       fail-fast: false
       matrix:
         # Raspberry Pi OS 32-bit and other ARMv7 hard-float Linux is the armv7 leg.
         include: ${{ fromJSON(needs.cli-plan.outputs.legs) }}
-    # A dev push rehearses without signing keys, so our own Macs may do it; anything that signs stays on GitHub's.
-    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref_type == 'branch' && contains(format(',{0},', vars.CI_MAC_ARM), ',release-rehearsal,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
+    # Our own Macs build it when CI_MAC_ARM lists release-mac. They are shared: before an Apple certificate is ever added
+    # to this repository, signing has to become a job of its own.
+    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -592,6 +612,34 @@ jobs:
             cp "$BIN" "$L$E"
             $SHA "$L$E" > "$L$E.sha256"
           fi
+      - name: Hand over to publish-cli
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.asset }}
+          path: |
+            ${{ matrix.asset }}${{ matrix.ext }}
+            ${{ matrix.asset }}${{ matrix.ext }}.sha256
+            ${{ matrix.legacy || matrix.asset }}${{ matrix.ext }}
+            ${{ matrix.legacy || matrix.asset }}${{ matrix.ext }}.sha256
+          if-no-files-found: error
+
+  publish-cli:
+    needs: [cli-plan, cli-binaries]
+    if: always() && needs.cli-plan.result == 'success' && (github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.cli-plan.outputs.legs) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',release-publish,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
+    steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: 'release-${{ matrix.asset }}' }
       - name: Upload
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
@@ -643,8 +691,8 @@ jobs:
   # Runs after every artifact job: update.sh reads the checksums from the
   # published assets, so they all have to exist first.
   update-homebrew-tap:
-    needs: [build, build-windows, cli-binaries]
-    if: always() && github.ref_type == 'tag' && needs.build.result == 'success' && needs['cli-binaries'].result == 'success'
+    needs: [build, publish-apps, build-windows, cli-binaries, publish-cli]
+    if: always() && github.ref_type == 'tag' && needs.build.result == 'success' && needs['cli-binaries'].result == 'success' && needs['publish-apps'].result == 'success' && needs['publish-cli'].result == 'success'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',update-homebrew-tap,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     steps:
       - name: Install gh, which GitHub's own machines have
@@ -678,14 +726,14 @@ jobs:
           echo "tap updated to ${VER#v}" >> "$GITHUB_STEP_SUMMARY"
 
   update-homepage:
-    needs: [build, build-windows, cli-binaries]
+    needs: [build, publish-apps, build-windows, cli-binaries, publish-cli]
     # Gated on the desktop apps only (macOS + Windows): the org README advertises
     # the release, and a release with no shippable app is not one to advertise.
     # `always()` + explicit result checks so a failed CLI leg does not silently
     # skip the dispatch, and a failed app leg definitively does.
     # NOTE: bracket form for `build-windows` — a hyphen in a job id is parsed as
     # subtraction in the dot form, so `needs.build-windows.result` is invalid.
-    if: always() && github.ref_type == 'tag' && needs.build.result == 'success' && needs['build-windows'].result == 'success'
+    if: always() && github.ref_type == 'tag' && needs.build.result == 'success' && needs['build-windows'].result == 'success' && needs['publish-apps'].result == 'success'
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',update-homepage,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     steps:
       - name: Update org README with new version
