@@ -22,21 +22,27 @@ permissions:
 jobs:
   packaging-tests:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',packaging-tests,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash .github/scripts/python-here.sh
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment != 'self-hosted' || runner.os == 'Linux'
         with: { python-version: '3.12' }
       - run: python -m unittest discover -s packaging/flatpak -p 'test_*.py' -v
 
   prepare:
     needs: packaging-tests
     if: github.ref_name == 'qa' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',prepare,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',prepare,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',prepare,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: checkouts/freemkv }
+      - run: bash checkouts/freemkv/.github/scripts/python-here.sh
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment != 'self-hosted' || runner.os == 'Linux'
         with: { python-version: '3.12' }
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:

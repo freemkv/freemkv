@@ -43,7 +43,7 @@ jobs:
   # v1.8.0, which a backfill run builds for an already-published tag.
   plan:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',plan,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:

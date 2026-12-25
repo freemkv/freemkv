@@ -30,10 +30,13 @@ permissions:
 jobs:
   packaging-tests:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',packaging-tests,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash .github/scripts/python-here.sh
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment != 'self-hosted' || runner.os == 'Linux'
         with: { python-version: '3.12' }
       - run: python -m unittest discover -s packaging/deb -p 'test_*.py' -v
 
@@ -46,7 +49,7 @@ jobs:
   # v1.8.0, which a backfill dispatch builds for an already-published tag.
   plan:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',plan,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
       apps: ${{ steps.legs.outputs.apps }}

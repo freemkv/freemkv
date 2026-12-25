@@ -132,7 +132,7 @@ jobs:
   test:
     needs: verify
     if: github.ref_type == 'tag'
-    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && '["self-hosted","mac-arm"]' || '"macos-latest"') }}
+    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && '["self-hosted","native","macOS","ARM64"]' || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Exact toolchain (rust-version)
@@ -163,7 +163,7 @@ jobs:
 
     # Our own Macs build it when CI_MAC_ARM lists release-mac. They are shared: before an Apple certificate is ever added
     # to this repository, signing has to become a job of its own.
-    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && '["self-hosted","mac-arm"]' || '"macos-latest"') }}
+    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && '["self-hosted","native","macOS","ARM64"]' || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -395,7 +395,7 @@ jobs:
   # after v1.8.0, which the backfill dispatch builds for an already-published tag.
   cli-plan:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-plan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',cli-plan,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-plan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:
@@ -421,7 +421,7 @@ jobs:
         include: ${{ fromJSON(needs.cli-plan.outputs.legs) }}
     # Our own Macs build it when CI_MAC_ARM lists release-mac. They are shared: before an Apple certificate is ever added
     # to this repository, signing has to become a job of its own.
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',release-cli,') && startsWith(matrix.os, 'ubuntu') && '["self-hosted","linux-x86","dispatch:ram=4G","dispatch:cpu=4"]' || contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',release-cli,') && startsWith(matrix.os, 'ubuntu') && '["self-hosted","linux-x86","dispatch:ram=4G","dispatch:cpu=4"]' || contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
