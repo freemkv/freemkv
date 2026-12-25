@@ -14,7 +14,7 @@ permissions:
 
 jobs:
   scan:
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',scan,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',scan,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'

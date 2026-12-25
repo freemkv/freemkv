@@ -23,7 +23,7 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',verify-release,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',verify-release,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     timeout-minutes: 30
     steps:
       - name: Install gh, which GitHub's own machines have

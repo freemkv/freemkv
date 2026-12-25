@@ -38,7 +38,7 @@ permissions:
 jobs:
   packaging-tests:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -47,7 +47,7 @@ jobs:
 
   debs:
     needs: packaging-tests
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',debs,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',debs,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 150
     outputs:
       tag: ${{ steps.pick.outputs.tag }}
@@ -168,7 +168,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.build.outputs.legs) }}
     name: install (${{ matrix.name }})
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rpm-install-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm"]' || toJSON(matrix.runner)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rpm-install-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=2G"]' || toJSON(matrix.runner)) }}
     container: ${{ matrix.image }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -229,7 +229,7 @@ jobs:
   publish:
     needs: [debs, install]
     if: needs.debs.outputs.publish == 'true'
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rpm-publish,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rpm-publish,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: write
     steps:
