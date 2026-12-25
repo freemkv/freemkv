@@ -90,9 +90,25 @@ c_toolchain() {
   esac
 }
 
+# Drops CARGO_TARGET_<T>_LINKER from the names in $2 if T's processor is neither the
+# target's nor this machine's: nothing is linked for it then. Our own arm64 machines
+# preset one for x86_64.
+drop_foreign_linkers() {
+  local v arch host="${HOSTTYPE:-}"
+  [ "$host" != arm64 ] || host=aarch64
+  for v in $2; do
+    if [[ "$v" =~ ^CARGO_TARGET_(X86_64|AARCH64)_[A-Z0-9_]+_LINKER$ ]]; then
+      arch=$(tr 'A-Z' 'a-z' <<<"${BASH_REMATCH[1]}")
+      if [ -n "$host" ] && [ "$arch" != "${1%%-*}" ] && [ "$arch" != "$host" ]; then continue; fi
+    fi
+    echo "$v"
+  done
+}
+
 assert_env() {
   local target="$1" dir="${2:-.}" bad d f hits c
   bad=$(env | sed -n 's/^\([A-Za-z_][A-Za-z0-9_.-]*\)=.*/\1/p' | grep -E "$DIRTY_RE" | sort -u || true)
+  bad=$(drop_foreign_linkers "$target" "$bad")
   [ -z "$bad" ] || die "Build environment not clean" "these variables change the compiled code: $(tr "\n" " " <<<"$bad")"
   # Config files cargo reads for a build in $dir: its ancestors and CARGO_HOME.
   # Only [patch] (the sibling redirect) and [net]/[http]-style tables may appear.

@@ -131,6 +131,19 @@ class ExactToolchainTests(unittest.TestCase):
                 self.assertNotEqual(r.returncode, 0)
                 self.assertIn(name, r.stderr)
 
+    def test_a_linker_for_an_untouched_processor_passes(self):
+        box = Sandbox(self)
+        linker = 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER'
+        arm, x86 = 'aarch64-unknown-linux-gnu', 'x86_64-unknown-linux-gnu'
+        for target, host, name, passes in (
+                (arm, 'aarch64', linker, True), (arm, 'arm64', linker, True),
+                (x86, 'aarch64', linker, False), (arm, 'x86_64', linker, False),
+                (x86, 'arm64', 'CARGO_TARGET_AARCH64_APPLE_DARWIN_LINKER', False),
+                (arm, 'aarch64', 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS', False)):
+            with self.subTest(target=target, host=host, name=name):
+                r = box.run('assert-env', target, str(box.crate), env={name: 'x', 'HOSTTYPE': host})
+                self.assertEqual(r.returncode == 0, passes, r.stderr)
+
     def test_harmless_variables_pass(self):
         box = Sandbox(self)
         env = {'CARGO_INCREMENTAL': '0', 'CARGO_TERM_COLOR': 'always', 'CARGO_PROFILE_DEV_DEBUG': '0',
