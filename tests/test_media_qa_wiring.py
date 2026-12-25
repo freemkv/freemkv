@@ -99,8 +99,10 @@ class StructureTests(unittest.TestCase):
         self.assertIn("matrix.disc == 'uhd' && '55G' || '38G'", disc['runs-on'])
         self.assertIn('needs.plan-media.outputs.legs', disc['strategy']['matrix']['disc'])
         self.assertLessEqual(disc['timeout-minutes'], 90)
-        others = {n for n, j in self.jobs.items() if 'self-hosted' in (j.get('runs-on') or [])}
-        self.assertEqual(others, {'disc'})
+        # Only the discs must run there; every other job can be sent back by the variable.
+        always = {n for n, j in self.jobs.items()
+                  if 'self-hosted' in (j.get('runs-on') or '') and 'CI_LINUX_ARM' not in j['runs-on']}
+        self.assertEqual(always, {'disc'})
         self.assertNotIn('pull_request', self.qa[True], 'a stranger must never reach that machine')
 
     def test_a_leg_watches_its_disk_and_reads_a_big_image_in_place(self):

@@ -74,7 +74,7 @@ jobs:
   # reuse green evidence, or run the full-disc matrix.
   plan-media:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan-media,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -93,6 +93,7 @@ jobs:
         with:
           path: freemkv
           persist-credentials: false
+      - run: bash freemkv/.github/scripts/gh-here.sh
       - name: Some of the discs are a trial only
         if: (inputs.discs != '' || inputs.machine != '') && !inputs.trial
         run: |
@@ -214,7 +215,7 @@ jobs:
     # Only a qa push is a candidate; a dispatch (e.g. a media run on dev) must
     # not mint an rc tag.
     if: github.event_name == 'push' && github.ref_name == 'qa'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rc-tag,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: write
     outputs:
@@ -256,7 +257,7 @@ jobs:
     needs: [plan-media]
     if: needs.plan-media.outputs.run == 'true'
     # The processor of the legs' machine.
-    runs-on: ${{ inputs.trial && inputs.machine || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ fromJSON(inputs.trial && inputs.machine && toJSON(inputs.machine) || contains(format(',{0},', vars.CI_LINUX_ARM), ',build-cli,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04-arm"') }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -266,6 +267,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: freemkv, persist-credentials: false }
+      - run: bash freemkv/.github/scripts/gh-here.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       - name: Still the newest candidate
@@ -467,7 +469,7 @@ jobs:
     name: cli-matrix (linux)
     needs: [plan-media, disc]
     if: needs.plan-media.outputs.run == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-matrix,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -514,11 +516,12 @@ jobs:
     if: >-
       always() && needs.plan-media.outputs.run == 'true' && inputs.trial != true
       && github.ref == 'refs/heads/qa'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',archive-release-comparison,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: bash .github/scripts/gh-here.sh
       # By name into its own folder: download-artifact 8.0.x extracts a single pattern match
       # straight into `path`, and media_history.py reads history/release-comparison-linux/.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -534,7 +537,7 @@ jobs:
       always() && needs.plan-media.outputs.run == 'true'
       && needs.cli-matrix.result == 'success'
       && inputs.trial != true && needs.record-media-evidence.result == 'success'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',publish-media-history,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: read
     steps:
@@ -559,7 +562,7 @@ jobs:
       always() && needs.plan-media.outputs.run == 'true'
       && needs.cli-matrix.result == 'success' && github.ref == 'refs/heads/qa'
       && inputs.trial != true
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',record-media-evidence,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: write
       actions: read
@@ -570,6 +573,7 @@ jobs:
         with:
           path: freemkv
           persist-credentials: false
+      - run: bash freemkv/.github/scripts/gh-here.sh
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with: { python-version: '3.12' }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -588,7 +592,7 @@ jobs:
   media-verdict:
     needs: [plan-media, disc, cli-matrix, record-media-evidence, publish-media-history]
     if: "${{ always() && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',media-verdict,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

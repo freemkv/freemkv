@@ -20,7 +20,7 @@ concurrency:
 jobs:
   media:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',hash-media,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-latest"') }}
     outputs:
       libfreemkv: ${{ steps.revisions.outputs.libfreemkv }}
       engine: ${{ steps.revisions.outputs.engine }}
