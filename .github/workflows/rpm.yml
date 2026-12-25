@@ -53,6 +53,9 @@ jobs:
       tag: ${{ steps.pick.outputs.tag }}
       publish: ${{ steps.pick.outputs.publish }}
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - name: Pick the release
         id: pick
         env:
@@ -226,10 +229,13 @@ jobs:
   publish:
     needs: [debs, install]
     if: needs.debs.outputs.publish == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rpm-publish,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     permissions:
       contents: write
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: rpm-package, path: rpm-package }
       - name: Attach the installed and validated packages to the release

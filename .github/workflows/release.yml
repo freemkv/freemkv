@@ -54,6 +54,9 @@ jobs:
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
@@ -624,8 +627,11 @@ jobs:
   update-homebrew-tap:
     needs: [build, build-windows, cli-binaries]
     if: always() && github.ref_type == 'tag' && needs.build.result == 'success' && needs['cli-binaries'].result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',update-homebrew-tap,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - name: Update the tap to this release
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
@@ -662,7 +668,7 @@ jobs:
     # NOTE: bracket form for `build-windows` — a hyphen in a job id is parsed as
     # subtraction in the dot form, so `needs.build-windows.result` is invalid.
     if: always() && github.ref_type == 'tag' && needs.build.result == 'success' && needs['build-windows'].result == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',update-homepage,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     steps:
       - name: Update org README with new version
         uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4
