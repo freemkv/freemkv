@@ -39,7 +39,7 @@ permissions:
 jobs:
   packaging-tests:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',packaging-tests,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -48,7 +48,7 @@ jobs:
 
   debs:
     needs: packaging-tests
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',debs,') && '["self-hosted","linux-arm"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 150
     outputs:
       tag: ${{ steps.pick.outputs.tag }}

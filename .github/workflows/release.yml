@@ -50,7 +50,7 @@ concurrency:
 jobs:
   verify:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',verify,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
@@ -361,7 +361,7 @@ jobs:
   # after v1.8.0, which the backfill dispatch builds for an already-published tag.
   cli-plan:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-plan,') && '["self-hosted","linux-arm"]' || '"ubuntu-latest"') }}
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:
