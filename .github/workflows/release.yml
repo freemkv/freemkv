@@ -164,7 +164,8 @@ jobs:
           - target: x86_64-apple-darwin
             asset: freemkv-x86_64-macos
 
-    runs-on: macos-latest
+    # A dev push rehearses without signing keys, so our own Macs may do it; anything that signs stays on GitHub's.
+    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref_type == 'branch' && contains(format(',{0},', vars.CI_MAC_ARM), ',release-rehearsal,') && '["self-hosted","mac-arm"]' || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -391,7 +392,8 @@ jobs:
       matrix:
         # Raspberry Pi OS 32-bit and other ARMv7 hard-float Linux is the armv7 leg.
         include: ${{ fromJSON(needs.cli-plan.outputs.legs) }}
-    runs-on: ${{ matrix.os }}
+    # A dev push rehearses without signing keys, so our own Macs may do it; anything that signs stays on GitHub's.
+    runs-on: ${{ fromJSON(github.event_name == 'push' && github.ref_type == 'branch' && contains(format(',{0},', vars.CI_MAC_ARM), ',release-rehearsal,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
