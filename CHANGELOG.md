@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.8.13] — UNRELEASED
+## [1.8.13] — 2026-12-25
 
 ### Added
 

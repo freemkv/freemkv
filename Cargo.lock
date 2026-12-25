@@ -385,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "freemkv"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "block2",
  "freemkv-engine",
@@ -418,8 +418,8 @@ dependencies = [
 
 [[package]]
 name = "freemkv-engine"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/freemkv-engine?tag=v1.8.12#b9e2ebc120fac71f9a7a1d85b61330e8bb661edf"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/freemkv-engine?tag=v1.8.13#a9e1570bbadc84b2c0a368d72c2e0de782c5bc03"
 dependencies = [
  "anyhow",
  "freemkv-keysources",
@@ -434,16 +434,16 @@ dependencies = [
 
 [[package]]
 name = "freemkv-i18n"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/freemkv-i18n?tag=v1.8.12#cfdbd5f10b2bae958952650ac512e55bf3355d1f"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/freemkv-i18n?tag=v1.8.13#697e50ea549003ae53f75310182dee77855feb9c"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "freemkv-keysources"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/freemkv-keysources?tag=v1.8.12#8a06302e9bf5a27f86f39b9c81fe43793e77babf"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/freemkv-keysources?tag=v1.8.13#b4c821da74223d971f078bb39b890f81e865fcc3"
 dependencies = [
  "base64",
  "flate2",
@@ -456,8 +456,8 @@ dependencies = [
 
 [[package]]
 name = "freemkv-unlock"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.12#4ad0f41a2ef3823875609458ac8b8fb3340b42ba"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/freemkv-unlock?tag=v1.8.13#96ef950efddd502ce576faf0fbe29f2233d584b3"
 dependencies = [
  "aes",
  "anyhow",
@@ -1052,8 +1052,8 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libfreemkv"
-version = "1.8.12"
-source = "git+https://github.com/freemkv/libfreemkv?tag=v1.8.12#6ee5b5f08b1840db16027378fe93565fa55940ab"
+version = "1.8.13"
+source = "git+https://github.com/freemkv/libfreemkv?tag=v1.8.13#1eff9b45d1f0ad9a9c887d73a12859a9bc4eeed1"
 dependencies = [
  "aes",
  "base64",
