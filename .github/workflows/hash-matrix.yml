@@ -72,7 +72,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',hash-suite,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',hash-suite,') && matrix.os == 'ubuntu-latest' && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: freemkv }
@@ -105,7 +105,21 @@ jobs:
         shell: bash
         run: |
           echo "LF_SHA=$(git -C libfreemkv rev-parse --short HEAD)" >> "$GITHUB_ENV"
+      # Our Macs are shared: the tools go into this job's own folder, not onto the machine.
+      - name: FFmpeg and Python in this job's own folder
+        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          export PIXI_HOME="$RUNNER_TEMP/pixi" PIXI_CACHE_DIR="$RUNNER_TEMP/pixi-cache"; mkdir -p "$PIXI_HOME/bin"
+          curl -fsSL --retry 3 -o "$PIXI_HOME/bin/pixi" https://github.com/prefix-dev/pixi/releases/download/v0.87.0/pixi-aarch64-apple-darwin
+          echo "0a48e0f393fe826df3439fefc20e1b1bb74f06c9d527329d4fcf843ae832d87f  $PIXI_HOME/bin/pixi" | shasum -a 256 -c -
+          # FFmpeg 8: 9.1's AC-3 decode differs from the known answers.
+          chmod +x "$PIXI_HOME/bin/pixi"; "$PIXI_HOME/bin/pixi" global install --quiet ffmpeg=8.1.2 python=3.12
+          echo "$PIXI_HOME/bin" >> "$GITHUB_PATH"
+          "$PIXI_HOME/bin/ffmpeg" -hide_banner -version | sed -n 1p
       - name: Install FFmpeg
+        if: runner.environment != 'self-hosted' || runner.os == 'Linux'
         shell: bash
         run: |
           case "${{ matrix.os }}" in
@@ -124,16 +138,20 @@ jobs:
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with: { workspaces: freemkv }
-      - run: cargo build --release --bin freemkv
+      - run: bash freemkv/.github/scripts/x86-on-arm.sh
+        shell: bash
+      - run: cargo build --release --bin freemkv $X86
+        shell: bash
         working-directory: freemkv
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: matrix-master-media, path: shared }
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: runner.environment != 'self-hosted' || runner.os == 'Linux'
         with: { python-version: '3.12' }
       - name: Validate content and subtitle lifecycle against known answers
         shell: bash
         run: |
-          BIN="$PWD/freemkv/target/release/freemkv"
+          BIN="$PWD/freemkv/target/${X86_DIR:-}release/freemkv"
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
           python freemkv/tests/media_kat.py --binary "$BIN" --artifacts media-results
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -147,7 +165,7 @@ jobs:
         shell: bash
         run: |
           set +e -uo pipefail
-          BIN="$PWD/freemkv/target/release/freemkv"
+          BIN="$PWD/freemkv/target/${X86_DIR:-}release/freemkv"
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
           FMKV_BIN="$BIN" \
           FMKV_MASTER="$PWD/shared/master.mkv" \
