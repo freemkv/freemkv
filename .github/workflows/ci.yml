@@ -874,6 +874,10 @@ jobs:
       - name: Cover unit tests, server integration and desktop widgets
         shell: bash
         working-directory: freemkv
+        env:
+          # Coverage needs no debug info, and linking with it took over 8 GB.
+          CARGO_PROFILE_DEV_DEBUG: 0
+          CARGO_PROFILE_TEST_DEBUG: 0
         run: |
           set -euo pipefail
           eval "$(cargo llvm-cov show-env --sh)"
