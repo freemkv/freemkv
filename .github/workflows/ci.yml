@@ -654,7 +654,7 @@ jobs:
           - os: windows
             runner: windows-latest
             bin: freemkv-gui
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',gui-gate,') && matrix.os == 'linux' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.runner)) }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -733,7 +733,7 @@ jobs:
   ui-gallery:
     needs: [gui-gate]
     if: "${{ always() && needs.gui-gate.result != 'skipped' && needs.gui-gate.result != 'cancelled' && ((github.event_name == 'push' && github.ref == 'refs/heads/dev') || github.event_name == 'workflow_dispatch') }}"
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',ui-gallery,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 20
     permissions:
       contents: write
