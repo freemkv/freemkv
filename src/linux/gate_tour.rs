@@ -13,7 +13,7 @@ use gtk4::prelude::*;
 use libadwaita as adw;
 
 use super::Shell;
-use super::gate::{descendants, finish, labels_under, save_png};
+use super::gate::{descendants, finish, labels_under, save_png, settle};
 use crate::engine::RunOutcome;
 use crate::gui_gate::{self as fx, Gate, Rip};
 use crate::ui::{Cmd, MenuGroupId, Page};
@@ -338,7 +338,7 @@ fn run(shell: Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, mut shots: VecDeque<
         return finish(&dir, &g.borrow());
     };
     (step.setup)(&shell);
-    glib::timeout_add_local_once(SETTLE, move || {
+    settle(SETTLE, move || {
         super::gate::page_buttons_visible(&shell, &step.name, &mut g.borrow_mut());
         let path = format!("{dir}/{}.png", step.name);
         match (step.target)(&shell) {
@@ -352,6 +352,6 @@ fn run(shell: Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, mut shots: VecDeque<
             ),
         }
         (step.teardown)(&shell);
-        glib::timeout_add_local_once(SETTLE, move || run(shell, dir, g, shots));
+        settle(SETTLE, move || run(shell, dir, g, shots));
     });
 }

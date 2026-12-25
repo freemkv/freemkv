@@ -43,7 +43,7 @@ pub(super) fn start(shell: &Rc<Shell>, dir: String) {
         // Repaint with that folder first, so the settle below covers the redraw.
         me.render();
         // The disc page as it opens, log and all, before anything is moved for a check.
-        glib::timeout_add_local_once(SETTLE, move || {
+        settle(SETTLE, move || {
             let _ = std::fs::create_dir_all(&dir);
             register_app_icon(&dir);
             let g = Rc::new(RefCell::new(Gate::default()));
@@ -56,7 +56,7 @@ pub(super) fn start(shell: &Rc<Shell>, dir: String) {
             if let Some(main) = me.main.borrow().as_ref() {
                 scroll_to(main.tree.widget.upcast_ref());
             }
-            glib::timeout_add_local_once(SETTLE, move || run(&me, dir, g));
+            settle(SETTLE, move || run(&me, dir, g));
         });
         glib::ControlFlow::Break
     });
@@ -140,7 +140,7 @@ fn home_page(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, done: Box<dyn
         a.log_first = saved_log_first + 1;
     });
     let me = shell.clone();
-    glib::timeout_add_local_once(SETTLE, move || {
+    settle(SETTLE, move || {
         let win: gtk::Widget = me.window.clone().upcast();
         let rows = me.main.borrow().as_ref().map_or(0, |main| {
             descendants(main.drives.upcast_ref())
@@ -205,7 +205,7 @@ fn home_page(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, done: Box<dyn
         if log_hidden {
             me.act(Cmd::ToggleLog);
         }
-        glib::timeout_add_local_once(SETTLE, done);
+        settle(SETTLE, done);
     });
 }
 
@@ -318,11 +318,11 @@ fn chooser_activation(shell: &Rc<Shell>, g: Rc<RefCell<Gate>>, done: Box<dyn FnO
     pop.popup();
     scroll_to(row.upcast_ref());
     let me = shell.clone();
-    glib::timeout_add_local_once(SETTLE, move || {
+    settle(SETTLE, move || {
         checks[index].set_active(true);
         // Force a model-driven repaint even if the callback failed to dispatch.
         me.render();
-        glib::timeout_add_local_once(SETTLE, move || {
+        settle(SETTLE, move || {
             {
                 let app = me.app.borrow();
                 g.borrow_mut().check(
@@ -343,7 +343,7 @@ fn chooser_activation(shell: &Rc<Shell>, g: Rc<RefCell<Gate>>, done: Box<dyn FnO
             // Toggling the current option off must keep that option selected.
             checks[index].set_active(false);
             me.render();
-            glib::timeout_add_local_once(SETTLE, move || {
+            settle(SETTLE, move || {
                 let active = checks.iter().filter(|check| check.is_active()).count();
                 g.borrow_mut().check(
                     "chooser-current-option-stays-selected",
@@ -356,7 +356,7 @@ fn chooser_activation(shell: &Rc<Shell>, g: Rc<RefCell<Gate>>, done: Box<dyn FnO
                 if !was_open {
                     pop.popdown();
                 }
-                glib::timeout_add_local_once(SETTLE, done);
+                settle(SETTLE, done);
             });
         });
     });
@@ -400,7 +400,7 @@ fn menu_checks(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>) {
     let content_before = shell.toast_overlay.compute_bounds(&shell.window);
     shell.menu_btn.set_active(true);
     let me = shell.clone();
-    glib::timeout_add_local_once(SETTLE, move || {
+    settle(SETTLE, move || {
         let Some(popover) = me.menu_btn.popover() else {
             g.borrow_mut()
                 .check("menu-panel", false, "menu has no popover");
@@ -546,13 +546,13 @@ fn chooser_sequence(
         return chooser_sequence(root, dir, scope, g, rows, index + 1, done);
     };
     scroll_to(row.upcast_ref());
-    glib::timeout_add_local_once(SETTLE, move || {
+    settle(SETTLE, move || {
         let tree_before = scope
             .tree
             .as_ref()
             .and_then(|t| t.compute_bounds(&root).map(|b| (b, t.height())));
         pop.popup();
-        glib::timeout_add_local_once(SETTLE, move || {
+        settle(SETTLE, move || {
             let options: Vec<_> = descendants(pop.upcast_ref())
                 .into_iter()
                 .filter(|w| w.has_css_class("freemkv-choice"))
@@ -653,7 +653,7 @@ fn chooser_sequence(
             if let Some(last) = options.last() {
                 scroll_within(last);
             }
-            glib::timeout_add_local_once(SETTLE, move || {
+            settle(SETTLE, move || {
                 let shot = format!("{dir}/{}-{slug}-open-end.png", scope.name);
                 let ok = save_png_with(&root, &pop, &shot);
                 g.borrow_mut().check("capture", ok, &shot);
@@ -678,12 +678,12 @@ fn settings_page(
     };
     if pages.is_empty() {
         win.close();
-        glib::timeout_add_local_once(SETTLE, move || super::gate_tour::start(&shell, dir, g));
+        settle(SETTLE, move || super::gate_tour::start(&shell, dir, g));
         return;
     }
     let page = pages.remove(0);
     win.set_visible_page_name(page);
-    glib::timeout_add_local_once(SETTLE, move || {
+    settle(SETTLE, move || {
         settings_checks(&win, page, &dir, &mut g.borrow_mut());
         let root: gtk::Widget = win.clone().upcast();
         let rows = chooser_rows(&root);
@@ -879,6 +879,31 @@ fn region(w: &gtk::Label, root: &gtk::Widget) -> Option<Region> {
         w: b.width().ceil() as i32,
         h: b.height().ceil() as i32,
     })
+}
+
+/// Runs `then` after `wait`, once every window on screen has been drawn: a busy machine may
+/// need longer than `wait`, and an undrawn window has no picture to check. After 5 s more it
+/// runs anyway, and the capture fails.
+pub(super) fn settle(wait: Duration, then: impl FnOnce() + 'static) {
+    glib::timeout_add_local_once(wait, move || when_drawn(20, Box::new(then)));
+}
+
+fn when_drawn(tries: u8, then: Box<dyn FnOnce()>) {
+    let undrawn = gtk::Window::list_toplevels()
+        .iter()
+        .any(|w| w.is_mapped() && !drawn(w));
+    if tries == 0 || !undrawn {
+        return then();
+    }
+    glib::timeout_add_local_once(Duration::from_millis(250), move || {
+        when_drawn(tries - 1, then)
+    });
+}
+
+fn drawn(w: &gtk::Widget) -> bool {
+    let snap = gtk::Snapshot::new();
+    gtk::WidgetPaintable::new(Some(w)).snapshot(&snap, f64::from(w.width()), f64::from(w.height()));
+    snap.to_node().is_some()
 }
 
 // A render of `w` as GTK draws it.

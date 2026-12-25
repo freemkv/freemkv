@@ -1,6 +1,5 @@
 //! Capture the real GTK tree through expansion, recycling and theme changes.
 //! Kept independent of the renderer so the same harness runs on the baseline.
-use gtk::glib;
 use gtk::prelude::*;
 use gtk4 as gtk;
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -58,17 +57,6 @@ struct ScenarioTree {
     rows: Rc<RefCell<Vec<Row>>>,
 }
 
-/// Runs `then` once `w` can be rendered: a theme change lays the window out again, which a
-/// busy machine may not have done yet. After `tries` it runs anyway, and the capture fails.
-fn when_drawn(w: gtk::Widget, tries: u8, then: Box<dyn FnOnce()>) {
-    if tries == 0 || super::super::gate::capture(&w).is_some() {
-        return then();
-    }
-    glib::timeout_add_local_once(Duration::from_millis(250), move || {
-        when_drawn(w, tries - 1, then)
-    });
-}
-
 fn step(
     tree: ScenarioTree,
     dir: String,
@@ -109,87 +97,80 @@ fn step(
         libadwaita::StyleManager::default().set_color_scheme(libadwaita::ColorScheme::ForceDark);
     }
     // Scroll after expansion has been laid out, then allow recycling to settle.
-    glib::timeout_add_local_once(Duration::from_millis(500), move || {
+    super::super::gate::settle(Duration::from_millis(500), move || {
         if action == 3 {
             let adj = scroll.vadjustment();
             adj.set_value((adj.upper() - adj.page_size()).max(0.0));
         } else {
             scroll.vadjustment().set_value(0.0);
         }
-        let drawn = scroll.clone().upcast();
-        glib::timeout_add_local_once(Duration::from_millis(500), move || {
-            when_drawn(
-                drawn,
-                20,
-                Box::new(move || {
-                    let rows: Vec<_> = (0..model.n_items()).filter_map(|p| model.row(p)).collect();
-                    g.borrow_mut().check(
-                        "tree-has-multiple-titles",
-                        rows.iter().filter(|r| r.depth() == 1).count() >= 2,
-                        name,
-                    );
-                    let mut labels = Vec::new();
-                    check_cells(
-                        scroll.upcast_ref(),
-                        scroll.upcast_ref(),
-                        &source_rows.borrow(),
-                        name,
-                        &mut g.borrow_mut(),
-                        &mut labels,
-                    );
-                    if action == 1 {
-                        let x = |depth| labels.iter().find(|(d, _)| *d == depth).map(|(_, x)| *x);
-                        let follows_depth = match (x(1), x(2), x(3)) {
-                            (Some(a), Some(b), Some(c))
-                                if scroll.direction() == gtk::TextDirection::Rtl =>
-                            {
-                                a > b && b > c
-                            }
-                            (Some(a), Some(b), Some(c)) => a < b && b < c,
-                            _ => false,
-                        };
-                        g.borrow_mut().check(
-                            "tree-content-follows-depth",
-                            follows_depth,
-                            format!("{labels:?}"),
-                        );
-                        g.borrow_mut().check(
-                            "tree-has-nested-chapters",
-                            rows.iter().any(|r| r.depth() >= 3),
-                            name,
-                        );
+        super::super::gate::settle(Duration::from_millis(500), move || {
+            let rows: Vec<_> = (0..model.n_items()).filter_map(|p| model.row(p)).collect();
+            g.borrow_mut().check(
+                "tree-has-multiple-titles",
+                rows.iter().filter(|r| r.depth() == 1).count() >= 2,
+                name,
+            );
+            let mut labels = Vec::new();
+            check_cells(
+                scroll.upcast_ref(),
+                scroll.upcast_ref(),
+                &source_rows.borrow(),
+                name,
+                &mut g.borrow_mut(),
+                &mut labels,
+            );
+            if action == 1 {
+                let x = |depth| labels.iter().find(|(d, _)| *d == depth).map(|(_, x)| *x);
+                let follows_depth = match (x(1), x(2), x(3)) {
+                    (Some(a), Some(b), Some(c))
+                        if scroll.direction() == gtk::TextDirection::Rtl =>
+                    {
+                        a > b && b > c
                     }
-                    if action == 2 {
-                        g.borrow_mut().check(
-                            "tree-title-collapsed",
-                            rows.iter().any(|r| r.depth() == 1 && !r.is_expanded()),
-                            name,
-                        );
-                    }
-                    if action == 3 {
-                        g.borrow_mut().check(
-                            "tree-scroll-exercises-recycling",
-                            scroll.vadjustment().value() > 0.0,
-                            name,
-                        );
-                    }
-                    super::super::gate::save(
-                        scroll.upcast_ref(),
-                        &format!("{dir}/tree-{name}.png"),
-                        &mut g.borrow_mut(),
-                    );
-                    step(
-                        ScenarioTree {
-                            scroll,
-                            model,
-                            rows: source_rows,
-                        },
-                        dir,
-                        g,
-                        steps,
-                        done,
-                    );
-                }),
+                    (Some(a), Some(b), Some(c)) => a < b && b < c,
+                    _ => false,
+                };
+                g.borrow_mut().check(
+                    "tree-content-follows-depth",
+                    follows_depth,
+                    format!("{labels:?}"),
+                );
+                g.borrow_mut().check(
+                    "tree-has-nested-chapters",
+                    rows.iter().any(|r| r.depth() >= 3),
+                    name,
+                );
+            }
+            if action == 2 {
+                g.borrow_mut().check(
+                    "tree-title-collapsed",
+                    rows.iter().any(|r| r.depth() == 1 && !r.is_expanded()),
+                    name,
+                );
+            }
+            if action == 3 {
+                g.borrow_mut().check(
+                    "tree-scroll-exercises-recycling",
+                    scroll.vadjustment().value() > 0.0,
+                    name,
+                );
+            }
+            super::super::gate::save(
+                scroll.upcast_ref(),
+                &format!("{dir}/tree-{name}.png"),
+                &mut g.borrow_mut(),
+            );
+            step(
+                ScenarioTree {
+                    scroll,
+                    model,
+                    rows: source_rows,
+                },
+                dir,
+                g,
+                steps,
+                done,
             );
         });
     });
