@@ -421,7 +421,7 @@ jobs:
         include: ${{ fromJSON(needs.cli-plan.outputs.legs) }}
     # Our own Macs build it when CI_MAC_ARM lists release-mac. They are shared: before an Apple certificate is ever added
     # to this repository, signing has to become a job of its own.
-    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',release-cli,') && startsWith(matrix.os, 'ubuntu') && '["self-hosted","linux-x86","dispatch:ram=4G","dispatch:cpu=4"]' || contains(format(',{0},', vars.CI_MAC_ARM), ',release-mac,') && matrix.os == 'macos-latest' && '["self-hosted","mac-arm"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

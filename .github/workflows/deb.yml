@@ -71,7 +71,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.legs) }}
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deb-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.runner)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-x86,') && matrix.runner == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deb-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.runner)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -199,7 +199,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.apps) }}
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deb-install-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=2G"]' || toJSON(matrix.runner)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-install-x86,') && matrix.runner == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=2G"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deb-install-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=2G"]' || toJSON(matrix.runner)) }}
     container: ubuntu:24.04
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -280,7 +280,7 @@ jobs:
   install-armhf:
     needs: [plan, build]
     if: contains(needs.plan.outputs.legs, '"armhf"')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-install-armhf,') && '["self-hosted","linux-x86","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: deb-package-armhf, path: deb-package }

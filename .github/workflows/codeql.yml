@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 jobs:
   analyze:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',codeql,') && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 60
     permissions:
       contents: read
