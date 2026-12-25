@@ -36,7 +36,7 @@ def jobs(workflow):
 
 
 def builds(step):
-    return re.search(r'\b(cargo|cross) (build|test)\b', step) is not None
+    return re.search(r'\b(cargo|cross)( xwin)? (build|test)\b', step) is not None
 
 
 class Sandbox:
@@ -218,6 +218,20 @@ class ExactToolchainTests(unittest.TestCase):
                     env={'CROSS_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_IMAGE': image.split('@')[0]})
         self.assertNotEqual(r.returncode, 0, 'an unpinned cross image must fail')
 
+    def test_a_windows_build_on_a_mac_records_its_compiler_and_sdk(self):
+        box = Sandbox(self)
+        env = {'HOSTTYPE': 'arm64', 'XWIN_SDK_VERSION': '10.0.1', 'XWIN_CRT_VERSION': '14.1'}
+        r = box.run('assert-env', 'x86_64-pc-windows-msvc', str(box.crate), env=env)
+        self.assertNotEqual(r.returncode, 0, 'no compiler')
+        box.fake('clang-cl', 'echo "clang (fake) 23"\n')
+        box.fake('lld-link', 'true\n')
+        r = box.run('assert-env', 'x86_64-pc-windows-msvc', str(box.crate))
+        self.assertNotEqual(r.returncode, 0, 'the SDK version must be pinned')
+        r = box.run('assert-env', 'x86_64-pc-windows-msvc', str(box.crate), env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('clang-cl: clang (fake) 23', r.stdout)
+        self.assertIn('C runtime 14.1, SDK 10.0.1', r.stdout)
+
     def test_native_arm64_musl_needs_the_compiler_cc_rs_calls(self):
         box = Sandbox(self)
         box.fake('musl-gcc', 'echo "gcc (fake) 13.2.0"\n')
@@ -283,7 +297,7 @@ class WorkflowToolchainTests(unittest.TestCase):
     def test_release_appimage_and_windows_app_are_locked(self):
         for wf in ('appimage.yml', 'windows-app.yml'):
             steps = jobs(wf)['build']
-            cmds = [c for s in steps for c in re.findall(r'cargo build[^\n]*', s)]
+            cmds = [c for s in steps for c in re.findall(r'cargo(?: xwin)? build[^\n]*', s)]
             with self.subTest(wf=wf):
                 self.assertTrue(cmds)
                 for cmd in cmds:

@@ -72,6 +72,13 @@ c_toolchain() {
       fi ;;
     *-windows-msvc)
       vswhere="/c/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe"
+      # Our Macs have clang-cl and cargo-xwin, and name the SDK it builds with.
+      if [ ! -x "$vswhere" ] && [ -n "${XWIN_SDK_VERSION:-}" ] && [ -n "${XWIN_CRT_VERSION:-}" ]; then
+        command -v clang-cl >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1 || return 1
+        echo "clang-cl: $(clang-cl --version | head -1)"
+        echo "msvc: C runtime $XWIN_CRT_VERSION, SDK $XWIN_SDK_VERSION"
+        return 0
+      fi
       [ -x "$vswhere" ] || return 1
       comp=Microsoft.VisualStudio.Component.VC.Tools.x86.x64
       [[ "$target" != aarch64-* ]] || comp=Microsoft.VisualStudio.Component.VC.Tools.ARM64

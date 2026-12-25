@@ -61,9 +61,8 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.legs) }}
-    runs-on: ${{ matrix.runner }}
-    env:
-      A: freemkv-${{ matrix.arch }}-windows
+    # Our Macs compile it when CI_NATIVE lists windows-app; `package` below runs on Windows.
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-app,') && '["self-hosted","native","macOS","ARM64"]' || toJSON(matrix.runner)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -93,6 +92,7 @@ jobs:
       # The windows-11-arm image may lack rustup and put clang (which ring needs
       # on ARM64) off PATH. rustup-init is pinned + hash-checked.
       - name: rustup and clang on PATH
+        if: runner.os == 'Windows'
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -121,18 +121,63 @@ jobs:
           workspaces: freemkv
           key: ${{ matrix.target }}-app
 
+      - name: What the arm64 build needs besides (Mac)
+        if: runner.os == 'macOS' && matrix.arch == 'aarch64'
+        run: bash freemkv/.github/scripts/windows-arm64-here.sh
       - name: Clean build environment and C toolchain
         shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh assert-env "${{ matrix.target }}" freemkv
       - name: Build
+        if: runner.os == 'Windows'
         working-directory: freemkv
         # A release links the tagged crates, so its committed lock must hold as-is.
         run: cargo build ${{ inputs.release && '--locked' || '' }} --release --target ${{ matrix.target }} --features gui
+      - name: Build (Mac)
+        if: runner.os == 'macOS'
+        working-directory: freemkv
+        run: cargo xwin build ${{ inputs.release && '--locked' || '' }} --release --target ${{ matrix.target }} --features gui
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-bins-${{ matrix.arch }}
+          path: |
+            freemkv/target/${{ matrix.target }}/release/freemkv.exe
+            freemkv/target/${{ matrix.target }}/release/freemkv-gui.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # The zip and the installer, made and tried out on Windows itself.
+  package:
+    needs: [plan, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.legs) }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      A: freemkv-${{ matrix.arch }}-windows
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: freemkv
+          ref: ${{ inputs.tag }}
+          fetch-depth: ${{ inputs.backfill && 0 || 1 }}
+          persist-credentials: false
+      - name: Overlay this workflow's packaging
+        if: inputs.backfill
+        working-directory: freemkv
+        shell: bash
+        env:
+          SHA: ${{ github.sha }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$SHA"
+          git checkout "$SHA" -- packaging/windows/
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: 'windows-bins-${{ matrix.arch }}', path: bins }
 
       - name: Stage and zip
         shell: pwsh
         run: |
-          $rel = "freemkv/target/${{ matrix.target }}/release"
+          $rel = "bins"
           New-Item -ItemType Directory -Force stage | Out-Null
           Copy-Item "$rel/freemkv-gui.exe" stage/freemkv.exe
           Copy-Item "$rel/freemkv.exe" stage/freemkv.com
@@ -248,7 +293,7 @@ jobs:
 
   # Only this job holds contents: write, and only when called for a release.
   publish:
-    needs: build
+    needs: package
     if: ${{ inputs.release }}
     permissions:
       contents: write

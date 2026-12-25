@@ -184,7 +184,7 @@ jobs:
   # arm that no other job compiles, so nothing else can catch a regression.
   lint-windows:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',lint-windows,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -198,14 +198,21 @@ jobs:
         with:
           toolchain: stable
           components: clippy, rustfmt
+      # Our Macs have cargo-xwin and Microsoft's SDK.
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          { echo XWIN=xwin; echo WIN_TARGET=x86_64-pc-windows-msvc; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
       - run: cargo fmt --check
         working-directory: freemkv
-      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo ${XWIN:-} clippy --all-targets ${WIN_FLAGS:-} -- -D warnings
+        shell: bash
         working-directory: freemkv
-      - run: cargo clippy --all-targets --features gui -- -D warnings
+      - run: cargo ${XWIN:-} clippy --all-targets --features gui ${WIN_FLAGS:-} -- -D warnings
+        shell: bash
         working-directory: freemkv
 
   # The suite is platform-neutral by contract (the disc-backed tests skip
@@ -240,7 +247,7 @@ jobs:
   # insurance that the artifact the release workflow zips actually links.
   release-build-windows:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',release-build-windows,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -253,12 +260,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
+      # Our Macs have cargo-xwin and Microsoft's SDK.
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          { echo XWIN=xwin; echo WIN_TARGET=x86_64-pc-windows-msvc; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
-      - run: cargo build --release --features gui
+      - run: cargo ${XWIN:-} build --release --features gui ${WIN_FLAGS:-}
+        shell: bash
         working-directory: freemkv
-      - run: cargo build --release --bin freemkv
+      - run: cargo ${XWIN:-} build --release --bin freemkv ${WIN_FLAGS:-}
+        shell: bash
         working-directory: freemkv
 
   # ── Intel Mac: a target we SHIP but never otherwise compile ────────────────
@@ -559,7 +573,7 @@ jobs:
   # round-tripped by windows-app.yml on the same push.
   windows-build:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: windows-latest
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-build,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -572,6 +586,11 @@ jobs:
       - name: Exact toolchain (freemkv rust-version)
         shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
+      # Our Macs have cargo-xwin and Microsoft's SDK.
+      - if: runner.os == 'macOS'
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          { echo XWIN=xwin; echo WIN_TARGET=x86_64-pc-windows-msvc; echo "WIN_FLAGS=--target x86_64-pc-windows-msvc"; } >> "$GITHUB_ENV"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
@@ -579,10 +598,12 @@ jobs:
       - name: Clean build environment and C toolchain
         shell: bash
         run: |
-          bash freemkv/.github/scripts/exact-toolchain.sh assert-env "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" freemkv
-      - run: cargo build --release --tests
+          bash freemkv/.github/scripts/exact-toolchain.sh assert-env "${WIN_TARGET:-$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')}" freemkv
+      - run: cargo ${XWIN:-} build --release --tests ${WIN_FLAGS:-}
+        shell: bash
         working-directory: freemkv
-      - run: cargo build --release --tests --features gui
+      - run: cargo ${XWIN:-} build --release --tests --features gui ${WIN_FLAGS:-}
+        shell: bash
         working-directory: freemkv
 
   cli-integration:
