@@ -309,7 +309,7 @@ jobs:
   # apt-get. The musl CLI release binaries are built in release.yml.
   cli-linux:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-linux,') && '["self-hosted","linux-arm","dispatch:ram=10G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',cli-linux,') && '["self-hosted","linux-x86","dispatch:ram=10G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -333,23 +333,22 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
-      - run: bash freemkv/.github/scripts/x86-on-arm.sh
       # The only rustfmt gate on dev and on pull requests.
       - run: cargo fmt --check
         working-directory: freemkv
-      - run: cargo clippy --all-targets $X86 -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
         working-directory: freemkv
       - run: cargo clippy --all-targets --features gui -- -D warnings
         working-directory: freemkv
-      - run: cargo test --tests $X86
+      - run: cargo test --tests
         working-directory: freemkv
       - run: cargo test --tests --features gui
         working-directory: freemkv
-      - run: cargo clippy --all-targets --features server $X86 -- -D warnings
+      - run: cargo clippy --all-targets --features server -- -D warnings
         working-directory: freemkv
-      - run: cargo test --tests --features server $X86
+      - run: cargo test --tests --features server
         working-directory: freemkv
-      - run: cargo build --release --bin freemkv $X86
+      - run: cargo build --release --bin freemkv
         working-directory: freemkv
       - run: cargo build --release --features gui --bin freemkv
         working-directory: freemkv
@@ -537,7 +536,7 @@ jobs:
         os: [ubuntu-24.04, macos-latest]
         # CLI build, then the app build.
         features: ['', '--features gui']
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',release-tests,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',release-tests,') && matrix.os == 'ubuntu-24.04' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.os)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',release-tests,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',release-tests,') && matrix.os == 'ubuntu-24.04' && matrix.features == '' && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',release-tests,') && matrix.os == 'ubuntu-24.04' && matrix.features != '' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -563,10 +562,7 @@ jobs:
         shell: bash
         run: |
           bash freemkv/.github/scripts/exact-toolchain.sh assert-env "$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')" freemkv
-      - if: matrix.features == ''
-        shell: bash
-        run: bash freemkv/.github/scripts/x86-on-arm.sh
-      - run: cargo test --release --tests ${{ matrix.features }} $X86
+      - run: cargo test --release --tests ${{ matrix.features }}
         working-directory: freemkv
 
   # The release-profile test builds on Windows. The installer is built and
@@ -612,7 +608,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, macos-latest]
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',cli-integration,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-integration,') && matrix.os == 'ubuntu-24.04' && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || toJSON(matrix.os)) }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',cli-integration,') && matrix.os == 'macos-latest' && '["self-hosted","native","macOS","ARM64"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',cli-integration,') && matrix.os == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=4G","dispatch:cpu=4"]' || toJSON(matrix.os)) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -653,13 +649,12 @@ jobs:
           else
             brew install ffmpeg
           fi
-      - run: bash freemkv/.github/scripts/x86-on-arm.sh
       # The CLI build: cli-parity expects a bare `freemkv` to print usage.
-      - run: cargo build --release --bin freemkv $X86
+      - run: cargo build --release --bin freemkv
         working-directory: freemkv
-      - run: FREEMKV_BIN="$PWD/target/${X86_DIR:-}release/freemkv" tests/cli-parity.sh check
+      - run: FREEMKV_BIN="$PWD/target/release/freemkv" tests/cli-parity.sh check
         working-directory: freemkv
-      - run: FMKV_BIN="$PWD/target/${X86_DIR:-}release/freemkv" tests/cli-integration.sh
+      - run: FMKV_BIN="$PWD/target/release/freemkv" tests/cli-integration.sh
         working-directory: freemkv
 
   # The desktop app checks itself (tests/gui_gate.py) over a synthetic Blu-ray folder, in
