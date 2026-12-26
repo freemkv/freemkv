@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, x1]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, x1]
     runs-on: ${{ fromJSON(startsWith(matrix.n, 'x') && '["self-hosted","linux-x86","dispatch:ram=2G"]' || '["self-hosted","linux-arm","dispatch:ram=2G"]') }}
     timeout-minutes: 20
     steps:
@@ -21,6 +21,10 @@ jobs:
             ip -o addr show dev $i | awk '{split($4,a,"/"); print "vm-${{ matrix.n }}", a[1]}'
           done > addr/vm-${{ matrix.n }}.txt
           echo "SAY control vm-${{ matrix.n }}: $(curl -s -m 3 http://127.0.0.1:8099/), own port 22 $(timeout 3 bash -c 'head -c 7 </dev/tcp/127.0.0.1/22' 2>/dev/null || echo closed)"
+      - name: Is the login this VM's own? Only short check sums, equal if two VMs share one.
+        run: |
+          set +e; u=$(id -un); f() { sha256sum | cut -c1-8; }
+          echo "SAY login vm-${{ matrix.n }}: password $(sudo getent shadow $u | cut -d: -f2 | f), keys $(cat ~/.ssh/authorized_keys /home/*/.ssh/authorized_keys 2>/dev/null | sort -u | f), host key $(cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | cut -d" " -f2 | f), sshd: $(sudo sshd -T 2>/dev/null | grep -E "^(passwordauthentication|permitrootlogin)" | tr "\n" " ")"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "addr-${{ matrix.n }}", path: addr }
       - run: t=$(( $(date -d "$T0" +%s) + 300 - $(date +%s) )); [ $t -le 0 ] || sleep $t
@@ -44,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, x1]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, x1]
     runs-on: ${{ fromJSON(startsWith(matrix.n, 'x') && '["self-hosted","native","macOS","X64"]' || '["self-hosted","native","macOS","ARM64"]') }}
     timeout-minutes: 20
     steps:
