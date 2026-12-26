@@ -1,0 +1,56 @@
+# Temporary: can one of our jobs reach another of our jobs on the same Mac? Only addresses that these jobs report themselves.
+name: media-probe
+on: { push: { branches: [mci/media] } }
+permissions: { contents: read }
+env: { T0: "${{ github.event.head_commit.timestamp }}" }
+jobs:
+  vm:
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] } }
+    runs-on: [self-hosted, linux-arm, "dispatch:ram=2G"]
+    timeout-minutes: 15
+    steps:
+      - name: Listen and report the address
+        run: |
+          nohup node -e 'require("http").createServer((q,r)=>r.end("probe-vm-${{ matrix.n }}\n")).listen(8099,"::")' >/dev/null 2>&1 &
+          sleep 1; mkdir addr
+          for i in $(ls /sys/class/net | grep -vE '^(lo|docker|veth|br-)'); do
+            mac=$(cat /sys/class/net/$i/address)
+            ip -o addr show dev $i | awk -v m=$mac '{split($4,a,"/"); print "vm-${{ matrix.n }}", m, a[1]}'
+          done > addr/vm-${{ matrix.n }}.txt
+          curl -s -m 3 http://127.0.0.1:8099/ | sed 's/^/SAY listening: /'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "addr-${{ matrix.n }}", path: addr }
+      - run: t=$(( $(date -d "$T0" +%s) + 270 - $(date +%s) )); [ $t -le 0 ] || sleep $t
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'addr-*', merge-multiple: true, path: all }
+      - name: Try the others
+        run: |
+          set +e; me=vm-${{ matrix.n }}; ifs=$(ls /sys/class/net | grep -vE '^(lo|docker|veth|br-)')
+          cat all/*.txt | grep -v "^$me " | while read -r who mac ip; do
+            case "$ip" in fe80*) for i in $ifs; do u="[$ip%25$i]"; o=$(curl -s -g -m 2 "http://$u:8099/"); [ -n "$o" ] && echo "SAY REACHED $me -> $who $ip ($o)"; done; continue;; *:*) u="[$ip]";; *) u=$ip;; esac
+            o=$(curl -s -g -m 2 "http://$u:8099/"); [ "$o" = "probe-$who" ] && echo "SAY REACHED $me -> $who $ip"
+          done
+          echo "SAY $me tried $(cat all/*.txt | grep -vc "^$me ") addresses of $(ls all | wc -l) VMs"
+      - run: t=$(( $(date -d "$T0" +%s) + 480 - $(date +%s) )); [ $t -le 0 ] || sleep $t
+  mac:
+    strategy: { fail-fast: false, matrix: { n: [1, 2, 3, 4, 5, 6] } }
+    runs-on: [self-hosted, native, macOS, ARM64]
+    timeout-minutes: 15
+    steps:
+      - run: t=$(( $(date -j -f '%Y-%m-%dT%H:%M:%S%z' "$(sed -E 's/Z$/+0000/; s/:([0-9]{2})$/\1/' <<<"$T0")" +%s) + 270 - $(date +%s) )); echo "wait $t"; [ $t -le 0 ] || sleep $t
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'addr-*', merge-multiple: true, path: all }
+      - name: Try the VMs
+        run: |
+          set +e; me=mac-${{ matrix.n }}; norm() { tr 'A-Z' 'a-z' | sed -E 's/(^|:)0([0-9a-f])/\1\2/g'; }
+          arp -an 2>/dev/null | norm > neighbours; ndp -an 2>/dev/null | norm >> neighbours
+          ifs=$(ifconfig -l | tr ' ' '\n' | grep -E '^(bridge|vmenet|en)')
+          cat all/*.txt | while read -r who mac ip; do
+            m=$(norm <<<"$mac"); grep -qF "$m" neighbours && echo "$who" >> same
+            case "$ip" in fe80*) for i in $ifs; do o=$(curl -s -g -m 1 "http://[$ip%25$i]:8099/"); [ -n "$o" ] && echo "SAY REACHED $me -> $who $ip on $i"; done; continue;; *:*) u="[$ip]";; *) u=$ip;; esac
+            o=$(curl -s -g -m 2 "http://$u:8099/"); [ "$o" = "probe-$who" ] && echo "SAY REACHED $me -> $who $ip"
+            case "$ip" in *:*) ;; *) nc -z -G 2 "$ip" 22 >/dev/null 2>&1 && grep -qF "$m" neighbours && {
+              echo "SAY port 22 open $me -> $who"
+              ssh -o BatchMode=yes -o ConnectTimeout=4 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null "admin@$ip" 'echo LOGGED IN' 2>/dev/null | sed "s/^/SAY $me -> $who /"; };; esac
+          done
+          echo "SAY $me: our VMs on this Mac: $(sort -u same 2>/dev/null | tr '\n' ' ')| neighbours known: $(wc -l < neighbours | tr -d ' ')"
