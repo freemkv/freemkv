@@ -303,6 +303,8 @@ jobs:
         shell: bash
         run: echo "LF_SHA=$(git -C libfreemkv rev-parse --short HEAD)" >> "$GITHUB_ENV"
       # The DVD image from the private bucket of the test discs, with the key that can only read it.
+      - if: runner.os == 'Linux'
+        run: bash freemkv/.github/scripts/aws-here.sh
       - name: Fetch the disc fixture
         shell: bash
         env:
