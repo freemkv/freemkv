@@ -1915,6 +1915,9 @@ pub(crate) fn guarded_agent_with_timeouts(
         .timeout_connect(Some(connect))
         .timeout_recv_response(Some(response))
         .timeout_recv_body(Some(response))
+        // Never the env proxy: PinnedResolver would answer the proxy's lookup with the pinned
+        // address, and a real proxy re-resolves the host, bypassing the guard.
+        .proxy(None)
         .build();
     // `with_parts`, never `new_with_config` — see [`PinnedResolver`].
     // DefaultConnector opens the (TLS) socket; IdleReCapConnector wraps its

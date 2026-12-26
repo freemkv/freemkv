@@ -2193,6 +2193,37 @@ fn keydb_update_stalled_body_is_cut_off_by_idle_bound_under_a_global_ceiling() {
     );
 }
 
+// ureq 3 takes a proxy from the environment by default. Checked in a child so no test
+// mutates the env.
+#[test]
+fn the_guarded_agent_never_uses_an_environment_proxy() {
+    const CHILD: &str = "FMKV_GUARDED_PROXY_CHILD";
+    const NAME: &str = "server::web::web_tests::the_guarded_agent_never_uses_an_environment_proxy";
+    if std::env::var_os(CHILD).is_some() {
+        let s = std::time::Duration::from_secs(1);
+        let agent = guarded_agent_with_timeouts(Vec::new(), s, s, s);
+        assert!(
+            agent.config().proxy().is_none(),
+            "the pinned agent picked up a proxy from the environment"
+        );
+        return;
+    }
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([NAME, "--exact", "--test-threads=1"])
+        .env(CHILD, "1")
+        .env("ALL_PROXY", "http://proxy.example:3128")
+        .env("HTTPS_PROXY", "http://proxy.example:3128")
+        .env("HTTP_PROXY", "http://proxy.example:3128")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "child run failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 // The rejection tests above never connect, so they'd still pass if the
 // agent silently ignored pinned addresses and re-resolved via live DNS.
 // This pins a loopback listener and requests an unresolvable `.test` host.

@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.8.14] — UNRELEASED
+
+### Fixed
+
+- **Key database update behind a proxy:** with a proxy set in the server's environment (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the update failed, because the download took the key database's own address for the proxy. It now always connects directly. (server only: the CLI and the app already did)
+
 ## [1.8.13] — 2026-12-25
 
 ### Added
