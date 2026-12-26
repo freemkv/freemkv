@@ -79,7 +79,9 @@ jobs:
 
   build:
     needs: packaging-tests
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',snap-build,') && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',snap-build,') && '["self-hosted","linux-x86","dispatch:ram=6G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
+    # Snapcraft builds in a container of its own, which does not trust the download proxy that our machines preset.
+    env: { MODERNCI_DEFAULTS: 'off' }
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
