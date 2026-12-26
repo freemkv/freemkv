@@ -48,13 +48,16 @@ concurrency:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_LINUX_ARM), ',orchestrate,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=2"]' || '"ubuntu-latest"') }}
     # Generous: the qa-green gate, 9 checkouts, toolchain, the 8-repo tag cascade,
     # verify_release_assets (up to 60m for platform builds) AND verify_channels
     # (up to 60m for the stores and repos). Too low and the job is killed after
     # tags are already public.
     timeout-minutes: 300
     steps:
+      - name: Install gh, which GitHub's own machines have
+        if: runner.environment == 'self-hosted'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
       - name: Preflight — qa green on all eight, main coherent, media evidence
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
