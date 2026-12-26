@@ -1,80 +1,17 @@
-# Temporary: can one of our jobs reach another of our jobs on the same Mac? Only addresses that these jobs report themselves.
-# Jobs are on the same Mac when the VM's private IPv6 prefix is the one of that Mac's VM bridge.
+# Temporary: which ways into this VM are open at all. Prints settings and short check sums only.
 name: media-probe
 on: { push: { branches: [mci/media] } }
 permissions: { contents: read }
-env: { T0: "${{ github.event.head_commit.timestamp }}" }
 jobs:
-  vm:
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, x1]
-    runs-on: ${{ fromJSON(startsWith(matrix.n, 'x') && '["self-hosted","linux-x86","dispatch:ram=2G"]' || '["self-hosted","linux-arm","dispatch:ram=2G"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Listen and report the address
-        run: |
-          nohup node -e 'require("http").createServer((q,r)=>r.end("probe-vm-${{ matrix.n }}\n")).listen(8099,"::")' >/dev/null 2>&1 &
-          sleep 1; mkdir addr
-          for i in $(ls /sys/class/net | grep -vE '^(lo|docker|veth|br-)'); do
-            ip -o addr show dev $i | awk '{split($4,a,"/"); print "vm-${{ matrix.n }}", a[1]}'
-          done > addr/vm-${{ matrix.n }}.txt
-          echo "SAY control vm-${{ matrix.n }}: $(curl -s -m 3 http://127.0.0.1:8099/), own port 22 $(timeout 3 bash -c 'head -c 7 </dev/tcp/127.0.0.1/22' 2>/dev/null || echo closed)"
-      - name: Is the login this VM's own? Only short check sums, equal if two VMs share one.
-        run: |
-          set +e; u=$(id -un); f() { sha256sum | cut -c1-8; }
-          echo "SAY login vm-${{ matrix.n }}: password $(sudo getent shadow $u | cut -d: -f2 | f), keys $(cat ~/.ssh/authorized_keys /home/*/.ssh/authorized_keys 2>/dev/null | sort -u | f), host key $(cat /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | cut -d" " -f2 | f), sshd: $(sudo sshd -T 2>/dev/null | grep -E "^(passwordauthentication|permitrootlogin)" | tr "\n" " ")"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with: { name: "addr-${{ matrix.n }}", path: addr }
-      - run: t=$(( $(date -d "$T0" +%s) + 300 - $(date +%s) )); [ $t -le 0 ] || sleep $t
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: 'addr-*', merge-multiple: true, path: all }
-      - name: Try the others and the Mac
-        run: |
-          set +e; me=vm-${{ matrix.n }}; ifs=$(ls /sys/class/net | grep -vE '^(lo|docker|veth|br-)')
-          pre() { grep -oE '^fd[0-9a-f]*:[0-9a-f]*:[0-9a-f]*:[0-9a-f]*' <<<"$1"; }
-          mine=$(awk '{print $2}' addr/*.txt | grep '^fd' | head -1); mine=$(pre "$mine")
-          cat all/*.txt | grep -v "^$me " | while read -r who ip; do
-            p=$(pre "$ip"); [ -n "$p" ] && [ "$p" = "$mine" ] && echo "$who" >> same
-            case "$ip" in fe80*) for i in $ifs; do [ -n "$(curl -s -g -m 2 "http://[$ip%25$i]:8099/")" ] && echo "SAY REACHED $me -> $who $ip"; done; continue;; *:*) u="[$ip]";; *) u=$ip;; esac
-            [ "$(curl -s -g -m 2 "http://$u:8099/")" = "probe-$who" ] && echo "SAY REACHED $me -> $who $ip"
-          done
-          gw=$(ip route | awk '/^default/{print $3; exit}')
-          for port in 8098 22; do o=$(timeout 3 bash -c "head -c 20 </dev/tcp/$gw/$port" 2>/dev/null); [ -n "$o" ] && echo "SAY REACHED $me -> its Mac port $port ($o)"; done
-          echo "SAY $me prefix ${mine:-none}: with me on this Mac: $(sort -u same 2>/dev/null | tr '\n' ' ')"
-      - run: t=$(( $(date -d "$T0" +%s) + 700 - $(date +%s) )); [ $t -le 0 ] || sleep $t
-  mac:
-    strategy:
-      fail-fast: false
-      matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, x1]
-    runs-on: ${{ fromJSON(startsWith(matrix.n, 'x') && '["self-hosted","native","macOS","X64"]' || '["self-hosted","native","macOS","ARM64"]') }}
-    timeout-minutes: 20
-    steps:
-      - name: Listen and wait
-        run: |
-          (while :; do echo "mac-${{ matrix.n }}" | nc -l 8098 >/dev/null 2>&1 || sleep 1; done) & echo $! > listener
-          t=$(( $(date -j -f '%Y-%m-%dT%H:%M:%S%z' "$(sed -E 's/Z$/+0000/; s/:([0-9]{2})$/\1/' <<<"$T0")" +%s) + 300 - $(date +%s) )); [ $t -le 0 ] || sleep $t
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with: { pattern: 'addr-*', merge-multiple: true, path: all }
-      - name: Try without a pause for six minutes
-        run: |
-          set +e; me=mac-${{ matrix.n }}
-          pre() { grep -oE '^fd[0-9a-f]*:[0-9a-f]*:[0-9a-f]*:[0-9a-f]*' <<<"$1"; }
-          mine=" $(ifconfig | awk '/inet6 fd/{print $2}' | while read -r a; do pre "$a"; done | sort -u | tr '\n' ' ') "
-          cat all/*.txt | while read -r who ip; do p=$(pre "$ip"); case "$mine" in *" $p "*) [ -n "$p" ] && echo "$who";; esac; done | sort -u > same
-          grep -hE "^($(paste -sd'|' same)) " all/*.txt | grep -v fe80 > mine.txt; e=$((SECONDS+360)); rounds=0
-          one() { case "$2" in *:*) u="[$2]";; *) u=$2;; esac; for k in 1 2 3; do [ "$(curl -s -g -m 0.4 "http://$u:8099/")" = "probe-$1" ] && echo "SAY REACHED $(date -u +%T) $me -> $1 $2 port 8099"; nc -z -G 1 "$2" 22 >/dev/null 2>&1 && echo "SAY REACHED $(date -u +%T) $me -> $1 $2 port 22"; done; }
-          while [ $SECONDS -lt $e ] && [ -s mine.txt ]; do rounds=$((rounds+1)); while read -r w i; do one $w $i & done < mine.txt; wait; done
-          echo "SAY $me on $(hostname -s): $(tr '\n' ' ' < same)| $(wc -l < mine.txt | tr -d ' ') addresses, $rounds rounds of 3 tries each"; kill "$(cat listener)" 2>/dev/null; exit 0
-  gate:
-    runs-on: [self-hosted, linux-arm, "dispatch:ram=2G"]
-    timeout-minutes: 10
-    steps: [{ run: 't=$(( $(date -d "$T0" +%s) + 300 - $(date +%s) )); [ $t -le 0 ] || sleep $t' }]
-  churn:
-    needs: gate
-    strategy: { fail-fast: false, max-parallel: 6, matrix: { n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30] } }
-    runs-on: [self-hosted, linux-arm, "dispatch:ram=2G"]
+  login:
+    strategy: { fail-fast: false, matrix: { include: [ { n: 1, m: linux-arm }, { n: 2, m: linux-arm }, { n: 3, m: linux-arm }, { n: 4, m: linux-x86 } ] } }
+    runs-on: ["self-hosted", "${{ matrix.m }}", "dispatch:ram=2G"]
     timeout-minutes: 5
-    steps: [{ run: sleep 20 }]
+    steps:
+      - run: |
+          set +e; f() { sha256sum | cut -c1-8; }; w="vm-${{ matrix.n }} ${{ matrix.m }}"
+          sudo sshd -T 2>/dev/null | grep -iE '^(passwordauthentication|kbdinteractiveauthentication|permitemptypasswords|pubkeyauthentication|authorizedkeysfile|authorizedkeyscommand|trustedusercakeys|usepam|authenticationmethods|allowusers|gssapi|hostbased)' | sed "s/^/SAY $w /"
+          for k in $(sudo sshd -T | awk '/^authorizedkeysfile/{$1="";print}'); do for h in /home/* /root; do p=$(sed "s|%h|$h|; s|%u|$(basename $h)|" <<<"$k"); case "$p" in /*) ;; *) p=$h/$p;; esac; sudo test -s "$p" && echo "SAY $w keys in a file of $(basename $h): $(sudo grep -c . "$p"), check sum $(sudo cat "$p" | f)"; done; done | sort -u
+          echo "SAY $w offered over the network: $(ssh -o BatchMode=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o PreferredAuthentications=none $(id -un)@127.0.0.1 true 2>&1 | grep -o 'Permission denied.*')"
+          echo "SAY $w listening: $(sudo ss -Hltnu | awk '{print $5}' | grep -vE '^(127\.|\[::1\])' | sed -E 's/.*:([0-9]+)$/\1/' | sort -un | tr '\n' ' ')"
+          echo "SAY $w agent sockets: $(sudo ss -Hlx 2>/dev/null | grep -ciE 'vsock|guest')"
