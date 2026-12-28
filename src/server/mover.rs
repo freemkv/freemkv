@@ -787,6 +787,11 @@ fn copy_counting_cancellable(
     copy_counting_with_halt(src, dest, written, cancel, None, &|_| Ok(()), None)
 }
 
+// How much a copy writes between two syncs of its temporary file. Only Linux reports progress
+// inside one flush, so the last one is kept short everywhere: a flush that says nothing for
+// `copy_stall_window` counts as stalled.
+const COPY_CHECKPOINT_BYTES: u64 = if cfg!(test) { 8 << 20 } else { 64 << 20 };
+
 fn copy_counting_with_halt(
     src: &Path,
     dest: &Path,
@@ -836,6 +841,7 @@ fn copy_counting_with_halt(
             .map_err(|e| context("create destination temporary file", &tmp, e))?;
         let mut buf = vec![0u8; 4 * 1024 * 1024];
         let mut total = 0u64;
+        let mut unsynced = 0u64;
         loop {
             // Honour SIGTERM between chunks: without this the shutdown join
             // blocks for the whole remaining copy until docker stop's grace
@@ -865,6 +871,15 @@ fn copy_counting_with_halt(
                 .map_err(|e| context("write destination", &tmp, e))?;
             total += n as u64;
             written.store(total, Ordering::Relaxed);
+            unsynced += n as u64;
+            if unsynced >= COPY_CHECKPOINT_BYTES {
+                stage("syncing destination temporary file");
+                crate::server::library::deliver::sync_copy_checkpoint(&mut writer)
+                    .map_err(|e| context("sync destination", &tmp, e))?;
+                unsynced = 0;
+                #[cfg(test)]
+                COPY_CHECKPOINTS.set(COPY_CHECKPOINTS.get() + 1);
+            }
         }
         // The journal's Stamp is size plus this explicit time; a deferred SMB close
         // would otherwise restamp it. Best effort: a mismatch only holds the delivery.

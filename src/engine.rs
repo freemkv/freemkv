@@ -2367,8 +2367,12 @@ pub fn explain(code: u16) -> String {
 
 // Why the destination refused a write; `snap`: this is the Snap package, whose sandbox may be
 // the cause.
-fn permission_text(_snap: bool) -> String {
-    "No permission to write to the destination folder.".to_string()
+fn permission_text(snap: bool) -> String {
+    let text = "No permission to write to the destination folder.";
+    match snap {
+        true => format!("{text} {}", crate::platform::snap::REMOVABLE_HINT),
+        false => text.to_string(),
+    }
 }
 
 // Explain why a title died, from RipOutcome::Failed's two-part cause. A
@@ -3286,7 +3290,7 @@ fn mux_opts(req: &RipRequest) -> libfreemkv::MuxOptions {
 // NOTE: per-track ticks are NOT honoured here yet (verified empirically);
 // the caller warns the user rather than silently writing deselected tracks.
 fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<String, String> {
-    std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
     let name = std::path::Path::new(&req.source)
         .file_stem()
         .and_then(|n| n.to_str())
@@ -3414,7 +3418,7 @@ fn mux_selected_titles(
     let multi = demux_needs_subdirs(indices.len());
     let naming = naming_plan(req, disc, &label, sink);
 
-    std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
 
     // The engine owns the per-title loop (skip/abort policy); we only supply
     // "mux one title".
@@ -3598,7 +3602,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     // the disc as a whole, not on a selected title.
     match kind {
         OutKind::DecryptedFolder => {
-            std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+            std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
             return run_extract_folder(req, &disc, reader.as_mut(), &label, &set, sink, state);
         }
         OutKind::IsoImage => {
@@ -3618,7 +3622,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                      Choose a different output folder."
                     .into());
             }
-            std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+            std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
             let ours = |map: &fe::Mapfile| unfinished_copy(map, &disc, req.raw);
             let source = std::path::Path::new(&req.source);
             let former = former_image(req, &disc);
@@ -4124,6 +4128,9 @@ fn coded_error(e: &libfreemkv::Error) -> String {
 fn io_failure(e: std::io::Error) -> String {
     match fe::error_code(&e) {
         Some(_) => coded_error(&e.into()),
+        None if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            format!("{} ({e})", permission_text(crate::platform::snap::inside()))
+        }
         None => e.to_string(),
     }
 }
@@ -4595,7 +4602,7 @@ fn run_disc_scanning(
 
     // Scan once (shared drive core, no key call): titles, label, per-disc name. Open's scan
     // when the drive Open held still has that disc.
-    std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
     let raw_copy = disc_raw_copy(kind, req.raw);
     let (mut session, disc, open_keys) = match reuse_held(held, req, raw_copy, sink) {
         Some(reused) => reused,
@@ -5016,7 +5023,7 @@ fn mux_staged_titles(
     // A staged image is muxed with the set Start resolved: no source is due a request here.
     log_walk(&trace, None, &req.keys, sink);
     let opened = opened.map_err(|e| key_refusal(&e, src.path(), state))?;
-    std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
+    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
     let kind = out_kind(&req.format);
     let multi = demux_needs_subdirs(indices.len());
     let naming = naming_plan(req, &opened.disc, label, sink);

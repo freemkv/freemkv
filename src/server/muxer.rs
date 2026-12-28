@@ -133,6 +133,8 @@ pub struct MuxerError {
     pub path: String,
     pub reason: String,
     pub hint: String,
+    /// Not an error: the operator stopped it, and clearing the card starts it again.
+    pub stopped: bool,
 }
 
 pub static MUX_ERRORS: once_cell::sync::Lazy<Mutex<BTreeMap<String, MuxerError>>> =
@@ -178,6 +180,7 @@ fn record_error_announced(path: &str, reason: &str, hint: &str, announce: bool) 
                 path: path.to_string(),
                 reason: reason.to_string(),
                 hint: hint.to_string(),
+                stopped: hint == STOPPED_HINT,
             },
         );
         same_reason
@@ -217,7 +220,12 @@ pub(crate) fn clear_error_with_prefix(path: &str, prefix: &str) {
 /// re-surface it on the next tick; the dismissal is lifted on the dir's next
 /// fresh dispatch (or when it's pruned from staging). Only a path with a recorded error is
 /// dismissed, so arbitrary `?path=` values can't grow MUX_DISMISSED.
-pub fn clear_mux_error(path: &str) {
+/// A stopped image has no error to dismiss: clearing it starts it again. Whether it did.
+pub fn clear_mux_error(path: &str) -> bool {
+    if release_stop_hold(Path::new(path)) {
+        release_key_hold(Path::new(path));
+        return true;
+    }
     let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
     if m.remove(path).is_some() {
         MUX_DISMISSED
@@ -225,18 +233,20 @@ pub fn clear_mux_error(path: &str) {
             .unwrap_or_else(|e| e.into_inner())
             .insert(path.to_string());
     }
+    false
 }
 
 /// Operator-initiated clear of ALL mux errors (the System-tab "Clear all").
+/// A stopped image keeps its card, which is the way to start it.
 pub fn clear_all_mux_errors() {
     let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
     {
         let mut d = MUX_DISMISSED.lock().unwrap_or_else(|e| e.into_inner());
-        for k in m.keys() {
+        for k in m.iter().filter(|(_, e)| !e.stopped).map(|(k, _)| k) {
             d.insert(k.clone());
         }
     }
-    m.clear();
+    m.retain(|_, e| e.stopped);
 }
 
 /// Lift any dismissal for `path` — called when the dir is freshly dispatched so
@@ -283,6 +293,7 @@ fn prune_stale_errors_with(absent: impl Fn(&str) -> bool) {
             m.remove(p);
         }
     }
+    stop_holds().retain(|dir| !stale.iter().any(|p| Path::new(p) == dir));
     // Removal trusts the unlocked probe (re-probing here would be I/O under the lock). Worst
     // case, a dir recreated mid-prune loses its dismissal and its next error card shows once.
     let mut d = MUX_DISMISSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -343,6 +354,34 @@ fn waits_for_keys(cfg: &Config, dir: &Path, now: Instant) -> bool {
         holds.remove(dir);
     }
     waits
+}
+
+const STOPPED_REASON: &str = "Stopped. The disc image is saved and has not been muxed.";
+const STOPPED_HINT: &str =
+    "Start puts it back in the queue. It also starts again when the server restarts.";
+
+// Staged images whose mux the operator stopped: not dispatched until started again, or until
+// the disc is captured anew. Process memory only.
+static STOP_HOLDS: Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+fn stop_holds() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<std::path::PathBuf>> {
+    STOP_HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hold_stopped(dir: &Path) {
+    stop_holds().insert(dir.to_path_buf());
+    record_error(&dir.to_string_lossy(), STOPPED_REASON, STOPPED_HINT);
+}
+
+/// Let the worker mux the stopped image in `dir` again, and drop its card. Whether it was
+/// stopped.
+pub(crate) fn release_stop_hold(dir: &Path) -> bool {
+    let held = stop_holds().remove(dir);
+    if held {
+        clear_error(&dir.to_string_lossy());
+    }
+    held
 }
 
 /// Worker entry point — spawn from `main` alongside the mover thread.
@@ -579,6 +618,9 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         }
         match verdict {
             MuxVerdict::Dispatch => {
+                if stop_holds().contains(&dir) {
+                    continue;
+                }
                 // No keys a moment ago: the card stays up, and nothing asks for them yet.
                 let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
                 if waits_for_keys(&cfg, &dir, Instant::now()) {
@@ -698,8 +740,12 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                 }
             }
         } else if outcome.stopped {
-            // A Stop is not a failure: no card, no quarantine, and the image stays queued.
+            // A Stop is not a failure: no quarantine, and the image stays staged until the
+            // operator starts it. The server's own shutdown stops it only for now.
             tracing::info!(staging = %dir.display(), title = %title, "mux worker: stopped");
+            if !crate::server::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
+                hold_stopped(&dir);
+            }
         } else {
             let path_str = dir.to_string_lossy().to_string();
             // Surface the ACTUAL failure reason: prefer `outcome.failure_reason`
@@ -871,7 +917,9 @@ pub fn pending_queue(staging_dir: &Path) -> Vec<String> {
             continue;
         }
         if let Ok(m) = read_marker(&dir) {
-            out.push(format!("{} (queued)", m.display_name));
+            let held = stop_holds().contains(&dir);
+            let state = if held { "stopped" } else { "queued" };
+            out.push(format!("{} ({state})", m.display_name));
         } else {
             // Malformed marker — still surface the dir name so the
             // operator notices it sitting in the queue.

@@ -31,7 +31,7 @@ from pathlib import Path
 ARCHES = {'amd64': 'x86_64', 'arm64': 'aarch64', 'armhf': 'armv7h', 'all': 'any'}
 # Debian dependency -> Arch Linux package.
 DEPS = {
-    'libc6': 'glibc', 'libgcc-s1': 'gcc-libs', 'libglib2.0-0t64': 'glib2', 'libglib2.0-0': 'glib2',
+    'libc6': 'glibc', 'libgcc-s1': 'libgcc', 'libglib2.0-0t64': 'glib2', 'libglib2.0-0': 'glib2',
     'libgtk-4-1': 'gtk4', 'libadwaita-1-0': 'libadwaita', 'ca-certificates': 'ca-certificates',
     'libgl1': 'libglvnd', 'libegl1': 'libglvnd', 'libx11-6': 'libx11', 'libxkbcommon0': 'libxkbcommon',
     'libxkbcommon-x11-0': 'libxkbcommon-x11', 'libwayland-client0': 'wayland', 'libfontconfig1': 'fontconfig',

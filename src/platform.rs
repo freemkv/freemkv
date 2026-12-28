@@ -138,6 +138,11 @@ pub(crate) mod snap {
         Some(moved.to_string_lossy().into_owned())
     }
 
+    /// How to let the Snap write to other drives; nothing connects that plug by itself.
+    pub const REMOVABLE_HINT: &str = "For a drive under /media, /run/media or /mnt, the Snap \
+        must be allowed first: run \"sudo snap connect freemkv:removable-media\" in a terminal, \
+        then try again.";
+
     /// Whether this process runs from the freemkv Snap (not another app's, whose terminal
     /// hands its own variables down).
     pub fn inside() -> bool {

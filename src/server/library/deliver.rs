@@ -136,7 +136,8 @@ pub(crate) struct OsIo;
 
 impl DeliverIo for OsIo {}
 
-fn sync_copy_checkpoint(file: &mut std::fs::File) -> io::Result<()> {
+/// Make what a copy wrote so far durable.
+pub(crate) fn sync_copy_checkpoint(file: &mut std::fs::File) -> io::Result<()> {
     // Rust's macOS sync_data requests F_FULLFSYNC, which SMB may reject.
     // The shared flusher retains durability via fsync on that specific error.
     #[cfg(target_os = "macos")]

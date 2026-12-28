@@ -1848,24 +1848,53 @@ pub fn scan_disc(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str) {
 }
 
 // The scan's session on the drive at `device_path`; a test may hand it a drive instead.
-fn open_scan_session(device_path: &str) -> freemkv_engine::Result<libfreemkv::DiscSession> {
+fn open_scan_session(
+    device_path: &str,
+    halt: &libfreemkv::Halt,
+) -> freemkv_engine::Result<libfreemkv::DiscSession> {
     #[cfg(test)]
-    if let Some(drive) = SCAN_DRIVE.with(|slot| slot.borrow_mut().take()) {
+    if let Some(mut drive) = SCAN_DRIVE.with(|slot| slot.borrow_mut().take()) {
+        drive.attach(halt);
         return Ok(libfreemkv::DiscSession::from_drive(drive));
     }
-    freemkv_engine::drive::open_session(
+    freemkv_engine::drive::open_session_with(
         libfreemkv::DeviceTarget::Path(std::path::PathBuf::from(device_path)),
         libfreemkv::KeySpec::default(),
+        halt,
     )
 }
 
+// Whether a Stop landed on `device`'s scan. Its row is then idle, not an error.
+fn scan_stopped(device: &str, halt: &libfreemkv::Halt) -> bool {
+    if !halt.is_cancelled() {
+        return false;
+    }
+    crate::server::log::device_log(device, "Scan stopped.");
+    update_state(
+        device,
+        RipState {
+            device: device.to_string(),
+            status: "idle".to_string(),
+            disc_present: true,
+            ..Default::default()
+        },
+    );
+    true
+}
+
 // A rip's own open of the drive at `device_path`; a test may hand it a drive instead.
-fn open_rip_drive(device_path: &str) -> freemkv_engine::Result<libfreemkv::Drive> {
+fn open_rip_drive(
+    device_path: &str,
+    halt: &libfreemkv::Halt,
+) -> freemkv_engine::Result<libfreemkv::Drive> {
     #[cfg(test)]
-    if let Some(drive) = SCAN_DRIVE.with(|slot| slot.borrow_mut().take()) {
+    if let Some(mut drive) = SCAN_DRIVE.with(|slot| slot.borrow_mut().take()) {
+        drive.attach(halt);
         return Ok(drive);
     }
-    freemkv_engine::drive::open(std::path::Path::new(device_path))
+    let mut drive = freemkv_engine::drive::open(std::path::Path::new(device_path))?;
+    drive.attach(halt);
+    Ok(drive)
 }
 
 #[cfg(test)]
@@ -1904,11 +1933,18 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     crate::server::log::archive_device_log(device);
     crate::server::log::device_log(device, "Opening drive...");
 
+    // A Stop finds the scan through the device's token; every drive command checks it.
+    let halt = device_halt(device).unwrap_or_default();
+
     // Drive open + SCSI bring-up runs inside the engine's session open; the owned
     // drive comes back out after the scan (into_drive), so the rest of
     // scan_disc is untouched.
     crate::server::log::device_log(device, "Initializing...");
-    let mut session = match open_scan_session(device_path) {
+    let opened = open_scan_session(device_path, &halt);
+    if scan_stopped(device, &halt) {
+        return;
+    }
+    let mut session = match opened {
         Ok(s) => s,
         Err(e) => {
             let msg = format_lib_error("Cannot open drive", &e);
@@ -1928,7 +1964,11 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
 
     // Fast identify — disc name only, no playlists
     crate::server::log::device_log(device, "Identifying disc...");
-    let disc_id = match session.identify() {
+    let identified = session.identify();
+    if scan_stopped(device, &halt) {
+        return;
+    }
+    let disc_id = match identified {
         Ok(id) => id,
         Err(e) => {
             let msg = format_lib_error("Could not read the disc", &e);
@@ -1975,7 +2015,11 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let scan_wd = ScanWatchdog::arm(device);
     let scan_t0 = std::time::Instant::now();
     tracing::info!(device = %device, "scan: begin");
-    if let Err(e) = session.scan(scan_opts) {
+    let scanned = session.scan(scan_opts).map(|_| ());
+    if scan_stopped(device, &halt) {
+        return;
+    }
+    if let Err(e) = scanned {
         let msg = format_lib_error("Disc scan", &e);
         crate::server::log::device_log(device, &msg);
         update_state(
@@ -2028,6 +2072,9 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     tracing::info!(device = %device, elapsed_ms = scan_t0.elapsed().as_millis() as u64, "scan: structure done");
 
     let fingerprinted = jobs::fingerprint(&disc, &mut drive);
+    if scan_stopped(device, &halt) {
+        return;
+    }
     let Some((identity, job_id, identity_warning)) =
         scan_staging_job(device, &cfg_read, fingerprinted, insert)
     else {
@@ -2139,6 +2186,10 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     // Scan + resolve are done; stand the watchdog down explicitly (drop also
     // covers any early return above).
     drop(scan_wd);
+    if scan_stopped(device, &halt) {
+        drop_empty_unverified_job(std::path::Path::new(&cfg_read.staging_dir), &job_id);
+        return;
+    }
     // Every key-service outcome gets its OWN tile text — `key_readiness` picks
     // it from the verdict, which knows the HTTP status.
     let keyed = rip_keyed(&disc, &key_scope, &keys);
@@ -2191,6 +2242,8 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let codecs = disc.titles.first().map(format_codecs).unwrap_or_default();
 
     // Store session — drive stays open for rip
+    // The rip Stops it by a token of its own: this one ends with the scan.
+    drive.attach(&libfreemkv::Halt::new());
     store_session(
         device,
         DriveSession {
@@ -3314,7 +3367,12 @@ fn rip_disc_inner(
                 drop_session(device);
             }
             crate::server::log::device_log(device, "Opening drive...");
-            let mut drive = match open_rip_drive(device_path) {
+            let scan_halt = device_halt(device).unwrap_or_default();
+            let opened = open_rip_drive(device_path, &scan_halt);
+            if scan_stopped(device, &scan_halt) {
+                return;
+            }
+            let mut drive = match opened {
                 Ok(d) => d,
                 Err(e) => {
                     let msg = format_lib_error("Cannot open drive", &e);
@@ -3350,7 +3408,11 @@ fn rip_disc_inner(
             let scan_wd = ScanWatchdog::arm(device);
             let scan_t0 = std::time::Instant::now();
             tracing::info!(device = %device, "scan: begin");
-            let disc = match libfreemkv::Disc::scan(&mut drive, &scan_opts) {
+            let scanned = libfreemkv::Disc::scan(&mut drive, &scan_opts);
+            if scan_stopped(device, &scan_halt) {
+                return;
+            }
+            let disc = match scanned {
                 Ok(d) => d,
                 Err(e) => {
                     let msg = format_lib_error("Disc scan", &e);
@@ -5757,6 +5819,8 @@ fn hand_off_to_mux_worker(
     if let Some(set) = keys {
         crate::server::keysource::hold_rip_keys(iso, set.clone());
     }
+    // A new capture: a Stop of the one before it does not hold this one back.
+    crate::server::muxer::release_stop_hold(staging_path);
     let written = staging::mutate_state(staging_path, staging::StagingState::Sweeping, plan)
         .and_then(|()| crate::server::muxer::write_marker(staging_path, marker));
     if written.is_err() {

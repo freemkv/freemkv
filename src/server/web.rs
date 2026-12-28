@@ -440,8 +440,9 @@ fn handle_request(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
         if target.is_empty() {
             return json_response(request, 400, r#"{"ok":false,"error":"missing path"}"#);
         }
-        crate::server::muxer::clear_mux_error(&target);
-        json_response(request, 200, r#"{"ok":true}"#);
+        let started = crate::server::muxer::clear_mux_error(&target);
+        let body = serde_json::json!({ "ok": true, "started": started });
+        json_response(request, 200, &body.to_string());
     } else if is_get && url == "/api/logs/download" {
         handle_logs_download(request, cfg);
     } else if is_post && url == "/api/system/keyserver-test" {

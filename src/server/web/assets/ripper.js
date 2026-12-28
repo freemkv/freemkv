@@ -301,10 +301,10 @@ function errorRows(list, kind) {
   if (!list || !list.length) return '';
   return '<div class="card-head" style="margin:1rem 0 .25rem"><span class="small muted" style="text-transform:uppercase;letter-spacing:.05em;font-weight:700">Needs action</span>'
     + '<span class="actions"><button class="btn btn-ghost btn-sm" data-refresh>Refresh</button><button class="btn btn-ghost btn-sm" data-clearall="' + kind + '">' + (kind === 'move' ? 'Retry all' : 'Clear all') + '</button></span></div>'
-    + list.map(e => '<div class="pipe-row pipe-err"><span class="dot dot-bad"></span><div class="grow"><div class="name mono">' + esc(e.path) + '</div>'
+    + list.map(e => '<div class="pipe-row pipe-err"><span class="dot ' + (e.stopped ? 'dot-warn' : 'dot-bad') + '"></span><div class="grow"><div class="name mono">' + esc(e.path) + '</div>'
       + '<div class="sub">' + esc(e.reason || '') + '</div>' + (e.hint ? '<div class="sub">' + esc(e.hint) + '</div>' : '') + '</div>'
       + (kind === 'move' ? '<span class="sub">' + (e.worker_active ? 'Waiting for filesystem — retry unavailable.' : e.retrying ? 'Retrying now.' : e.retry_held ? 'Automatic retries stopped.' : 'Waiting before retry.') + '</span>' : '')
-      + '<button class="btn btn-ghost btn-sm"' + (e.worker_active || e.retrying ? ' disabled' : '') + ' data-clear="' + kind + '" data-path="' + esc(e.path) + '">' + (kind === 'move' ? 'Retry' : 'Clear') + '</button></div>').join('');
+      + '<button class="btn btn-ghost btn-sm"' + (e.worker_active || e.retrying ? ' disabled' : '') + ' data-clear="' + kind + '" data-path="' + esc(e.path) + '">' + (kind === 'move' ? 'Retry' : e.stopped ? 'Start' : 'Clear') + '</button></div>').join('');
 }
 
 function muxHtml(state, sys, empty = true) {
@@ -581,6 +581,7 @@ export function openDeviceTerminal(dev, debugOn, snapshot, ownerName = '', sourc
 // The toast for a cleared row. A move Retry the server did not record (its delivery is
 // running, or the error is gone) says so; a server that does not report it took it.
 function clearedToast(kind, r) {
+  if (kind === 'mux' && r && r.started) return ['Starting. The mux runs when the queue reaches it.', 'info'];
   if (kind !== 'move') return ['Cleared. It comes back if the problem is still there.', 'info'];
   if (r && r.scheduled === false) return ['Not retried: this delivery is running now, or its error has already cleared.', 'warn'];
   return ['Delivery retry requested.', 'info'];
@@ -699,7 +700,7 @@ export default {
       const c = e.target.closest('[data-clear]');
       if (c) {
         const kind = c.dataset.clear;
-        const r = await act(c, () => api('POST', ownedUrl('/api/' + kind + '-errors/clear?path=' + encodeURIComponent(c.dataset.path))), kind === 'move' ? 'Retry' : 'Clear');
+        const r = await act(c, () => api('POST', ownedUrl('/api/' + kind + '-errors/clear?path=' + encodeURIComponent(c.dataset.path))), c.textContent);
         if (r !== undefined) toast(...clearedToast(kind, r));
         reload();
         return;

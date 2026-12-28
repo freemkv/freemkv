@@ -8,7 +8,7 @@
 
 ### Changed
 
-- **Ripping an opened ISO starts sooner:** on macOS and Linux the scan made at opening is used while the file is unchanged. (app only: the CLI and the server do not show a disc before the rip)
+- **Ripping an opened ISO starts sooner:** the scan made at opening is used while the file is unchanged. (app only: the CLI and the server do not show a disc before the rip)
 - When the key service answers a rip with "not found" (404), the log says whether it accepted the token. (CLI, app, server)
 - **Log detail** applies as soon as it is changed, without a restart. A log over 8 MB is kept as `log.old.txt` when a new one is started; it was deleted. (app only: the CLI and the server have their own logs)
 - **On Windows the log file is in `%LOCALAPPDATA%\freemkv`** now, and no longer in `%APPDATA%`; an existing one is moved there. (app only: the CLI writes to the folder it is run from)
@@ -24,7 +24,16 @@
 - **A rip refused because no key was found** is not looked up again when Start is pressed with nothing changed. Other titles, another output, a changed key setting, keydb or image file are asked for. (app only: the CLI and the server have their own)
 - **"Capture without keys" with an empty or unusable key service URL** says so, instead of reporting that no key was found. (server only: the setting is the server's)
 - **Stop works while a finished disc image waits, is scanned or has its keys looked up** for its mux. A stopped mux leaves no error and no partial file. (server only: the mux queue)
-- Stop, or Ctrl-C, ends the wait for host certificates from a keydb that is a pipe. (CLI, app only: a Stop does not reach the server's drive scan yet)
+- **E9056 on external drives:** a rip or disc copy to a slow USB drive no longer fails when the drive needs more than a minute to empty its cache. A local drive now gets 4.5 minutes per flush; a network folder keeps 60 seconds. (CLI, app, server)
+- **MKV files give the size of their Segment.** It was marked as unknown, which made `mkvmerge` hang (#145). A file cut short by a Stop still has the unknown size. (CLI, app, server)
+- **Error messages no longer say "Error" twice,** as in "Error: E9056 Error: …", in any language. (CLI, app, server)
+- - Stop, or Ctrl-C, ends the wait for host certificates from a keydb that is a pipe. (CLI, app, server)
+- Stop ends the wait for a keydb on a network share that does not answer. (CLI, app, server)
+- **Stop ends a drive's scan** at the next command to the drive, also when a rip scans the disc itself. It used to wait for the whole scan. (server only: the CLI and the app already did)
+- **A finished disc image whose mux is stopped stays stopped,** and its card has a Start button. It used to start again after 10 seconds. (server only: the mux queue)
+- **Moving a large file to a slow drive** on macOS and Windows is saved to the disk as it goes, so the move is not taken for stalled at the end. (server only: it moves finished files)
+- **The Snap says how to allow removable drives** when the output folder refuses a write: `sudo snap connect freemkv:removable-media` (#128). (app only: INSTALL.md has it for the command line)
+- The Arch Linux packages depend on `libgcc` instead of `gcc-libs`, which Arch has split up (#143). (CLI, app only: the server has no Arch package)
 
 ## [1.8.14] — 2026-12-28
 
