@@ -30,6 +30,7 @@ fn kind(e: &Effect) -> &'static str {
         Effect::OpenUrl(_) => "OpenUrl",
         Effect::ShowSettings(_) => "ShowSettings",
         Effect::ConfirmQuit => "ConfirmQuit",
+        Effect::OfferDebugLog => "OfferDebugLog",
         Effect::ShowAbout => "ShowAbout",
         Effect::ShowTmdbSearch => "ShowTmdbSearch",
         Effect::Redraw => "Redraw",
@@ -51,7 +52,8 @@ macro_rules! every_cmd {
     ($($v:ident),* $(,)?) => {
         fn every_cmd(fmt: &'static str, app: &App) -> Vec<Cmd> {
             fn _listed(c: Cmd) {
-                match c {
+                | Cmd::ShowLogFile
+        match c {
                     $(Cmd::$v)|*
                     | Cmd::SetFormat(_)
                     | Cmd::CommitSettings(_)
@@ -87,6 +89,7 @@ every_cmd!(
     Invert,
     ClearLog,
     ToggleLog,
+    ShowLogFile,
     Settings,
     About,
     Docs,
@@ -153,6 +156,8 @@ fn expected_default_kinds(cmd: &Cmd) -> Vec<&'static str> {
         Cmd::Settings => vec!["ShowSettings"],
         Cmd::About => vec!["ShowAbout"],
         Cmd::Docs => vec!["OpenUrl"],
+        // Log detail is Normal and there is no log file: the shell asks about Debug.
+        Cmd::ShowLogFile => vec!["OfferDebugLog"],
         // CheckUpdates runs the check itself and logs the outcome — the shell
         // just re-renders. It does not open a browser (that would surprise a
         // user who clicked "check for updates" and expected an in-app answer).
