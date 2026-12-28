@@ -482,3 +482,88 @@ fn every_rip_resolve_takes_its_decode_verdict() {
         resolves
     );
 }
+
+// The scan's refusal is reused only under the settings and keydb it was given under, and
+// only if it is an answer: one that may pass is asked again.
+#[test]
+fn a_banked_refusal_stands_only_while_nothing_changed() {
+    use super::BankedRefusal;
+    use crate::server::config::Config;
+    use crate::server::keysource::key_snapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let keydb = dir.path().join("keydb.cfg");
+    std::fs::write(&keydb, b"; empty\n").unwrap();
+    let cfg = Config {
+        key_source: "online".into(),
+        keyserver_url: "https://keys.example.org/decode".into(),
+        keyserver_secret: "one".into(),
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let local = Config {
+        key_source: "local".into(),
+        ..cfg.clone()
+    };
+    let no_key = || libfreemkv::Error::NoDiscKey {
+        disc_hash: "0xabc".into(),
+    };
+    let refused = |error, cfg: &Config| BankedRefusal {
+        error,
+        asked: key_snapshot(cfg),
+    };
+    let answer = refused(no_key(), &cfg);
+    assert!(answer.stands(&cfg));
+    assert!(refused(libfreemkv::Error::KeyServiceTokenInvalid, &cfg).stands(&cfg));
+    for changed in [
+        Config {
+            keyserver_url: "https://other.example.org/decode".into(),
+            ..cfg.clone()
+        },
+        Config {
+            keyserver_secret: "two".into(),
+            ..cfg.clone()
+        },
+        local.clone(),
+    ] {
+        assert!(!answer.stands(&changed));
+    }
+    for passing in [
+        libfreemkv::Error::KeyServiceUnavailable,
+        libfreemkv::Error::KeyServiceTimeout,
+        libfreemkv::Error::KeyServiceRateLimited,
+        libfreemkv::Error::KeydbLoad { path: "k".into() },
+        libfreemkv::Error::Halted,
+        disc_read_failure(),
+    ] {
+        let refusal = refused(passing, &cfg);
+        assert!(!refusal.stands(&cfg), "{refusal:?}");
+    }
+    let answer = refused(no_key(), &local);
+    assert!(answer.stands(&local));
+    assert!(!format!("{answer:?}").contains("example.org"));
+    std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
+    assert!(!answer.stands(&local), "the keydb changed");
+}
+
+// A key source failure on the resume path carries its code and status, and promises an
+// automatic mux only when it can pass by itself.
+#[test]
+fn a_deferred_source_failure_is_named() {
+    let (log, state) = super::deferred_source_failure_texts(
+        &libfreemkv::Error::KeyServiceUnauthorized,
+        Some(R::Unauthorized(401)),
+    );
+    for text in [&log, &state] {
+        assert!(
+            text.contains("E7029") && text.contains("HTTP 401"),
+            "{text}"
+        );
+    }
+    assert!(!log.contains("will mux automatically"), "{log}");
+    let (log, _) =
+        super::deferred_source_failure_texts(&libfreemkv::Error::KeyServiceTimeout, None);
+    assert!(
+        log.contains("E7039") && log.contains("will mux automatically"),
+        "{log}"
+    );
+}

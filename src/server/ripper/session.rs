@@ -385,6 +385,35 @@ pub fn rollback_failed_spawn(device: &str, claim_gen: u64) {
 
 // ─── Per-device drive session ──────────────────────────────────────────────
 
+/// Why the scan's key resolve refused, and what it was asked with.
+pub(super) struct BankedRefusal {
+    pub(super) error: libfreemkv::Error,
+    pub(super) asked: crate::engine::KeySnapshot,
+}
+
+// The error alone: the snapshot holds the key service's address.
+impl std::fmt::Debug for BankedRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BankedRefusal")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+impl BankedRefusal {
+    /// Whether the refusal still answers for a rip under `cfg`: the key sources gave it, it is
+    /// not one that may pass (an outage, a rate limit, a keydb that would not load, a Stop, a
+    /// read failure), and neither the key settings nor the keydb file changed since.
+    pub(super) fn stands(&self, cfg: &crate::server::config::Config) -> bool {
+        use libfreemkv::error as c;
+        let code = self.error.code();
+        (7000..=7999).contains(&code)
+            && !c::key_service_may_recover(code)
+            && code != c::E_KEY_SERVICE_RATE_LIMITED
+            && self.asked == crate::server::keysource::key_snapshot(cfg)
+    }
+}
+
 /// Persistent drive session — survives across scan → rip transitions.
 /// Dropped on eject, stop, or error.
 pub(super) struct DriveSession {
@@ -400,7 +429,7 @@ pub(super) struct DriveSession {
     /// The rip's key set, resolved once right after the scan (KU §2.1); memory only.
     pub(super) keys: Option<libfreemkv::keys::KeyRing>,
     /// Why the scan's resolve refused (no key, a key-source failure, …), when it did.
-    pub(super) key_error: Option<libfreemkv::Error>,
+    pub(super) key_error: Option<BankedRefusal>,
     /// The sectors the scan's key resolve read off the disc, so a later resolve (an outage
     /// retry, the rip's re-resolve) asks the sources without reading the disc again.
     pub(super) key_reads: crate::server::keysource::KeyReads,

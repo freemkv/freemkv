@@ -315,7 +315,8 @@ pub(crate) fn is_halt_error(e: &std::io::Error) -> bool {
 }
 
 // A staged image's up-front key refusal (KU §3.2): no key (E7022/E7032), FMTS forensic keys
-// (E7026), a key source failed (E7028–30, E7035–41), or only the disc's VID can finish (E7034).
+// (E7026), a key source failed (E7028–30, E7035–41, E8xxx), or only the disc's VID can
+// finish (E7034). The image is not at fault in any of them.
 pub(crate) fn is_key_refusal(e: &libfreemkv::Error) -> bool {
     is_key_refusal_code(e.code())
 }
@@ -328,7 +329,13 @@ fn is_key_refusal_code(code: u16) -> bool {
             | c::E_WHOLE_DISC_KEY_MISSING
             | c::E_FMTS_KEY_MISSING
             | c::E_AACS_VID_NEEDS_DISC
-    ) || c::is_key_service_failure(code)
+    ) || is_key_source_failure_code(code)
+}
+
+// A key source failed instead of answering: the key service (E7028–30, E7035–41) or the
+// keydb (E8xxx). That says nothing about the disc.
+fn is_key_source_failure_code(code: u16) -> bool {
+    libfreemkv::error::is_key_service_failure(code) || (8000..=8999).contains(&code)
 }
 
 // The code of a key refusal (see `is_key_refusal`) carried through an `io::Error`, e.g. a
@@ -530,9 +537,8 @@ fn key_readiness(
     if capture_without_keys {
         return "Capture without keys — no decryption".to_string();
     }
-    // What the service ACTUALLY said outranks everything below: the library funnels every
-    // non-2xx into one "could not be reached" code, which reported a definitive 422 no-key as
-    // an outage.
+    // What the service said outranks everything below: the verdict knows the HTTP status,
+    // which the refusal's code does not carry.
     if let Some(reach) = online {
         if let Some(status) = key_service_transient_status(reach) {
             return status;
@@ -541,9 +547,9 @@ fn key_readiness(
             return format!("Missing keys — {reason}");
         }
     }
-    // Prefer the disc's own AACS-resolution error (`disc.aacs_error`) over the
-    // coarse `KeyOutcome`: it's the true cause (e.g. E7025 bus key unavailable)
-    // and renders via the shared `freemkv_i18n` catalog, matching the CLI.
+    // Prefer the disc's own AACS error (`disc.aacs_error`) over the resolve's refusal: it's
+    // the true cause (e.g. E7025 bus key unavailable) and renders via the shared
+    // `freemkv_i18n` catalog, matching the CLI.
     use libfreemkv::error as ec;
     let reason = if let Some(err) = disc.aacs_error.as_ref() {
         freemkv_i18n::error_message(u32::from(err.code()))
@@ -613,8 +619,8 @@ fn fmts_gate_plan(gate: FmtsGate) -> FmtsGatePlan {
 }
 
 // ─── Online key service: DOWN vs genuine no-key ─────────────────────────────
-// The online keysource swallows every failure into an empty result; these
-// helpers classify DOWN vs genuine no-key and bounded-retry a transient outage.
+// A failed key service refuses the resolve with its own error code; these helpers word it
+// from the HTTP status, when there was one, and bounded-retry a transient outage.
 const KEY_SERVICE_RETRY_ATTEMPTS: u32 = 3;
 
 /// `key_status` / `last_error` text for a key service we never reached at all
@@ -646,12 +652,12 @@ const KEY_SERVICE_NO_KEY_DEFERRED: &str = "The online key service answered and h
     for this disc yet; the ISO is kept for when one becomes available, e.g. through a key \
     database update. (service replied HTTP 422)";
 
-/// `key_status` / `last_error` text for HTTP 404: the service refused the
-/// request as unlicensed / unknown, so it never looked for a key.
-const KEY_SERVICE_UNLICENSED_REASON: &str = "the online key service would not accept the \
-    request, so it never looked for a key for this disc. Check the Keyserver URL \
-    and Keyserver API Secret in Settings — trying again without changing them will not help. \
-    (service replied HTTP 404)";
+/// `key_status` / `last_error` text for HTTP 404: the service's contract gives a disc it has
+/// no key for and an access token it does not accept the same reply, so name both.
+const KEY_SERVICE_UNLICENSED_REASON: &str = "the online key service has no key for this disc, \
+    or did not accept the access token configured for it: it sends the same reply for both. \
+    Check the Keyserver URL and Keyserver API Secret in Settings; if they are right, try a \
+    different key source. (service replied HTTP 404)";
 
 /// `key_status` / `last_error` text for a key service we never asked, because
 /// the configured URL is unusable (empty, wrong scheme, SSRF-blocked).
@@ -936,10 +942,13 @@ fn retry_keys_with(
             },
         };
         if !last_reach.is_transient() {
-            crate::server::log::device_log(
-                device,
-                "Key service answered but has no key — genuine missing key for this disc.",
-            );
+            let line = match last_reach {
+                crate::server::keysource::ServiceReachability::NoKeyForDisc => {
+                    "Key service answered but has no key — genuine missing key for this disc."
+                }
+                _ => "Key service is reachable again but gave no key — not retrying.",
+            };
+            crate::server::log::device_log(device, line);
             log_terminal_key_verdict(last_reach);
             return (Err(last), Some(last_reach));
         }
@@ -995,8 +1004,23 @@ fn keyless_not_ripping_error(msg: &str) -> String {
     }
 }
 
+// Why a rip has no keys: what the key service said, else the disc's own key failure, else
+// why the key sources refused, with its code.
+fn keyless_rip_message(
+    disc: &libfreemkv::Disc,
+    refused: Option<&libfreemkv::Error>,
+    verdict: Option<crate::server::keysource::ServiceReachability>,
+) -> String {
+    match verdict.and_then(key_service_no_key_reason) {
+        Some(reason) => format!("No keys — {reason}"),
+        None if disc.aacs_error.is_none() && refused.is_some() => aacs_failure_message(refused),
+        None => keyless_failure_message(disc),
+    }
+}
+
 use session::{
-    DriveSession, drop_session, rip_thread_running, session_is_scanned, store_session, take_session,
+    BankedRefusal, DriveSession, drop_session, rip_thread_running, session_is_scanned,
+    store_session, take_session,
 };
 use staging::staging_free_bytes;
 use state::{PassContext, PassProgressState, is_in_cooldown, push_pass_state};
@@ -2065,6 +2089,8 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     scan_wd.enter_resolve();
     let resolve_t0 = std::time::Instant::now();
     tracing::info!(device = %device, "resolve_keys: begin");
+    // Taken before the resolve: a change during it makes the rip ask again.
+    let asked = crate::server::keysource::key_snapshot(&cfg_read);
     // Filled by this resolve and kept on the session: a retry (here or at the rip) reuses it.
     let mut key_reads = KeyReads::default();
     let keys = resolve_rip_keys(
@@ -2101,8 +2127,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     // covers any early return above).
     drop(scan_wd);
     // Every key-service outcome gets its OWN tile text — `key_readiness` picks
-    // it from the verdict (outage vs definitive no-key vs licence wall vs
-    // unexpected status) rather than from one collapsed error code.
+    // it from the verdict, which knows the HTTP status.
     let keyed = rip_keyed(&disc, &key_scope, &keys);
     let key_status = key_readiness(
         &disc,
@@ -2113,7 +2138,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     );
     let (keys, key_error) = match keys {
         Ok(set) => (Some(set), None),
-        Err(e) => (None, Some(e)),
+        Err(error) => (None, Some(BankedRefusal { error, asked })),
     };
 
     // Update format from full scan (UHD vs BD now known)
@@ -3253,6 +3278,7 @@ fn rip_disc_inner(
     // Reachability of the fresh-scan decode POST, set below when this rip
     // resolves keys just now. A reused session carries scan_disc's verdict instead.
     let mut resume_decode_reach: Option<crate::server::keysource::ServiceReachability> = None;
+    let mut resolved_now = false;
     // Take the existing session, or open fresh
     let mut session = match take_session(device) {
         Some(s) if s.scanned => {
@@ -3337,6 +3363,8 @@ fn rip_disc_inner(
                 MediaMetadata::resolve(&MediaMetadata::default(), matched.as_ref(), &[&disc_name]);
             let scope = rip_key_scope(&disc, &cfg_read, &TitleRequest::new(media, None, &[]));
             scan_wd.enter_resolve();
+            resolved_now = true;
+            let asked = crate::server::keysource::key_snapshot(&cfg_read);
             let mut key_reads = KeyReads::default();
             let keys = resolve_rip_keys(
                 device,
@@ -3353,7 +3381,7 @@ fn rip_disc_inner(
             drop(scan_wd);
             let (keys, key_error) = match keys {
                 Ok(set) => (Some(set), None),
-                Err(e) => (None, Some(e)),
+                Err(error) => (None, Some(BankedRefusal { error, asked })),
             };
 
             DriveSession {
@@ -3542,7 +3570,11 @@ fn rip_disc_inner(
     // bounded-retries then parks the disc below; a terminal one names what the
     // service actually said instead of failing with a generic "no keys".
     let banked_verdict = session.key_verdict.take();
-    let reresolve = seed_needs_reresolve(resume_decode_reach, banked_verdict);
+    let refusal = session.key_error.take();
+    // The scan's refusal answers for this rip only while nothing it rests on has changed.
+    // One this rip was just given is not asked again.
+    let reresolve = seed_needs_reresolve(resume_decode_reach, banked_verdict)
+        || (!resolved_now && refusal.as_ref().is_some_and(|r| !r.stands(&cfg_read)));
     let mut seed_verdict = rip_seed_verdict(resume_decode_reach, banked_verdict);
     // The rip's key set, resolved once at the scan (KU §2.1). A scope that outgrew the scan's
     // (a title override made it a TV rip) tops up only the titles it lacks.
@@ -3551,39 +3583,38 @@ fn rip_disc_inner(
     let mut key_reads = std::mem::take(&mut session.key_reads);
     // The scan's set when it covers the rip, forensic keys aside (a multipass rip asks for
     // Pending ones once, from its image).
-    let mut rip_keys: KeyResult = match (session.keys.take(), session.key_error.take()) {
+    let mut rip_keys: KeyResult = match (session.keys.take(), refusal) {
         (Some(set), _) if freemkv_engine::keys::covers_scope(&set, &disc, &key_scope) => Ok(set),
-        (Some(set), _) => resolve_rip_keys(
-            device,
-            &cfg_read,
-            &mut session.drive,
-            &disc,
-            &key_scope,
-            Some(&set),
-            &mut key_reads,
-        ),
-        (None, Some(e)) => Err(e),
-        (None, None) => resolve_rip_keys(
-            device,
-            &cfg_read,
-            &mut session.drive,
-            &disc,
-            &key_scope,
-            None,
-            &mut key_reads,
-        ),
+        (None, Some(refusal)) => Err(refusal.error),
+        (seed, _) => {
+            let resolved = resolve_rip_keys(
+                device,
+                &cfg_read,
+                &mut session.drive,
+                &disc,
+                &key_scope,
+                seed.as_ref(),
+                &mut key_reads,
+            );
+            // Classified by this resolve's own answer, not the scan's.
+            seed_verdict = crate::server::keysource::take_online_decode_reachability();
+            resolved
+        }
     };
     let mut keyed = rip_keyed(&disc, &key_scope, &rip_keys);
     // Runs under capture-without-keys too: the fixed setting may still find the key.
-    if reresolve && !keyed && crate::server::keysource::uses_online(&cfg_read) {
-        // The operator may have fixed Settings since the scan: resolve once with the current config.
+    if reresolve && !keyed {
+        // The operator may have fixed Settings or the keydb since the scan: resolve once with
+        // what they are now.
         crate::server::log::device_log(
             device,
-            "Re-resolving keys with the current key-service settings...",
+            "Re-resolving keys with the current key settings...",
         );
-        update_state_with(device, |s| {
-            s.key_status = "Communicating with online keyserver…".to_string();
-        });
+        if announces_online_resolve(&cfg_read, &disc, &key_scope) {
+            update_state_with(device, |s| {
+                s.key_status = "Communicating with online keyserver…".to_string();
+            });
+        }
         rip_keys = resolve_rip_keys(
             device,
             &cfg_read,
@@ -3636,6 +3667,11 @@ fn rip_disc_inner(
     // ISO (only the mux needs keys). `capture_without_keys` decides: enabled
     // → capture now, defer mux; disabled → don't rip, surface the reason.
     let keys_missing = !keyed && !fmts_missing;
+    let keyless_msg = if keys_missing {
+        keyless_rip_message(&disc, rip_keys.as_ref().err(), key_verdict)
+    } else {
+        String::new()
+    };
     if keys_missing {
         // A persistent outage is NOT a missing key: park in a retryable/pending
         // state so a later insert/rescan retries. ONLY transient verdicts park —
@@ -3650,13 +3686,7 @@ fn rip_disc_inner(
             unregister_halt(device);
             return;
         }
-        // What the service actually said beats the library's collapsed E7028
-        // "could not be reached" code, which is only true for an outage.
-        let msg = match (key_verdict.and_then(key_service_no_key_reason), &rip_keys) {
-            (Some(reason), _) => format!("No keys — {reason}"),
-            (None, Err(e)) if disc.aacs_error.is_none() => aacs_failure_message(Some(e)),
-            (None, _) => keyless_failure_message(&disc),
-        };
+        let msg = &keyless_msg;
         if cfg_read.capture_without_keys {
             crate::server::log::device_log(
                 device,
@@ -3673,7 +3703,7 @@ fn rip_disc_inner(
             );
             update_state_with(device, |s| {
                 s.status = "error".to_string();
-                s.last_error = keyless_not_ripping_error(&msg);
+                s.last_error = keyless_not_ripping_error(msg);
             });
             unregister_halt(device);
             return;
@@ -4727,7 +4757,7 @@ fn rip_disc_inner(
     // garbage — SKIP mux and PRESERVE staging for a deferred mux. Multipass
     // normally already returned via `.ripped`; single-pass has no ISO to defer to.
     if keys_missing || defer_forensic_mux {
-        let msg = keyless_failure_message(&disc);
+        let msg = &keyless_msg;
         if uses_multipass(cfg_read.max_retries) {
             let (log_line, state_err) = if defer_forensic_mux {
                 (
@@ -6437,6 +6467,31 @@ pub(crate) fn deferred_keyless_texts(
         ),
         format!("{LEAD}. {msg}"),
     )
+}
+
+// The key source failure `e` (its code and what to do) as the resume path's (log line, state
+// reason), with the HTTP status when the resolve got one. As in `deferred_keyless_texts`, only
+// a failure that can pass by itself promises an automatic mux.
+pub(crate) fn deferred_source_failure_texts(
+    e: &libfreemkv::Error,
+    decode_reach: Option<crate::server::keysource::ServiceReachability>,
+) -> (String, String) {
+    use libfreemkv::error as c;
+    let status = decode_reach
+        .and_then(|r| r.http_status())
+        .map(|code| format!(" (service replied HTTP {code})"))
+        .unwrap_or_default();
+    let reason = format!(
+        "Ripped to ISO — no keys, mux deferred. {}{status}",
+        aacs_failure_message(Some(e))
+    );
+    let passes = c::key_service_may_recover(e.code()) || e.code() == c::E_KEY_SERVICE_RATE_LIMITED;
+    let next = if passes {
+        "Staging preserved; will mux automatically once keys are available."
+    } else {
+        "Staging preserved; resume the rip to mux once the cause above is fixed."
+    };
+    (format!("{reason}\n{next}"), reason)
 }
 
 /// CSS-over-AACS priority dispatch, split out from [`keyless_failure_message`]
