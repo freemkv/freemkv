@@ -75,3 +75,20 @@ fn a_keydb_failure_defers_the_mux_and_is_named() {
         assert!(err.contains(code), "{err}");
     }
 }
+
+// A Stop that lands while a missing key is worded (the image is scanned again for it) is a
+// Stop: no reason on the card, and no wait for keys.
+#[test]
+fn a_stop_while_a_key_refusal_is_worded_is_idle_not_an_error() {
+    let e = libfreemkv::Error::NoDiscKey {
+        disc_hash: String::new(),
+    };
+    let device = format!("_refuse_open_{}_{}", e.code(), false);
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    super::super::register_halt(&device, halt);
+    let (status, err, deferred, failed) = refuse(e, false);
+    super::super::unregister_halt(&device);
+    assert_eq!((status.as_str(), err.as_str()), ("idle", ""));
+    assert!(!deferred && !failed);
+}

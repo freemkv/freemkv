@@ -987,3 +987,46 @@ fn a_keyless_capture_names_the_key_service_failure() {
         "{err}"
     );
 }
+
+// Online mode with an address no request can go to: a keyless capture names the address, as
+// the resume of a staged image does, not a missing key (E7022), and prints it nowhere.
+#[test]
+fn a_keyless_capture_names_an_unusable_key_service_address() {
+    let _guard = state_lock();
+    for (tag, url) in [
+        ("empty", ""),
+        ("http", "http://keys.example.org/decode"),
+        ("no-host", "https://"),
+    ] {
+        let rip = synthetic_rip(&format!("keyless-url-{tag}"), false, false, |c| {
+            c.capture_without_keys = true;
+            c.key_source = "online".into();
+            c.keyserver_url = url.into();
+        });
+        assert_eq!(rip.row.status, "error");
+        let err = &rip.row.last_error;
+        assert!(
+            err.contains("never contacted") && !err.contains("E7022"),
+            "{tag}: {err}"
+        );
+        let log = crate::server::log::get_device_log(&rip.device, 200).join("\n");
+        assert!(log.contains("never contacted"), "{tag}: {log}");
+        for text in [err, &log, &rip.trace] {
+            assert!(!text.contains("keys.example.org"), "{tag}: {text}");
+        }
+    }
+}
+
+// "Local only" says nothing of the key service, whatever address is saved.
+#[test]
+fn a_keyless_local_capture_never_mentions_the_key_service() {
+    let _guard = state_lock();
+    let rip = synthetic_rip("keyless-local-url", false, false, |c| {
+        c.capture_without_keys = true;
+        c.key_source = "local".into();
+        c.keyserver_url = "http://keys.example.org/decode".into();
+    });
+    let err = &rip.row.last_error;
+    assert_eq!(rip.row.status, "error", "{err}");
+    assert!(!err.contains("key service"), "{err}");
+}

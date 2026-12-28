@@ -1775,3 +1775,46 @@ fn a_keyless_image_waits_before_its_keys_are_asked_for_again() {
     std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
     assert!(!waits_for_keys(&cfg, &dir, now), "the keydb changed");
 }
+
+// A Stop of a queued image is not a mux failure: no card, no quarantine, no output, and the
+// capture stays queued. Nothing of the Stop is left for the next item.
+#[test]
+fn a_stopped_hand_off_raises_no_card_and_stays_queued() {
+    use crate::server::ripper::staging;
+    let _guard = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", tmp.path());
+    }
+    let root = tmp.path().join("staging");
+    let dir = handed_off_capture(&root, "Stopped_Film", true);
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: root.to_string_lossy().to_string(),
+        keydb_path: Some(tmp.path().join("keydb.cfg").to_string_lossy().into_owned()),
+        output_format: "mkv".into(),
+        keep_iso: true,
+        ..Config::default()
+    }));
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    crate::server::ripper::register_halt("_mux", halt);
+    check_and_mux(&cfg);
+    let token_left = crate::server::ripper::device_halt("_mux").is_some();
+    crate::server::ripper::unregister_halt("_mux");
+    let card = MUX_ERRORS
+        .lock()
+        .unwrap()
+        .remove(&dir.to_string_lossy().to_string());
+    assert!(card.is_none(), "a Stop raised a card: {card:?}");
+    assert!(!token_left);
+    let saved = staging::read_state(&dir).unwrap();
+    assert_eq!(saved.state, staging::StagingState::Ripped);
+    assert!(!dir.join("Stopped_Film.mkv").exists());
+    assert!(dir.join("Stopped_Film.iso").exists());
+    let queued = pending_queue(&root);
+    assert_eq!(queued.len(), 1, "{queued:?}");
+}

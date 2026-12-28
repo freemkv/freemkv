@@ -188,6 +188,8 @@ struct StopAtMux {
     device: &'static str,
     nth: usize,
     begun: std::sync::atomic::AtomicUsize,
+    // Output bytes that mux has written by then.
+    written: Option<PathBuf>,
 }
 
 impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StopAtMux {
@@ -204,6 +206,9 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for StopAtMux {
             && begins.0
             && self.begun.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 == self.nth
         {
+            if let Some(output) = &self.written {
+                std::fs::write(output, b"a partial output").unwrap();
+            }
             super::super::device_halt(self.device)
                 .expect("a running mux can be stopped")
                 .cancel();
@@ -224,6 +229,7 @@ fn a_resume_stopped_during_its_second_episode_hands_nothing_off() {
         device: "_mux",
         nth: 2,
         begun: Default::default(),
+        written: None,
     };
     // A second live dispatcher, for the reason `traced` keeps one.
     let _second = tracing::Dispatch::new(tracing_subscriber::registry());
@@ -403,4 +409,97 @@ fn an_accepted_loss_is_delivered_and_the_override_spent() {
     assert!(outcome.success, "{:?}", outcome.failure_reason);
     assert!(!staging::accept_loss_requested(&job.dir));
     assert_eq!(job.muxed().len(), 1);
+}
+
+// Whether a Stop token is still registered for the mux queue; clears it for the next test.
+fn mux_token_left() -> bool {
+    let left = super::super::device_halt("_mux").is_some();
+    super::super::unregister_halt("_mux");
+    left
+}
+
+// A hand-off a Stop ended: no failure, no output, the capture still queued for a mux.
+fn assert_stopped(job: &Job, outcome: &MuxHandoffOutcome) {
+    assert!(!outcome.success);
+    assert_eq!(outcome.failure_reason, None, "a Stop is not a failure");
+    assert!(!outcome.failure_retryable && !outcome.failure_finalize);
+    assert!(job.muxed().is_empty(), "{:?}", job.muxed());
+    let saved = staging::read_state(&job.dir).unwrap();
+    assert_eq!(saved.state, staging::StagingState::Ripped);
+    assert!(!saved.needs_disc);
+    assert!(job.iso.exists());
+}
+
+// The image scan takes the Stop: one that landed before it ends the item there, so an image
+// that would not even scan is not reported as damaged.
+#[test]
+fn a_stop_before_the_image_scan_ends_the_hand_off_there() {
+    let _g = guards();
+    let job = Job::new(1, Some(crate::ku_fixture::K1));
+    let len = std::fs::metadata(&job.iso).unwrap().len() as usize;
+    std::fs::write(&job.iso, vec![0u8; len]).unwrap();
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    super::super::register_halt("_mux", halt);
+    let outcome = job.run();
+    let left = mux_token_left();
+    assert_stopped(&job, &outcome);
+    assert!(!left, "the Stop token outlived its item");
+}
+
+// The token is there from the start of a hand-off, while it still waits for its job.
+#[test]
+fn a_stop_reaches_a_hand_off_that_waits_for_its_job() {
+    use std::time::{Duration, Instant};
+    let _g = guards();
+    let job = Job::new(1, Some(crate::ku_fixture::K1));
+    LEASE_WAITERS.lock().unwrap().remove("_mux");
+    let (held_tx, held) = std::sync::mpsc::channel();
+    let dir = job.dir.clone();
+    let owner = std::thread::spawn(move || {
+        let lease = staging::job_lease(&dir);
+        let _owner = lease.lock().unwrap();
+        held_tx.send(()).unwrap();
+        let give_up = Instant::now() + Duration::from_secs(20);
+        while !LEASE_WAITERS.lock().unwrap().contains("_mux") && Instant::now() < give_up {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let token = super::super::device_halt("_mux");
+        if let Some(halt) = &token {
+            halt.cancel();
+        }
+        token.is_some()
+    });
+    held.recv().unwrap();
+    let outcome = job.run();
+    let stoppable = owner.join().unwrap();
+    LEASE_WAITERS.lock().unwrap().remove("_mux");
+    let left = mux_token_left();
+    assert!(stoppable, "a waiting hand-off has no Stop token");
+    assert_stopped(&job, &outcome);
+    assert!(!left, "the Stop token outlived its item");
+}
+
+// What a stopped mux had written goes with it: the next mux starts the file over.
+#[test]
+fn a_mux_stopped_midway_leaves_no_output() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+    let _g = guards();
+    let job = Job::new(1, Some(crate::ku_fixture::K1));
+    let marker = staging::read_state(&job.dir).unwrap().to_ripped_marker();
+    let stop = StopAtMux {
+        device: "_mux",
+        nth: 1,
+        begun: Default::default(),
+        written: Some(job.dir.join("Show.mkv")),
+    };
+    // A second live dispatcher, for the reason `traced` keeps one.
+    let _second = tracing::Dispatch::new(tracing_subscriber::registry());
+    let outcome =
+        tracing::subscriber::with_default(tracing_subscriber::registry().with(stop), || {
+            remux_from_ripped_marker(&job.cfg, &job.dir, &marker)
+        });
+    let left = mux_token_left();
+    assert_stopped(&job, &outcome);
+    assert!(!left, "the Stop token outlived its item");
 }

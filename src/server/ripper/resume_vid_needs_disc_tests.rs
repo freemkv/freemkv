@@ -561,7 +561,8 @@ fn a_resume_names_the_key_service_failure() {
 }
 
 // The mux worker's key resolve is a wait a Stop must end. A keydb that is a pipe with no
-// writer holds the resolve; the Stop token the worker registered lets go of it.
+// writer holds the resolve; the Stop token the worker registered lets go of it. The Stop
+// lands once the partial output is gone, which the resume removes right before the resolve.
 #[cfg(unix)]
 #[test]
 fn a_stop_reaches_the_mux_workers_key_resolve() {
@@ -573,8 +574,14 @@ fn a_stop_reaches_the_mux_workers_key_resolve() {
         assert!(made.unwrap().success());
         cfg.key_source = "local".into();
         cfg.keydb_path = Some(pipe.to_string_lossy().into_owned());
+        let partial = staging.join("KU_Disc.mkv");
+        std::fs::write(&partial, b"an earlier attempt").unwrap();
         std::thread::spawn(move || {
             let give_up = Instant::now() + Duration::from_secs(10);
+            while partial.exists() && Instant::now() < give_up {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(200));
             while Instant::now() < give_up {
                 if let Some(halt) = super::super::device_halt("_mux") {
                     halt.cancel();
