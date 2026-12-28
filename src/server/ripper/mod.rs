@@ -1004,6 +1004,19 @@ fn keyless_not_ripping_error(msg: &str) -> String {
     }
 }
 
+// The verdict on a rip that found no key and asked no key service, because online mode has no
+// usable address. Nothing is sent to learn it. `None` for any other refusal.
+fn unasked_service_verdict(
+    cfg: &Config,
+    refused: Option<&libfreemkv::Error>,
+) -> Option<crate::server::keysource::ServiceReachability> {
+    use libfreemkv::error as c;
+    let no_key =
+        refused.is_some_and(|e| matches!(e.code(), c::E_NO_DISC_KEY | c::E_WHOLE_DISC_KEY_MISSING));
+    (no_key && crate::server::keysource::online_url_unusable(cfg))
+        .then_some(crate::server::keysource::ServiceReachability::NotAsked)
+}
+
 // Why a rip has no keys: what the key service said, else the disc's own key failure, else
 // why the key sources refused, with its code.
 fn keyless_rip_message(
@@ -3687,6 +3700,11 @@ fn rip_disc_inner(
     // ISO (only the mux needs keys). `capture_without_keys` decides: enabled
     // → capture now, defer mux; disabled → don't rip, surface the reason.
     let keys_missing = !keyed && !fmts_missing;
+    // Capture-without-keys skips the outage retry above, which would have said this.
+    if keys_missing {
+        key_verdict =
+            key_verdict.or_else(|| unasked_service_verdict(&cfg_read, rip_keys.as_ref().err()));
+    }
     let keyless_msg = if keys_missing {
         keyless_rip_message(&disc, rip_keys.as_ref().err(), key_verdict)
     } else {
@@ -4893,21 +4911,20 @@ fn rip_disc_inner(
                         .filter(|v| *v != [0u8; 16]),
                 },
             };
-            let opened = freemkv_engine::scan_image(&freemkv_engine::ImageSource::Iso(
-                iso_path.to_path_buf(),
-            ))
-            .and_then(|(image_disc, _)| {
-                let idx = image_title_index(&image_disc, &title)?;
-                crate::server::keysource::open_staged_image(
-                    &cfg_read,
-                    iso_path,
-                    image_disc,
-                    &[idx],
-                    staged_keys,
-                    Some(halt_token.clone()),
-                )
-                .map(|image| (image, idx))
-            });
+            let opened = crate::server::keysource::scan_staged(iso_path, &halt_token).and_then(
+                |image_disc| {
+                    let idx = image_title_index(&image_disc, &title)?;
+                    crate::server::keysource::open_staged_image(
+                        &cfg_read,
+                        iso_path,
+                        image_disc,
+                        &[idx],
+                        staged_keys,
+                        Some(halt_token.clone()),
+                    )
+                    .map(|image| (image, idx))
+                },
+            );
             let (image, image_index) = match opened {
                 Ok((image, index)) => {
                     crate::server::log::device_log(

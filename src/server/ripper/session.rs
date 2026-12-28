@@ -285,6 +285,13 @@ pub fn register_halt(device: &str, halt: Halt) {
     halts.insert(device.to_string(), halt);
 }
 
+/// The device's registered [`Halt`], or a fresh one registered now if it has none, under one
+/// acquisition of the `HALTS` lock: a job's one token, which carries a Stop already pressed.
+pub fn adopt_halt(device: &str) -> Halt {
+    let mut halts = HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    halts.entry(device.to_string()).or_default().clone()
+}
+
 /// Look up the device's currently-registered [`Halt`]. Returns `None`
 /// if no rip thread is registered for `device`. Cloning the returned
 /// token is cheap (Arc bump) — clones share the underlying flag with

@@ -499,6 +499,22 @@ pub enum StagedKeys {
     Resolve { vid: Option<[u8; 16]> },
 }
 
+/// The keyless scan of the staged image `iso`. A Stop on `halt`, before or during it, is
+/// `Halted`, whatever error the stopped scan gave.
+pub(crate) fn scan_staged(
+    iso: &Path,
+    halt: &libfreemkv::Halt,
+) -> Result<libfreemkv::Disc, libfreemkv::Error> {
+    halt.check()?;
+    let opts = libfreemkv::ScanOptions {
+        halt: Some(halt.clone()),
+        ..Default::default()
+    };
+    let scanned = libfreemkv::scan_iso(iso, opts);
+    halt.check()?;
+    scanned.map(|(disc, _reader)| disc)
+}
+
 /// Open a staged disc image through the engine, ready to mux `titles` from.
 ///
 /// `disc` is the image's own scan (it is not scanned again). The keys for every one of
@@ -591,6 +607,14 @@ fn log_key_walk(trace: &ResolutionTrace, disc_hash: &str) {
 /// "online". A saved URL in local mode is never consulted.
 pub fn uses_online(cfg: &Config) -> bool {
     cfg.key_source == "online"
+}
+
+/// Whether online mode has no address a request can go to: none is set, or it fails the
+/// static check, so the engine leaves the service out. No request and no DNS lookup is made.
+pub(crate) fn online_url_unusable(cfg: &Config) -> bool {
+    let params = key_params(cfg);
+    uses_online(cfg)
+        && (params.key_url.is_none() || freemkv_engine::keys::key_url_rejection(&params).is_some())
 }
 
 /// What the online key service actually said about a disc — the verdict the

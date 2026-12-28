@@ -503,3 +503,19 @@ fn a_mux_stopped_midway_leaves_no_output() {
     assert_stopped(&job, &outcome);
     assert!(!left, "the Stop token outlived its item");
 }
+
+// The staged image's scan: a Stop is `Halted`, whatever the image; without one it scans.
+#[test]
+fn the_staged_scan_answers_a_stop_as_a_stop() {
+    let _g = guards();
+    let job = Job::new(1, Some(crate::ku_fixture::K1));
+    let halt = libfreemkv::Halt::new();
+    let scan = |iso: &Path| crate::server::keysource::scan_staged(iso, &halt);
+    assert_eq!(scan(&job.iso).unwrap().titles.len(), 2);
+    let gone = job.dir.join("gone.iso");
+    assert!(!matches!(scan(&gone), Err(libfreemkv::Error::Halted)));
+    halt.cancel();
+    for iso in [&job.iso, &gone] {
+        assert!(matches!(scan(iso), Err(libfreemkv::Error::Halted)));
+    }
+}

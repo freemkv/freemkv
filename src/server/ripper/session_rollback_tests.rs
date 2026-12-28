@@ -393,3 +393,20 @@ fn no_rip_thread_starts_once_the_daemon_is_stopping() {
     assert!(super::take_rip_thread("late-rip-test").is_none());
     assert!(!ran.load(std::sync::atomic::Ordering::Acquire));
 }
+
+// A job adopts the token its spawn registered, Stop included; with none it registers one that
+// a Stop finds.
+#[test]
+fn adopt_halt_shares_the_registered_token() {
+    let dev = format!("adopt-halt-test-{}", std::process::id());
+    let spawned = Halt::new();
+    spawned.cancel();
+    super::super::register_halt(&dev, spawned);
+    assert!(super::adopt_halt(&dev).is_cancelled());
+    super::super::unregister_halt(&dev);
+    let fresh = super::adopt_halt(&dev);
+    assert!(!fresh.is_cancelled());
+    super::super::device_halt(&dev).unwrap().cancel();
+    assert!(fresh.is_cancelled());
+    super::super::unregister_halt(&dev);
+}

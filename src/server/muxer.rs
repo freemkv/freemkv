@@ -697,6 +697,9 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                     );
                 }
             }
+        } else if outcome.stopped {
+            // A Stop is not a failure: no card, no quarantine, and the image stays queued.
+            tracing::info!(staging = %dir.display(), title = %title, "mux worker: stopped");
         } else {
             let path_str = dir.to_string_lossy().to_string();
             // Surface the ACTUAL failure reason: prefer `outcome.failure_reason`

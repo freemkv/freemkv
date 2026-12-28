@@ -548,6 +548,14 @@ fn resume_staged_keys(device: &str, iso: &Path) -> (crate::server::keysource::St
     (keys, from_drive)
 }
 
+const MUX_STOPPED: &str = "Auto-resume mux stopped by user; staging preserved.";
+
+// A resume a Stop ended before its mux: `line` in the device log, idle, no error.
+fn end_stopped(device: &str, display_name: &str, line: &str) {
+    crate::server::log::device_log(device, line);
+    reset_status_after_ripping(device, "idle", display_name, "", "", None);
+}
+
 // E7034: the keys need the disc's Volume ID and no drive supplied it.
 fn is_vid_needs_disc(e: &libfreemkv::Error) -> bool {
     matches!(e, libfreemkv::Error::AacsVidNeedsDisc)
@@ -568,8 +576,8 @@ fn refuse_resume_open(
     let log = |line: &str| crate::server::log::device_log(device, line);
     match e {
         libfreemkv::Error::Halted => {
-            log("Auto-resume stopped by user while resolving keys; staging preserved.");
-            reset_status_after_ripping(device, "idle", display_name, "", "", None);
+            let line = "Auto-resume stopped by user while resolving keys; staging preserved.";
+            end_stopped(device, display_name, line);
         }
         libfreemkv::Error::AacsVidNeedsDisc => {
             let msg = super::vid_needs_disc_text();
@@ -609,9 +617,14 @@ fn refuse_resume_open(
         }
         e if super::is_key_refusal(e) => {
             let decode_reach = crate::server::keysource::take_online_decode_reachability();
-            let src = freemkv_engine::ImageSource::Iso(iso_path.to_path_buf());
-            let (log_line, reason) = match freemkv_engine::scan_image(&src) {
-                Ok((disc, _)) => super::deferred_keyless_texts(cfg, &disc, decode_reach),
+            let halt = super::device_halt(device).unwrap_or_default();
+            let scanned = crate::server::keysource::scan_staged(iso_path, &halt);
+            let (log_line, reason) = match scanned {
+                Ok(disc) => super::deferred_keyless_texts(cfg, &disc, decode_reach),
+                Err(libfreemkv::Error::Halted) => {
+                    end_stopped(device, display_name, MUX_STOPPED);
+                    return;
+                }
                 Err(_) => {
                     let msg = super::format_lib_error("resolving the disc image's keys", e);
                     (msg.clone(), msg)
@@ -1211,6 +1224,10 @@ fn resume_remux_within<S>(
     };
 
     let _keys_release = ReleaseKeysWhenSettled(&iso_path);
+    // The one Stop token of this resume, for its job wait, image scan, key resolve and every
+    // mux (those look it up by device). A Stop that already landed on it counts.
+    let halt = super::session::adopt_halt(device);
+    let _halt_registration = HaltRegistration(device);
 
     // Archive the prior session's per-device log so the live log shows only this
     // resumed-mux operation (as scan_disc / fresh-rip do); otherwise it interleaves
@@ -1322,11 +1339,14 @@ fn resume_remux_within<S>(
     // this guard serializes the mux; its Drop clears the marker when done.
     let _muxing_guard = ResumeMuxingGuard::acquire(device, &staging_dir);
 
-    // 2. Keyless structure scan through the engine, for the cheap gates below
+    // 2. Keyless structure scan, ended by a Stop, for the cheap gates below
     //    (usable title, staging space) before any key-service round-trip.
-    let disc = match freemkv_engine::scan_image(&freemkv_engine::ImageSource::Iso(iso_path.clone()))
-    {
-        Ok((d, _reader)) => d,
+    let disc = match crate::server::keysource::scan_staged(&iso_path, &halt) {
+        Ok(d) => d,
+        Err(libfreemkv::Error::Halted) => {
+            end_stopped(device, &display_name, MUX_STOPPED);
+            return;
+        }
         Err(e) => {
             let msg = super::format_lib_error("reading the saved disc image", &e);
             crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
@@ -1599,19 +1619,13 @@ fn resume_remux_within<S>(
         }
     };
     let (staged_keys, from_drive) = resume_staged_keys(device, &iso_path);
-    // Halt token for /api/stop to cancel through the key resolve and the mux (and every TV
-    // episode mux, which look it up by device). Swapped in carrying a Stop that already
-    // landed on the spawn's token; unregistered when this function returns.
-    let halt = libfreemkv::Halt::new();
-    super::swap_halt_carrying_cancel(device, halt.clone());
-    let _halt_registration = HaltRegistration(device);
     let image = match crate::server::keysource::open_staged_image(
         &cfg_read,
         &iso_path,
         disc,
         &titles,
         staged_keys,
-        Some(halt),
+        Some(halt.clone()),
     ) {
         Ok(image) => {
             staging::set_needs_disc(&staging_dir, false);
@@ -2014,6 +2028,13 @@ fn resume_remux_within<S>(
         return;
     }
 
+    // What a stopped mux wrote is no output: the next mux starts the file over.
+    let drop_stopped_output = || {
+        if halt.is_cancelled() {
+            let _ = std::fs::remove_file(&output_path);
+        }
+    };
+
     let mux_outcome = match super::mux::mux_iso(
         super::mux::MuxInputs {
             device,
@@ -2059,10 +2080,8 @@ fn resume_remux_within<S>(
             // leave staging intact (the .ripped marker + ISO + mapfile stay) so
             // the next resume retries, without flagging a spurious error.
             if super::is_halt_error(&e) {
-                crate::server::log::device_log(
-                    device,
-                    "Auto-resume mux stopped by user; staging preserved.",
-                );
+                drop_stopped_output();
+                crate::server::log::device_log(device, MUX_STOPPED);
                 return;
             }
             // E7034 from the mux's top-up: hold for the disc, like a refused open.
@@ -2170,6 +2189,9 @@ fn resume_remux_within<S>(
                     ),
                 );
             }
+        }
+        if mux_outcome.finalize_error.is_none() && mux_outcome.read_error.is_none() {
+            drop_stopped_output();
         }
         // Reset from "ripping" → the verdict status so the next /api/rip isn't
         // blocked by the "already ripping" gate. On a read_error / halt staging
@@ -2400,10 +2422,7 @@ fn resume_remux_within<S>(
         if matches!(episodes_outcome, freemkv_engine::RipOutcome::Halted)
             || super::device_halt(device).is_some_and(|h| h.is_cancelled())
         {
-            crate::server::log::device_log(
-                device,
-                "Auto-resume mux stopped by user; staging preserved.",
-            );
+            crate::server::log::device_log(device, MUX_STOPPED);
             return;
         }
         if delivered.len() < plan_outputs.len() {
@@ -2631,6 +2650,8 @@ pub(crate) struct MuxHandoffOutcome {
     pub failure_space: bool,
     // True for the E7034 hold: only the disc can finish the keys (not retried).
     pub failure_needs_disc: bool,
+    // True when a Stop ended it: nothing failed, and the image is still queued.
+    pub stopped: bool,
 }
 
 // Whether resume_remux finished this staging dir cleanly (.completed written). Probes via
@@ -2662,6 +2683,9 @@ pub(crate) fn remux_from_ripped_marker(
     let iso_path = std::path::PathBuf::from(&marker.iso_path);
     let mapfile_path = std::path::PathBuf::from(&marker.mapfile_path);
     let mux_device = "_mux";
+    // Before the `_mux` row below: a Stop is accepted on that row, so it must find the token.
+    let halt = super::session::adopt_halt(mux_device);
+    let _halt_registration = HaltRegistration(mux_device);
 
     // Pre-seed STATE so `resume_remux`'s TMDB-from-STATE lookup finds the
     // metadata we want on the history record. Codecs gets filled by the
@@ -2730,6 +2754,7 @@ pub(crate) fn remux_from_ripped_marker(
         // doesn't accumulate per-mux ghosts.
         s.remove(mux_device);
     }
+    outcome.stopped = !success && halt.is_cancelled() && outcome.failure_reason.is_none();
     outcome
 }
 

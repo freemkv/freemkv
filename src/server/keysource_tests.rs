@@ -1136,3 +1136,21 @@ fn refresh_keydb_follows_a_relative_redirect() {
     let lines = upstream.join().unwrap();
     assert_eq!(lines[1], "GET /export/keydb_eng.zip HTTP/1.1", "{lines:?}");
 }
+
+// Only online mode has an unusable key service address: one that is empty or fails the
+// static check. "Local only" never does, whatever address is saved.
+#[test]
+fn only_online_mode_has_an_unusable_key_service_address() {
+    let unusable = |source: &str, url: &str| {
+        online_url_unusable(&Config {
+            key_source: source.into(),
+            keyserver_url: url.into(),
+            ..Default::default()
+        })
+    };
+    for bad in ["", "  ", "http://keys.example.org/decode", "https://"] {
+        assert!(unusable("online", bad), "{bad:?}");
+        assert!(!unusable("local", bad), "{bad:?}");
+    }
+    assert!(!unusable("online", "https://keys.example.org/decode"));
+}
