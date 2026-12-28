@@ -5,7 +5,14 @@
 
 [advisories]
 yanked = "deny"
-# ignore = ["RUSTSEC-0000-0000"]  # only with a written justification
+# Only with a written justification.
+ignore = [
+    # Withdrawn on 2026-12-27 for a soundness hole in its `apply_mut`. Only gtk4 0.9 uses it, for
+    # widget templates, which freemkv has none of; freemkv never calls it. The fixed 0.3.8 is too
+    # new to take the same day, and 0.3.1, the next older one left, needs a memoffset with an
+    # advisory (RUSTSEC-2023-0045). Move to 0.3.8 or later and drop this line.
+    { crate = "field-offset@0.3.6", reason = "yanked; unused path, waiting for 0.3.8 to age" },
+]
 
 [licenses]
 # The whole tree is permissive. r-efi's LGPL arm is satisfied by Apache-2.0
