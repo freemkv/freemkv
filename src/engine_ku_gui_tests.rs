@@ -28,6 +28,7 @@ fn req(iso: &std::path::Path, out: &std::path::Path, titles: Vec<usize>) -> RipR
         auto_eject: false,
         keys: KeyConfig::default(),
         seed: None,
+        scan: None,
         vid_from: None,
         default_audio_language: None,
     }
@@ -988,4 +989,90 @@ fn a_failed_key_lookup_in_the_recheck_is_the_verdict() {
     assert!(set.is_none());
     let reason = verdict.expect_err("the lookup failed; no verdict about the keys");
     assert!(reason.starts_with('E'), "{reason}");
+}
+
+// A run keeps only a final "no key" for the next Start, with what it was asked for: not a
+// service failure, a lookup that never asked the service it has, or a Stop.
+#[test]
+fn only_a_final_missing_key_of_a_run_is_kept() {
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("run-refusal");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let service = "https://keys.test/decode";
+    for (n, (answer, url, stop, kept)) in [
+        (Answer::Keydb, "", false, true),
+        (Answer::Online, service, false, true),
+        (Answer::Keydb, service, false, false),
+        (Answer::RateLimited, service, false, false),
+        (Answer::Unavailable, service, false, false),
+        (Answer::Keydb, "", true, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for format in ["MKV", "ISO image"] {
+            let mut r = req(&iso, &dir.path().join("out"), vec![0]);
+            r.format = format.into();
+            r.keys.keyserver_url = url.into();
+            let st = Arc::new(RunState::default());
+            st.cancel.store(stop, Ordering::SeqCst);
+            let f = factory(&[(answer, &[])], &Calls::default());
+            let done = with_sources(f, || run_blocking(&r, &UiSink(st.clone()), &st));
+            let said = done.unwrap_err();
+            let refusal = st.refusal.lock().unwrap().take();
+            assert_eq!(refusal.is_some(), kept, "{n} {format}: {said}");
+            if let Some(refusal) = refusal {
+                assert_eq!(refusal.text, said);
+                assert_eq!(refusal.titles, vec![0]);
+                assert_eq!(refusal.whole, format == "ISO image");
+                assert_eq!(refusal.asked, KeySnapshot::of(&r.keys));
+                assert_eq!(refusal.source, source_state(&r.source));
+            }
+        }
+    }
+}
+
+// Start rips from the scan Open showed while the image's file is the same, and from a new one
+// when another image took its place: the ticked titles are checked against that one. Windows
+// gives no change time, so there every scan is a new one.
+#[test]
+fn start_uses_the_scan_of_open_only_while_the_image_is_unchanged() {
+    let fx = bd_image(&[Some(K1), Some(K1)], 1);
+    let dir = TempDir::new("kept-scan");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let out = dir.path().join("out");
+    let path = iso.display().to_string();
+    // The scan of a file written a moment ago is not used again.
+    std::thread::sleep(std::time::Duration::from_millis(4200));
+    let open = || {
+        let sc = scan_with_keys(&path, &KeyConfig::default()).unwrap();
+        let mut r = req(&iso, &out, vec![1]);
+        r.title_ids = sc.title_ids.clone();
+        r.seed = sc.keys.clone();
+        r.scan = sc.scan.clone();
+        r
+    };
+    let f = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    with_sources(f, || {
+        let r = open();
+        let titles = |scan: &fe::ImageScan| scan.disc().titles.as_ptr();
+        let kept = r.scan.as_ref().expect("Open keeps its scan");
+        let shown = kept.0.lock().unwrap().as_ref().map(titles);
+        let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso)).unwrap();
+        assert_eq!(Some(titles(&scan)) == shown, cfg!(unix), "the scan shown");
+        let st = Arc::new(RunState::default());
+        let scope = libfreemkv::keys::KeyScope::Titles(vec![1]);
+        let opened = open_rip_image(&r, scan, scope, &UiSink(st.clone()), &st).unwrap();
+        assert_eq!(opened.prescanned, cfg!(unix), "not scanned again");
+        assert_eq!(opened.disc.titles.len(), 2);
+        drop(opened);
+        run(&open()).0.expect("the rip");
+        assert_eq!(files_under(&out).len(), 1);
+
+        let r = open();
+        std::fs::write(&iso, &bd_image(&[Some(K1)], 1).img.image).unwrap();
+        let said = run(&r).0.expect_err("the ticked title is gone");
+        assert!(said.contains("no longer on the disc"), "{said}");
+        assert_eq!(files_under(&out).len(), 1, "nothing more written");
+    });
 }

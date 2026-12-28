@@ -66,6 +66,7 @@ fn one_title() -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 

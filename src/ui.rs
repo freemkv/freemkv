@@ -2673,6 +2673,8 @@ pub struct App {
     vid_asked: Option<VidAsked>,
     /// Open's key refusal, under the key settings it was given for (B2).
     open_refusal: Option<crate::engine::KeyRefusal>,
+    /// The last final "no key" a rip of this source got, under what it was asked for.
+    run_refusal: Option<crate::engine::KeyRefusal>,
     /// The launch probe's in-flight scan, if one is running.
     ///
     /// Its OWN slot, deliberately not `run`. `run` means "a rip is in
@@ -3227,6 +3229,7 @@ impl App {
             vid_retry: false,
             vid_asked: None,
             open_refusal: None,
+            run_refusal: None,
             probe: None,
             resolving: None,
             opening: None,
@@ -4072,6 +4075,7 @@ impl App {
         self.vid_retry = false;
         self.vid_asked = None;
         self.open_refusal = None;
+        self.run_refusal = None;
         self.page = Page::Empty;
     }
 
@@ -4696,6 +4700,7 @@ impl App {
                     whole: false,
                 });
                 self.open_refusal = sc.refusal.clone();
+                self.run_refusal = None;
                 if sc.needs_disc {
                     self.say(LogKind::Notice, &crate::engine::insert_disc_retry());
                 }
@@ -4833,6 +4838,7 @@ impl App {
                     if verdict.is_ok() {
                         self.vid_retry = false;
                         self.open_refusal = None;
+                        self.run_refusal = None;
                     }
                     self.seed = set;
                 }
@@ -4849,16 +4855,31 @@ impl App {
         vec![Effect::Redraw]
     }
 
-    // Open's refusal, when asking again could only repeat it (KU §2.1 invariant 4): a verdict on
-    // exactly these titles, under the key settings and keydb of `now`. Open keys titles only: a
-    // whole-disc output needs other keys, and a raw copy none.
+    // Open's or a rip's refusal, when asking again could only repeat it (KU §2.1 invariant 4): a
+    // verdict on exactly these titles, or on the whole disc, under the key settings and keydb of
+    // `now`, with the source file unchanged. A raw copy needs no keys.
     fn refused_again(&self, titles: &[usize], now: &crate::engine::KeySnapshot) -> Option<String> {
-        let refusal = self.open_refusal.as_ref()?;
+        let format = self.effective_format();
+        let (whole, iso) = (
+            format.starts_with("Whole disc"),
+            format.contains("ISO image"),
+        );
+        let drive = crate::engine::is_disc_source(&self.source);
+        if raw_applies(self.settings.raw, iso, drive) {
+            return None;
+        }
         let set = |t: &[usize]| t.iter().copied().collect::<std::collections::BTreeSet<_>>();
-        let same = !self.effective_format().starts_with("Whole disc")
-            && set(titles) == set(&refusal.titles)
-            && refusal.asked == *now;
-        (same && !refusal.may_pass).then(|| refusal.text.clone())
+        [&self.open_refusal, &self.run_refusal]
+            .into_iter()
+            .flatten()
+            .find(|r| {
+                !r.may_pass
+                    && r.whole == whole
+                    && (whole || set(titles) == set(&r.titles))
+                    && r.asked == *now
+                    && r.source == crate::engine::source_state(&self.source)
+            })
+            .map(|r| r.text.clone())
     }
 
     fn start_run(&mut self) -> Vec<Effect> {
@@ -5064,6 +5085,7 @@ impl App {
                 auto_eject: self.settings.auto_eject,
                 keys: KeyConfig::from_settings(&self.settings),
                 seed: self.seed.clone(),
+                scan: self.pick_scan.as_ref().and_then(|sc| sc.scan.clone()),
                 vid_from,
                 default_audio_language: (!self.settings.default_audio_language.trim().is_empty())
                     .then(|| self.settings.default_audio_language.clone()),
@@ -5287,6 +5309,11 @@ impl App {
             self.say(LogKind::Result, &sum);
             self.result_summary = sum;
             self.result_outcome = st.outcome_now();
+            // A Stop is no answer, whatever the lookup it ended said.
+            let refusal = (st.refusal.lock().unwrap_or_else(|e| e.into_inner())).take();
+            if refusal.is_some() && self.result_outcome == crate::engine::RunOutcome::Failed {
+                self.run_refusal = refusal;
+            }
             self.run = None;
             self.page = Page::Result;
             // The rip may have ejected its disc: the watch asks on the next tick.

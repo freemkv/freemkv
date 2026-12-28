@@ -68,6 +68,7 @@ fn synthetic_disc() -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 

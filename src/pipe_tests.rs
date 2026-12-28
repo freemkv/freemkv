@@ -2725,6 +2725,7 @@ fn cli_plan_equals_the_shared_gui_plan_for_the_same_inputs() {
                 local_only,
             },
             seed: None,
+            scan: None,
             vid_from: None,
             default_audio_language: None,
         };

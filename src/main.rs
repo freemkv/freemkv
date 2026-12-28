@@ -351,6 +351,7 @@ fn dev_harness() -> bool {
                 keys: engine::KeyConfig::from_settings(&settings::Settings::load()),
                 // No Open ran: the rip resolves its own keys, once.
                 seed: None,
+                scan: None,
                 vid_from: None,
                 default_audio_language: None,
             },

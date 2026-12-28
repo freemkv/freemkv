@@ -33,6 +33,7 @@ fn req(out: &std::path::Path, format: &str, titles: Vec<usize>) -> RipRequest {
         auto_eject: false,
         keys: KeyConfig::default(),
         seed: None,
+        scan: None,
         vid_from: None,
         default_audio_language: None,
     }

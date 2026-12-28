@@ -106,18 +106,47 @@ pub struct Scanned {
     /// Open's key refusal, E7034 too: what Start may repeat, and the key settings either was
     /// given for.
     pub refusal: Option<KeyRefusal>,
+    /// The image's scan these rows show, for the rip. `None` for a drive (Open holds that with
+    /// its scan) and a container.
+    pub scan: Option<KeptScan>,
 }
 
-/// A key refusal Open got, kept so Start does not ask the sources twice (KU §2.1 invariant 4).
-/// It answers only for these titles, under these key settings and this keydb, and only when it
-/// is a verdict (`may_pass` false); anything else is asked again.
+/// Open's scan of an image, kept for one rip: the clones of a [`Scanned`] share it, and the
+/// rip that takes it uses it only while the file is unchanged (`fe::ImageScan`).
+#[derive(Clone)]
+pub struct KeptScan(Arc<Mutex<Option<fe::ImageScan>>>);
+
+impl KeptScan {
+    fn new(scan: fe::ImageScan) -> Self {
+        KeptScan(Arc::new(Mutex::new(Some(scan))))
+    }
+
+    fn take(&self) -> Option<fe::ImageScan> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}
+
+impl std::fmt::Debug for KeptScan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeptScan")
+    }
+}
+
+/// A key refusal Open or a rip got, kept so Start does not ask the sources twice (KU §2.1
+/// invariant 4). It answers only for these titles or the whole disc, of this source file, under
+/// these key settings and this keydb, and only when it is a verdict (`may_pass` false);
+/// anything else is asked again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRefusal {
     pub code: u16,
-    /// What the log said at Open, said again at Start.
+    /// What the log said then, said again at Start.
     pub text: String,
-    /// The titles Open resolved (its scope).
+    /// The titles looked up.
     pub titles: Vec<usize>,
+    /// The lookup was for a whole-disc output, whatever the titles.
+    pub whole: bool,
+    /// The source when the lookup began ([`source_state`]).
+    pub source: SourceState,
     /// Not a verdict of the sources that no key exists: a service failure or rate limit, an
     /// unreadable keydb or disc, a service not asked. Asking again may succeed.
     pub may_pass: bool,
@@ -133,12 +162,22 @@ pub struct KeySnapshot(KeyConfig, Option<(std::time::SystemTime, u64)>);
 
 impl KeySnapshot {
     pub fn of(keys: &KeyConfig) -> Self {
-        let keydb = key_params(keys)
-            .keydb_path
-            .and_then(|p| std::fs::metadata(p).ok());
-        let stamp = keydb.and_then(|m| Some((m.modified().ok()?, m.len())));
-        KeySnapshot(keys.clone(), stamp)
+        let keydb = key_params(keys).keydb_path;
+        KeySnapshot(keys.clone(), keydb.and_then(file_state))
     }
+}
+
+fn file_state(path: impl AsRef<std::path::Path>) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// A source's path and its file's state: none for a drive, whose disc leaving closes it.
+pub type SourceState = (String, Option<(std::time::SystemTime, u64)>);
+
+pub fn source_state(source: &str) -> SourceState {
+    let file = (!is_disc_source(source)).then(|| file_state(source));
+    (source.to_string(), file.flatten())
 }
 
 fn fmt_dur(secs: f64) -> String {
@@ -562,6 +601,7 @@ pub fn scan_stream_under(path: &str, keys: &KeyConfig, tok: &OpenToken) -> Resul
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     })
 }
 
@@ -621,9 +661,9 @@ pub fn scan_with_keys_under(
     HOLD.release();
     // A FOLDER is an image-level source too: "Open Folder" / drag-and-drop.
     let src = fe::ImageSource::from_path(path);
-    let asked = KeySnapshot::of(keys);
-    let (disc, _reader) = fe::scan_image(&src).map_err(|e| coded_error(&e))?;
-    let main = open_scope(&disc, ticks);
+    let (asked, source) = (KeySnapshot::of(keys), source_state(path));
+    let scan = fe::ImageScan::scan(&src, None).map_err(|e| coded_error(&e))?;
+    let main = open_scope(scan.disc(), ticks);
     let o = crate::rip_keys::ImageOpen {
         scope: libfreemkv::keys::KeyScope::Titles(main.clone()),
         seed: None,
@@ -632,8 +672,10 @@ pub fn scan_with_keys_under(
     };
     let (opened, trace) =
         crate::rip_keys::open_image(&src, crate::rip_keys::sources(&key_params(keys)), o);
-    stopped_open(opened.map(|o| o.keys), tok)
-        .map(|set| scanned_with_keys(&disc, set, &trace, main, asked))
+    let set = stopped_open(opened.map(|o| o.keys), tok)?;
+    let mut sc = scanned_with_keys(scan.disc(), set, &trace, main, asked, source);
+    sc.scan = Some(KeptScan::new(scan));
+    Ok(sc)
 }
 
 // Stop design v5 §4.3: a cancelled open ends `Halted` with no scan, so no key strip update.
@@ -686,6 +728,7 @@ fn scanned_with_keys(
     trace: &crate::rip_keys::Trace,
     titles: Vec<usize>,
     asked: KeySnapshot,
+    source: SourceState,
 ) -> Scanned {
     let set = keys.as_ref().ok();
     let mut sc = scanned_from_disc(disc, key_summary(disc, set));
@@ -702,12 +745,13 @@ fn scanned_with_keys(
             let text = format!("E{code} {}", explain(code));
             sc.details.push(text.clone());
             sc.needs_disc = crate::rip_keys::needs_disc(&e);
-            let unasked = key_service_usable(&asked.0) && !service_consulted(trace);
             sc.refusal = Some(KeyRefusal {
                 code,
                 text,
                 titles,
-                may_pass: unasked || !is_missing_key(code),
+                whole: false,
+                source,
+                may_pass: may_pass(code, &asked.0, trace),
                 asked,
             });
         }
@@ -873,6 +917,7 @@ fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 
@@ -1494,7 +1539,7 @@ pub fn scan_disc_with_keys(
 ) -> Result<Scanned, String> {
     // An earlier Open's drive first: this open may be of the same drive.
     HOLD.release();
-    let asked = KeySnapshot::of(keys);
+    let (asked, from) = (KeySnapshot::of(keys), source_state(source));
     let (disc, mut session) = drive_scan(source, keys, tok)?;
     let main = open_scope(&disc, ticks);
     let scope = libfreemkv::keys::KeyScope::Titles(main.clone());
@@ -1508,7 +1553,7 @@ pub fn scan_disc_with_keys(
     );
     let set = stopped_open(set, tok)?;
     let kept = set.as_ref().ok().cloned();
-    let sc = scanned_with_keys(&disc, set, &trace, main, asked);
+    let sc = scanned_with_keys(&disc, set, &trace, main, asked, from);
     let held = held_drive(source, session, disc, kept, keys, &tok.halt);
     hold_for_start(&HOLD, held);
     Ok(sc)
@@ -2031,6 +2076,8 @@ pub struct RunState {
     /// The run refused E7034: only the disc's Volume ID can finish the key (KU §4.2), so
     /// the shell's next Start is the insert-the-disc Retry.
     pub needs_disc: AtomicBool,
+    /// The run's own key lookup ended in a final "no key": an unchanged Start repeats it.
+    pub refusal: Mutex<Option<KeyRefusal>>,
     /// The outputs that were there when the run was named and that it may replace: names of
     /// the disc's own, with "Overwrite existing files" on.
     replaces: Mutex<std::collections::HashSet<String>>,
@@ -2721,6 +2768,8 @@ pub struct RipRequest {
     pub keys: KeyConfig,
     /// The key set Open resolved: the rip asks only for what it lacks (KU §2.5).
     pub seed: Option<libfreemkv::keys::KeyRing>,
+    /// Open's scan of the image, instead of a new one while the file is unchanged.
+    pub scan: Option<KeptScan>,
     /// The insert-the-disc Retry after E7034 (KU §4.2 Q4): the `disc://` drive holding
     /// the image's disc, scanned with no key call for its Volume ID.
     pub vid_from: Option<String>,
@@ -2970,6 +3019,11 @@ enum OutKind {
     /// iso-file → iso-file decrypt copy, so this is not offered for an ISO source
     /// yet — see the disc:// live-drive work.
     IsoImage,
+}
+
+// Whether an output is of the whole disc, whatever titles are ticked.
+fn whole_disc(kind: OutKind) -> bool {
+    matches!(kind, OutKind::DecryptedFolder | OutKind::IsoImage)
 }
 
 // Map a picker format string to its real output kind. Order matters only in
@@ -3491,15 +3545,15 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     let src_path = std::path::Path::new(&req.source);
     whole_image_gate(&req.format, src_path)?;
     let src = fe::ImageSource::from_path(src_path);
-    let (disc, _reader) = fe::scan_image(&src).map_err(|e| coded_error(&e))?;
+    let scan = rip_scan(req, &src)?;
+    let disc = scan.disc();
     let kind = out_kind(&req.format);
-    let whole = matches!(kind, OutKind::DecryptedFolder | OutKind::IsoImage);
+    let whole = whole_disc(kind);
     let indices = if whole {
         Vec::new()
     } else {
-        // The ticked numbers were resolved against `Ui::open`'s scan; this is a
-        // different one, taken now — a re-authored image would renumber titles
-        // under a stale selection.
+        // The ticked numbers were resolved against `Ui::open`'s scan; this may be a new
+        // one, and a re-authored image would renumber titles under a stale selection.
         let scanned: Vec<TitleIdentity> = disc.titles.iter().map(TitleIdentity::of).collect();
         verify_selection_identity(&req.titles, &req.title_ids, &scanned)?;
         let sel = if req.titles.is_empty() {
@@ -3507,10 +3561,10 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
         } else {
             fe::Selection::Titles(req.titles.clone())
         };
-        let indices = rip_titles(&disc, &sel)?;
+        let indices = rip_titles(disc, &sel)?;
         // A staged image holds only the titles it was staged for (checked by extents, so the
         // staging mux's re-mapped selection passes); anything else would mux zero-fill.
-        fe::ensure_titles_staged(src_path, &disc, &indices).map_err(|e| gui_error(&e, src_path))?;
+        fe::ensure_titles_staged(src_path, disc, &indices).map_err(|e| gui_error(&e, src_path))?;
         state
             .lines
             .lock()
@@ -3526,7 +3580,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     } else {
         libfreemkv::keys::KeyScope::Titles(indices.clone())
     };
-    let opened = open_rip_image(req, &src, scope, sink, state)?;
+    let opened = open_rip_image(req, scan, scope, sink, state)?;
     let set = opened.keys.clone();
     let disc = opened.disc;
     let mut reader = opened.reader;
@@ -3666,12 +3720,23 @@ fn release_iso_lock(
     crate::artifact_lock::release(lock, done);
 }
 
-/// Open the rip's image and resolve its keys once (`rip_keys::open_image`), seeded with
+/// The scan this rip of `src` picks its titles from: the one Open showed while the file is the
+/// same, else a new one.
+fn rip_scan(req: &RipRequest, src: &fe::ImageSource) -> Result<fe::ImageScan, String> {
+    let kept = req.scan.as_ref().and_then(KeptScan::take);
+    match kept.filter(|s| s.source() == src) {
+        Some(scan) => scan.refreshed(None),
+        None => fe::ImageScan::scan(src, None),
+    }
+    .map_err(|e| coded_error(&e))
+}
+
+/// Open the rip's image and resolve its keys once (`rip_keys::open_scanned`), seeded with
 /// Open's set; the Retry's drive scan supplies the VID. A refusal is logged with its
 /// walk; E7034 also says to insert the disc and flags the Retry.
 fn open_rip_image(
     req: &RipRequest,
-    src: &fe::ImageSource,
+    scan: fe::ImageScan,
     scope: libfreemkv::keys::KeyScope,
     sink: &UiSink,
     state: &Arc<RunState>,
@@ -3699,13 +3764,14 @@ fn open_rip_image(
         drive_disc,
         halt: Some(watch.halt.clone()),
     };
-    let (opened, trace) = crate::rip_keys::open_image(src, key_factory(&req.keys), o);
+    let began = Lookup::begin(req);
+    let (opened, trace) = crate::rip_keys::open_scanned(scan, key_factory(&req.keys), o);
     drop(watch);
     log_walk(&trace, opened.as_ref().err(), &req.keys, sink);
     if req.vid_from.is_some() && opened.as_ref().map_or_else(answered, |_| true) {
         state.needs_disc.store(false, Ordering::SeqCst);
     }
-    let opened = opened.map_err(|e| key_refusal(&e, src.path(), state))?;
+    let opened = opened.map_err(|e| began.refused(&e, &trace, req, state))?;
     note_best_effort(&opened.keys, state);
     Ok(opened)
 }
@@ -3730,6 +3796,13 @@ fn is_missing_key(code: u16) -> bool {
         c::E_FMTS_KEY_MISSING,
     ]
     .contains(&code)
+}
+
+// Whether a refusal may pass, so that asking again can succeed: anything but the sources'
+// verdict, or one given without the key service these settings have.
+fn may_pass(code: u16, keys: &KeyConfig, trace: &crate::rip_keys::Trace) -> bool {
+    let unasked = key_service_usable(keys) && !service_consulted(trace);
+    unasked || !is_missing_key(code)
 }
 
 // Whether these settings have a key service a lookup may ask.
@@ -3813,6 +3886,47 @@ fn key_refusal(e: &libfreemkv::Error, src: &std::path::Path, state: &Arc<RunStat
     }
     state.needs_disc.store(true, Ordering::SeqCst);
     format!("{msg}\n{}", insert_disc_retry())
+}
+
+/// What a rip's up-front key lookup began with, for the refusal it may end in. A staged image's
+/// and a loose clip's lookups are not kept: another recovery pass, or a file beside the clip,
+/// may change their answer unseen.
+struct Lookup {
+    asked: KeySnapshot,
+    source: SourceState,
+}
+
+impl Lookup {
+    fn begin(req: &RipRequest) -> Self {
+        Lookup {
+            asked: KeySnapshot::of(&req.keys),
+            source: source_state(&req.source),
+        }
+    }
+
+    // `key_refusal`, with a final "no key" kept for the next Start as Open's is.
+    fn refused(
+        self,
+        e: &libfreemkv::Error,
+        trace: &crate::rip_keys::Trace,
+        req: &RipRequest,
+        state: &Arc<RunState>,
+    ) -> String {
+        let text = key_refusal(e, std::path::Path::new(&req.source), state);
+        if !may_pass(e.code(), &req.keys, trace) {
+            let refusal = KeyRefusal {
+                code: e.code(),
+                text: text.clone(),
+                titles: req.titles.clone(),
+                whole: whole_disc(out_kind(&req.format)),
+                source: self.source,
+                may_pass: false,
+                asked: self.asked,
+            };
+            *state.refusal.lock().unwrap_or_else(|e| e.into_inner()) = Some(refusal);
+        }
+        text
+    }
 }
 
 /// E7034's next step in the app (KU §4.2 GUI row: “An "Insert the disc" prompt … and Retry”;
@@ -4427,11 +4541,12 @@ fn disc_rip_keys(
     let watch = CancelWatch::new(state);
     let sources = key_factory(&req.keys);
     let seed = req.seed.as_ref();
+    let began = Lookup::begin(req);
     let (set, trace) =
         crate::rip_keys::resolve(disc, reader, scope, &sources, seed, Some(&watch.halt));
     drop(watch);
     log_walk(&trace, set.as_ref().err(), &req.keys, sink);
-    let set = set.map_err(|e| key_refusal(&e, std::path::Path::new(&req.source), state))?;
+    let set = set.map_err(|e| began.refused(&e, &trace, req, state))?;
     note_best_effort(&set, state);
     Ok(set)
 }
@@ -4495,7 +4610,7 @@ fn run_disc_scanning(
     } else {
         fe::Selection::Titles(req.titles.clone())
     };
-    let whole = matches!(kind, OutKind::DecryptedFolder | OutKind::IsoImage);
+    let whole = whole_disc(kind);
     let indices = rip_titles(&disc, &sel)?;
     require_selection(whole, &indices)?;
     let scope = if whole {

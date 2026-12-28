@@ -72,7 +72,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
         "        .push(format!(\"selection resolved to titles",
     );
     assert!(
-        titles.contains("fe::ensure_titles_staged(src_path, &disc, &indices)"),
+        titles.contains("fe::ensure_titles_staged(src_path, disc, &indices)"),
         "an image mux checks a staged image holds its titles"
     );
 
@@ -276,7 +276,7 @@ fn the_image_rip_checks_the_selection_against_the_scan_it_was_made_on() {
         .expect("run_blocking definition present");
     let end = start
         + src[start..]
-            .find("\n        let indices = rip_titles(&disc, &sel)?;")
+            .find("\n        let indices = rip_titles(disc, &sel)?;")
             .expect("the selection is still resolved in run_blocking");
     let body = &src[start..end];
     // Whitespace-stripped, not whitespace-collapsed: rustfmt splits this
@@ -545,6 +545,7 @@ fn shared_pid_disc() -> crate::engine::Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 
@@ -1182,6 +1183,7 @@ fn req() -> RipRequest {
         auto_eject: false,
         keys: KeyConfig::default(),
         seed: None,
+        scan: None,
         vid_from: None,
         default_audio_language: None,
     }

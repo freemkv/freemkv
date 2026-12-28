@@ -139,24 +139,39 @@ pub struct ImageOpen {
 }
 
 /// Open an image and resolve its keys once, before any output (KU §3.2, §4.2): E7034 when
-/// only the disc's VID can finish the key. Both shells' only image door.
+/// only the disc's VID can finish the key. With [`open_scanned`], both shells' only image door.
 pub fn open_image(
     src: &fe::ImageSource,
     sources: KeySourceFactory,
     o: ImageOpen,
 ) -> (libfreemkv::Result<fe::OpenedImage>, Trace) {
+    fe::open_image_with_traced(src, open_options(sources, o))
+}
+
+/// [`open_image`] of the image `scan` was made from, scanned again only when its file may have
+/// changed since.
+// The GUI's; the CLI binary builds this module without the GUI off macOS.
+#[allow(dead_code)]
+pub fn open_scanned(
+    scan: fe::ImageScan,
+    sources: KeySourceFactory,
+    o: ImageOpen,
+) -> (libfreemkv::Result<fe::OpenedImage>, Trace) {
+    scan.open(open_options(sources, o))
+}
+
+fn open_options(sources: KeySourceFactory, o: ImageOpen) -> fe::OpenImageOptions {
     let keys = match o.seed {
         Some(set) => fe::KeyInput::Seeded(sources, set),
         None => fe::KeyInput::Resolve(sources),
     };
-    let opts = fe::OpenImageOptions {
+    fe::OpenImageOptions {
         keys,
         disc: o.drive_disc,
         scope: Some(o.scope),
         vid: None,
         halt: o.halt,
-    };
-    fe::open_image_with_traced(src, opts)
+    }
 }
 
 /// A per-title reopen rescans the drive with no key call; the rescan must be the disc the

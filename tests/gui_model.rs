@@ -87,6 +87,7 @@ fn video_only_disc() -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 
@@ -111,6 +112,7 @@ fn disc(titles: &[(f64, usize)]) -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 
@@ -154,6 +156,7 @@ fn mp2_extension_disc() -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 
@@ -1677,6 +1680,7 @@ fn a_failed_run_always_finishes_and_is_reported_as_failed() {
             auto_eject: false,
             keys: KeyConfig::default(),
             seed: None,
+            scan: None,
             vid_from: None,
             default_audio_language: None,
         },
@@ -1853,6 +1857,7 @@ fn tagged_disc(streams: &[(&str, &str, bool)]) -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 

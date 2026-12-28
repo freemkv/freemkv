@@ -1947,6 +1947,7 @@ fn probe_scan() -> Scanned {
         keys: None,
         needs_disc: false,
         refusal: None,
+        scan: None,
     }
 }
 
@@ -2073,6 +2074,8 @@ fn an_answered_refusal_at_open_is_shown_again_not_asked_again() {
             code: 7022,
             text: "E7022 no key for this disc".into(),
             titles,
+            whole: false,
+            source: crate::engine::source_state("/nonexistent/b2.iso"),
             may_pass,
             asked: crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&app.settings)),
         });
@@ -2471,6 +2474,7 @@ fn an_empty_scan_yields_an_empty_tree() {
             keys: None,
             needs_disc: false,
             refusal: None,
+            scan: None,
         },
         AUTOMATIC,
         0.0,
