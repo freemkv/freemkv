@@ -231,6 +231,17 @@ jobs:
           if (-not (Test-Path "$a-setup.exe")) { throw "$a-setup.exe was not built" }
           ./freemkv/packaging/windows/opens-window.ps1 -Exe (Resolve-Path stage/freemkv.exe).Path
 
+      # Windows 10 and 11 bring the C runtime, but not Visual C++'s: a clean PC cannot start a
+      # program that asks for it.
+      - name: Needs no Visual C++ runtime
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          foreach ($f in 'stage/freemkv.exe','stage/freemkv.com') {
+            $text = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes((Resolve-Path $f).Path))
+            if ($text -match '(?i)VCRUNTIME140(_1)?\.dll') { throw "$f needs $($Matches[0])" }
+          }
+
       # Round-trip the installer: files, shortcut and PATH land; uninstall
       # removes them and leaves the user's other PATH entries intact.
       - name: Verify the installer
