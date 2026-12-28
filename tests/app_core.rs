@@ -441,7 +441,10 @@ fn only_safe_commands_survive_a_running_job() {
         Cmd::Docs,
         Cmd::Quit,
         Cmd::QuitRequested,
-        Cmd::TestKeyserver(String::new()),
+        Cmd::TestKeyserver {
+            url: String::new(),
+            token: String::new(),
+        },
         // A Settings window opened before the rip keeps working: OK, Update keydb.
         Cmd::CommitSettings(Box::default()),
         Cmd::UpdateKeydb {

@@ -56,7 +56,7 @@ macro_rules! every_cmd {
                     | Cmd::SetFormat(_)
                     | Cmd::CommitSettings(_)
                     | Cmd::UpdateKeydb { .. }
-                    | Cmd::TestKeyserver(_)
+                    | Cmd::TestKeyserver { .. }
                     | Cmd::TestTmdb(_) => {}
                 }
             }
@@ -65,7 +65,10 @@ macro_rules! every_cmd {
                 Cmd::SetFormat(fmt),
                 Cmd::CommitSettings(Box::new(app.settings_form().clone())),
                 Cmd::UpdateKeydb { url: String::new(), path: String::new() },
-                Cmd::TestKeyserver(String::new()),
+                Cmd::TestKeyserver {
+            url: String::new(),
+            token: String::new(),
+        },
                 Cmd::TestTmdb(String::new()),
             ]
         }
@@ -116,7 +119,7 @@ fn in_menu_bar(cmd: &Cmd) -> bool {
         // The Settings window's controls, and the platform's own close request.
         Cmd::CommitSettings(_)
         | Cmd::UpdateKeydb { .. }
-        | Cmd::TestKeyserver(_)
+        | Cmd::TestKeyserver { .. }
         | Cmd::TestTmdb(_)
         | Cmd::QuitRequested => false,
         Cmd::Open
@@ -174,7 +177,7 @@ fn expected_default_kinds(cmd: &Cmd) -> Vec<&'static str> {
         | Cmd::Invert
         | Cmd::ClearLog
         | Cmd::ToggleLog
-        | Cmd::TestKeyserver(_)
+        | Cmd::TestKeyserver { .. }
         | Cmd::TestTmdb(_)
         | Cmd::SearchTmdb => vec!["Redraw"],
     }
