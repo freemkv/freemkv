@@ -586,7 +586,8 @@ fn a_pasted_key_service_url_and_token_lose_their_stray_characters() {
         r#"{"key_source":"keydb, then online","keyserver_url":"https://keys.example/decode\n","keyserver_token":"tok\r\n"}"#,
     )
     .unwrap();
-    let (s, outcome) = Settings::load_from(&file);
+    let (mut s, outcome) = Settings::load_from(&file);
+    s.normalize_in(None);
     assert_eq!(outcome, LoadOutcome::Loaded);
     assert_eq!(s.keyserver_url, "https://keys.example/decode");
     assert_eq!(s.keyserver_token, "tok");

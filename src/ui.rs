@@ -3630,8 +3630,8 @@ impl App {
     // the form cannot accept settings a rip would fail with. It runs off the UI thread.
     fn test_keyserver(&mut self, url: &str, token: &str) -> Vec<Effect> {
         use crate::strings::get_or;
-        let url = &freemkv_keysources::clean_pasted(url);
-        let token = &freemkv_keysources::clean_pasted(token);
+        let url = &crate::settings::clean_key_service_field("url", url);
+        let token = &crate::settings::clean_key_service_field("token", token);
         // A later check replaces one still running, including an immediate verdict.
         self.keyserver_check = None;
         if url.is_empty() {
@@ -3640,6 +3640,11 @@ impl App {
             return vec![Effect::Redraw];
         }
         if let Err(r) = freemkv_keysources::check_keyserver_url_static(url) {
+            tracing::warn!(
+                target: "freemkv::keysource",
+                url_chars = url.chars().count(),
+                "key-service test: the URL was refused by its form; nothing was sent"
+            );
             let verdict = keyserver_rejected_line(&r.message);
             self.keyserver_verdict_is(verdict.0, verdict.1);
             return vec![Effect::Redraw];

@@ -239,6 +239,15 @@ pub fn init_gui_logging(log_level: &str) {
         .with(filter)
         .with(fmt::layer().with_ansi(false).with_writer(nb))
         .try_init();
+    // A log sent with a report must say which build wrote it.
+    tracing::info!(
+        target: "freemkv::app",
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        log_level,
+        "freemkv started"
+    );
 }
 
 #[cfg(test)]

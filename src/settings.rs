@@ -263,6 +263,24 @@ fn write_new_file_0600(path: &std::path::Path, data: &[u8]) -> std::io::Result<(
     f.sync_all()
 }
 
+/// The key service's URL or token (`field`) without the characters a paste brings along. The
+/// log says how many went, never the text: they stopped every request in earlier versions.
+pub(crate) fn clean_key_service_field(field: &'static str, pasted: &str) -> String {
+    let clean = freemkv_keysources::clean_pasted(pasted);
+    let removed = pasted.chars().count() - clean.chars().count();
+    if removed > 0 {
+        tracing::info!(
+            target: "freemkv::settings",
+            field,
+            removed_chars = removed,
+            kept_chars = clean.chars().count(),
+            "removed spaces, line breaks or invisible characters pasted with the key service's \
+             URL or token"
+        );
+    }
+    clean
+}
+
 /// What `Settings::load` found on disk.
 ///
 /// The distinction that matters: `Missing` is a normal first run, `Unreadable`
@@ -405,8 +423,8 @@ impl Settings {
             "key_source" => self.key_source = v,
             "keydb_path" => self.keydb_path = v,
             "keydb_url" => self.keydb_url = v,
-            "keyserver_url" => self.keyserver_url = freemkv_keysources::clean_pasted(&v),
-            "keyserver_token" => self.keyserver_token = freemkv_keysources::clean_pasted(&v),
+            "keyserver_url" => self.keyserver_url = clean_key_service_field("url", &v),
+            "keyserver_token" => self.keyserver_token = clean_key_service_field("token", &v),
             "language" => self.language = v,
             "decrypt_threads" => self.decrypt_threads = v,
             "log_level" => self.log_level = v,
@@ -527,9 +545,8 @@ impl Settings {
         snap(&mut self.log_level, "log_level", &d.log_level);
         // Line breaks and invisible characters pasted with the key service's URL or token
         // stop the request from being sent; earlier versions saved them.
-        for pasted in [&mut self.keyserver_url, &mut self.keyserver_token] {
-            *pasted = freemkv_keysources::clean_pasted(pasted);
-        }
+        self.keyserver_url = clean_key_service_field("url", &self.keyserver_url);
+        self.keyserver_token = clean_key_service_field("token", &self.keyserver_token);
         if !matches!(self.subtitle_mode.as_str(), "all" | "none" | "forced") {
             self.subtitle_mode = d.subtitle_mode.clone();
         }

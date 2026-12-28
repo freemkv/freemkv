@@ -6,6 +6,7 @@
 
 - **"Test connection" for the key service** now sends the service a real request with the token, and says whether the token was accepted. It used to check only the URL's form and look up its host, so it passed with a wrong token. A service that does not know the test request is reported as reached, with its token not confirmed. (app only: all desktop interfaces)
 - **Key-service errors say what went wrong:** an unusable URL (E7035) or token (E7036), host not found (E7037), no secure connection (E7038), no answer in time (E7039), an error of the service's own (E7040) and an unreadable answer (E7041) were all E7028. The log says how far each request got, and a key source that failed shows "NO ANSWER", not "NO KEY". (CLI, app, server)
+- **The app's log file** starts with the version and the system, and says when characters pasted with the key service's URL or token were removed: how many, never the text. (app only: all desktop interfaces)
 
 ### Fixed
 
