@@ -771,7 +771,9 @@ fn a_late_stop_of_a_finished_scan_does_not_stop_the_rip() {
 #[test]
 fn a_stop_ends_the_scan_of_a_rip_without_a_held_session() {
     let _guard = state_lock();
-    let s = prepare("stop-rip-scan", true, true, |_| {});
+    let s = scan("stop-rip-scan", true, true, |_| {});
+    assert_eq!(s.row().status, "idle", "{}", s.row().last_error);
+    drop_session(&s.device);
     let device = s.device.clone();
     let reads = |c: &[u8]| c[0] == 0x28;
     let (t, fake) = FakeTransport::new();
