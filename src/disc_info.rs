@@ -114,6 +114,7 @@ pub(crate) fn parse_info_flags(args: &[String]) -> InfoParse {
 /// Print the offending option and exit 1 — the shared unknown-flag behaviour
 /// for every `info` route.
 pub(crate) fn reject_unknown_option(opt: &str) -> ! {
+    let opt = crate::cli_entry::flag_name(opt);
     eprintln!("{}", strings::fmt("app.unknown_option", &[("opt", opt)]));
     crate::cli_entry::exit(1);
 }

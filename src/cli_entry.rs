@@ -459,6 +459,12 @@ pub(crate) fn is_flag_token(s: &str) -> bool {
     freemkv::app_entry::is_flag_token(s)
 }
 
+// An unknown flag as an error names it: `--key-auth=TOKEN` without its value, which may be the
+// key service's token or URL.
+pub(crate) fn flag_name(arg: &str) -> &str {
+    arg.split('=').next().unwrap_or(arg)
+}
+
 // Flags this CLI no longer accepts but which DID take a value; collect_urls still steps over
 // the value so it doesn't collapse into a bogus third positional.
 pub(crate) const RETIRED_VALUE_FLAGS: &[&str] = &["-k", "--device", "-d"];

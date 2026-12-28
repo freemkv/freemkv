@@ -47,7 +47,7 @@ sudo mv freemkv /usr/local/bin/
 
 **Blu-ray (AACS 1.0):** No setup needed. Built-in keys cover the full MKB range.
 
-**4K UHD (AACS 2.0 / 2.1):** UHD discs use per-disc volume unique keys, so freemkv reads them from an optional `keydb.cfg`. Fetch the latest one and save it to `~/.config/freemkv/keydb.cfg`, or:
+**4K UHD (AACS 2.0 / 2.1):** UHD discs use per-disc volume unique keys, so freemkv reads them from an optional `keydb.cfg`. Fetch the latest one and save it next to the `freemkv` program, or:
 
 ```bash
 freemkv update-keys --url <keydb-url>

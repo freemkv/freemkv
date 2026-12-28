@@ -1728,7 +1728,7 @@ pub enum Cmd {
     SearchTmdb,
 }
 
-// By hand, so the key in `TestTmdb` and the token in `TestKeyserver` never reach a log;
+// By hand, so the key in `TestTmdb` and the URL and token in `TestKeyserver` never reach a log;
 // `Settings` hides its own.
 impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1742,9 +1742,10 @@ impl std::fmt::Debug for Cmd {
                 return shown.field("url", url).field("path", path).finish();
             }
             Cmd::TestKeyserver { url, token } => {
+                let url = crate::plan_core::redacted(Some(url));
                 let token = crate::plan_core::redacted(Some(token));
                 let mut shown = f.debug_struct("TestKeyserver");
-                return shown.field("url", url).field("token", &token).finish();
+                return shown.field("url", &url).field("token", &token).finish();
             }
             Cmd::TestTmdb(_) => "TestTmdb(<redacted>)",
             Cmd::Open => "Open",
@@ -2667,7 +2668,10 @@ pub struct App {
     seed: Option<crate::engine::KeySet>,
     /// Open or the last run refused E7034: the next Start is the insert-the-disc Retry.
     vid_retry: bool,
-    /// Open's answered key refusal, under the key settings it was given for (B2).
+    /// The key settings and keydb that E7034 was given for. Under others the sources are asked
+    /// again first: they may hold a key that needs no Volume ID.
+    vid_asked: Option<crate::engine::KeySnapshot>,
+    /// Open's key refusal, under the key settings it was given for (B2).
     open_refusal: Option<crate::engine::KeyRefusal>,
     /// The launch probe's in-flight scan, if one is running.
     ///
@@ -3201,6 +3205,7 @@ impl App {
             pick_min_secs: 0.0,
             seed: None,
             vid_retry: false,
+            vid_asked: None,
             open_refusal: None,
             probe: None,
             resolving: None,
@@ -3755,9 +3760,10 @@ impl App {
         url
     }
 
-    /// Open a source: scan it, rebuild the tree, report honestly on failure.
+    /// Open a source before returning: scan it, rebuild the tree, report honestly on failure.
+    /// For scripted runs; a user's open must not hold the window ([`App::open_async`]).
     pub fn open(&mut self, path: &str) -> Vec<Effect> {
-        // The shells' drop handlers call this directly, past `dispatch`'s gate.
+        // Called directly, past `dispatch`'s gate.
         if self.running() {
             return vec![];
         }
@@ -3797,7 +3803,6 @@ impl App {
     }
 
     /// Check the source, scan and preflight away from the UI thread; tick applies the result.
-    #[cfg(any(target_os = "linux", test))]
     pub fn open_async(&mut self, path: &str) -> Vec<Effect> {
         if self.running() || self.opening() || self.ejecting.is_some() {
             return vec![];
@@ -3982,6 +3987,7 @@ impl App {
         // The key set lives in memory for this source only (KU §2.1 invariant 5).
         self.seed = None;
         self.vid_retry = false;
+        self.vid_asked = None;
         self.open_refusal = None;
         self.page = Page::Empty;
     }
@@ -4601,6 +4607,7 @@ impl App {
                 // (KU §4.2), so Start scans a drive instead of asking again without the VID.
                 self.seed = sc.keys.clone();
                 self.vid_retry = sc.needs_disc;
+                self.vid_asked = sc.refusal.as_ref().map(|r| r.asked.clone());
                 self.open_refusal = sc.refusal.clone();
                 if sc.needs_disc {
                     self.say(LogKind::Notice, &crate::engine::insert_disc_retry());
@@ -4654,7 +4661,10 @@ impl App {
                 // enumerating drives says nothing about loaded media. Announcing it
                 // put an error on screen every startup, worse than the silence it replaced.
                 if !quiet {
-                    self.say(LogKind::Notice, &e);
+                    // A loose clip's refusal carries its key walk, a line per source.
+                    for line in e.lines() {
+                        self.say(LogKind::Notice, line);
+                    }
                 }
                 // The page shows no source, so none may remain to Start or Eject.
                 self.clear_source();
@@ -4731,6 +4741,12 @@ impl App {
         match answer {
             Some((set, verdict)) => {
                 if set.is_some() {
+                    // The sources hold a key now: Open's refusal no longer stands. A failed
+                    // lookup hands back the seed it was given and changes nothing.
+                    if verdict.is_ok() {
+                        self.vid_retry = false;
+                        self.open_refusal = None;
+                    }
                     self.seed = set;
                 }
                 self.say_preflight(verdict);
@@ -4746,13 +4762,16 @@ impl App {
         vec![Effect::Redraw]
     }
 
-    // Open's answered refusal, when asking again could only repeat it (KU §2.1 invariant 4):
-    // the same key settings and keydb, titles within Open's scope, not transport-class.
-    fn refused_again(&self, titles: &[usize]) -> Option<String> {
+    // Open's refusal, when asking again could only repeat it (KU §2.1 invariant 4): a verdict on
+    // exactly these titles, under the key settings and keydb of `now`. Open keys titles only: a
+    // whole-disc output needs other keys, and a raw copy none.
+    fn refused_again(&self, titles: &[usize], now: &crate::engine::KeySnapshot) -> Option<String> {
         let refusal = self.open_refusal.as_ref()?;
-        let now = crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&self.settings));
-        let within = titles.iter().all(|t| refusal.titles.contains(t));
-        (!refusal.transport && refusal.asked == now && within).then(|| refusal.text.clone())
+        let set = |t: &[usize]| t.iter().copied().collect::<std::collections::BTreeSet<_>>();
+        let same = !self.effective_format().starts_with("Whole disc")
+            && set(titles) == set(&refusal.titles)
+            && refusal.asked == *now;
+        (same && !refusal.may_pass).then(|| refusal.text.clone())
     }
 
     fn start_run(&mut self) -> Vec<Effect> {
@@ -4823,7 +4842,8 @@ impl App {
             );
             return vec![Effect::Redraw];
         }
-        if let Some(text) = self.refused_again(&titles) {
+        let now = crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&self.settings));
+        if let Some(text) = self.refused_again(&titles, &now) {
             self.say(LogKind::Notice, &text);
             return vec![Effect::Redraw];
         }
@@ -4865,8 +4885,12 @@ impl App {
             );
         }
         // The Retry after E7034 reads the disc's Volume ID from a drive (KU §4.2 Q4): the rip's
-        // worker finds the one with a disc, as listing them here sends each a command.
-        let vid_from = (self.vid_retry && !drive_source).then(|| PROBE_SOURCE.to_string());
+        // worker finds the one with a disc, as listing them here sends each a command. With other
+        // key settings, or another keydb, the sources are asked first, without the disc.
+        let vid_stands = self.vid_retry && self.vid_asked.as_ref().is_none_or(|a| *a == now);
+        let vid_from = (vid_stands && !drive_source).then(|| PROBE_SOURCE.to_string());
+        // An E7034 of this run is given for these.
+        self.vid_asked = Some(now);
         // The rip resolves its own keys; the open recheck's lookup and verdict are moot now.
         if let Some((_, halt, _)) = self.recheck.take() {
             halt.cancel();

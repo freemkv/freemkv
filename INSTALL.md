@@ -210,8 +210,9 @@ connects automatically. The direct download above connects with
 `freemkv:hardware-observe` if drives are not listed. Output is limited to your
 home directory (not its hidden folders) and removable media. The snap keeps
 its settings and key database under `~/snap/freemkv/current/`, so the
-`keydb.cfg` it reads is `~/snap/freemkv/current/.config/freemkv/keydb.cfg`
-(`freemkv update-keys` writes it there).
+`keydb.cfg` the app reads is
+`~/snap/freemkv/current/.local/share/freemkv/keydb.cfg`. On the command line,
+give that path with `--keydb` (see [Decryption keys](#decryption-keys)).
 
 **CLI — Debian/Ubuntu:**
 
@@ -264,13 +265,20 @@ freemkv info disc://                         # Show disc info
 ### Decryption keys
 
 - **DVD (CSS):** works out of the box, no setup.
-- **Blu-ray + UHD (AACS):** require a `keydb.cfg`
-  (default `~/.config/freemkv/keydb.cfg`). Fetch one and drop it there,
-  or point `update-keys` at a URL:
+- **Blu-ray + UHD (AACS):** require a `keydb.cfg`. The command line reads the one
+  next to the `freemkv` program itself, or the one `--keydb PATH` names. Fetch one
+  and drop it there, or point `update-keys` at a URL:
 
   ```bash
   freemkv update-keys --url <keydb-url>
   ```
+
+  Where you cannot write next to the program (a `.deb`, the snap, a macOS app
+  bundle), give `--keydb PATH` to `update-keys` and to every rip.
+
+  The app reads the path in **Settings**, by default `keydb.cfg` in
+  `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows)
+  or `~/.local/share/freemkv` (Linux).
 
 ## Building from source
 

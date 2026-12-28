@@ -103,13 +103,14 @@ pub struct Scanned {
     pub keys: Option<libfreemkv::keys::KeyRing>,
     /// Open refused E7034: only the disc's Volume ID can finish the key (KU §4.2).
     pub needs_disc: bool,
-    /// Open's answered refusal (not E7034): Start shows it again rather than asking again.
+    /// Open's key refusal, E7034 too: what Start may repeat, and the key settings either was
+    /// given for.
     pub refusal: Option<KeyRefusal>,
 }
 
-/// A key refusal Open got from the sources, kept so Start does not ask them twice (KU §2.1
-/// invariant 4): re-asked only after a key-settings change or keydb update, for titles
-/// Open did not resolve, or when Open's failure was transport-class.
+/// A key refusal Open got, kept so Start does not ask the sources twice (KU §2.1 invariant 4).
+/// It answers only for these titles, under these key settings and this keydb, and only when it
+/// is a verdict (`may_pass` false); anything else is asked again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRefusal {
     pub code: u16,
@@ -117,8 +118,9 @@ pub struct KeyRefusal {
     pub text: String,
     /// The titles Open resolved (its scope).
     pub titles: Vec<usize>,
-    /// The key service was down or unreachable (J13): asking again may succeed.
-    pub transport: bool,
+    /// Not a verdict of the sources that no key exists: a service failure or rate limit, an
+    /// unreadable keydb or disc, a service not asked. Asking again may succeed.
+    pub may_pass: bool,
     /// The key settings and keydb the lookup ran with, taken when it began: they can change
     /// while a scan runs, and Start must then ask again.
     pub asked: KeySnapshot,
@@ -456,9 +458,14 @@ pub fn scan_stream_under(path: &str, keys: &KeyConfig, tok: &OpenToken) -> Resul
         .ok_or_else(|| format!("not a container source: {path}"))?;
     let url = format!("{scheme}://{path}");
     let (found, trace) = loose_clip_keys(path, false, keys, &tok.halt);
-    let found =
-        stopped_open(found, tok)?.map_err(|e| format!("E{} {}", e.code(), explain(e.code())))?;
-    let info = fe::stream_info(&url, found.clone(), &tok.halt).map_err(|e| format!("{e}"))?;
+    let found = stopped_open(found, tok)?.map_err(|e| {
+        // The refusal is all this open leaves in the log, so the walk behind it goes with it.
+        let mut said = vec![format!("E{} {}", e.code(), explain(e.code()))];
+        said.extend(crate::rip_keys::render_trace(&trace));
+        said.extend(online_not_asked(keys, Some(&e), &trace));
+        said.join("\n")
+    })?;
+    let info = fe::stream_info(&url, found.clone(), &tok.halt).map_err(|e| coded_error(&e))?;
     let t = &info;
 
     let name = std::path::Path::new(path)
@@ -615,7 +622,7 @@ pub fn scan_with_keys_under(
     // A FOLDER is an image-level source too: "Open Folder" / drag-and-drop.
     let src = fe::ImageSource::from_path(path);
     let asked = KeySnapshot::of(keys);
-    let (disc, _reader) = fe::scan_image(&src).map_err(|e| format!("E{} scan failed", e.code()))?;
+    let (disc, _reader) = fe::scan_image(&src).map_err(|e| coded_error(&e))?;
     let main = open_scope(&disc, ticks);
     let o = crate::rip_keys::ImageOpen {
         scope: libfreemkv::keys::KeyScope::Titles(main.clone()),
@@ -695,11 +702,12 @@ fn scanned_with_keys(
             let text = format!("E{code} {}", explain(code));
             sc.details.push(text.clone());
             sc.needs_disc = crate::rip_keys::needs_disc(&e);
-            sc.refusal = (!sc.needs_disc).then_some(KeyRefusal {
+            let unasked = key_service_usable(&asked.0) && !service_consulted(trace);
+            sc.refusal = Some(KeyRefusal {
                 code,
                 text,
                 titles,
-                transport: libfreemkv::error::key_service_may_recover(code),
+                may_pass: unasked || !is_missing_key(code),
                 asked,
             });
         }
@@ -1110,7 +1118,7 @@ fn eject_device(device: &str, sink: &UiSink) {
 /// holding media. `Ok` carries the device that was ejected.
 pub fn eject_source(source: &str) -> Result<String, String> {
     eject_held_or(&HOLD, source, |dev| match dev {
-        Some(p) => fe::drive::open(std::path::Path::new(p)).map_err(|e| format!("{e}")),
+        Some(p) => fe::drive::open(std::path::Path::new(p)).map_err(|e| coded_error(&e)),
         None => libfreemkv::find_drive()
             .ok_or_else(|| "No drive with a disc found — nothing to eject.".to_string()),
     })
@@ -1358,7 +1366,7 @@ fn eject_source_with(
     let device = session.device_path().to_string();
     session
         .finish(libfreemkv::Finish::Eject)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(|e| coded_error(&e))?;
     Ok(device)
 }
 
@@ -1584,21 +1592,32 @@ pub fn preflight_with_keys(
     // Folder OR image: a preflight that cannot open a folder reports a spurious failure
     // for a source the rip itself handles.
     let (disc, _reader) =
-        fe::scan_image(&fe::ImageSource::from_path(path)).map_err(|e| format!("E{}", e.code()))?;
+        fe::scan_image(&fe::ImageSource::from_path(path)).map_err(|e| coded_error(&e))?;
+    Ok(preflight_disc(&disc, path, dest, titles, seed))
+}
+
+// `preflight_with_keys` over a disc already scanned from `path`.
+fn preflight_disc(
+    disc: &libfreemkv::Disc,
+    path: &str,
+    dest: &str,
+    titles: &[usize],
+    seed: Option<&libfreemkv::keys::KeyRing>,
+) -> Vec<String> {
     let sel = if titles.is_empty() {
         fe::Selection::MainMovie
     } else {
         fe::Selection::Titles(titles.to_vec())
     };
-    // Folder OR image — the scan above already dispatches on it, and a
-    // preflight run against `iso://<folder>` answers about a source that does
-    // not exist in that form.
+    // Folder OR image — the scan already dispatched on it, and a preflight run
+    // against `iso://<folder>` answers about a source that does not exist in
+    // that form.
     let mut job =
         fe::Job::new(format!("{}://{path}", image_or_dir_scheme(path)), dest).with_selection(sel);
     job.keys = seed.cloned();
-    match fe::preflight(&disc, &job) {
-        fe::Preflight::Ready => Ok(vec![]),
-        fe::Preflight::Blocked(rs) => Ok(rs.iter().map(reason_text).collect()),
+    match fe::preflight(disc, &job) {
+        fe::Preflight::Ready => vec![],
+        fe::Preflight::Blocked(rs) => rs.iter().map(reason_text).collect(),
     }
 }
 
@@ -1621,30 +1640,30 @@ pub fn preflight_ticked(
     Result<Vec<String>, String>,
 ) {
     let scope = libfreemkv::keys::KeyScope::Titles(titles.to_vec());
-    let set = if titles.is_empty() || seed.is_some_and(|s| s.covers(&scope)) {
-        seed.cloned()
-    } else {
-        let o = crate::rip_keys::ImageOpen {
-            scope,
-            seed: seed.cloned(),
-            drive_disc: None,
-            halt: Some(halt.clone()),
-        };
-        let src = fe::ImageSource::from_path(path);
-        match crate::rip_keys::open_image(&src, sources, o).0 {
-            Ok(opened) => Some(opened.keys),
-            // Judging with keys known not to cover the titles would blame a missing key.
-            Err(e) => {
-                tracing::warn!(path, code = e.code(), "open recheck: key lookup failed");
-                return (
-                    seed.cloned(),
-                    Err(gui_error(&e, std::path::Path::new(path))),
-                );
-            }
-        }
+    if titles.is_empty() || seed.is_some_and(|s| s.covers(&scope)) {
+        let verdict = preflight_with_keys(path, "/tmp", titles, seed);
+        return (seed.cloned(), verdict);
+    }
+    let o = crate::rip_keys::ImageOpen {
+        scope,
+        seed: seed.cloned(),
+        drive_disc: None,
+        halt: Some(halt.clone()),
     };
-    let verdict = preflight_with_keys(path, "/tmp", titles, set.as_ref());
-    (set, verdict)
+    let src = fe::ImageSource::from_path(path);
+    match crate::rip_keys::open_image(&src, sources, o).0 {
+        // Judged on the disc the key lookup scanned: no second scan of the image.
+        Ok(opened) => {
+            let verdict = preflight_disc(&opened.disc, path, "/tmp", titles, Some(&opened.keys));
+            (Some(opened.keys), Ok(verdict))
+        }
+        // Judging with keys known not to cover the titles would blame a missing key.
+        Err(e) => {
+            tracing::warn!(path, code = e.code(), "open recheck: key lookup failed");
+            let verdict = Err(gui_error(&e, std::path::Path::new(path)));
+            (seed.cloned(), verdict)
+        }
+    }
 }
 
 // A preflight reason as the GUI lists it: its stable key, `=detail` when it carries one (the
@@ -2270,15 +2289,15 @@ fn recovery_terminal_result(
 ///
 /// Routes through the catalog (`error.E<code>`) so failures are localized in
 /// all 29 locales instead of hard-coded English. Codes whose catalog string
-/// needs runtime data unavailable here (E7022's `{hash}`, E8005's `{detail}`)
-/// map to the placeholder-free `error.E7018`. A code with no catalog string
-/// keeps its number for a bug report, via a localizable wrapper.
+/// needs runtime data unavailable here show without it (`error_message` drops the
+/// placeholder); E7022, which names the disc by hash, uses `error.E7018` instead.
+/// A code with no catalog string keeps its number for a bug report, via a
+/// localizable wrapper.
 pub fn explain(code: u16) -> String {
-    // E7022 needs `{hash}`, which isn't available here; E8005 likewise
-    // needs `{detail}`. Both map to the argument-free no-key sibling so
-    // nothing renders a literal `{hash}`.
+    // E8005 keeps its own text: a keydb that cannot be read is not a disc
+    // without a key.
     let key_code = match code {
-        7022 | 8005 => 7018,
+        7022 => 7018,
         c => c,
     };
     let msg = crate::strings::error_message(u32::from(key_code));
@@ -2557,13 +2576,16 @@ pub struct KeyConfig {
     pub local_only: bool,
 }
 
-// As `Settings` prints them: without the token.
+// As `Settings` prints them: without the key service's URL and token.
 impl std::fmt::Debug for KeyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let token = crate::plan_core::redacted(Some(&self.keyserver_token));
         f.debug_struct("KeyConfig")
             .field("keydb_path", &self.keydb_path)
-            .field("keyserver_url", &self.keyserver_url)
+            .field(
+                "keyserver_url",
+                &crate::plan_core::redacted(Some(&self.keyserver_url)),
+            )
             .field("keyserver_token", &token)
             .field("online_only", &self.online_only)
             .field("local_only", &self.local_only)
@@ -2852,7 +2874,7 @@ fn run_extract_folder(
         (String::new(), target),
         req.force,
     )
-    .map_err(|e| format!("{e}"))?;
+    .map_err(io_failure)?;
     let dest = std::path::PathBuf::from(claim.target.trim_end_matches('/'));
     show_output(state, &dest.to_string_lossy());
     state
@@ -3252,7 +3274,7 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
     log_walk(&trace, found.as_ref().err(), &req.keys, sink);
     let found = found.map_err(|e| key_refusal(&e, std::path::Path::new(&req.source), state))?;
     let mut claim = claim_title(req, kind, &name, 0, false, &naming, state)
-        .map_err(|e| format!("convert failed: {e}"))?;
+        .map_err(|e| format!("convert failed: {}", io_failure(e)))?;
     let target = match kind {
         OutKind::Demux(_) => tracks_in(&claim.target),
         _ => claim.target.clone(),
@@ -3268,7 +3290,7 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
         ..fe::RunWith::default()
     };
     let o = stopped_before_output(run_title(&plan, with, sink))
-        .map_err(|e| format!("convert failed: {e}"))?;
+        .map_err(|e| format!("convert failed: {}", io_failure(e)))?;
     claim.keep();
     if !o.completed {
         // Recovering, like every other `lines` lock in this file. A worker
@@ -3469,7 +3491,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     let src_path = std::path::Path::new(&req.source);
     whole_image_gate(&req.format, src_path)?;
     let src = fe::ImageSource::from_path(src_path);
-    let (disc, _reader) = fe::scan_image(&src).map_err(|e| format!("E{} scan failed", e.code()))?;
+    let (disc, _reader) = fe::scan_image(&src).map_err(|e| coded_error(&e))?;
     let kind = out_kind(&req.format);
     let whole = matches!(kind, OutKind::DecryptedFolder | OutKind::IsoImage);
     let indices = if whole {
@@ -3693,14 +3715,32 @@ fn open_rip_image(
 fn answered(e: &libfreemkv::Error) -> bool {
     use libfreemkv::error as c;
     let code = e.code();
-    matches!(
-        code,
-        c::E_NO_DISC_KEY
-            | c::E_WHOLE_DISC_KEY_MISSING
-            | c::E_FMTS_KEY_MISSING
-            | c::E_DECRYPT_FAILED
-    ) || c::is_key_service_failure(code)
+    is_missing_key(code)
+        || code == c::E_DECRYPT_FAILED
+        || c::is_key_service_failure(code)
         || (8000..9000).contains(&code)
+}
+
+// A verdict of the sources that they hold no key for what was asked.
+fn is_missing_key(code: u16) -> bool {
+    use libfreemkv::error as c;
+    [
+        c::E_NO_DISC_KEY,
+        c::E_WHOLE_DISC_KEY_MISSING,
+        c::E_FMTS_KEY_MISSING,
+    ]
+    .contains(&code)
+}
+
+// Whether these settings have a key service a lookup may ask.
+fn key_service_usable(keys: &KeyConfig) -> bool {
+    let params = key_params(keys);
+    params.key_url.is_some() && fe::keys::key_url_rejection(&params).is_none()
+}
+
+// Whether the lookup behind `trace` asked the key service.
+fn service_consulted(trace: &crate::rip_keys::Trace) -> bool {
+    trace.keys.iter().any(|s| s.who == "online")
 }
 
 /// Why a lookup that found no key (`refused`) never asked the key service, when it did not:
@@ -3711,18 +3751,11 @@ pub(crate) fn online_not_asked(
     refused: Option<&libfreemkv::Error>,
     trace: &crate::rip_keys::Trace,
 ) -> Option<String> {
-    use libfreemkv::error as c;
-    let missing = [
-        c::E_NO_DISC_KEY,
-        c::E_WHOLE_DISC_KEY_MISSING,
-        c::E_FMTS_KEY_MISSING,
-    ];
-    let unasked = missing.contains(&refused?.code())
-        && !trace
-            .keys
-            .iter()
-            .any(|s| s.who == "online" || s.who == libfreemkv::aacs::trace::BUS_BLOCKED);
-    if !unasked {
+    let blocked = libfreemkv::aacs::trace::BUS_BLOCKED;
+    if !is_missing_key(refused?.code())
+        || service_consulted(trace)
+        || trace.keys.iter().any(|s| s.who == blocked)
+    {
         return None;
     }
     let no_url = keys.keyserver_url.trim().is_empty();
@@ -3942,6 +3975,31 @@ fn whole_image_gate(format: &str, src: &std::path::Path) -> Result<(), String> {
         return Ok(());
     }
     fe::ensure_whole_image(src).map_err(|e| gui_error(&e, src))
+}
+
+// A library failure as its code and catalog text, with its own data (a path, the sector of a
+// read error, the system's words) as `{detail}`: `Display` alone is the bare E-code.
+fn coded_error(e: &libfreemkv::Error) -> String {
+    let text = match e {
+        libfreemkv::Error::IoError { source } => source.to_string(),
+        e => e.to_string(),
+    };
+    let (code, detail) = fe::parse_error_code(&text).unwrap_or((e.code(), text.as_str()));
+    // A read error's data goes on with the drive's status and sense bytes.
+    let detail = match code {
+        libfreemkv::error::E_DISC_READ => detail.split_whitespace().next().unwrap_or(detail),
+        _ => detail,
+    };
+    let msg = crate::strings::error_message_with(u32::from(code), detail);
+    format!("E{code} {msg}")
+}
+
+// `coded_error` for a failure that came as an `io::Error`; an OS error says itself what it is.
+fn io_failure(e: std::io::Error) -> String {
+    match fe::error_code(&e) {
+        Some(_) => coded_error(&e.into()),
+        None => e.to_string(),
+    }
 }
 
 // An engine refusal about the image at `src`, localized with its path as `{detail}`.

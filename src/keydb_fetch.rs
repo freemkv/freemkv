@@ -33,10 +33,10 @@ const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 /// Bounded DNS resolution so a wedged resolver can't hang the CLI.
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Upper bound on the fetched body. The published keydb is a few MiB; this
-/// generous ceiling still caps a hostile server from streaming an unbounded
-/// body to OOM the client. `save` independently caps the *decompressed* size.
-const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+/// Upper bound on the fetched body: the size `KeydbSource::save` and a load accept (keysources'
+/// private `MAX_KEYDB_BYTES`), since a mirror may serve the uncompressed keydb, some 62 MiB.
+/// It keeps a hostile server from streaming an unbounded body to OOM the client.
+const MAX_BODY_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Redirect hops one fetch follows (FindVUK answers its download link with a 302 to the ZIP).
 pub(crate) const MAX_REDIRECTS: usize = 5;
@@ -47,8 +47,8 @@ pub(crate) const MAX_REDIRECTS: usize = 5;
 /// response body (plain text, `.zip`, or `.gz`) — hand them to
 /// `freemkv_keysources::KeydbSource::save` for verify + atomic save.
 pub fn fetch(url: &str) -> Result<Vec<u8>> {
-    let mut url = url.to_string();
-    let mut last_status = 0;
+    // Pasted like the key service's URL, and cleaned like it.
+    let mut url = freemkv_keysources::clean_pasted(url);
     for _ in 0..=MAX_REDIRECTS {
         let pinned = resolve_and_guard(&url).map_err(|r| {
             tracing::warn!(host = %host_of(&url), reason = %r, "keydb URL refused before connecting");
@@ -64,14 +64,11 @@ pub fn fetch(url: &str) -> Result<Vec<u8>> {
                     });
                 }
                 tracing::info!(status, from = %host_of(&url), to = %host_of(&to), "keydb URL redirected");
-                last_status = status;
                 url = to;
             }
         }
     }
-    Err(Error::KeydbHttp {
-        status: last_status,
-    })
+    Err(Error::KeydbTooManyRedirects)
 }
 
 // What one GET produced: the body, or a redirect to follow (already made absolute).
@@ -215,6 +212,8 @@ enum Refusal {
     Scheme(String),
     /// The host resolved to an address no connection can reach.
     Blocked(IpAddr),
+    /// The text after the host is no port, or an IPv6 host is not closed: the URL is wrong.
+    BadAddress,
     /// No usable host, or it did not resolve: a connect-class failure.
     Unreachable(String),
 }
@@ -224,6 +223,7 @@ impl std::fmt::Display for Refusal {
         match self {
             Refusal::Scheme(s) => write!(f, "unsupported scheme '{s}'"),
             Refusal::Blocked(ip) => write!(f, "refusing invalid address {ip}"),
+            Refusal::BadAddress => f.write_str("invalid port or host"),
             Refusal::Unreachable(why) => f.write_str(why),
         }
     }
@@ -238,6 +238,9 @@ impl Refusal {
             Refusal::Scheme(scheme) => Error::KeydbUnsupportedScheme { scheme },
             Refusal::Blocked(ip) => Error::KeydbUnsupportedScheme {
                 scheme: ip.to_string(),
+            },
+            Refusal::BadAddress => Error::KeydbUnsupportedScheme {
+                scheme: host_of(url),
             },
             Refusal::Unreachable(_) => Error::KeydbConnect { host: host_of(url) },
         }
@@ -257,9 +260,17 @@ fn map_ureq_err(url: &str, e: &ureq::Error) -> Error {
     }
 }
 
-/// Best-effort host extraction for error messages. Falls back to the whole URL.
+/// Best-effort `host[:port]` of `url` for logs and error messages. An `@` after the first
+/// `/`, `?` or `#` may end credentials holding one of them unencoded: the text before it is
+/// then part of a user name or password, so the host is not shown.
 fn host_of(url: &str) -> String {
     let rest = split_http_scheme(url).map_or(url, |(_, rest)| rest);
+    let tail = rest
+        .split_once(['/', '?', '#'])
+        .map_or("", |(_, tail)| tail);
+    if tail.contains('@') {
+        return "\u{2026}".to_string();
+    }
     authority_of(rest).to_string()
 }
 
@@ -464,20 +475,18 @@ fn resolve_and_guard(url: &str) -> std::result::Result<Vec<SocketAddr>, Refusal>
     let (host, port): (String, u16) = if let Some(stripped) = authority.strip_prefix('[') {
         match stripped.split_once(']') {
             Some((h, after)) => {
-                let p = after
-                    .strip_prefix(':')
-                    .map(|s| s.parse::<u16>().map_err(|_| no_route("invalid port")))
-                    .transpose()?
-                    .unwrap_or(default_port);
+                let p = match after.strip_prefix(':') {
+                    Some(p) => p.parse::<u16>().map_err(|_| Refusal::BadAddress)?,
+                    None if after.is_empty() => default_port,
+                    None => return Err(Refusal::BadAddress),
+                };
                 (h.to_string(), p)
             }
-            None => return Err(no_route("malformed IPv6 host")),
+            None => return Err(Refusal::BadAddress),
         }
     } else if let Some((h, p)) = authority.rsplit_once(':') {
-        match p.parse::<u16>() {
-            Ok(p) => (h.to_string(), p),
-            Err(_) => (authority.to_string(), default_port),
-        }
+        let port = p.parse::<u16>().map_err(|_| Refusal::BadAddress)?;
+        (h.to_string(), port)
     } else {
         (authority.to_string(), default_port)
     };
@@ -508,7 +517,7 @@ fn resolve_and_guard(url: &str) -> std::result::Result<Vec<SocketAddr>, Refusal>
         }
         let host = host.clone();
         let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
+        let lookup = move || {
             let res = (host.as_str(), port)
                 .to_socket_addrs()
                 .map(|it| it.collect::<Vec<SocketAddr>>());
@@ -517,7 +526,12 @@ fn resolve_and_guard(url: &str) -> std::result::Result<Vec<SocketAddr>, Refusal>
             // resource being bounded.
             DNS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
             let _ = tx.send(res);
-        });
+        };
+        // No thread, no lookup: nothing else gives the slot back.
+        if std::thread::Builder::new().spawn(lookup).is_err() {
+            DNS_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
+            return Err(no_route("could not start the DNS lookup"));
+        }
         match rx.recv_timeout(DNS_TIMEOUT) {
             Ok(Ok(addrs)) => addrs,
             Ok(Err(e)) => return Err(Refusal::Unreachable(format!("could not resolve host: {e}"))),

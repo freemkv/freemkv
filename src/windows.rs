@@ -750,7 +750,7 @@ impl Shell {
             .selected_home_drive()
             .and_then(|index| self.app.borrow().home_drive_source(index));
         if let Some(source) = source {
-            self.perform(self.app_mut(|a| a.open(&source)));
+            self.perform(self.app_mut(|a| a.open_async(&source)));
         }
     }
     fn new() -> Self {
@@ -2564,7 +2564,7 @@ impl Shell {
                     if let Some(p) =
                         self.pick(false, &crate::strings::get("gui.panel.source_msg"), true)
                     {
-                        let fx = self.app_mut(|a| a.open(&p));
+                        let fx = self.app_mut(|a| a.open_async(&p));
                         self.perform(fx);
                     }
                 }
@@ -2572,7 +2572,7 @@ impl Shell {
                     if let Some(p) =
                         self.pick(true, &crate::strings::get("gui.panel.folder_msg"), false)
                     {
-                        let fx = self.app_mut(|a| a.open(&p));
+                        let fx = self.app_mut(|a| a.open_async(&p));
                         self.perform(fx);
                     }
                 }
@@ -2763,7 +2763,7 @@ impl Shell {
         self.wnd.on().wm_timer(TIMER_LAUNCH_PROBE, move || {
             let _ = me.wnd.hwnd().KillTimer(TIMER_LAUNCH_PROBE);
             match crate::app_entry::launch_source() {
-                Some(src) => me.perform(me.app_mut(|a| a.open(src))),
+                Some(src) => me.perform(me.app_mut(|a| a.open_async(src))),
                 None => me.perform(me.app_mut(|a| a.discover_home())),
             }
             Ok(())
@@ -2872,7 +2872,7 @@ impl Shell {
                             .is_some_and(|x| x.eq_ignore_ascii_case(e))
                     })
                 {
-                    let fx = me.app_mut(|a| a.open(&path));
+                    let fx = me.app_mut(|a| a.open_async(&path));
                     me.perform(fx);
                 } else {
                     me.app_mut(|a| {
@@ -3190,15 +3190,19 @@ impl Shell {
     }
 
     // Open the disc in the drive; the decision (which drive, what to log) is
-    // the core's (`ui::App::disc_source`). Two `app_mut` calls ON PURPOSE: each
-    // repaints, so "Opening …" reaches the log BEFORE `open`'s blocking scan.
+    // the core's (`ui::App::disc_source`). "Opening …" is not logged while an open
+    // is running: a second one would not start.
     fn open_disc(&self, announce_missing: bool) {
-        let Some(url) = self.app_mut(|a| a.disc_source(announce_missing)) else {
+        let source = |a: &mut App| match announce_missing && a.opening() {
+            true => None,
+            false => a.disc_source(announce_missing),
+        };
+        let Some(url) = self.app_mut(source) else {
             return;
         };
         let fx = self.app_mut(|a| {
             if announce_missing {
-                a.open(&url)
+                a.open_async(&url)
             } else {
                 a.open_probe(&url)
             }

@@ -813,7 +813,7 @@ define_class!(
             let ok = std::path::Path::new(&p).is_dir() || crate::ui::is_openable_file(&p);
             if let Some(c) = self.ivars().borrow().as_ref() {
                 if ok {
-                    c.step(|a| a.open(&p));
+                    c.step(|a| a.open_async(&p));
                 } else {
                     c.app_mut(|a| {
                         a.say(
@@ -1003,7 +1003,7 @@ define_class!(
                 return;
             };
             let source = self.ivars().app.borrow().home_drive_source(button.tag() as usize);
-            if let Some(source) = source { self.step(|a| a.open(&source)); }
+            if let Some(source) = source { self.step(|a| a.open_async(&source)); }
         }
 
         #[unsafe(method(onHomePreferred:))]
@@ -1019,7 +1019,7 @@ define_class!(
         #[unsafe(method(onLaunchProbe:))]
         fn on_launch_probe(&self, _s: Option<&AnyObject>) {
             match freemkv::app_entry::launch_source() {
-                Some(src) => self.step(|a| a.open(src)),
+                Some(src) => self.step(|a| a.open_async(src)),
                 None => self.step(|a| a.discover_home()),
             }
         }
@@ -1513,16 +1513,20 @@ impl Controller {
         self.step(|a| a.dispatch(cmd));
     }
 
-    // Open the disc; drive/log decisions live in `ui::App::disc_source`. Two
-    // `app_mut` calls ON PURPOSE: it repaints, so "Opening …" reaches the log
-    // before `open` blocks scanning. `announce_missing` is false for the probe.
+    // Open the disc; drive/log decisions live in `ui::App::disc_source`.
+    // `announce_missing` is false for the probe. "Opening …" is not logged while
+    // an open is running: a second one would not start.
     fn open_disc(&self, announce_missing: bool) {
-        let Some(url) = self.app_mut(|a| a.disc_source(announce_missing)) else {
+        let source = |a: &mut crate::ui::App| match announce_missing && a.opening() {
+            true => None,
+            false => a.disc_source(announce_missing),
+        };
+        let Some(url) = self.app_mut(source) else {
             return;
         };
         self.step(|a| {
             if announce_missing {
-                a.open(&url)
+                a.open_async(&url)
             } else {
                 a.open_probe(&url)
             }
@@ -1538,14 +1542,14 @@ impl Controller {
                     if let Some(p) =
                         self.pick(false, true, &crate::strings::get("gui.panel.source_msg"))
                     {
-                        self.step(|a| a.open(&p));
+                        self.step(|a| a.open_async(&p));
                     }
                 }
                 E::PickSourceFolder => {
                     if let Some(p) =
                         self.pick(true, false, &crate::strings::get("gui.panel.folder_msg"))
                     {
-                        self.step(|a| a.open(&p));
+                        self.step(|a| a.open_async(&p));
                     }
                 }
                 E::PickOutputDir => {
@@ -3707,7 +3711,7 @@ pub fn run() {
 
     // A disc in the drive went undetected at launch: nothing ran detection
     // until File ▸ Open disc was clicked. Fixed via a one-shot timer so the
-    // window paints before the drive scan blocks the main thread.
+    // window paints before the drives are listed.
     if ["FMKV_OPEN", "FMKV_DEMO", "FMKV_PAGE"]
         .iter()
         .all(|k| dev_env(k).is_err())

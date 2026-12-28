@@ -2054,11 +2054,11 @@ fn an_open_that_needs_the_disc_prompts_and_arms_the_retry() {
 /// B2 (KU-F1 review; KU J15, "the key service is never called twice"): Open's
 /// answered refusal is shown again at Start with no request, unless the key settings
 /// changed, the keydb was updated, Start wants more than Open resolved, or Open's
-/// failure was transport-class.
+/// failure was one that may pass.
 #[test]
 fn an_answered_refusal_at_open_is_shown_again_not_asked_again() {
     let out = std::env::temp_dir().join(format!("fmkv-b2-{}", std::process::id()));
-    let refused = |transport: bool, titles: Vec<usize>| {
+    let refused = |may_pass: bool, titles: Vec<usize>| {
         let mut app = App::new();
         app.output_dir = out.display().to_string();
         let mut sc = probe_scan();
@@ -2068,7 +2068,7 @@ fn an_answered_refusal_at_open_is_shown_again_not_asked_again() {
             code: 7022,
             text: "E7022 no key for this disc".into(),
             titles,
-            transport,
+            may_pass,
             asked: crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&app.settings)),
         });
         app.apply_scan("/nonexistent/b2.iso", Ok(sc), false);
@@ -2089,7 +2089,7 @@ fn an_answered_refusal_at_open_is_shown_again_not_asked_again() {
 
     let mut app = refused(true, vec![0]);
     app.start_run();
-    assert!(app.run.is_some(), "a transport-class failure asks again");
+    assert!(app.run.is_some(), "a failure that may pass asks again");
 
     let mut app = refused(false, vec![]);
     app.start_run();

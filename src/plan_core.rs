@@ -20,9 +20,10 @@ pub enum KeyMode {
     OnlineOnly,
 }
 
-/// A key service's token as `Debug` output shows it: whether there is one, never what it is.
-pub(crate) fn redacted(token: Option<&str>) -> &'static str {
-    match token {
+/// A key service's URL or token as `Debug` output shows it: whether there is one, never what
+/// it is.
+pub(crate) fn redacted(value: Option<&str>) -> &'static str {
+    match value {
         None | Some("") => "",
         Some(_) => "<redacted>",
     }
@@ -45,7 +46,7 @@ impl std::fmt::Debug for KeySettings {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeySettings")
             .field("keydb_path", &self.keydb_path)
-            .field("key_url", &self.key_url)
+            .field("key_url", &redacted(self.key_url.as_deref()))
             .field("key_auth", &redacted(self.key_auth.as_deref()))
             .field("mode", &self.mode)
             .finish()
@@ -64,7 +65,7 @@ impl std::fmt::Debug for CliKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CliKeys")
             .field("keydb", &self.keydb)
-            .field("key_url", &self.key_url)
+            .field("key_url", &redacted(self.key_url.as_deref()))
             .field("key_auth", &redacted(self.key_auth.as_deref()))
             .finish()
     }

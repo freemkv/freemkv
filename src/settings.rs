@@ -128,7 +128,10 @@ impl std::fmt::Debug for Settings {
             .field("key_source", &self.key_source)
             .field("keydb_path", &self.keydb_path)
             .field("keydb_url", &self.keydb_url)
-            .field("keyserver_url", &self.keyserver_url)
+            .field(
+                "keyserver_url",
+                &crate::plan_core::redacted(Some(&self.keyserver_url)),
+            )
             .field("raw", &self.raw)
             .field("force", &self.force)
             .field("log_level", &self.log_level)
@@ -506,7 +509,14 @@ impl Settings {
                 let preserved = preserve_unreadable(path);
                 let outcome = LoadOutcome::Unreadable {
                     path: path.to_path_buf(),
-                    error: format!("{e}"),
+                    // Where and what kind only: serde's own text quotes the value it
+                    // refused, which can be the key service's token.
+                    error: format!(
+                        "{:?} error at line {} column {}",
+                        e.classify(),
+                        e.line(),
+                        e.column()
+                    ),
                     preserved,
                 };
                 outcome.warn();
@@ -688,8 +698,8 @@ pub fn update_keydb(url: &str, dest: &str) -> Result<String, String> {
         ));
     }
     // Route through the SAME hardened fetch the CLI's `update-keys` uses
-    // (SSRF/private-IP guard, zero redirects, body cap). Used to be a bare
-    // `ureq::get`, so the GUI lacked every guard the CLI applies to this URL.
+    // (invalid addresses refused, a few re-checked redirects, body cap). Used to be a
+    // bare `ureq::get`, so the GUI lacked every guard the CLI applies to this URL.
     let buf = crate::keydb_fetch::fetch(url).map_err(|e| {
         fmt_or(
             "gui.log.keydb_download_failed",

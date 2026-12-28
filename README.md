@@ -50,13 +50,13 @@ verification, and per-platform steps.
 
 **DVD:** No setup needed. CSS decryption works out of the box.
 
-**Blu-ray and UHD (AACS):** these need a `keydb.cfg` with the disc keys. No AACS keys are compiled in. Save one to `~/.config/freemkv/keydb.cfg`, or download it from a URL:
+**Blu-ray and UHD (AACS):** these need a `keydb.cfg` with the disc keys. No AACS keys are compiled in. The command line reads the `keydb.cfg` next to the `freemkv` program itself, or the one `--keydb PATH` names. Save one there, or download it from a URL:
 
 ```bash
 freemkv update-keys --url <keydb-url>
 ```
 
-Once it is in place, freemkv uses it automatically. `--keydb PATH` points at a different file.
+Without `--keydb PATH`, `update-keys` also writes next to the program. Where you cannot write there (a `.deb`, the snap, a macOS app bundle), give `--keydb PATH` to `update-keys` and to every rip. The app reads the path in **Settings** instead: by default `keydb.cfg` in `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows) or `~/.local/share/freemkv` (Linux).
 
 ### 3. Rip
 

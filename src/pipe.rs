@@ -418,7 +418,8 @@ struct ParsedFlags {
     source_names: bool,
 }
 
-// Without the key token; every field is named, so that a new one is not forgotten here.
+// Without the key service's URL and token; every field is named, so that a new one is not
+// forgotten here.
 impl std::fmt::Debug for ParsedFlags {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let ParsedFlags {
@@ -437,6 +438,7 @@ impl std::fmt::Debug for ParsedFlags {
             streams,
             source_names,
         } = self;
+        let key_url = crate::plan_core::redacted(key_url.as_deref());
         let key_auth = crate::plan_core::redacted(key_auth.as_deref());
         f.debug_struct("ParsedFlags")
             .field("presentation_language", presentation_language)
@@ -447,7 +449,7 @@ impl std::fmt::Debug for ParsedFlags {
             .field("multipass", multipass)
             .field("force", force)
             .field("keydb_path", keydb_path)
-            .field("key_url", key_url)
+            .field("key_url", &key_url)
             .field("key_auth", &key_auth)
             .field("title_nums", title_nums)
             .field("all_titles", all_titles)
@@ -520,7 +522,10 @@ impl std::fmt::Debug for KeyConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("KeyConfig")
             .field("keydb_path", &self.keydb_path)
-            .field("key_url", &self.key_url)
+            .field(
+                "key_url",
+                &crate::plan_core::redacted(self.key_url.as_deref()),
+            )
             .field(
                 "key_auth",
                 &crate::plan_core::redacted(self.key_auth.as_deref()),
@@ -759,7 +764,8 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
             // `--qiet`), not something to silently ignore. Bare `-` and
             // non-dash positionals (URLs) are left for the caller to interpret.
             other if other.starts_with('-') && other != "-" => {
-                return Err(strings::fmt("error.unknown_flag", &[("flag", &args[i])]));
+                let name = crate::cli_entry::flag_name(other);
+                return Err(strings::fmt("error.unknown_flag", &[("flag", name)]));
             }
             _ => {}
         }
@@ -863,6 +869,10 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     // engine opens the source, acquires the keys, reads and lands the output.
     let plan = cli_plan(source, dest, &keys, (raw, multipass, force));
     if !matches!(plan.output(), freemkv_engine::Output::Titles) {
+        // A raw copy asks no key source.
+        if !raw {
+            warn_key_flags(&keys, &out);
+        }
         return whole_disc(&plan, crate::cli_stop::token(), &out);
     }
 
@@ -1722,7 +1732,8 @@ pub(crate) fn drive_credentials(
 }
 
 /// `freemkv info -v`'s key status (KU §2.5: "`freemkv info` … `Titles([main])` for status"):
-/// one resolve against the local keydb, its walk shown; `None` when it refused.
+/// one resolve against the local keydb, its walk shown; `None` when it refused, the reason
+/// shown too: a keydb that cannot be read is not a disc without a key.
 pub(crate) fn resolve_info_keys(
     drive: &mut libfreemkv::Drive,
     disc: &libfreemkv::Disc,
@@ -1741,7 +1752,13 @@ pub(crate) fn resolve_info_keys(
     let factory = key_source_factory(&keys, out);
     let (set, trace) = crate::rip_keys::resolve(disc, drive, scope, &factory, None, None);
     emit_resolution_trace(out, &trace);
-    set.ok().map(|s| s.status())
+    match set {
+        Ok(set) => Some(set.status()),
+        Err(e) => {
+            out.raw(Normal, &fmt_err(&e));
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1822,21 +1839,35 @@ fn cli_keys(keys: &KeyConfig) -> (crate::plan_core::CliKeys, String) {
     (flags, default.to_string_lossy().into_owned())
 }
 
-/// Print the SSRF-rejected-`--key-url` warning (once) if the configured key URL
-/// fails validation — matching the pre-hoist `build_key_sources` behaviour.
+/// Print why `--key-url` is left out, by the check that leaves it out: the static one. A host
+/// that does not resolve just now is kept and asked, so it is not reported as rejected.
 fn warn_ssrf_rejected(keys: &KeyConfig, out: &Output) {
     if let Some(url) = &keys.key_url
-        && let Err(e) = freemkv_keysources::validate_keyserver_url(url)
+        && let Err(e) = freemkv_keysources::check_keyserver_url_static(url)
     {
         out.raw(
             Always,
-            &strings::fmt("error.keyserver_url_rejected", &[("error", &e)]),
+            &strings::fmt("error.keyserver_url_rejected", &[("error", &e.message)]),
+        );
+    }
+}
+
+/// What a rip says about its key flags before it asks: a rejected `--key-url`, and a
+/// `--keydb` that names no file, which the keydb source takes for an empty one.
+fn warn_key_flags(keys: &KeyConfig, out: &Output) {
+    warn_ssrf_rejected(keys, out);
+    if let Some(path) = &keys.keydb_path
+        && matches!(std::path::Path::new(path).try_exists(), Ok(false))
+    {
+        out.raw(
+            Always,
+            &fmt_err(&libfreemkv::Error::KeydbLoad { path: path.clone() }),
         );
     }
 }
 
 fn key_source_factory(keys: &KeyConfig, out: &Output) -> libfreemkv::KeySourceFactory {
-    warn_ssrf_rejected(keys, out);
+    warn_key_flags(keys, out);
     crate::rip_keys::sources(&key_params(keys))
 }
 
