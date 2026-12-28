@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.8.15] — UNRELEASED
+
+### Changed
+
+- **Ripping an opened ISO starts sooner:** on macOS and Linux the scan made at opening is used while the file is unchanged. (app only: the CLI and the server do not show a disc before the rip)
+- When the key service answers a rip with "not found" (404), the log says whether it accepted the token. (CLI, app, server)
+
+### Fixed
+
+- **HD DVD: a video file stored in several places on the disc** is decrypted correctly, and video after an unreadable spot is no longer written as garbage when the key information changed there: it is blanked and counted. (CLI, app, server)
+- **A rip refused because no key was found** is not looked up again when Start is pressed with nothing changed. Other titles, another output, a changed key setting, keydb or image file are asked for. (app only: the CLI and the server have their own)
+- **"Capture without keys" with an empty or unusable key service URL** says so, instead of reporting that no key was found. (server only: the setting is the server's)
+- **Stop works while a finished disc image waits, is scanned or has its keys looked up** for its mux. A stopped mux leaves no error and no partial file. (server only: the mux queue)
+- Stop, or Ctrl-C, ends the wait for host certificates from a keydb that is a pipe. (CLI, app only: a Stop does not reach the server's drive scan yet)
+
 ## [1.8.14] — 2026-12-28
 
 ### Changed
