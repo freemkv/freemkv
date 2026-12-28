@@ -3321,3 +3321,37 @@ fn a_single_pass_movie_correction_before_the_sweep_is_delivered_as_a_movie() {
     assert_eq!(st.media_type, MediaKind::Movie);
     assert_eq!(st.title, "Film");
 }
+
+// The key set held for a staged image goes with the image: a Start over or Clear staging
+// leaves none in memory for a job no worker will ever finish. Another job's stays.
+#[test]
+fn a_reset_or_cleared_job_forgets_its_held_keys() {
+    use crate::server::keysource::{forget_rip_keys, hold_rip_keys, rip_keys_for};
+    let root = tempfile::tempdir().unwrap();
+    let job = |name: &str, state: StagingState| {
+        let dir = root.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        let mut st = DiscState::new(state);
+        st.disc_identity = name.into();
+        try_write_state(&dir, &st).unwrap();
+        let iso = dir.join("Heat.iso");
+        fs::write(&iso, b"capture").unwrap();
+        hold_rip_keys(&iso, libfreemkv::keys::KeyRing::none());
+        iso
+    };
+    let restarted = job("disc-01", StagingState::Stopped);
+    let abandoned = job("disc-02", StagingState::Failed);
+    let waiting = job("disc-03", StagingState::Ripped);
+    assert_eq!(clear_abandoned_staging(root.path()), (1, 0));
+    assert!(rip_keys_for(&abandoned).is_none(), "Clear staging");
+    assert!(rip_keys_for(&restarted).is_some());
+    {
+        let dir = restarted.parent().unwrap();
+        let lease = job_lease(dir);
+        let _owner = lease.lock().unwrap();
+        reset_capture_preserving_metadata(dir, "").unwrap();
+    }
+    assert!(rip_keys_for(&restarted).is_none(), "Start over");
+    assert!(rip_keys_for(&waiting).is_some());
+    forget_rip_keys(&waiting);
+}

@@ -542,3 +542,57 @@ fn a_replan_with_an_unreadable_map_is_not_held_for_the_disc() {
     let reason = outcome.failure_reason.unwrap_or_default();
     assert!(reason.contains("recovery map"), "{reason}");
 }
+
+// A resume the key service's settings refuse says so, with the code: a token that cannot be
+// sent (E7036) is refused before any network use.
+#[test]
+fn a_resume_names_the_key_service_failure() {
+    let (_staging, outcome, _t, ..) = resume_ripped(Keys::None, |_, _, cfg| {
+        cfg.key_source = "online".into();
+        cfg.keyserver_url = "https://localhost:9/decode".into();
+        cfg.keyserver_secret = "bad token".into();
+    });
+    assert!(!outcome.success && outcome.failure_retryable);
+    let reason = outcome.failure_reason.unwrap_or_default();
+    assert!(
+        reason.contains("E7036") && !reason.contains("no keys were found"),
+        "{reason}"
+    );
+}
+
+// The mux worker's key resolve is a wait a Stop must end. A keydb that is a pipe with no
+// writer holds the resolve; the Stop token the worker registered lets go of it.
+#[cfg(unix)]
+#[test]
+fn a_stop_reaches_the_mux_workers_key_resolve() {
+    use std::time::{Duration, Instant};
+    let (tx, stopped) = std::sync::mpsc::channel();
+    let (_staging, outcome, _t, ..) = resume_ripped(Keys::None, |staging, _, cfg| {
+        let pipe = staging.parent().unwrap().join("keydb.pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        cfg.key_source = "local".into();
+        cfg.keydb_path = Some(pipe.to_string_lossy().into_owned());
+        std::thread::spawn(move || {
+            let give_up = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < give_up {
+                if let Some(halt) = super::super::device_halt("_mux") {
+                    halt.cancel();
+                    let _ = tx.send(true);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // No token to stop: an empty keydb ends the wait instead.
+            let _ = tx.send(false);
+            let _ = std::fs::OpenOptions::new().write(true).open(&pipe);
+        });
+    });
+    assert_eq!(
+        stopped.recv_timeout(Duration::from_secs(20)),
+        Ok(true),
+        "the resolve has no Stop token"
+    );
+    assert!(!outcome.success);
+    assert_eq!(outcome.failure_reason, None, "a Stop is not a failure");
+}

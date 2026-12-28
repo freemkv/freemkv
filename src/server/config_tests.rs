@@ -989,3 +989,38 @@ fn a_missing_staging_folder_holds_with_a_reason_until_it_appears() {
         "the default is ours"
     );
 }
+
+// A process killed mid-save leaves `settings.json.tmp.<pid>.<n>`, holding the key-service
+// token. A start removes ours older than an hour; nothing else is touched.
+#[test]
+fn stale_settings_temps_are_removed_at_load() {
+    let d = scratch("stale_temps");
+    let base = cfg_in(&d);
+    let hours_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 3600);
+    let file = |name: &str, old: bool| {
+        let p = d.join(name);
+        std::fs::write(&p, b"{}").unwrap();
+        if old {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(hours_ago)
+                .unwrap();
+        }
+        p
+    };
+    let stale = file("settings.json.tmp.111.0", true);
+    let fresh = file("settings.json.tmp.222.0", false);
+    let settings = file("settings.json", true);
+    let others = [
+        file("settings.json.tmp.keep", true),
+        file("settings.json.tmp.111", true),
+        file("other.json.tmp.111.0", true),
+    ];
+    load_saved(base);
+    assert!(!stale.exists());
+    assert!(fresh.exists() && settings.exists());
+    assert!(others.iter().all(|p| p.exists()));
+    let _ = std::fs::remove_dir_all(&d);
+}

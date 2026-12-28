@@ -1629,6 +1629,13 @@ fn terminal_key_service_verdicts_never_claim_an_outage() {
         unlicensed.contains("404") && unlicensed.contains("Settings"),
         "a 404 must quote its status and point at the config: {unlicensed}"
     );
+    // Its contract: no key for this disc, or a token it does not take. Neither is promised.
+    assert!(
+        unlicensed.contains("no key for this disc")
+            && unlicensed.contains("Keyserver API Secret")
+            && !unlicensed.contains("never looked"),
+        "{unlicensed}"
+    );
     assert_ne!(unlicensed, no_key, "404 and 422 must not share a message");
 
     // An unrecognised status says so plainly, and quotes the status.
@@ -2034,6 +2041,13 @@ fn key_source_failure_codes_say_the_source_never_answered() {
             "each key-source failure needs its own message: {msg}"
         );
         seen.push(msg);
+    }
+    // A keydb that will not load or parse is a key source failing too.
+    for err in [
+        libfreemkv::Error::KeydbLoad { path: "k".into() },
+        libfreemkv::Error::KeydbInvalid,
+    ] {
+        assert!(super::is_key_refusal(&err), "{err}");
     }
 }
 

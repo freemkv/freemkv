@@ -60,3 +60,18 @@ fn missing_fmts_keys_defer_the_mux() {
     assert!(deferred && !failed);
     assert!(err.contains("forensic keys"), "{err}");
 }
+
+// A keydb that will not load or parse is the key source failing, not the staged image: the
+// mux waits for the keydb, naming it.
+#[test]
+fn a_keydb_failure_defers_the_mux_and_is_named() {
+    let load = libfreemkv::Error::KeydbLoad {
+        path: "/config/keydb.cfg".into(),
+    };
+    for (e, code) in [(load, "E8005"), (libfreemkv::Error::KeydbInvalid, "E8002")] {
+        let (status, err, deferred, failed) = refuse(e, false);
+        assert_eq!(status, "idle", "{err}");
+        assert!(deferred && !failed, "{err}");
+        assert!(err.contains(code), "{err}");
+    }
+}

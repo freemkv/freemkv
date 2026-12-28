@@ -358,3 +358,127 @@ fn the_scans_key_reads_reach_every_retry() {
         "every outage retry rides the scan's reads"
     );
 }
+
+// An outage that outlasts every retry: three waits, three attempts, and the caller gets the
+// last error with an outage verdict, so the disc is parked for a later insert.
+#[test]
+fn an_outage_that_outlasts_the_retries_is_still_an_outage() {
+    let dev = device("exhausted");
+    let calls = Calls::default();
+    let down = || {
+        (
+            Err(libfreemkv::Error::KeyServiceUnavailable),
+            Some(R::Unreachable),
+        )
+    };
+    let (keys, verdict) = run(
+        &dev,
+        libfreemkv::Error::KeyServiceUnavailable,
+        Some(R::Unreachable),
+        vec![down(), down(), down()],
+        R::Answered,
+        &calls,
+    );
+    assert!(matches!(
+        keys,
+        Err(libfreemkv::Error::KeyServiceUnavailable)
+    ));
+    assert_eq!(verdict, Some(R::Unreachable));
+    assert_eq!(
+        (calls.attempts.get(), calls.waits.get(), calls.probes.get()),
+        (3, 3, 0)
+    );
+    let log = device_log(&dev);
+    assert!(log.contains("still unavailable after retries"), "{log}");
+}
+
+// A service that comes back with the key ends the retries: the keys, and no verdict.
+#[test]
+fn a_recovered_key_service_hands_over_the_keys() {
+    let dev = device("recovered");
+    let calls = Calls::default();
+    let (keys, verdict) = run(
+        &dev,
+        libfreemkv::Error::KeyServiceUnavailable,
+        Some(R::Unreachable),
+        vec![
+            (
+                Err(libfreemkv::Error::KeyServiceTimeout),
+                Some(R::Unreachable),
+            ),
+            (Ok(libfreemkv::keys::KeyRing::none()), Some(R::Answered)),
+        ],
+        R::Answered,
+        &calls,
+    );
+    assert!(keys.is_ok());
+    assert_eq!(verdict, None);
+    assert_eq!(
+        (calls.attempts.get(), calls.waits.get(), calls.probes.get()),
+        (2, 2, 0)
+    );
+    let log = device_log(&dev);
+    assert!(log.contains("recovered"), "{log}");
+}
+
+// The log calls a key missing only when the service said so, not when it turned the token
+// down on a retry.
+#[test]
+fn only_a_no_key_answer_is_logged_as_a_missing_key() {
+    let cases = [
+        (
+            "retry_no_key",
+            R::NoKeyForDisc,
+            libfreemkv::Error::NoDiscKey {
+                disc_hash: "0xabc".into(),
+            },
+            true,
+        ),
+        (
+            "retry_token",
+            R::Unauthorized(401),
+            libfreemkv::Error::KeyServiceUnauthorized,
+            false,
+        ),
+        (
+            "retry_404",
+            R::NotLicensed,
+            libfreemkv::Error::NoDiscKey {
+                disc_hash: "0xabc".into(),
+            },
+            false,
+        ),
+    ];
+    for (tag, answer, error, missing) in cases {
+        let dev = device(tag);
+        let (_, verdict) = run(
+            &dev,
+            libfreemkv::Error::KeyServiceUnavailable,
+            Some(R::Unreachable),
+            vec![(Err(error), Some(answer))],
+            R::Answered,
+            &Calls::default(),
+        );
+        assert_eq!(verdict, Some(answer));
+        let log = device_log(&dev);
+        assert_eq!(log.contains("genuine missing key"), missing, "{tag}: {log}");
+    }
+}
+
+// Wiring guard: each resolve the rip runs for its key set hands its own decode verdict to
+// the classifier, not the scan's.
+#[test]
+fn every_rip_resolve_takes_its_decode_verdict() {
+    let src = crate::server::util::source_lf(include_str!("mod.rs"));
+    let from = src.find("    let mut rip_keys: KeyResult").unwrap();
+    let block = &src[from..];
+    let block = &block[..block
+        .find("    let mut keyed = rip_keyed(&disc, &key_scope, &rip_keys);")
+        .unwrap()];
+    let resolves = block.matches("resolve_rip_keys(").count();
+    assert!(resolves >= 1);
+    assert_eq!(
+        block.matches("take_online_decode_reachability()").count(),
+        resolves
+    );
+}
