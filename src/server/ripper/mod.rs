@@ -7196,8 +7196,9 @@ fn open_drive_with_backoff(
     path: &str,
     transport_recovery_delay_secs: u64,
 ) -> Option<libfreemkv::Drive> {
+    let halt = device_halt(device).unwrap_or_default();
     for retry in 0..3 {
-        match open_rip_drive(path) {
+        match open_rip_drive(path, &halt) {
             Ok(d) => return Some(d),
             Err(e) if retry < 2 => {
                 let backoff_secs = transport_recovery_delay_secs * (1u64 << retry);
