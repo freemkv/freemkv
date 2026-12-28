@@ -67,7 +67,7 @@ fn session_credentials_expand_a_tilde_keydb_path() {
         keydb_path: "~/keydb.cfg".into(),
         ..Default::default()
     };
-    let creds = super::session_credentials(&keys);
+    let creds = super::session_credentials(&keys, &libfreemkv::Halt::new());
     unsafe {
         match old {
             Some(v) => std::env::set_var("HOME", v),

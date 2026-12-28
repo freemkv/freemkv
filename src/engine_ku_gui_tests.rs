@@ -172,7 +172,9 @@ fn the_open_token_reaches_the_drive_scan_and_the_resolve() {
     assert!(scan.contains("fe::open_scan_with(") && scan.contains("&tok.halt,"));
     assert!(scan.contains("&tok.progress,"), "{scan}");
     // FT15g(a): the cold keydb parse for the drive's host certs holds `busy()`.
-    let creds = scan.find("session_credentials(keys)").expect("credentials");
+    let creds = scan
+        .find("session_credentials(keys, &tok.halt)")
+        .expect("credentials");
     let busy = scan
         .find("tok.progress.busy()")
         .expect("busy over the parse");

@@ -1417,9 +1417,13 @@ fn eject_source_with(
 
 /// Host certs / credentials for the AACS bus handshake, from the keydb — the
 /// same input the CLI's `drive_credentials` builds. Passed to the shared `fe::open_scan`.
-fn session_credentials(keys: &KeyConfig) -> Option<libfreemkv::DriveCredentials> {
+/// A Stop on `halt` ends the read with none, and the scan under the same token ends `Halted`.
+fn session_credentials(
+    keys: &KeyConfig,
+    halt: &libfreemkv::Halt,
+) -> Option<libfreemkv::DriveCredentials> {
     let path = key_settings(keys).keydb_path?;
-    freemkv_engine::keys::drive_credentials(std::path::Path::new(&path))
+    freemkv_engine::keys::drive_credentials_with(std::path::Path::new(&path), halt)
 }
 
 // Normalize the GUI's KeyConfig into the engine's KeyParams. Preserves the
@@ -1569,7 +1573,7 @@ fn drive_scan(
     // The cold keydb parse is work with no progress signal; T29 must not fire on it.
     let credentials = {
         let _busy = tok.progress.busy();
-        session_credentials(keys)
+        session_credentials(keys, &tok.halt)
     };
     let mut session = fe::open_scan_with(
         disc_target(source),
@@ -3753,8 +3757,12 @@ fn open_rip_image(
     let watch = CancelWatch::new(state);
     let drive_disc = match &req.vid_from {
         Some(drive) => Some(
-            crate::rip_keys::drive_scan(drive, session_credentials(&req.keys), &watch.halt)
-                .map_err(|e| drive_error(&e))?,
+            crate::rip_keys::drive_scan(
+                drive,
+                session_credentials(&req.keys, &watch.halt),
+                &watch.halt,
+            )
+            .map_err(|e| drive_error(&e))?,
         ),
         None => None,
     };
@@ -4487,6 +4495,14 @@ fn run_disc(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<St
     })
 }
 
+// `session_credentials` under the run's Stop, for the scan the run makes next.
+fn run_credentials(
+    state: &Arc<RunState>,
+    keys: &KeyConfig,
+) -> Option<libfreemkv::DriveCredentials> {
+    session_credentials(keys, &CancelWatch::new(state).halt)
+}
+
 /// The engine's drive scan under the run's Stop, which ends the bring-up and the scan `Halted`.
 /// Only for that long: the drive's later commands are stopped by the run that sends them.
 fn open_scan(
@@ -4582,7 +4598,7 @@ fn run_disc_scanning(
         None => {
             let mut session = scan(
                 disc_target(&req.source),
-                session_credentials(&req.keys),
+                run_credentials(state, &req.keys),
                 raw_copy,
             )
             .map_err(|e| drive_error(&e))?;
@@ -4852,7 +4868,7 @@ fn run_disc_scanning(
         let mut session = match open_scan(
             state,
             disc_target(&req.source),
-            session_credentials(&req.keys),
+            run_credentials(state, &req.keys),
             false,
         )
         .or_else(reopen_stand_in)

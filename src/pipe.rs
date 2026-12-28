@@ -1728,7 +1728,10 @@ fn dest_is_directory(dest: &str, parsed_dest: &libfreemkv::StreamUrl) -> bool {
 pub(crate) fn drive_credentials(
     keydb_path: &Option<String>,
 ) -> Option<libfreemkv::DriveCredentials> {
-    freemkv_engine::keys::drive_credentials(&resolved_keydb_path(keydb_path))
+    freemkv_engine::keys::drive_credentials_with(
+        &resolved_keydb_path(keydb_path),
+        crate::cli_stop::token(),
+    )
 }
 
 /// `freemkv info -v`'s key status (KU §2.5: "`freemkv info` … `Titles([main])` for status"):
