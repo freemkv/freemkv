@@ -1184,7 +1184,10 @@ define_class!(
 
         #[unsafe(method(onTestKeyserver:))]
         fn on_test_keyserver(&self, _s: Option<&AnyObject>) {
-            self.act(crate::ui::Cmd::TestKeyserver(self.pref_value("keyserver_url")));
+            self.act(crate::ui::Cmd::TestKeyserver {
+                url: self.pref_value("keyserver_url"),
+                token: self.pref_value("keyserver_token"),
+            });
         }
 
         // The LIVE field values, not the saved ones, so Update works before OK.

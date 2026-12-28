@@ -514,7 +514,7 @@ pub enum StagedKeys {
 /// `disc` is the image's own scan (it is not scanned again). The keys for every one of
 /// `titles` resolve here, once, before any output; no later mux of the image asks a key
 /// source again. `Err` refuses before any output: E7022/E7032 (no key), E7026 (FMTS
-/// forensic keys), E7028–30 (a key source failed), E7034 (only the disc's Volume ID can
+/// forensic keys), E7028–30 or E7035–41 (a key source failed), E7034 (only the disc's Volume ID can
 /// finish the keys: insert the disc).
 pub fn open_staged_image(
     cfg: &Config,
@@ -912,6 +912,8 @@ fn render_key_step(step: &libfreemkv::aacs::trace::KeyStep, disc_hash: &str) -> 
     let outcome = match step.outcome {
         KO::Resolved => "RESOLVED",
         KO::MissingVid => "MISSING VID",
+        // A source that failed, or was stopped, has no path: it said nothing of the disc.
+        KO::NoKey if step.path.is_empty() => "NO ANSWER",
         KO::NoKey => "NO KEY",
     };
     let mut parts = vec![who.clone()];

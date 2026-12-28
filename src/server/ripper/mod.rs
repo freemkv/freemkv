@@ -315,28 +315,26 @@ pub(crate) fn is_halt_error(e: &std::io::Error) -> bool {
 }
 
 // A staged image's up-front key refusal (KU §3.2): no key (E7022/E7032), FMTS forensic keys
-// (E7026), a key source failed (E7028–30), or only the disc's VID can finish (E7034).
+// (E7026), a key source failed (E7028–30, E7035–41), or only the disc's VID can finish (E7034).
 pub(crate) fn is_key_refusal(e: &libfreemkv::Error) -> bool {
-    KEY_REFUSAL_CODES.contains(&e.code())
+    is_key_refusal_code(e.code())
 }
 
-const KEY_REFUSAL_CODES: [u16; 7] = {
+fn is_key_refusal_code(code: u16) -> bool {
     use libfreemkv::error as c;
-    [
-        c::E_NO_DISC_KEY,
-        c::E_WHOLE_DISC_KEY_MISSING,
-        c::E_FMTS_KEY_MISSING,
-        c::E_KEY_SERVICE_UNAVAILABLE,
-        c::E_KEY_SERVICE_UNAUTHORIZED,
-        c::E_KEY_SERVICE_RATE_LIMITED,
-        c::E_AACS_VID_NEEDS_DISC,
-    ]
-};
+    matches!(
+        code,
+        c::E_NO_DISC_KEY
+            | c::E_WHOLE_DISC_KEY_MISSING
+            | c::E_FMTS_KEY_MISSING
+            | c::E_AACS_VID_NEEDS_DISC
+    ) || c::is_key_service_failure(code)
+}
 
 // The code of a key refusal (see `is_key_refusal`) carried through an `io::Error`, e.g. a
 // mux's `TitleDone(Err)`; `None` for anything else.
 pub(crate) fn io_key_refusal(e: &std::io::Error) -> Option<u16> {
-    freemkv_engine::error_code(e).filter(|code| KEY_REFUSAL_CODES.contains(code))
+    freemkv_engine::error_code(e).filter(|&code| is_key_refusal_code(code))
 }
 
 // True when a mux-construction `io::Error` is a missing-FMTS-forensic-key error (E7026): base
@@ -6603,6 +6601,53 @@ fn aacs_failure_message(err: Option<&libfreemkv::Error>) -> String {
              been sent, so it never looked for a key. Wait a while and try again.",
         ),
 
+        ec::E_KEY_SERVICE_URL_INVALID => error_line(
+            code,
+            "The key-service address in Settings is not usable, so the online key service \
+             was not contacted and never looked for a key. Enter the address again; it \
+             must start with https://.",
+        ),
+
+        ec::E_KEY_SERVICE_TOKEN_INVALID => error_line(
+            code,
+            "The key-service access token in Settings has characters that cannot be sent, \
+             so the online key service was not contacted and never looked for a key. Enter \
+             the token again.",
+        ),
+
+        ec::E_KEY_SERVICE_HOST_NOT_FOUND => error_line(
+            code,
+            "The online key service's address could not be found, so it was not contacted \
+             and never looked for a key. Check the key-service address in Settings and \
+             your network's DNS, then try again.",
+        ),
+
+        ec::E_KEY_SERVICE_TLS => error_line(
+            code,
+            "A secure connection to the online key service could not be made, so it never \
+             looked for a key. Check for a proxy, VPN or firewall in the way, and that \
+             this machine's clock is right.",
+        ),
+
+        ec::E_KEY_SERVICE_TIMEOUT => error_line(
+            code,
+            "The online key service did not answer in time, so nothing is known yet about \
+             whether this disc has a key. Check your network connection, then try again.",
+        ),
+
+        ec::E_KEY_SERVICE_SERVER_ERROR => error_line(
+            code,
+            "The online key service failed with an error of its own and did not answer \
+             whether this disc has a key. Wait a few minutes and try again.",
+        ),
+
+        ec::E_KEY_SERVICE_BAD_REPLY => error_line(
+            code,
+            "The online key service sent something that could not be read and did not \
+             answer whether this disc has a key. Check the key-service address in \
+             Settings, then try again.",
+        ),
+
         ec::E_AACS_KEY_FILE_UNREADABLE => error_line(
             code,
             "This disc's AACS key file (Unit_Key_RO.inf) is missing or could not be read, \
@@ -6925,7 +6970,14 @@ fn format_lib_error(phase: &str, e: &libfreemkv::Error) -> String {
         | Error::AacsVidNeedsDisc
         | Error::KeyServiceUnavailable
         | Error::KeyServiceUnauthorized
-        | Error::KeyServiceRateLimited => {
+        | Error::KeyServiceRateLimited
+        | Error::KeyServiceUrlInvalid
+        | Error::KeyServiceTokenInvalid
+        | Error::KeyServiceHostNotFound
+        | Error::KeyServiceTls
+        | Error::KeyServiceTimeout
+        | Error::KeyServiceServerError
+        | Error::KeyServiceBadReply => {
             return format!(
                 "{phase} failed: {}",
                 strip_error_prefix(&aacs_failure_message(Some(e)))

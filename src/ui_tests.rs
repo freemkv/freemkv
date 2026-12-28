@@ -2069,6 +2069,7 @@ fn an_answered_refusal_at_open_is_shown_again_not_asked_again() {
             text: "E7022 no key for this disc".into(),
             titles,
             transport,
+            asked: crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&app.settings)),
         });
         app.apply_scan("/nonexistent/b2.iso", Ok(sc), false);
         app
@@ -2096,6 +2097,44 @@ fn an_answered_refusal_at_open_is_shown_again_not_asked_again() {
         app.run.is_some(),
         "Start wants a title Open did not resolve"
     );
+}
+
+/// B2, the other half: the refusal belongs to the settings the lookup RAN with. A switch from
+/// "Local keydb only" to "keydb, then online" while the scan was still running was taken as
+/// already asked, so every Start repeated E7022 and the key service was never asked.
+#[test]
+fn a_key_source_changed_while_a_disc_opens_is_asked_at_start() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("key-source-mid-open");
+    let iso = fx.write(dir.path(), "disc.iso").display().to_string();
+    // A real keydb that lists another disc only.
+    let keydb = dir.path().join("keydb.cfg");
+    write_keydb(&bd_image(&[Some(K2)], 2), &keydb, &K2);
+    let mut app = App::new();
+    app.output_dir = dir.path().join("out").display().to_string();
+    app.settings.selection = "All titles".into();
+    app.settings.min_title_secs = "0".into();
+    app.settings.keydb_path = keydb.display().to_string();
+    app.settings.key_source = "Local keydb only".into();
+    // Refused by the static address check, so the run asks no network.
+    app.settings.keyserver_url = "https://0.0.0.0/decode".into();
+    app.spawn_open(&iso);
+    // The open has its copy of the settings; its result is only applied by a tick.
+    app.settings.key_source = "keydb, then online".into();
+    for _ in 0..3000 {
+        app.tick();
+        if !app.opening() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let log: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    assert!(log.iter().any(|l| l.starts_with("E7022")), "{log:?}");
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
+    app.start_run();
+    let run = app.run.as_ref().expect("Start asks the sources now set");
+    run.cancel.store(true, Ordering::SeqCst);
 }
 
 fn slow_update(_current: &str) -> String {
@@ -3633,14 +3672,68 @@ fn a_settings_commit_keeps_the_pick_bar_choices_made_while_the_form_was_open() {
 #[test]
 fn the_key_service_check_logs_its_verdict_for_every_shell() {
     let mut app = App::new();
-    assert_eq!(
-        app.dispatch(Cmd::TestKeyserver(" ".into())),
-        vec![Effect::Redraw]
-    );
+    assert_eq!(app.dispatch(test_keyserver(" ")), vec![Effect::Redraw]);
     assert_eq!(app.log.last().map(|l| l.kind), Some(LogKind::Result));
     // A rejection is a Notice in every shell (Linux once logged it as a Result).
-    app.dispatch(Cmd::TestKeyserver("not a url".into()));
+    app.dispatch(test_keyserver("not a url"));
     assert_eq!(app.log.last().map(|l| l.kind), Some(LogKind::Notice));
+}
+
+fn test_keyserver(url: &str) -> Cmd {
+    Cmd::TestKeyserver {
+        url: url.into(),
+        token: "tok".into(),
+    }
+}
+
+// The commands are logged with `{:?}`: the token in the key-service test must not show.
+#[test]
+fn the_key_service_test_command_hides_its_token() {
+    let shown = format!(
+        "{:?}",
+        Cmd::TestKeyserver {
+            url: "https://keys.example/".into(),
+            token: "s3cret-token".into(),
+        }
+    );
+    assert!(shown.contains("keys.example"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
+// Only an accepted token is a success; the other answers name what happened.
+#[test]
+fn a_key_service_test_succeeds_only_when_the_token_is_accepted() {
+    use freemkv_keysources::KeyserverAnswer as A;
+    assert_eq!(
+        keyserver_check_line(Ok(A::TokenAccepted)).0,
+        LogKind::Result
+    );
+    let (kind, text) = keyserver_check_line(Ok(A::TokenNotConfirmed(404)));
+    assert_eq!(kind, LogKind::Notice);
+    assert!(text.contains("404"), "{text}");
+    let (kind, text) = keyserver_check_line(Err("E7029 refused".into()));
+    assert_eq!(kind, LogKind::Notice);
+    assert!(text.contains("E7029 refused"), "{text}");
+}
+
+// What the form holds is what the test sends, less what pasting added.
+#[test]
+fn the_key_service_test_sends_the_cleaned_url_and_token() {
+    static SENT: Mutex<Option<(String, String)>> = Mutex::new(None);
+    let mut app = App::new();
+    app.keyserver_fn = |url, token| {
+        *SENT.lock().unwrap() = Some((url.to_owned(), token.to_owned()));
+        Ok(freemkv_keysources::KeyserverAnswer::TokenAccepted)
+    };
+    app.dispatch(Cmd::TestKeyserver {
+        url: " https://keys.example/decode\r\n".into(),
+        token: "\u{feff}tok\n".into(),
+    });
+    settle_workers(&mut app);
+    assert_eq!(
+        SENT.lock().unwrap().clone(),
+        Some(("https://keys.example/decode".into(), "tok".into()))
+    );
 }
 
 // Tick until the keydb worker has answered.
@@ -4059,7 +4152,7 @@ fn settings_subtitle_languages_end_a_remembered_no_subtitles_mode() {
 fn immediate_keyserver_check_replaces_old_receiver(url: &str, expected: (LogKind, String)) {
     for queued in [true, false] {
         let mut app = App::new();
-        app.keyserver_fn = |_| Err("offline fallback verdict".into());
+        app.keyserver_fn = |_, _| Err("offline fallback verdict".into());
         let (tx, rx) = std::sync::mpsc::channel();
         if queued {
             tx.send((LogKind::Result, "superseded verdict".into()))
@@ -4068,10 +4161,7 @@ fn immediate_keyserver_check_replaces_old_receiver(url: &str, expected: (LogKind
         drop(tx);
         app.keyserver_check = Some(rx);
 
-        assert_eq!(
-            app.dispatch(Cmd::TestKeyserver(url.into())),
-            vec![Effect::Redraw]
-        );
+        assert_eq!(app.dispatch(test_keyserver(url)), vec![Effect::Redraw]);
         assert_eq!(app.keyserver_verdict(), Some(expected.1.as_str()));
         let lines = app.log.len();
         assert!(app.poll_keyserver().is_empty());
@@ -4107,7 +4197,7 @@ fn invalid_keyserver_check_replaces_old_receiver() {
     let rejection = freemkv_keysources::check_keyserver_url_static(url).unwrap_err();
     immediate_keyserver_check_replaces_old_receiver(
         url,
-        keyserver_check_line(url, Err(rejection.message)),
+        keyserver_rejected_line(&rejection.message),
     );
 }
 
@@ -4123,7 +4213,7 @@ fn fallback_keyserver_check_replaces_old_receiver() {
     let url = "https://keys.example/";
     immediate_keyserver_check_replaces_old_receiver(
         url,
-        keyserver_check_line(url, Err("offline fallback verdict".into())),
+        keyserver_check_line(Err("offline fallback verdict".into())),
     );
 }
 
@@ -4132,11 +4222,11 @@ fn fallback_keyserver_check_replaces_old_receiver() {
 fn the_key_service_check_resolves_off_the_ui_thread() {
     static CHECKER: Mutex<Option<String>> = Mutex::new(None);
     let mut app = App::new();
-    app.keyserver_fn = |_| {
+    app.keyserver_fn = |_, _| {
         *CHECKER.lock().unwrap() = std::thread::current().name().map(str::to_owned);
-        Ok(())
+        Ok(freemkv_keysources::KeyserverAnswer::TokenAccepted)
     };
-    let fx = app.dispatch(Cmd::TestKeyserver("https://keys.example/".into()));
+    let fx = app.dispatch(test_keyserver("https://keys.example/"));
     assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
     assert_eq!(app.keyserver_verdict(), None, "no verdict while it runs");
     settle_workers(&mut app);

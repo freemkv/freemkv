@@ -4332,7 +4332,10 @@ impl Prefs {
         let me = self.clone();
         let sh = shell.clone();
         self.btn_test.on().bn_clicked(move || {
-            sh.act(Cmd::TestKeyserver(me.field_value("keyserver_url")));
+            sh.act(Cmd::TestKeyserver {
+                url: me.field_value("keyserver_url"),
+                token: me.field_value("keyserver_token"),
+            });
             Ok(())
         });
         let me = self.clone();

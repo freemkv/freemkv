@@ -229,6 +229,8 @@ pub fn render_trace(trace: &Trace) -> Vec<String> {
         let outcome = match step.outcome {
             KO::Resolved => "RESOLVED",
             KO::MissingVid => "MISSING VID",
+            // A source that failed, or was stopped, has no path: it said nothing of the disc.
+            KO::NoKey if step.path.is_empty() => "NO ANSWER",
             KO::NoKey => "NO KEY",
         };
         let mut parts = vec![step.who.clone()];

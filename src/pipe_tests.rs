@@ -752,6 +752,12 @@ fn key_service_failures_do_not_render_as_a_missing_disc_key() {
         );
     }
 
+    for code in libfreemkv::error::KEY_SERVICE_FAILURES {
+        let s = fmt_err_str(&format!("E{code}"));
+        assert!(!s.contains(&format!("error.E{code}")), "no text: {s}");
+        assert_ne!(s, missing, "E{code} must not reuse E7022's message");
+    }
+
     // Each names its own action, and the three are distinct from each other.
     assert!(
         unavailable.to_lowercase().contains("try again"),

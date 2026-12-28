@@ -69,6 +69,13 @@ pub fn all_error_variants() -> Vec<libfreemkv::Error> {
         Error::KeyServiceUnavailable,
         Error::KeyServiceUnauthorized,
         Error::KeyServiceRateLimited,
+        Error::KeyServiceUrlInvalid,
+        Error::KeyServiceTokenInvalid,
+        Error::KeyServiceHostNotFound,
+        Error::KeyServiceTls,
+        Error::KeyServiceTimeout,
+        Error::KeyServiceServerError,
+        Error::KeyServiceBadReply,
         Error::MuxHeaderBufferExceeded { bytes: 0 },
         Error::NoStreams,
         // `pid` is rendered into the message as `{detail}` (`E6014: 0x1011`), so

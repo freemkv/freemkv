@@ -1674,7 +1674,7 @@ pub fn blocked_while_running(cmd: &Cmd) -> bool {
             // commits, keydb update and key-service check touch nothing the rip holds.
             | Cmd::CommitSettings(_)
             | Cmd::UpdateKeydb { .. }
-            | Cmd::TestKeyserver(_)
+            | Cmd::TestKeyserver { .. }
             | Cmd::TestTmdb(_)
             // Showing/clearing the log is VIEW state that touches nothing the rip
             // reads, so blocking it bought no safety — it just disabled the log
@@ -1717,15 +1717,19 @@ pub enum Cmd {
         url: String,
         path: String,
     },
-    /// Settings ▸ Keys "Test", with the form's live key-service URL.
-    TestKeyserver(String),
+    /// Settings ▸ Keys "Test", with the form's live key-service URL and token.
+    TestKeyserver {
+        url: String,
+        token: String,
+    },
     /// Settings ▸ Output "Test TMDB key", with the form's live key.
     TestTmdb(String),
     /// The disc page's "Search TMDB…".
     SearchTmdb,
 }
 
-// By hand, so the key in `TestTmdb` never reaches a log; `Settings` hides its own.
+// By hand, so the key in `TestTmdb` and the token in `TestKeyserver` never reach a log;
+// `Settings` hides its own.
 impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = match self {
@@ -1737,7 +1741,11 @@ impl std::fmt::Debug for Cmd {
                 let mut shown = f.debug_struct("UpdateKeydb");
                 return shown.field("url", url).field("path", path).finish();
             }
-            Cmd::TestKeyserver(url) => return f.debug_tuple("TestKeyserver").field(url).finish(),
+            Cmd::TestKeyserver { url, token } => {
+                let token = crate::plan_core::redacted(Some(token));
+                let mut shown = f.debug_struct("TestKeyserver");
+                return shown.field("url", url).field("token", &token).finish();
+            }
             Cmd::TestTmdb(_) => "TestTmdb(<redacted>)",
             Cmd::Open => "Open",
             Cmd::OpenFolder => "OpenFolder",
@@ -1769,27 +1777,61 @@ pub fn needs_rip_confirmation(running: bool, already_confirmed: bool) -> bool {
     running && !already_confirmed
 }
 
-// A key-service URL check's outcome as a log line: a rejection is a Notice.
-fn keyserver_check_line(url: &str, r: Result<(), String>) -> (LogKind, String) {
-    use crate::strings::fmt_or;
+// A key-service URL refused by its form alone, before anything is sent.
+fn keyserver_rejected_line(e: &str) -> (LogKind, String) {
+    let text = crate::strings::fmt_or(
+        "gui.log.keyserver_rejected",
+        "Key service URL rejected: {e}",
+        &[("e", e)],
+    );
+    (LogKind::Notice, text)
+}
+
+// A key-service test's outcome as a log line: only an accepted token is a success.
+fn keyserver_check_line(
+    r: Result<freemkv_keysources::KeyserverAnswer, String>,
+) -> (LogKind, String) {
+    use crate::strings::{fmt_or, get_or};
+    use freemkv_keysources::KeyserverAnswer as A;
     match r {
-        Ok(()) => (
+        Ok(A::TokenAccepted) => (
             LogKind::Result,
-            fmt_or(
-                "gui.log.keyserver_valid",
-                "Key service URL is valid: {url}",
-                &[("url", url)],
+            get_or(
+                "gui.log.keyserver_accepted",
+                "The key service answered and accepted the token.",
             ),
         ),
+        Ok(answer) => {
+            let status = match answer {
+                A::TokenNotConfirmed(status) => status.to_string(),
+                _ => "?".to_string(),
+            };
+            (
+                LogKind::Notice,
+                fmt_or(
+                    "gui.log.keyserver_unconfirmed",
+                    "The key service answered (HTTP {status}) but did not confirm the token. The token may be wrong, or the service may not support this test.",
+                    &[("status", &status)],
+                ),
+            )
+        }
         Err(e) => (
             LogKind::Notice,
             fmt_or(
-                "gui.log.keyserver_rejected",
-                "Key service URL rejected: {e}",
+                "gui.log.keyserver_failed",
+                "Key service test failed: {e}",
                 &[("e", &e)],
             ),
         ),
     }
+}
+
+// One real request to the key service with the token, as a rip sends it but with no disc
+// data. A failure reads as the rip's own: its code and what to do.
+fn ask_keyserver(url: &str, token: &str) -> Result<freemkv_keysources::KeyserverAnswer, String> {
+    freemkv_keysources::OnlineSource::new(url, token)
+        .test_connection()
+        .map_err(|e| format!("E{} {}", e.code(), crate::engine::explain(e.code())))
 }
 
 /// A keydb worker's outcome as a log line: a failure is a Notice, never the
@@ -2454,11 +2496,14 @@ const PRESENCE: fn(&str) -> Option<bool> = crate::engine::disc_present;
 #[cfg(test)]
 const PRESENCE: fn(&str) -> Option<bool> = tests::no_drive_presence;
 
-/// The key-service URL check with its DNS guard. Unit tests resolve nothing.
-const KEYSERVER_CHECK: fn(&str) -> Result<(), String> = if cfg!(test) {
-    |_| Ok(())
+/// A key-service test: (URL, token) to the service's answer, or the failure's text.
+type KeyserverCheck = fn(&str, &str) -> Result<freemkv_keysources::KeyserverAnswer, String>;
+
+/// The key-service test. Unit tests send nothing.
+const KEYSERVER_CHECK: KeyserverCheck = if cfg!(test) {
+    |_, _| Ok(freemkv_keysources::KeyserverAnswer::TokenAccepted)
 } else {
-    freemkv_keysources::validate_keyserver_url
+    ask_keyserver
 };
 
 // A Settings write Quit waited for: one still out (or whose writer died) counts as not
@@ -2623,7 +2668,7 @@ pub struct App {
     /// Open or the last run refused E7034: the next Start is the insert-the-disc Retry.
     vid_retry: bool,
     /// Open's answered key refusal, under the key settings it was given for (B2).
-    open_refusal: Option<(crate::engine::KeyRefusal, crate::engine::KeySnapshot)>,
+    open_refusal: Option<crate::engine::KeyRefusal>,
     /// The launch probe's in-flight scan, if one is running.
     ///
     /// Its OWN slot, deliberately not `run`. `run` means "a rip is in
@@ -2671,10 +2716,10 @@ pub struct App {
     /// Settings ▸ Keys note: the keydb update's progress or verdict.
     keydb_note: Option<String>,
     keyserver_verdict: Option<String>,
-    /// A key-service URL check in flight (it resolves the host): its verdict.
+    /// A key-service test in flight: its verdict.
     keyserver_check: Option<std::sync::mpsc::Receiver<(LogKind, String)>>,
-    /// The full key-service URL check the worker runs — a seam so tests never resolve DNS.
-    keyserver_fn: fn(&str) -> Result<(), String>,
+    /// The key-service test the worker runs — a seam so tests never reach the network.
+    keyserver_fn: KeyserverCheck,
     /// Matching the open disc on TMDB.
     tmdb: tmdb_match::Matcher,
     home_discovery: Option<(u64, bool, std::sync::mpsc::Receiver<Vec<HomeDrive>>)>,
@@ -3377,7 +3422,7 @@ impl App {
             }
             Cmd::CommitSettings(edited) => self.commit_form(*edited),
             Cmd::UpdateKeydb { url, path } => self.update_keydb(url, path),
-            Cmd::TestKeyserver(url) => self.test_keyserver(&url),
+            Cmd::TestKeyserver { url, token } => self.test_keyserver(&url, &token),
             Cmd::TestTmdb(key) => self.test_tmdb_key(&key),
             Cmd::SearchTmdb => self.open_tmdb_search(),
             Cmd::About => vec![Effect::ShowAbout],
@@ -3581,25 +3626,27 @@ impl App {
         self.settings_written(r, announce);
     }
 
-    // Check a key-service URL by the rule the key layer uses, so the form cannot accept a
-    // URL the engine would later reject. The host lookup runs off the UI thread.
-    fn test_keyserver(&mut self, url: &str) -> Vec<Effect> {
+    // Test the key service with the form's URL and token by the key layer's own request, so
+    // the form cannot accept settings a rip would fail with. It runs off the UI thread.
+    fn test_keyserver(&mut self, url: &str, token: &str) -> Vec<Effect> {
         use crate::strings::get_or;
+        let url = &freemkv_keysources::clean_pasted(url);
+        let token = &freemkv_keysources::clean_pasted(token);
         // A later check replaces one still running, including an immediate verdict.
         self.keyserver_check = None;
-        if url.trim().is_empty() {
+        if url.is_empty() {
             let msg = get_or("gui.log.no_keyserver", "No key service URL set.");
             self.keyserver_verdict_is(LogKind::Result, msg);
             return vec![Effect::Redraw];
         }
         if let Err(r) = freemkv_keysources::check_keyserver_url_static(url) {
-            let verdict = keyserver_check_line(url, Err(r.message));
+            let verdict = keyserver_rejected_line(&r.message);
             self.keyserver_verdict_is(verdict.0, verdict.1);
             return vec![Effect::Redraw];
         }
-        let (check, owned) = (self.keyserver_fn, url.to_owned());
+        let (check, sent) = (self.keyserver_fn, (url.to_owned(), token.to_owned()));
         match spawn_worker("keyserver-check", move || {
-            keyserver_check_line(&owned, check(&owned))
+            keyserver_check_line(check(&sent.0, &sent.1))
         }) {
             Ok(rx) => {
                 self.keyserver_check = Some(rx);
@@ -3607,7 +3654,7 @@ impl App {
                 vec![Effect::Redraw, Effect::StartTicking]
             }
             Err(_) => {
-                let verdict = keyserver_check_line(url, (self.keyserver_fn)(url));
+                let verdict = keyserver_check_line((self.keyserver_fn)(url, token));
                 self.keyserver_verdict_is(verdict.0, verdict.1);
                 vec![Effect::Redraw]
             }
@@ -3619,15 +3666,14 @@ impl App {
         self.keyserver_verdict = Some(msg);
     }
 
-    // Log a finished key-service URL check.
+    // Log a finished key-service test.
     fn poll_keyserver(&mut self) -> Vec<Effect> {
         let (kind, msg) = match self.keyserver_check.as_ref().map(|rx| rx.try_recv()) {
             None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
             Some(Ok(verdict)) => verdict,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => keyserver_check_line(
-                "",
-                Err(std::io::Error::from(std::io::ErrorKind::Interrupted).to_string()),
-            ),
+            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => keyserver_check_line(Err(
+                std::io::Error::from(std::io::ErrorKind::Interrupted).to_string(),
+            )),
         };
         self.keyserver_check = None;
         self.keyserver_verdict_is(kind, msg);
@@ -4550,9 +4596,7 @@ impl App {
                 // (KU §4.2), so Start scans a drive instead of asking again without the VID.
                 self.seed = sc.keys.clone();
                 self.vid_retry = sc.needs_disc;
-                let keys =
-                    crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&self.settings));
-                self.open_refusal = sc.refusal.clone().map(|r| (r, keys));
+                self.open_refusal = sc.refusal.clone();
                 if sc.needs_disc {
                     self.say(LogKind::Notice, &crate::engine::insert_disc_retry());
                 }
@@ -4700,10 +4744,10 @@ impl App {
     // Open's answered refusal, when asking again could only repeat it (KU §2.1 invariant 4):
     // the same key settings and keydb, titles within Open's scope, not transport-class.
     fn refused_again(&self, titles: &[usize]) -> Option<String> {
-        let (refusal, keys) = self.open_refusal.as_ref()?;
+        let refusal = self.open_refusal.as_ref()?;
         let now = crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&self.settings));
         let within = titles.iter().all(|t| refusal.titles.contains(t));
-        (!refusal.transport && *keys == now && within).then(|| refusal.text.clone())
+        (!refusal.transport && refusal.asked == now && within).then(|| refusal.text.clone())
     }
 
     fn start_run(&mut self) -> Vec<Effect> {

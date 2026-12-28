@@ -553,11 +553,13 @@ impl Prefs {
             .add_toast(adw::Toast::new(&glib::markup_escape_text(text)));
     }
 
-    // The core checks the live URL (the host lookup off the UI thread) and logs its
-    // verdict; `paint_keyserver` toasts it here too once it lands.
+    // The core tests the live URL and token off the UI thread and logs its verdict; `paint_keyserver` toasts it here too once it lands.
     fn test_keyserver(&self, shell: &Rc<Shell>) {
         self.awaiting_verdict.set(true);
-        shell.act(Cmd::TestKeyserver(self.field("keyserver_url")));
+        shell.act(Cmd::TestKeyserver {
+            url: self.field("keyserver_url"),
+            token: self.field("keyserver_token"),
+        });
     }
 
     /// Toast the verdict of the Test pressed in this window, once it lands.

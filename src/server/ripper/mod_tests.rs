@@ -1986,10 +1986,37 @@ fn key_source_failure_codes_say_the_source_never_answered() {
             libfreemkv::Error::KeyServiceRateLimited,
             ec::E_KEY_SERVICE_RATE_LIMITED,
         ),
+        (
+            libfreemkv::Error::KeyServiceUrlInvalid,
+            ec::E_KEY_SERVICE_URL_INVALID,
+        ),
+        (
+            libfreemkv::Error::KeyServiceTokenInvalid,
+            ec::E_KEY_SERVICE_TOKEN_INVALID,
+        ),
+        (
+            libfreemkv::Error::KeyServiceHostNotFound,
+            ec::E_KEY_SERVICE_HOST_NOT_FOUND,
+        ),
+        (libfreemkv::Error::KeyServiceTls, ec::E_KEY_SERVICE_TLS),
+        (
+            libfreemkv::Error::KeyServiceTimeout,
+            ec::E_KEY_SERVICE_TIMEOUT,
+        ),
+        (
+            libfreemkv::Error::KeyServiceServerError,
+            ec::E_KEY_SERVICE_SERVER_ERROR,
+        ),
+        (
+            libfreemkv::Error::KeyServiceBadReply,
+            ec::E_KEY_SERVICE_BAD_REPLY,
+        ),
     ];
+    assert_eq!(cases.len(), ec::KEY_SERVICE_FAILURES.len());
     let mut seen: Vec<String> = Vec::new();
     for (err, code) in cases {
         let msg = super::aacs_failure_message(Some(&err));
+        assert!(super::is_key_refusal(&err), "E{code} is a key refusal");
         assert!(
             msg.starts_with(&format!("Error: E{code} ")),
             "must keep the locked E-code format: {msg}"

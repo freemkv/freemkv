@@ -162,3 +162,53 @@ fn key_settings_never_print_the_token() {
         assert!(shown.contains("https://keys.example/decode"), "{shown}");
     }
 }
+
+// A lookup refused without the key service says why it was not asked: the log used to end at
+// the keydb's miss, which reads as a fallback that failed.
+#[test]
+fn a_refusal_says_why_the_key_service_was_not_asked() {
+    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep};
+    let walk = |who: &[&str]| {
+        let mut t = crate::rip_keys::Trace::new();
+        t.keys = who
+            .iter()
+            .map(|w| KeyStep {
+                who: w.to_string(),
+                path: vec![KeyNode::NoEntry],
+                outcome: KeyOutcome::NoKey,
+                matched_entry: None,
+                store_entries: None,
+            })
+            .collect();
+        t
+    };
+    let cfg = |url: &str, local_only: bool| super::KeyConfig {
+        keydb_path: "/tmp/keydb.cfg".into(),
+        keyserver_url: url.into(),
+        keyserver_token: "s3cret-token".into(),
+        online_only: false,
+        local_only,
+    };
+    let url = "https://keys.example/decode";
+    let missing = libfreemkv::Error::WholeDiscKeyMissing;
+    let said =
+        |c: &super::KeyConfig, who: &[&str]| super::online_not_asked(c, Some(&missing), &walk(who));
+    for (c, why) in [
+        (cfg(url, true), "local keydb only"),
+        (cfg("", false), "no key service URL"),
+        (cfg("http://keys.example/decode", false), "not usable"),
+        (cfg(url, false), "too little encrypted content"),
+    ] {
+        let line = said(&c, &["keydb"]).expect(why);
+        assert!(line.starts_with("key: online > not asked: "), "{line}");
+        assert!(line.contains(why), "{line}");
+        assert!(!line.contains("s3cret") && !line.contains("keys.example"));
+    }
+    assert_eq!(said(&cfg(url, false), &["keydb", "online"]), None, "asked");
+    assert_eq!(said(&cfg("", true), &["keydb"]), None, "no service set up");
+    let halted = libfreemkv::Error::Halted;
+    let both = cfg(url, false);
+    for e in [None, Some(&halted)] {
+        assert_eq!(super::online_not_asked(&both, e, &walk(&["keydb"])), None);
+    }
+}

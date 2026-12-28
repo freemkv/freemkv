@@ -568,3 +568,30 @@ fn paths_saved_under_an_earlier_snap_revision_load_under_the_current_one() {
     assert_eq!(s.keydb_path, "/srv/u/keys/keydb.cfg");
     assert_eq!(s.dest_dir, "/media/disk/rips");
 }
+
+// A line break pasted with the key service's URL or token stopped every request: it is
+// dropped when the field is set, and from a file an earlier version saved.
+#[test]
+fn a_pasted_key_service_url_and_token_lose_their_stray_characters() {
+    let mut s = Settings::default();
+    s.set("keyserver_url", " https://keys.example/decode\r\n".into());
+    s.set("keyserver_token", "\u{feff}tok\u{200b}\n".into());
+    assert_eq!(s.keyserver_url, "https://keys.example/decode");
+    assert_eq!(s.keyserver_token, "tok");
+
+    let dir = scratch("pasted");
+    let file = dir.join("s.json");
+    std::fs::write(
+        &file,
+        r#"{"key_source":"keydb, then online","keyserver_url":"https://keys.example/decode\n","keyserver_token":"tok\r\n"}"#,
+    )
+    .unwrap();
+    let (s, outcome) = Settings::load_from(&file);
+    assert_eq!(outcome, LoadOutcome::Loaded);
+    assert_eq!(s.keyserver_url, "https://keys.example/decode");
+    assert_eq!(s.keyserver_token, "tok");
+    // The keydb first, then the service: the saved setting still means both.
+    let sources = crate::engine::key_sources(&crate::engine::KeyConfig::from_settings(&s));
+    let labels: Vec<&str> = sources().iter().map(|k| k.label()).collect();
+    assert_eq!(labels, ["keydb", "online"]);
+}

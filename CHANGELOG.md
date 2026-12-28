@@ -2,8 +2,18 @@
 
 ## [1.8.14] — UNRELEASED
 
+### Changed
+
+- **"Test connection" for the key service** now sends the service a real request with the token, and says whether the token was accepted. It used to check only the URL's form and look up its host, so it passed with a wrong token. A service that does not know the test request is reported as reached, with its token not confirmed. (app only: all desktop interfaces)
+- **Key-service errors say what went wrong:** an unusable URL (E7035) or token (E7036), host not found (E7037), no secure connection (E7038), no answer in time (E7039), an error of the service's own (E7040) and an unreadable answer (E7041) were all E7028. The log says how far each request got, and a key source that failed shows "NO ANSWER", not "NO KEY". (CLI, app, server)
+
 ### Fixed
 
+- **A line break or invisible character pasted with the key service's URL or token** stopped every request from being sent, and each rip failed with E7028. Such characters are now removed, also from settings already saved. (CLI, app, server)
+- **HD DVD with a wrong key in the keydb:** the rip stopped with E7013 without asking the key service, which is now asked. (CLI, app, server)
+- **Switching to "Local keydb, then online" while a disc opens:** the key service was never asked for that disc. The refusal of the keydb-only lookup was kept as if it had been given under the new setting, so every start repeated E7022 until the disc was opened again. (app only: all desktop interfaces)
+- **The online key service is asked on a disc with read errors:** when damage left too few samples of the main title, a disc missing from the keydb was refused without asking the service. (CLI, app, server)
+- When a disc has no key and the key service was not asked, the log says why: the key source setting, no usable URL, or too little readable content. (app only: all desktop interfaces)
 - **Key database update behind a proxy:** with a proxy set in the server's environment (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the update failed, because the download took the key database's own address for the proxy. It now always connects directly. (server only: the CLI and the app already did)
 
 ## [1.8.13] — 2026-12-25

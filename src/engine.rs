@@ -117,8 +117,11 @@ pub struct KeyRefusal {
     pub text: String,
     /// The titles Open resolved (its scope).
     pub titles: Vec<usize>,
-    /// E7028, the key service unreachable (J13 transport class): asking again may succeed.
+    /// The key service was down or unreachable (J13): asking again may succeed.
     pub transport: bool,
+    /// The key settings and keydb the lookup ran with, taken when it began: they can change
+    /// while a scan runs, and Start must then ask again.
+    pub asked: KeySnapshot,
 }
 
 /// The key settings and the keydb file's state at one moment: a refusal given under one
@@ -611,6 +614,7 @@ pub fn scan_with_keys_under(
     HOLD.release();
     // A FOLDER is an image-level source too: "Open Folder" / drag-and-drop.
     let src = fe::ImageSource::from_path(path);
+    let asked = KeySnapshot::of(keys);
     let (disc, _reader) = fe::scan_image(&src).map_err(|e| format!("E{} scan failed", e.code()))?;
     let main = open_scope(&disc, ticks);
     let o = crate::rip_keys::ImageOpen {
@@ -622,7 +626,7 @@ pub fn scan_with_keys_under(
     let (opened, trace) =
         crate::rip_keys::open_image(&src, crate::rip_keys::sources(&key_params(keys)), o);
     stopped_open(opened.map(|o| o.keys), tok)
-        .map(|keys| scanned_with_keys(&disc, keys, &trace, main))
+        .map(|set| scanned_with_keys(&disc, set, &trace, main, asked))
 }
 
 // Stop design v5 §4.3: a cancelled open ends `Halted` with no scan, so no key strip update.
@@ -674,10 +678,13 @@ fn scanned_with_keys(
     keys: libfreemkv::Result<libfreemkv::keys::KeyRing>,
     trace: &crate::rip_keys::Trace,
     titles: Vec<usize>,
+    asked: KeySnapshot,
 ) -> Scanned {
     let set = keys.as_ref().ok();
     let mut sc = scanned_from_disc(disc, key_summary(disc, set));
     sc.details.extend(crate::rip_keys::render_trace(trace));
+    sc.details
+        .extend(online_not_asked(&asked.0, keys.as_ref().err(), trace));
     if let Some(note) = set.and_then(|s| crate::rip_keys::best_effort_note(&s.status())) {
         sc.details.push(note);
     }
@@ -692,7 +699,8 @@ fn scanned_with_keys(
                 code,
                 text,
                 titles,
-                transport: code == libfreemkv::error::E_KEY_SERVICE_UNAVAILABLE,
+                transport: libfreemkv::error::key_service_may_recover(code),
+                asked,
             });
         }
     }
@@ -1478,6 +1486,7 @@ pub fn scan_disc_with_keys(
 ) -> Result<Scanned, String> {
     // An earlier Open's drive first: this open may be of the same drive.
     HOLD.release();
+    let asked = KeySnapshot::of(keys);
     let (disc, mut session) = drive_scan(source, keys, tok)?;
     let main = open_scope(&disc, ticks);
     let scope = libfreemkv::keys::KeyScope::Titles(main.clone());
@@ -1491,7 +1500,7 @@ pub fn scan_disc_with_keys(
     );
     let set = stopped_open(set, tok)?;
     let kept = set.as_ref().ok().cloned();
-    let sc = scanned_with_keys(&disc, set, &trace, main);
+    let sc = scanned_with_keys(&disc, set, &trace, main, asked);
     let held = held_drive(source, session, disc, kept, keys, &tok.halt);
     hold_for_start(&HOLD, held);
     Ok(sc)
@@ -3240,7 +3249,7 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
     let watch = CancelWatch::new(state);
     let (found, trace) = loose_clip_keys(&req.source, req.raw, &req.keys, &watch.halt);
     drop(watch);
-    log_walk(&trace, sink);
+    log_walk(&trace, found.as_ref().err(), &req.keys, sink);
     let found = found.map_err(|e| key_refusal(&e, std::path::Path::new(&req.source), state))?;
     let mut claim = claim_title(req, kind, &name, 0, false, &naming, state)
         .map_err(|e| format!("convert failed: {e}"))?;
@@ -3670,7 +3679,7 @@ fn open_rip_image(
     };
     let (opened, trace) = crate::rip_keys::open_image(src, key_factory(&req.keys), o);
     drop(watch);
-    log_walk(&trace, sink);
+    log_walk(&trace, opened.as_ref().err(), &req.keys, sink);
     if req.vid_from.is_some() && opened.as_ref().map_or_else(answered, |_| true) {
         state.needs_disc.store(false, Ordering::SeqCst);
     }
@@ -3690,14 +3699,63 @@ fn answered(e: &libfreemkv::Error) -> bool {
             | c::E_WHOLE_DISC_KEY_MISSING
             | c::E_FMTS_KEY_MISSING
             | c::E_DECRYPT_FAILED
-    ) || (c::E_KEY_SERVICE_UNAVAILABLE..=c::E_KEY_SERVICE_RATE_LIMITED).contains(&code)
+    ) || c::is_key_service_failure(code)
         || (8000..9000).contains(&code)
 }
 
-/// The resolution's per-source walk, in the run log: why a key is missing (labels only).
-fn log_walk(trace: &crate::rip_keys::Trace, sink: &UiSink) {
+/// Why a lookup that found no key (`refused`) never asked the key service, when it did not:
+/// without this line a skipped fallback looks like a service that had no key. English, like
+/// the walk it follows; it names neither the URL nor the token.
+pub(crate) fn online_not_asked(
+    keys: &KeyConfig,
+    refused: Option<&libfreemkv::Error>,
+    trace: &crate::rip_keys::Trace,
+) -> Option<String> {
+    use libfreemkv::error as c;
+    let missing = [
+        c::E_NO_DISC_KEY,
+        c::E_WHOLE_DISC_KEY_MISSING,
+        c::E_FMTS_KEY_MISSING,
+    ];
+    let unasked = missing.contains(&refused?.code())
+        && !trace
+            .keys
+            .iter()
+            .any(|s| s.who == "online" || s.who == libfreemkv::aacs::trace::BUS_BLOCKED);
+    if !unasked {
+        return None;
+    }
+    let no_url = keys.keyserver_url.trim().is_empty();
+    let why = if keys.local_only {
+        // With no service set up there is nothing to have asked.
+        if no_url {
+            return None;
+        }
+        "the key source is set to the local keydb only"
+    } else if no_url {
+        "no key service URL is set"
+    } else if fe::keys::key_url_rejection(&key_params(keys)).is_some() {
+        "the key service URL is not usable"
+    } else {
+        "too little encrypted content could be read to ask with"
+    };
+    Some(format!("key: online > not asked: {why}"))
+}
+
+/// The resolution's per-source walk, in the run log: why a key is missing (labels only), and
+/// why the key service was not asked when the lookup was `refused` without it.
+fn log_walk(
+    trace: &crate::rip_keys::Trace,
+    refused: Option<&libfreemkv::Error>,
+    keys: &KeyConfig,
+    sink: &UiSink,
+) {
     use fe::Sink as _;
-    for line in crate::rip_keys::render_trace(trace) {
+    let skipped = online_not_asked(keys, refused, trace);
+    for line in crate::rip_keys::render_trace(trace)
+        .into_iter()
+        .chain(skipped)
+    {
         sink.log(fe::Level::Info, &line);
     }
 }
@@ -4314,7 +4372,7 @@ fn disc_rip_keys(
     let (set, trace) =
         crate::rip_keys::resolve(disc, reader, scope, &sources, seed, Some(&watch.halt));
     drop(watch);
-    log_walk(&trace, sink);
+    log_walk(&trace, set.as_ref().err(), &req.keys, sink);
     let set = set.map_err(|e| key_refusal(&e, std::path::Path::new(&req.source), state))?;
     note_best_effort(&set, state);
     Ok(set)
@@ -4762,7 +4820,8 @@ fn mux_staged_titles(
     let src = fe::ImageSource::Iso(iso_path.into());
     let (opened, trace) = fe::open_image_with_traced(&src, opts);
     drop(watch);
-    log_walk(&trace, sink);
+    // A staged image is muxed with the set Start resolved: no source is due a request here.
+    log_walk(&trace, None, &req.keys, sink);
     let opened = opened.map_err(|e| key_refusal(&e, src.path(), state))?;
     std::fs::create_dir_all(&req.dest_dir).map_err(|e| format!("{e}"))?;
     let kind = out_kind(&req.format);

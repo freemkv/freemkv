@@ -811,7 +811,7 @@ fn render_resolution_trace_maps_every_enum_arm() {
                  found VUK > found media key > need VID > VID from drive > VID from keydb > \
                  no VID > derived VUK > derived unit keys > RESOLVED",
             "key: online > need VID > MISSING VID",
-            "key: empty > NO KEY",
+            "key: empty > NO ANSWER",
         ]
     );
 }
