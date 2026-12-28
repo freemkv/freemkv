@@ -358,3 +358,216 @@ fn the_scans_key_reads_reach_every_retry() {
         "every outage retry rides the scan's reads"
     );
 }
+
+// An outage that outlasts every retry: three waits, three attempts, and the caller gets the
+// last error with an outage verdict, so the disc is parked for a later insert.
+#[test]
+fn an_outage_that_outlasts_the_retries_is_still_an_outage() {
+    let dev = device("exhausted");
+    let calls = Calls::default();
+    let down = || {
+        (
+            Err(libfreemkv::Error::KeyServiceUnavailable),
+            Some(R::Unreachable),
+        )
+    };
+    let (keys, verdict) = run(
+        &dev,
+        libfreemkv::Error::KeyServiceUnavailable,
+        Some(R::Unreachable),
+        vec![down(), down(), down()],
+        R::Answered,
+        &calls,
+    );
+    assert!(matches!(
+        keys,
+        Err(libfreemkv::Error::KeyServiceUnavailable)
+    ));
+    assert_eq!(verdict, Some(R::Unreachable));
+    assert_eq!(
+        (calls.attempts.get(), calls.waits.get(), calls.probes.get()),
+        (3, 3, 0)
+    );
+    let log = device_log(&dev);
+    assert!(log.contains("still unavailable after retries"), "{log}");
+}
+
+// A service that comes back with the key ends the retries: the keys, and no verdict.
+#[test]
+fn a_recovered_key_service_hands_over_the_keys() {
+    let dev = device("recovered");
+    let calls = Calls::default();
+    let (keys, verdict) = run(
+        &dev,
+        libfreemkv::Error::KeyServiceUnavailable,
+        Some(R::Unreachable),
+        vec![
+            (
+                Err(libfreemkv::Error::KeyServiceTimeout),
+                Some(R::Unreachable),
+            ),
+            (Ok(libfreemkv::keys::KeyRing::none()), Some(R::Answered)),
+        ],
+        R::Answered,
+        &calls,
+    );
+    assert!(keys.is_ok());
+    assert_eq!(verdict, None);
+    assert_eq!(
+        (calls.attempts.get(), calls.waits.get(), calls.probes.get()),
+        (2, 2, 0)
+    );
+    let log = device_log(&dev);
+    assert!(log.contains("recovered"), "{log}");
+}
+
+// The log calls a key missing only when the service said so, not when it turned the token
+// down on a retry.
+#[test]
+fn only_a_no_key_answer_is_logged_as_a_missing_key() {
+    let cases = [
+        (
+            "retry_no_key",
+            R::NoKeyForDisc,
+            libfreemkv::Error::NoDiscKey {
+                disc_hash: "0xabc".into(),
+            },
+            true,
+        ),
+        (
+            "retry_token",
+            R::Unauthorized(401),
+            libfreemkv::Error::KeyServiceUnauthorized,
+            false,
+        ),
+        (
+            "retry_404",
+            R::NotLicensed,
+            libfreemkv::Error::NoDiscKey {
+                disc_hash: "0xabc".into(),
+            },
+            false,
+        ),
+    ];
+    for (tag, answer, error, missing) in cases {
+        let dev = device(tag);
+        let (_, verdict) = run(
+            &dev,
+            libfreemkv::Error::KeyServiceUnavailable,
+            Some(R::Unreachable),
+            vec![(Err(error), Some(answer))],
+            R::Answered,
+            &Calls::default(),
+        );
+        assert_eq!(verdict, Some(answer));
+        let log = device_log(&dev);
+        assert_eq!(log.contains("genuine missing key"), missing, "{tag}: {log}");
+    }
+}
+
+// Wiring guard: each resolve the rip runs for its key set hands its own decode verdict to
+// the classifier, not the scan's.
+#[test]
+fn every_rip_resolve_takes_its_decode_verdict() {
+    let src = crate::server::util::source_lf(include_str!("mod.rs"));
+    let from = src.find("    let mut rip_keys: KeyResult").unwrap();
+    let block = &src[from..];
+    let block = &block[..block
+        .find("    let mut keyed = rip_keyed(&disc, &key_scope, &rip_keys);")
+        .unwrap()];
+    let resolves = block.matches("resolve_rip_keys(").count();
+    assert!(resolves >= 1);
+    assert_eq!(
+        block.matches("take_online_decode_reachability()").count(),
+        resolves
+    );
+}
+
+// The scan's refusal is reused only under the settings and keydb it was given under, and
+// only if it is an answer: one that may pass is asked again.
+#[test]
+fn a_banked_refusal_stands_only_while_nothing_changed() {
+    use super::BankedRefusal;
+    use crate::server::config::Config;
+    use crate::server::keysource::key_snapshot;
+    let dir = tempfile::tempdir().unwrap();
+    let keydb = dir.path().join("keydb.cfg");
+    std::fs::write(&keydb, b"; empty\n").unwrap();
+    let cfg = Config {
+        key_source: "online".into(),
+        keyserver_url: "https://keys.example.org/decode".into(),
+        keyserver_secret: "one".into(),
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let local = Config {
+        key_source: "local".into(),
+        ..cfg.clone()
+    };
+    let no_key = || libfreemkv::Error::NoDiscKey {
+        disc_hash: "0xabc".into(),
+    };
+    let scope = libfreemkv::keys::KeyScope::WholeDisc;
+    let refused = |error, cfg: &Config| BankedRefusal {
+        error,
+        asked: key_snapshot(cfg),
+        scope: libfreemkv::keys::KeyScope::WholeDisc,
+    };
+    let answer = refused(no_key(), &cfg);
+    assert!(answer.stands(&cfg, &scope));
+    let one_title = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    assert!(!answer.stands(&cfg, &one_title), "another output or title");
+    assert!(refused(libfreemkv::Error::KeyServiceTokenInvalid, &cfg).stands(&cfg, &scope));
+    for changed in [
+        Config {
+            keyserver_url: "https://other.example.org/decode".into(),
+            ..cfg.clone()
+        },
+        Config {
+            keyserver_secret: "two".into(),
+            ..cfg.clone()
+        },
+        local.clone(),
+    ] {
+        assert!(!answer.stands(&changed, &scope));
+    }
+    for passing in [
+        libfreemkv::Error::KeyServiceUnavailable,
+        libfreemkv::Error::KeyServiceTimeout,
+        libfreemkv::Error::KeyServiceRateLimited,
+        libfreemkv::Error::KeydbLoad { path: "k".into() },
+        libfreemkv::Error::Halted,
+        disc_read_failure(),
+    ] {
+        let refusal = refused(passing, &cfg);
+        assert!(!refusal.stands(&cfg, &scope), "{refusal:?}");
+    }
+    let answer = refused(no_key(), &local);
+    assert!(answer.stands(&local, &scope));
+    assert!(!format!("{answer:?}").contains("example.org"));
+    std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
+    assert!(!answer.stands(&local, &scope), "the keydb changed");
+}
+
+// A key source failure on the resume path carries its code and status, and promises an
+// automatic mux only when it can pass by itself.
+#[test]
+fn a_deferred_source_failure_is_named() {
+    let (log, state) = super::deferred_source_failure_texts(
+        &libfreemkv::Error::KeyServiceUnauthorized,
+        Some(R::Unauthorized(401)),
+    );
+    for text in [&log, &state] {
+        assert!(
+            text.contains("E7029") && text.contains("HTTP 401"),
+            "{text}"
+        );
+    }
+    assert!(!log.contains("will mux automatically"), "{log}");
+    let (log, _) =
+        super::deferred_source_failure_texts(&libfreemkv::Error::KeyServiceTimeout, None);
+    assert!(
+        log.contains("E7039") && log.contains("will mux automatically"),
+        "{log}"
+    );
+}

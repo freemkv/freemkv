@@ -20,37 +20,6 @@ use crate::server::config::Config;
 // settings save, `build_sources` and the probe all call it so they agree. web.rs keeps its own
 // guard for other operator URLs; the probe uses it only to pin DNS.
 
-/// How many 6144-byte aligned encrypted units a sample-needing source is given.
-///
-/// MUST be >= the online keyservice minimum: a request carrying fewer units is
-/// SILENTLY SKIPPED by the online source (see [`libfreemkv::keysource::MIN_SAMPLE_UNITS`]),
-/// recording no decode verdict, so the disc-less probe answers and the rip reports
-/// a misleading generic "no key". Defined AS the floor so it tracks it, and the
-/// compile-time assertion below turns any regression into a BUILD error.
-pub const SAMPLE_UNITS: usize = libfreemkv::keysource::MIN_SAMPLE_UNITS;
-const _: () = assert!(
-    SAMPLE_UNITS >= libfreemkv::keysource::MIN_SAMPLE_UNITS,
-    "autorip SAMPLE_UNITS must be >= the online keyservice's MIN_SAMPLE_UNITS \
-     or every online key request is silently skipped",
-);
-
-/// What happened when resolving keys for a disc — carried back so the UI can
-/// tell the user *why*, instead of a generic "missing keys".
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KeyOutcome {
-    /// A source's key derived unit keys — the disc now carries keys.
-    Resolved,
-    /// Couldn't read the disc's key files, or the disc reported no titles.
-    MissingInputs,
-    /// No configured source produced a key that decrypts this disc. A source
-    /// that *failed* (e.g. an unreachable key service) is NOT distinguished
-    /// from one that simply had no key — both land here, so this is never
-    /// enough on its own to tell an operator why. For the online source pair it
-    /// with [`ServiceReachability`] (see [`take_online_decode_reachability`]);
-    /// the per-source [`ResolutionTrace`] carries the finer-grained walk.
-    NoKey,
-}
-
 /// The configured keydb path, or the service's standard default location.
 ///
 /// This is the single source of truth for *where autorip's keydb lives* — both
@@ -256,7 +225,8 @@ pub fn refresh_keydb(
 /// A boot-time warning for a stored online `keyserver_url` the rip will refuse
 /// on scheme alone (e.g. an `http://` URL saved before https became mandatory).
 /// Only in online mode: a local-mode rip never consults the URL. Pure — no DNS —
-/// so it is safe on the startup path.
+/// so it is safe on the startup path. It names the setting, never the address: the log
+/// is what an operator sends to support.
 pub fn keyserver_url_startup_warning(cfg: &Config) -> Option<String> {
     if !uses_online(cfg) {
         return None;
@@ -265,10 +235,10 @@ pub fn keyserver_url_startup_warning(cfg: &Config) -> Option<String> {
     if url.is_empty() || url.starts_with("https://") {
         return None;
     }
-    Some(format!(
-        "WARNING: the stored Keyserver URL ({}) is not https://, so the online key source is DISABLED for every rip. Re-enter an https:// URL in Settings.",
-        crate::server::webhook::webhook_url_origin(url)
-    ))
+    Some(
+        "WARNING: the stored Keyserver URL is not https://, so the online key source is DISABLED for every rip. Re-enter an https:// address under Keyserver URL in Settings."
+            .to_string(),
+    )
 }
 
 /// ScanOptions for a **live-drive** structure scan. Lookup-free (the library
@@ -309,6 +279,19 @@ pub fn key_settings(cfg: &Config) -> crate::plan_core::KeySettings {
             crate::plan_core::KeyMode::LocalOnly
         },
     }
+}
+
+/// What a key lookup under `cfg` is asked with: the key settings and the keydb file as it is
+/// now. A refusal given under one snapshot says nothing once this one differs.
+pub(crate) fn key_snapshot(cfg: &Config) -> crate::engine::KeySnapshot {
+    let online = uses_online(cfg);
+    crate::engine::KeySnapshot::of(&crate::engine::KeyConfig {
+        keydb_path: keydb_path(cfg).to_string_lossy().into_owned(),
+        keyserver_url: cfg.keyserver_url.trim().to_string(),
+        keyserver_token: cfg.keyserver_secret.clone(),
+        online_only: online,
+        local_only: !online,
+    })
 }
 
 /// The ordered key sources for `cfg` (see [`key_params`]). A keydb that does
@@ -486,6 +469,7 @@ fn rip_keys_map()
 /// Keep the rip's key set for the staged `iso` until its mux is done (memory only).
 pub fn hold_rip_keys(iso: &Path, keys: libfreemkv::keys::KeyRing) {
     rip_keys_map().insert(iso.to_path_buf(), keys);
+    crate::server::muxer::release_key_hold(iso);
 }
 
 /// The key set held for `iso`, if this process ripped it.
@@ -496,6 +480,12 @@ pub fn rip_keys_for(iso: &Path) -> Option<libfreemkv::keys::KeyRing> {
 /// Drop the key set held for `iso` (its mux delivered).
 pub fn forget_rip_keys(iso: &Path) {
     rip_keys_map().remove(iso);
+}
+
+/// Drop every key set held for an image under `dir`, a staging job whose capture is gone.
+pub(crate) fn forget_rip_keys_under(dir: &Path) {
+    rip_keys_map().retain(|iso, _| !iso.starts_with(dir));
+    crate::server::muxer::release_key_hold(dir);
 }
 
 /// Where a staged image's keys come from (KU §3.2).
@@ -631,9 +621,9 @@ pub enum ServiceReachability {
     /// this disc (it exhausted every candidate source before answering).
     /// Terminal: retrying cannot change the answer.
     NoKeyForDisc,
-    /// HTTP 404 — the request was refused as unlicensed / unknown, so the
-    /// service never looked for a key. Terminal until the licence or URL is
-    /// fixed; retrying unchanged cannot help.
+    /// HTTP 404 — the service has no key for this disc, or did not accept the
+    /// access token: its contract gives both this status. Terminal until the
+    /// token or URL is fixed; retrying unchanged cannot help.
     NotLicensed,
     /// HTTP 401 / 403 — the service rejected the configured credentials, so it
     /// never looked for a key. Terminal until the access token is fixed.

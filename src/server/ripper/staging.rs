@@ -2701,7 +2701,10 @@ pub(crate) fn clear_abandoned_staging(root: &Path) -> (usize, usize) {
         }
         surface_prune_leftovers(&dir, remove_prune_leftovers_owned(&dir));
         match clear_if_abandoned(&dir) {
-            Ok(true) => removed += 1,
+            Ok(true) => {
+                removed += 1;
+                crate::server::keysource::forget_rip_keys_under(&dir);
+            }
             Ok(false) => {}
             Err(e) => {
                 failed += 1;
@@ -3001,6 +3004,8 @@ fn reset_capture_with(
 // The deletion half of a Start over whose state is already marked `reset_in_progress`.
 // The caller owns the job lease; the state lock is taken only for the final write.
 fn complete_reset(dir: &Path, mut fresh: DiscState, keep: bool) -> io::Result<()> {
+    // The keys held for the old capture go with it: no mux of it will come to release them.
+    crate::server::keysource::forget_rip_keys_under(dir);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == STATE_FILE {

@@ -646,3 +646,63 @@ fn resume_requests_continue_a_partial_sweep_from_its_map() {
         );
     }
 }
+
+// Write the fixture disc's key into the keydb `s` was configured with.
+fn add_key_to_keydb(s: &Scanned) {
+    let fx = crate::ku_fixture::bd_image();
+    let hash = libfreemkv::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash);
+    let k1: String = crate::ku_fixture::K1
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let keydb = s.cfg.read().unwrap().keydb_path.clone().unwrap();
+    std::fs::write(keydb, format!("0x{hash} = KU | U | 1-0x{k1}\n")).unwrap();
+}
+
+// A keydb that gained the disc's key after the scan refused keys the rip: the scan's
+// refusal is not replayed.
+#[test]
+fn a_keydb_updated_after_a_keyless_scan_keys_the_rip() {
+    let _guard = state_lock();
+    let s = scan("keydb-later", true, false, |_| {});
+    assert!(s.row().key_status.starts_with("Missing keys"));
+    add_key_to_keydb(&s);
+    super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
+    let row = s.row();
+    assert_eq!(
+        row.status, "done",
+        "rip failed: {} ({})",
+        row.last_error, row.key_status
+    );
+}
+
+// So does another key source picked in Settings after the scan refused.
+#[test]
+fn a_key_source_changed_after_a_keyless_scan_keys_the_rip() {
+    let _guard = state_lock();
+    let s = scan("source-later", true, true, |c| {
+        c.key_source = "online".into();
+        c.keyserver_url = String::new();
+    });
+    assert!(s.row().key_status.starts_with("Missing keys"));
+    s.cfg.write().unwrap().key_source = "local".into();
+    super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
+    let row = s.row();
+    assert_eq!(
+        row.status, "done",
+        "rip failed: {} ({})",
+        row.last_error, row.key_status
+    );
+}
+
+// With nothing changed the refusal stands: the rip asks no key source again.
+#[test]
+fn an_unchanged_refusal_is_not_asked_again_by_the_rip() {
+    let _guard = state_lock();
+    let s = scan("refusal-stands", true, false, |_| {});
+    super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
+    let row = s.row();
+    assert_eq!(row.status, "error");
+    let log = crate::server::log::get_device_log(&s.device, 200).join("\n");
+    assert!(!log.contains("Re-resolving keys"), "{log}");
+}

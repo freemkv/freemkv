@@ -968,3 +968,22 @@ fn a_live_mux_whose_output_name_is_taken_does_not_deliver() {
     assert_ne!(rip.row.status, "done", "{}", rip.row.last_error);
     assert_ne!(rip.row.status, "ripping");
 }
+
+// A key-service failure is what a keyless capture reports, with its code: a token that
+// cannot be sent (E7036, refused before any network use) is not "no keys were found".
+#[test]
+fn a_keyless_capture_names_the_key_service_failure() {
+    let _guard = state_lock();
+    let rip = synthetic_rip("keyless-token", false, false, |c| {
+        c.capture_without_keys = true;
+        c.key_source = "online".into();
+        c.keyserver_url = "https://localhost:9/decode".into();
+        c.keyserver_secret = "bad token".into();
+    });
+    assert_eq!(rip.row.status, "error");
+    let err = &rip.row.last_error;
+    assert!(
+        err.contains("E7036") && !err.contains("no keys were found"),
+        "{err}"
+    );
+}

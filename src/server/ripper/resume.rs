@@ -554,7 +554,7 @@ fn is_vid_needs_disc(e: &libfreemkv::Error) -> bool {
 }
 
 /// Surface a refused resume open once. E7034 is a hold the mux worker does not retry (the
-/// disc finishes it); a key miss or key-service failure defers like a keyless capture; a
+/// disc finishes it); a key miss or key-source failure defers like a keyless capture; a
 /// sidecar that is corrupt or another disc's is terminal (a retry reads the same map); a
 /// Stop preserves staging; anything else aborts as before.
 fn refuse_resume_open(
@@ -598,6 +598,13 @@ fn refuse_resume_open(
                  preserved; will mux automatically once keys are available.",
             );
             let reason = "Ripped to ISO — forensic keys unavailable, mux deferred.".to_string();
+            defer_status_after_ripping(device, display_name, "", "", reason);
+        }
+        // A key source that failed says so itself: no scan of the image, no probe.
+        e if super::is_key_source_failure_code(e.code()) => {
+            let decode_reach = crate::server::keysource::take_online_decode_reachability();
+            let (log_line, reason) = super::deferred_source_failure_texts(e, decode_reach);
+            log(&log_line);
             defer_status_after_ripping(device, display_name, "", "", reason);
         }
         e if super::is_key_refusal(e) => {
@@ -1592,14 +1599,19 @@ fn resume_remux_within<S>(
         }
     };
     let (staged_keys, from_drive) = resume_staged_keys(device, &iso_path);
-    let halt = super::device_halt(device);
+    // Halt token for /api/stop to cancel through the key resolve and the mux (and every TV
+    // episode mux, which look it up by device). Swapped in carrying a Stop that already
+    // landed on the spawn's token; unregistered when this function returns.
+    let halt = libfreemkv::Halt::new();
+    super::swap_halt_carrying_cancel(device, halt.clone());
+    let _halt_registration = HaltRegistration(device);
     let image = match crate::server::keysource::open_staged_image(
         &cfg_read,
         &iso_path,
         disc,
         &titles,
         staged_keys,
-        halt,
+        Some(halt),
     ) {
         Ok(image) => {
             staging::set_needs_disc(&staging_dir, false);
@@ -1762,12 +1774,6 @@ fn resume_remux_within<S>(
     } else {
         title.size_bytes
     };
-
-    // Halt token for /api/stop to cancel through the mux (and every TV episode mux, which
-    // look it up by device). Swapped in carrying a Stop that already landed on the spawn's
-    // token; unregistered when this function returns.
-    super::swap_halt_carrying_cancel(device, libfreemkv::Halt::new());
-    let _halt_registration = HaltRegistration(device);
 
     super::update_state(
         device,

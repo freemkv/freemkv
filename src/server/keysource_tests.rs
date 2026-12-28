@@ -104,8 +104,12 @@ fn sample_units_are_all_aacs_scrambled() {
         codec_privates: Vec::new(),
     };
 
-    let units = read_encrypted_units(&mut reader, &title, SAMPLE_UNITS);
-    assert_eq!(units.len(), SAMPLE_UNITS, "should collect 4 sample units");
+    let units = read_encrypted_units(&mut reader, &title, libfreemkv::keysource::MIN_SAMPLE_UNITS);
+    assert_eq!(
+        units.len(),
+        libfreemkv::keysource::MIN_SAMPLE_UNITS,
+        "should collect the minimum"
+    );
     for u in &units {
         assert_eq!(u.len(), 6144);
         assert!(
@@ -705,7 +709,9 @@ fn keyserver_url_startup_warning_flags_only_non_https() {
     };
     let w = keyserver_url_startup_warning(&cfg("online", " http://keys.example.org/t0k/d"))
         .expect("http:// must warn");
-    assert!(w.contains("https://") && !w.contains("t0k"), "{w}");
+    assert!(w.contains("https://") && w.contains("Keyserver URL"), "{w}");
+    // The log leaves the machine (support reports): neither the host nor a token in the path.
+    assert!(!w.contains("example.org") && !w.contains("t0k"), "{w}");
     assert!(!w.contains("  "), "no stray whitespace runs: {w:?}");
     assert!(keyserver_url_startup_warning(&cfg("online", "https://k.example.org/d")).is_none());
     assert!(keyserver_url_startup_warning(&cfg("online", "")).is_none());
