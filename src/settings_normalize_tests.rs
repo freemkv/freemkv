@@ -596,3 +596,31 @@ fn a_pasted_key_service_url_and_token_lose_their_stray_characters() {
     let labels: Vec<&str> = sources().iter().map(|k| k.label()).collect();
     assert_eq!(labels, ["keydb", "online"]);
 }
+
+// The key service's address can carry credentials: a dump says only that one is set.
+#[test]
+fn debug_hides_the_key_service_url() {
+    let s = Settings {
+        keyserver_url: "https://keys.example/decode".into(),
+        ..Default::default()
+    };
+    let d = format!("{s:?}");
+    assert!(!d.contains("keys.example"), "{d}");
+    assert!(d.contains("keyserver_url: \"<redacted>\""), "{d}");
+}
+
+// serde's text for a value of the wrong type quotes the value. That text is logged, and an
+// unquoted token is such a value: where it is and what kind of error is enough.
+#[test]
+fn a_settings_type_error_does_not_quote_the_value() {
+    let dir = scratch("quoted-token");
+    let path = dir.join("gui-settings.json");
+    std::fs::write(&path, "{\n\"keyserver_token\": 90210443\n}").unwrap();
+    let (_, outcome) = Settings::load_from(&path);
+    let LoadOutcome::Unreadable { error, .. } = outcome else {
+        panic!("a number is no token")
+    };
+    assert!(!error.contains("90210443"), "{error}");
+    assert!(error.contains("line 2"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -46,11 +46,11 @@ fn explain_localizes_through_the_catalog() {
             "E{code} must render from the catalog, not hard-coded English"
         );
     }
-    // No-key codes that carry runtime data the GUI lacks map to the
-    // argument-free sibling — localized, and with NO leaked placeholder.
-    for code in [7022u16, 8005] {
+    // E7022 names the disc by a hash the GUI lacks: its argument-free sibling.
+    // A keydb that cannot be read is not a missing key, so E8005 keeps its text.
+    for (code, text) in [(7022u16, 7018), (8005, 8005)] {
         let msg = explain(code);
-        assert_eq!(msg, crate::strings::error_message(7018));
+        assert_eq!(msg, crate::strings::error_message(text));
         assert!(!msg.contains('{'), "E{code} leaked a placeholder: {msg}");
     }
     // An unknown code keeps its number for a bug report, no placeholder.

@@ -3686,9 +3686,9 @@ fn test_keyserver(url: &str) -> Cmd {
     }
 }
 
-// The commands are logged with `{:?}`: the token in the key-service test must not show.
+// The commands are logged with `{:?}`: the URL and token in the key-service test must not show.
 #[test]
-fn the_key_service_test_command_hides_its_token() {
+fn the_key_service_test_command_hides_its_url_and_token() {
     let shown = format!(
         "{:?}",
         Cmd::TestKeyserver {
@@ -3696,7 +3696,8 @@ fn the_key_service_test_command_hides_its_token() {
             token: "s3cret-token".into(),
         }
     );
-    assert!(shown.contains("keys.example"), "{shown}");
+    assert!(shown.starts_with("TestKeyserver"), "{shown}");
+    assert!(!shown.contains("keys.example"), "{shown}");
     assert!(!shown.contains("s3cret"), "{shown}");
 }
 
@@ -5866,4 +5867,178 @@ fn the_insert_the_disc_retry_does_not_list_the_drives_itself() {
         .expect("the rip starts, and looks for itself");
     run.cancel.store(true, Ordering::SeqCst);
     assert_eq!(app.page, Page::Progress);
+}
+
+// `iso` opened with `answer` (holding `keys`) as its one key source and every title ticked. The
+// keydb the settings name, beside it, is not there yet.
+fn opened_refused(
+    iso: &std::path::Path,
+    (answer, keys): (crate::ku_fixtures::Answer, &[[u8; 16]]),
+    key_url: &str,
+) -> App {
+    use crate::ku_fixtures::*;
+    let out = iso.with_file_name("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let mut app = App::new();
+    app.output_dir = out.display().to_string();
+    app.format = "Selected titles → MKV".into();
+    app.settings.selection = "All titles".into();
+    app.settings.min_title_secs = "0".into();
+    app.settings.key_source = "keydb, then online".into();
+    app.settings.keydb_path = iso.with_file_name("keydb.cfg").display().to_string();
+    app.settings.keyserver_url = key_url.into();
+    let sources = factory(&[(answer, keys)], &Calls::default());
+    crate::rip_keys::with_sources(sources, || app.open(&iso.display().to_string()));
+    app
+}
+
+// Whether Start asks the sources again rather than repeating Open's refusal. The run is
+// stopped at once.
+fn start_asks(app: &mut App) -> bool {
+    app.start_run();
+    let Some(run) = app.run.take() else {
+        return false;
+    };
+    run.cancel.store(true, Ordering::SeqCst);
+    true
+}
+
+// Open's "no key" answers for the titles it looked up. Fewer titles may all have a key, and a
+// whole-disc output needs other keys, so Start asks for those.
+#[test]
+fn a_refusal_at_open_answers_only_for_the_same_titles_and_output() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1), Some(K1)], 1);
+    let dir = TempDir::new("refusal-scope");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let mut app = opened_refused(&iso, (Answer::Keydb, &[]), "");
+    let log: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    assert!(log.iter().any(|l| l.starts_with("E7022")), "{log:?}");
+    assert_eq!(app.tree.ticked_titles(), vec![0, 1]);
+    assert!(!start_asks(&mut app), "the same question has its answer");
+    let second = (app.tree.arena.iter())
+        .position(|n| n.type_s == "Title" && n.title_idx == 1)
+        .unwrap();
+    app.tree.toggle(second);
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
+    assert!(start_asks(&mut app), "one title of the two");
+
+    let mut app = opened_refused(&iso, (Answer::Keydb, &[]), "");
+    app.format = "Whole disc → decrypted folder".into();
+    assert!(app.effective_format().starts_with("Whole disc"));
+    assert!(start_asks(&mut app), "the whole disc");
+}
+
+// A failure that may pass is no answer: Start asks again after a rate limit, after a service
+// that failed, and when the configured service was never asked.
+#[test]
+fn a_refusal_at_open_that_may_pass_is_asked_again_at_start() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1)], 1);
+    let url = "https://keys.test/decode";
+    for (code, answer, url) in [
+        ("E7030", Answer::RateLimited, ""),
+        ("E7028", Answer::Unavailable, ""),
+        ("E7022", Answer::Keydb, url),
+    ] {
+        let dir = TempDir::new("refusal-may-pass");
+        let iso = fx.write(dir.path(), "disc.iso");
+        let mut app = opened_refused(&iso, (answer, &[]), url);
+        let log: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+        assert!(log.iter().any(|l| l.starts_with(code)), "{code}: {log:?}");
+        assert!(start_asks(&mut app), "{code} was repeated");
+    }
+}
+
+// Updating the keydb in place (the same settings) makes Open's "no key" stale.
+#[test]
+fn a_keydb_updated_after_open_is_asked_at_start() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("refusal-keydb");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let mut app = opened_refused(&iso, (Answer::Keydb, &[]), "");
+    assert!(!start_asks(&mut app), "nothing changed");
+    write_keydb(&fx, &dir.path().join("keydb.cfg"), &K1);
+    assert!(start_asks(&mut app), "the keydb changed");
+}
+
+// A recheck that found the keys ends Open's refusal; one that failed changes nothing.
+#[test]
+fn a_recheck_that_finds_the_keys_clears_the_refusal_of_open() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("refusal-recheck");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let mut app = opened_refused(&iso, (Answer::Keydb, &[]), "");
+    let mut answered = |set, verdict| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.recheck = Some((app.source.clone(), libfreemkv::Halt::new(), rx));
+        tx.send((set, verdict)).unwrap();
+        app.poll_recheck();
+        start_asks(&mut app)
+    };
+    assert!(!answered(None, Err("E7028".into())), "a failed recheck");
+    let scope = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let keys = resolve(&fx, scope, &[(Answer::Keydb, &[K1])], &Calls::default()).unwrap();
+    assert!(answered(Some(keys), Ok(vec![])), "the keys were found");
+}
+
+// "Insert the disc" is an answer of the key sources too: with a keydb or settings that changed
+// since, they are asked first, and the rip needs no drive when they hold the key.
+#[test]
+fn a_changed_keydb_or_setting_clears_the_insert_the_disc_demand() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1)], 1);
+    for keydb in ["keydb.cfg", "another.cfg"] {
+        let dir = TempDir::new("vid-retry-stale");
+        let iso = fx.write(dir.path(), "capture.iso");
+        sidecar(&fx, &iso, true);
+        let mut app = opened_refused(&iso, (Answer::OnlineNeedsVid, &[K1]), "");
+        assert!(app.vid_retry, "Open asks for the disc");
+        let keydb = dir.path().join(keydb);
+        write_keydb(&fx, &keydb, &K1);
+        app.settings.keydb_path = keydb.display().to_string();
+        app.start_run();
+        let run = app.run.clone().expect("the rip started");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !run.finished.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < until, "the rip never finished");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let said = run.lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            *run.outcome.lock().unwrap_or_else(|e| e.into_inner()),
+            crate::engine::RunOutcome::Completed,
+            "{said:?}"
+        );
+        assert_eq!(files_under(&dir.path().join("out")).len(), 1);
+    }
+}
+
+// Scanning a disc and asking for its keys can take minutes, so what a user opens must not hold
+// the window: only a shell's scripted runs may wait for it. A source pin: CI has no window.
+#[test]
+fn the_desktop_shells_open_a_source_in_the_background() {
+    for (shell, src, scripted) in [
+        (
+            "mac.rs",
+            include_str!("mac.rs"),
+            ["a.open(path)", "a.open(&src)"].as_slice(),
+        ),
+        (
+            "windows.rs",
+            include_str!("windows.rs"),
+            ["a.open(path)"].as_slice(),
+        ),
+    ] {
+        assert!(src.contains("a.open_async("), "{shell}");
+        for (n, line) in src.lines().enumerate() {
+            assert!(
+                !line.contains("a.open(") || scripted.iter().any(|s| line.contains(s)),
+                "{shell}:{}: {line}",
+                n + 1
+            );
+        }
+    }
 }

@@ -459,3 +459,82 @@ fn render_extract_reports_a_stop() {
         "{text}"
     );
 }
+
+// The start of the line that says a `--key-url` is left out.
+fn url_rejected() -> String {
+    let line = crate::strings::fmt("error.keyserver_url_rejected", &[("error", "\u{1}")]);
+    line.split('\u{1}').next().unwrap_or_default().to_string()
+}
+
+// A whole-disc output drops a rejected `--key-url` as a title rip does, and says so too.
+#[test]
+fn a_whole_disc_output_warns_about_its_key_flags() {
+    crate::strings::set_locale("en");
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("cov-whole-flags");
+    let source = format!("iso://{}", fx.write(dir.path(), "disc.iso").display());
+    let missing = dir.path().join("no-keydb.cfg").display().to_string();
+    let dest = format!("dir://{}/", dir.path().join("out").display());
+    let a = [
+        "--key-url",
+        "http://127.0.0.1/keys",
+        "--keydb",
+        missing.as_str(),
+    ];
+    let sources = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+    let (code, text) = with_sources(sources, || run_cli(&source, &dest, &a));
+    assert_eq!(code, 0, "a warning, not a failure: {text}");
+    assert_eq!(text.matches(&url_rejected()).count(), 1, "{text}");
+    assert_eq!(text.matches(&missing).count(), 1, "{text}");
+}
+
+// A `--keydb` that names no file reads as an empty keydb, so a rip that then finds no key would
+// blame the disc. The rip goes on: another source may hold the key.
+#[test]
+fn a_keydb_option_that_names_no_file_is_reported() {
+    crate::strings::set_locale("en");
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("cov-no-keydb");
+    let source = format!("iso://{}", fx.write(dir.path(), "disc.iso").display());
+    let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
+    let missing = dir.path().join("no-keydb.cfg").display().to_string();
+    let there = dir.path().join("keydb.cfg").display().to_string();
+    std::fs::write(&there, "").unwrap();
+    for (keydb, said) in [(&missing, 1), (&there, 0)] {
+        let sources = factory(&[(Answer::Keydb, &[K1])], &Calls::default());
+        let a = ["--keydb", keydb.as_str(), "--force"];
+        let (code, text) = with_sources(sources, || run_cli(&source, &dest, &a));
+        assert_eq!(code, 0, "{text}");
+        assert_eq!(text.matches(keydb.as_str()).count(), said, "{text}");
+    }
+}
+
+// A key-service host that does not resolve just now is still asked, so it is not "rejected".
+#[test]
+fn a_key_service_that_does_not_resolve_now_is_not_called_rejected() {
+    let keys = KeyConfig {
+        keydb_path: None,
+        key_url: Some("https://no-such-host.invalid/keys".into()),
+        key_auth: None,
+    };
+    let ((), text) = crate::output::capture(|| warn_ssrf_rejected(&keys, &loud()));
+    assert_eq!(text, "");
+}
+
+// `info -v` says why a lookup failed: a key service that is down is not a disc without a key.
+#[test]
+fn info_shows_the_error_code_of_a_failed_key_lookup() {
+    use libfreemkv::test_util::FakeTransport;
+    crate::strings::set_locale("en");
+    let fx = bd_image(&[Some(K1)], 1);
+    let (t, _fake) = FakeTransport::new();
+    let mut drive = libfreemkv::Drive::from_transport(Box::new(t.with_image(fx.img.image.clone())));
+    let sources = factory(&[(Answer::Unavailable, &[K1])], &Calls::default());
+    let (status, text) = crate::output::capture(|| {
+        with_sources(sources, || {
+            resolve_info_keys(&mut drive, &fx.disc, &None, &loud())
+        })
+    });
+    assert!(status.is_none());
+    assert!(text.lines().any(|l| l.starts_with("E7028 ")), "{text}");
+}

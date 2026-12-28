@@ -566,3 +566,93 @@ fn accept_within(listener: &std::net::TcpListener, limit: Duration) -> Option<st
     }
     None
 }
+
+// Answers `heads` one connection each on 127.0.0.1, then goes away: the port, and the number
+// of requests it got.
+fn serve_each(heads: Vec<Vec<u8>>) -> (u16, std::thread::JoinHandle<usize>) {
+    use std::io::{Read as _, Write as _};
+    let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
+    let port = listener.local_addr().expect("address").port();
+    let server = std::thread::spawn(move || {
+        let mut served = 0;
+        for head in heads {
+            let Some(mut sock) = accept_within(&listener, Duration::from_secs(10)) else {
+                break;
+            };
+            let (mut req, mut byte) = (Vec::new(), [0u8; 1]);
+            while !req.ends_with(b"\r\n\r\n") {
+                match sock.read(&mut byte) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => req.push(byte[0]),
+                }
+            }
+            let _ = sock.write_all(&head);
+            served += 1;
+        }
+        served
+    });
+    (port, server)
+}
+
+// A URL copied from a page or a mail brings white space and a BOM along; the key service's URL
+// is cleaned of them, and so is this one.
+#[test]
+fn a_pasted_keydb_url_is_cleaned() {
+    let ok = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nkeys".to_vec();
+    let (port, server) = serve_each(vec![ok]);
+    let got = fetch(&format!("\u{feff} http://127.0.0.1:{port}/keydb.zip\r\n"));
+    assert_eq!(got.expect("the cleaned URL"), b"keys");
+    assert_eq!(server.join().expect("stub"), 1);
+}
+
+// Endless redirects are their own failure: the server did not answer "HTTP 302" to the user.
+#[test]
+fn a_redirect_loop_is_too_many_redirects() {
+    let hop =
+        b"HTTP/1.1 302 Found\r\nLocation: /k\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    let (port, server) = serve_each(vec![hop.to_vec(); MAX_REDIRECTS + 1]);
+    let e = fetch(&format!("http://127.0.0.1:{port}/k")).unwrap_err();
+    assert!(matches!(e, Error::KeydbTooManyRedirects), "{e:?}");
+    assert_eq!(server.join().expect("stub"), MAX_REDIRECTS + 1);
+}
+
+// Text after the host that is no port makes the URL wrong. Taken as part of the host, it was
+// looked up and reported as a server that does not answer.
+#[test]
+fn an_invalid_port_is_a_bad_url_not_an_unreachable_host() {
+    for (url, named) in [
+        ("http://127.0.0.1:80a/k", "127.0.0.1:80a"),
+        ("http://127.0.0.1:99999/k", "127.0.0.1:99999"),
+        ("http://[::1]:x/k", "[::1]:x"),
+        ("http://[::1]9000/k", "[::1]9000"),
+        ("http://[::1/k", "[::1"),
+    ] {
+        let e = fetch(url).unwrap_err();
+        assert!(
+            matches!(&e, Error::KeydbUnsupportedScheme { scheme } if scheme == named),
+            "{url}: {e:?}"
+        );
+    }
+}
+
+// Credentials with an unencoded `#`, `/` or `?` end the authority early, so the "host" is a
+// piece of the password. It must not reach the log or the error.
+#[test]
+fn unencoded_credentials_never_show_as_the_host() {
+    for url in [
+        "http://user:s3cret#x@0.0.0.0/k",
+        "http://user:s3cret/x@0.0.0.0/k",
+        "http://user:s3cret?x@0.0.0.0/k",
+    ] {
+        assert!(!host_of(url).contains("s3cret"), "{}", host_of(url));
+        let e = fetch(url).unwrap_err();
+        assert!(!format!("{e} {e:?}").contains("s3cret"), "{e:?}");
+    }
+}
+
+// A keydb that `save` accepts must arrive whole: mirrors serve it uncompressed too, some 62 MiB
+// and growing. The number is keysources' own (private) `MAX_KEYDB_BYTES`.
+#[test]
+fn the_download_cap_is_the_size_a_save_accepts() {
+    assert_eq!(MAX_BODY_BYTES, 128 * 1024 * 1024);
+}

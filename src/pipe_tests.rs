@@ -2865,3 +2865,30 @@ fn parsed_flags_never_print_the_key_token() {
         assert!(!shown.contains("s3cret"), "{shown}");
     }
 }
+
+// Nor the key service's address, which can carry credentials: only that one is set.
+#[test]
+fn parsed_flags_never_print_the_key_service_url() {
+    let flags = parse_flags(&v(&["--key-url", "https://keys.example"])).expect("valid flags");
+    let keys = KeyConfig {
+        key_url: flags.key_url.clone(),
+        ..Default::default()
+    };
+    assert_eq!(keys.key_url.as_deref(), Some("https://keys.example"));
+    for shown in [format!("{flags:?}"), format!("{keys:?}")] {
+        assert!(!shown.contains("keys.example"), "{shown}");
+        assert!(shown.contains("key_url: \"<redacted>\""), "{shown}");
+    }
+}
+
+// Value flags take a separate value, so `--key-auth=TOKEN` is an unknown flag: the error names
+// the flag, and the token stays out of the terminal and any log of it.
+#[test]
+fn an_unknown_flag_is_named_without_its_value() {
+    for arg in ["--key-auth=s3cret", "--key-url=https://u:s3cret@h/k"] {
+        let err = parse_flags(&v(&[arg])).unwrap_err();
+        let flag = arg.split('=').next().unwrap();
+        assert!(err.contains(flag), "{err}");
+        assert!(!err.contains("s3cret"), "{err}");
+    }
+}

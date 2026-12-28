@@ -115,12 +115,14 @@ fn removing_the_staging_iso_removes_its_sidecars() {
 // "Local keydb only" leaked disc ciphertext to the configured key service.
 #[test]
 fn key_source_setting_controls_whether_the_online_service_is_used() {
-    let cfg = |src: &str| super::KeyConfig {
-        keydb_path: "/tmp/keydb.cfg".into(),
-        keyserver_url: "https://keys.example/decode".into(),
-        keyserver_token: "t".into(),
-        online_only: src.starts_with("Online"),
-        local_only: src.starts_with("Local"),
+    let cfg = |src: &str| {
+        super::KeyConfig::from_settings(&crate::settings::Settings {
+            key_source: src.into(),
+            keydb_path: "/tmp/keydb.cfg".into(),
+            keyserver_url: "https://keys.example/decode".into(),
+            keyserver_token: "t".into(),
+            ..Default::default()
+        })
     };
 
     let local = super::key_params(&cfg("Local keydb only"));
@@ -143,9 +145,10 @@ fn key_source_setting_controls_whether_the_online_service_is_used() {
     assert!(online.online_only, "Online-only must set online_only");
 }
 
-// Key settings can end up in a log line or a failed assertion: their token cannot.
+// Key settings can end up in a log line or a failed assertion: the key service's URL and token
+// cannot, only that they are set.
 #[test]
-fn key_settings_never_print_the_token() {
+fn key_settings_never_print_the_key_service_or_its_token() {
     let keys = super::KeyConfig {
         keyserver_url: "https://keys.example/decode".into(),
         keyserver_token: "s3cret-token".into(),
@@ -159,7 +162,8 @@ fn key_settings_never_print_the_token() {
         format!("{settings:?}"),
     ] {
         assert!(!shown.contains("s3cret"), "{shown}");
-        assert!(shown.contains("https://keys.example/decode"), "{shown}");
+        assert!(!shown.contains("keys.example"), "{shown}");
+        assert_eq!(shown.matches("<redacted>").count(), 2, "{shown}");
     }
 }
 
@@ -203,6 +207,14 @@ fn a_refusal_says_why_the_key_service_was_not_asked() {
         assert!(line.starts_with("key: online > not asked: "), "{line}");
         assert!(line.contains(why), "{line}");
         assert!(!line.contains("s3cret") && !line.contains("keys.example"));
+    }
+    // Every "no key" verdict, not only the whole disc's.
+    let no_key = libfreemkv::Error::NoDiscKey {
+        disc_hash: String::new(),
+    };
+    for e in [no_key, libfreemkv::Error::FmtsKeyMissing] {
+        let line = super::online_not_asked(&cfg(url, true), Some(&e), &walk(&["keydb"]));
+        assert!(line.is_some_and(|l| l.contains("local keydb only")), "{e}");
     }
     assert_eq!(said(&cfg(url, false), &["keydb", "online"]), None, "asked");
     assert_eq!(said(&cfg("", true), &["keydb"]), None, "no service set up");

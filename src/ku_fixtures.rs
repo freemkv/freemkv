@@ -274,6 +274,8 @@ pub enum Answer {
     KeydbKmNoVid,
     /// An online service that answers with a failure (a 5xx): E7028, not transport class.
     Unavailable,
+    /// An online service that refuses for now (HTTP 429): E7030.
+    RateLimited,
     /// An online service that never answers (transport class: `resolve` retries it, J13).
     Down,
     /// A keydb that answers its first request, then fails to read (E8002, `KeydbInvalid`).
@@ -354,6 +356,9 @@ impl Fake {
         if self.answer == Answer::Slow {
             std::thread::sleep(SLOW_CALL);
         }
+        if self.answer == Answer::RateLimited {
+            return Err(libfreemkv::Error::KeyServiceRateLimited);
+        }
         if matches!(self.answer, Answer::Unavailable | Answer::Down) {
             return Err(libfreemkv::Error::KeyServiceUnavailable);
         }
@@ -370,6 +375,7 @@ impl Fake {
         let keys: Vec<[u8; 16]> = match self.answer {
             Answer::Keydb
             | Answer::Unavailable
+            | Answer::RateLimited
             | Answer::Down
             | Answer::Hang
             | Answer::Trickle

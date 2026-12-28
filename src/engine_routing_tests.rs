@@ -335,7 +335,7 @@ fn every_gui_mux_site_reports_the_streams_it_could_not_deliver() {
     // 1 + 2. The single-file/container conversion (`run_stream`): both the
     //        line it pushes and the summary it returns.
     let stream = slice(
-        "    .map_err(|e| format!(\"convert failed: {e}\"))?;",
+        "let o = stopped_before_output(run_title(&plan, with, sink))",
         "// Whether a demux rip must give each title its own subdirectory.",
     );
     assert!(
@@ -3089,4 +3089,65 @@ fn a_failed_extraction_names_its_figures() {
     let errno = std::io::Error::from_raw_os_error(13);
     let denied = super::extraction_failed(&libfreemkv::Error::DirWriteFailed { errno: Some(13) });
     assert!(denied.contains(&errno.to_string()), "{denied}");
+}
+
+// A failed scan or conversion used to show the bare code ("E6000 scan failed"); it says what
+// the code means, with the library's own detail.
+#[test]
+fn a_failed_scan_and_a_failed_conversion_say_what_went_wrong() {
+    crate::strings::set_locale("en");
+    let dir = scratch_dir("failure-text");
+    std::fs::create_dir_all(&dir).unwrap();
+    // The catalog's text for the code that starts `said`, as far as its first detail may be.
+    let explained = |said: &str| {
+        let digits: String = said
+            .chars()
+            .skip(1)
+            .take_while(char::is_ascii_digit)
+            .collect();
+        let text = crate::strings::error_message(digits.parse().expect(said));
+        let start: String = text.chars().take(12).collect();
+        said.starts_with(&format!("E{digits} {start}"))
+    };
+    let image = dir.join("absent.iso").to_string_lossy().into_owned();
+    let open = super::scan_with_keys(&image, &KeyConfig::default()).unwrap_err();
+    assert!(explained(&open), "Open: {open}");
+    let judged = super::preflight_with_keys(&image, "/tmp", &[0], None).unwrap_err();
+    assert!(explained(&judged), "the preflight: {judged}");
+
+    let (src, out) = (dir.join("clip.mpg"), dir.join("out"));
+    crate::lossy::mpg_source_fixture(&src);
+    let fail = |_: &fe::Plan| -> std::io::Result<libfreemkv::MuxOutcome> {
+        let path = "/keys/keydb.cfg".to_string();
+        Err(std::io::Error::from(libfreemkv::Error::KeydbLoad { path }))
+    };
+    super::TEST_MUX.with(|t| *t.borrow_mut() = Some(Box::new(fail)));
+    let (failed, _) = convert(&src, &out, "Selected titles → MPG", false);
+    super::TEST_MUX.with(|t| *t.borrow_mut() = None);
+    assert_eq!(
+        failed.unwrap_err(),
+        "convert failed: E8005 Cannot load the key database: /keys/keydb.cfg"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// A loose clip whose sources hold no key opens as a refusal only, so the refusal itself says
+// which sources were asked.
+#[test]
+fn a_refused_loose_clip_names_the_sources_it_asked() {
+    use crate::ku_fixtures::{Answer, Calls, TempDir, factory};
+    let dir = TempDir::new("loose-walk");
+    let clip = crate::ku_fixture::write_folder(&crate::ku_fixture::bd_image(), dir.path());
+    let sources = factory(&[(Answer::Online, &[])], &Calls::default());
+    let refused = crate::rip_keys::with_sources(sources, || {
+        let (keys, tok) = (KeyConfig::default(), super::OpenToken::default());
+        super::scan_stream_under(&clip.to_string_lossy(), &keys, &tok)
+    });
+    let said = refused.unwrap_err();
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(lines[0].starts_with("E7022 "), "{said}");
+    assert!(
+        lines.iter().any(|l| l.starts_with("key: online > ")),
+        "{said}"
+    );
 }

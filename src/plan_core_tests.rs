@@ -61,3 +61,19 @@ fn the_key_token_is_never_printed() {
         assert!(!shown.contains("s3cret"), "{shown}");
     }
 }
+
+// Nor the key service's address, which can carry credentials: only that one is set.
+#[test]
+fn the_key_service_url_is_never_printed() {
+    let settings = keys(KeyMode::Both);
+    let flags = CliKeys {
+        key_url: Some("https://keys.example/keys".into()),
+        ..Default::default()
+    };
+    for shown in [format!("{settings:?}"), format!("{flags:?}")] {
+        assert!(!shown.contains("keys.example"), "{shown}");
+        assert!(shown.contains("key_url: \"<redacted>\""), "{shown}");
+    }
+    let unset = format!("{:?}", CliKeys::default());
+    assert!(unset.contains("key_url: \"\""), "{unset}");
+}

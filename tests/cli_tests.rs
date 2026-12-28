@@ -684,3 +684,19 @@ fn presentation_language_is_validated_and_needs_no_scan() {
     );
     assert!(!combined.contains("Opening m2ts://"), "{combined}");
 }
+
+// `--key-auth=TOKEN` is no flag of `info`: the error names the flag, not the token.
+#[test]
+fn info_names_an_unknown_flag_without_its_value() {
+    let s = Scratch::new("info_flag_value");
+    let root = bdmv_folder(&s, "backup");
+    let out = freemkv()
+        .args(["info", &format!("dir://{}", root.display())])
+        .arg("--key-auth=s3cret")
+        .output()
+        .expect("failed to run");
+    let combined = combined_output(&out);
+    assert_eq!(out.status.code(), Some(1), "got: {combined}");
+    assert!(combined.contains("--key-auth"), "got: {combined}");
+    assert!(!combined.contains("s3cret"), "got: {combined}");
+}
