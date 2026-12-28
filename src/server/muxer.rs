@@ -11,6 +11,7 @@ use crate::server::config::Config;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Hand-off marker written by `ripper::rip_disc` after sweep + patch
 /// complete, picked up by this worker on the next tick. Lives at
@@ -302,6 +303,48 @@ fn definitely_absent(path: &str) -> bool {
     )
 }
 
+/// How long a staged image that got no keys waits before the worker asks the key sources again.
+/// The tick is 10 seconds, and each dispatch can be a request to the key service.
+const KEY_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+// A staged image the key sources had nothing for: not dispatched until `until`, unless the key
+// settings or the keydb changed since they were `asked`. Process memory only.
+struct KeyHold {
+    asked: crate::engine::KeySnapshot,
+    until: Instant,
+}
+
+static KEY_HOLDS: Mutex<BTreeMap<std::path::PathBuf, KeyHold>> = Mutex::new(BTreeMap::new());
+
+fn key_holds() -> std::sync::MutexGuard<'static, BTreeMap<std::path::PathBuf, KeyHold>> {
+    KEY_HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn hold_for_keys(dir: &Path, asked: crate::engine::KeySnapshot, until: Instant) {
+    key_holds().insert(dir.to_path_buf(), KeyHold { asked, until });
+}
+
+/// Let the worker ask again for the image under `dir` at its next tick: it has keys now, or it
+/// is another capture.
+pub(crate) fn release_key_hold(dir: &Path) {
+    key_holds().retain(|held, _| !held.starts_with(dir) && !dir.starts_with(held));
+}
+
+// Whether `dir` still waits at `now` for keys it would not get under `cfg`.
+fn waits_for_keys(cfg: &Config, dir: &Path, now: Instant) -> bool {
+    if !key_holds().contains_key(dir) {
+        return false;
+    }
+    // A stat, so taken with no lock held.
+    let current = crate::server::keysource::key_snapshot(cfg);
+    let mut holds = key_holds();
+    let waits = (holds.get(dir)).is_some_and(|h| now < h.until && h.asked == current);
+    if !waits {
+        holds.remove(dir);
+    }
+    waits
+}
+
 /// Worker entry point — spawn from `main` alongside the mover thread.
 ///
 /// A 10-second tick loop: each tick scans the staging dir for `.ripped`
@@ -536,6 +579,11 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         }
         match verdict {
             MuxVerdict::Dispatch => {
+                // No keys a moment ago: the card stays up, and nothing asks for them yet.
+                let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
+                if waits_for_keys(&cfg, &dir, Instant::now()) {
+                    continue;
+                }
                 // Another owner (the rip thread finishing its hand-off) still holds the
                 // job: retry next tick, as every other lease user does, never wait here.
                 if crate::server::ripper::staging::job_lease(&dir)
@@ -619,7 +667,14 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         // A fresh dispatch may produce a new/different error — lift any prior
         // operator dismissal so a genuinely new failure can surface again.
         undismiss(&dir.to_string_lossy());
+        // Taken before the lookup: a change during it makes the worker ask again.
+        let asked = crate::server::keysource::key_snapshot(
+            &cfg_arc.read().unwrap_or_else(|e| e.into_inner()),
+        );
         let outcome = mux_marker(cfg_arc, &dir, &marker);
+        if outcome.failure_retryable {
+            hold_for_keys(&dir, asked, Instant::now() + KEY_RETRY_INTERVAL);
+        }
         if outcome.success {
             clear_error(&dir.to_string_lossy());
             tracing::info!(staging = %dir.display(), title = %title, "mux worker: completed");

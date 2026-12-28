@@ -1739,3 +1739,39 @@ fn the_worker_loop_stops_on_shutdown() {
     crate::server::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
     worker.join().unwrap();
 }
+
+// A staged image without keys is not asked for at every 10-second tick: it waits out the
+// interval, or a change of the key settings or the keydb.
+#[test]
+fn a_keyless_image_waits_before_its_keys_are_asked_for_again() {
+    let t = TempDir::new().unwrap();
+    let keydb = t.path().join("keydb.cfg");
+    std::fs::write(&keydb, b"; empty\n").unwrap();
+    let cfg = Config {
+        key_source: "local".into(),
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let dir = t.path().join("Disc");
+    let now = Instant::now();
+    let hold = || {
+        let asked = crate::server::keysource::key_snapshot(&cfg);
+        hold_for_keys(&dir, asked, now + KEY_RETRY_INTERVAL);
+    };
+    assert!(!waits_for_keys(&cfg, &dir, now), "never asked for");
+    hold();
+    assert!(waits_for_keys(&cfg, &dir, now));
+    assert!(!waits_for_keys(&cfg, &dir, now + KEY_RETRY_INTERVAL));
+    hold();
+    let online = Config {
+        key_source: "online".into(),
+        ..cfg.clone()
+    };
+    assert!(!waits_for_keys(&online, &dir, now), "another key source");
+    hold();
+    release_key_hold(&dir.join("Disc.iso"));
+    assert!(!waits_for_keys(&cfg, &dir, now), "a rip brought its keys");
+    hold();
+    std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
+    assert!(!waits_for_keys(&cfg, &dir, now), "the keydb changed");
+}

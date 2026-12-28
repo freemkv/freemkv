@@ -389,6 +389,7 @@ pub fn rollback_failed_spawn(device: &str, claim_gen: u64) {
 pub(super) struct BankedRefusal {
     pub(super) error: libfreemkv::Error,
     pub(super) asked: crate::engine::KeySnapshot,
+    pub(super) scope: libfreemkv::keys::KeyScope,
 }
 
 // The error alone: the snapshot holds the key service's address.
@@ -401,15 +402,21 @@ impl std::fmt::Debug for BankedRefusal {
 }
 
 impl BankedRefusal {
-    /// Whether the refusal still answers for a rip under `cfg`: the key sources gave it, it is
-    /// not one that may pass (an outage, a rate limit, a keydb that would not load, a Stop, a
-    /// read failure), and neither the key settings nor the keydb file changed since.
-    pub(super) fn stands(&self, cfg: &crate::server::config::Config) -> bool {
+    /// Whether the refusal still answers for a rip of `scope` under `cfg`: the key sources gave
+    /// it for that scope, it is not one that may pass (an outage, a rate limit, a keydb that
+    /// would not load, a Stop, a read failure), and neither the key settings nor the keydb file
+    /// changed since.
+    pub(super) fn stands(
+        &self,
+        cfg: &crate::server::config::Config,
+        scope: &libfreemkv::keys::KeyScope,
+    ) -> bool {
         use libfreemkv::error as c;
         let code = self.error.code();
         (7000..=7999).contains(&code)
             && !c::key_service_may_recover(code)
             && code != c::E_KEY_SERVICE_RATE_LIMITED
+            && self.scope == *scope
             && self.asked == crate::server::keysource::key_snapshot(cfg)
     }
 }

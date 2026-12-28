@@ -2138,7 +2138,17 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     );
     let (keys, key_error) = match keys {
         Ok(set) => (Some(set), None),
-        Err(error) => (None, Some(BankedRefusal { error, asked })),
+        Err(error) => {
+            let scope = key_scope.clone();
+            (
+                None,
+                Some(BankedRefusal {
+                    error,
+                    asked,
+                    scope,
+                }),
+            )
+        }
     };
 
     // Update format from full scan (UHD vs BD now known)
@@ -3381,7 +3391,14 @@ fn rip_disc_inner(
             drop(scan_wd);
             let (keys, key_error) = match keys {
                 Ok(set) => (Some(set), None),
-                Err(error) => (None, Some(BankedRefusal { error, asked })),
+                Err(error) => (
+                    None,
+                    Some(BankedRefusal {
+                        error,
+                        asked,
+                        scope,
+                    }),
+                ),
             };
 
             DriveSession {
@@ -3571,14 +3588,17 @@ fn rip_disc_inner(
     // service actually said instead of failing with a generic "no keys".
     let banked_verdict = session.key_verdict.take();
     let refusal = session.key_error.take();
-    // The scan's refusal answers for this rip only while nothing it rests on has changed.
-    // One this rip was just given is not asked again.
-    let reresolve = seed_needs_reresolve(resume_decode_reach, banked_verdict)
-        || (!resolved_now && refusal.as_ref().is_some_and(|r| !r.stands(&cfg_read)));
-    let mut seed_verdict = rip_seed_verdict(resume_decode_reach, banked_verdict);
     // The rip's key set, resolved once at the scan (KU §2.1). A scope that outgrew the scan's
     // (a title override made it a TV rip) tops up only the titles it lacks.
     let key_scope = rip_key_scope(&disc, &cfg_read, &request);
+    // The scan's refusal answers for this rip only while nothing it rests on has changed.
+    // One this rip was just given for the same scope is not asked again.
+    let stale = refusal.as_ref().is_some_and(|r| match resolved_now {
+        true => r.scope != key_scope,
+        false => !r.stands(&cfg_read, &key_scope),
+    });
+    let reresolve = seed_needs_reresolve(resume_decode_reach, banked_verdict) || stale;
+    let mut seed_verdict = rip_seed_verdict(resume_decode_reach, banked_verdict);
     // The scan's key reads: every resolve below is served what the scan already read.
     let mut key_reads = std::mem::take(&mut session.key_reads);
     // The scan's set when it covers the rip, forensic keys aside (a multipass rip asks for

@@ -507,13 +507,17 @@ fn a_banked_refusal_stands_only_while_nothing_changed() {
     let no_key = || libfreemkv::Error::NoDiscKey {
         disc_hash: "0xabc".into(),
     };
+    let scope = libfreemkv::keys::KeyScope::WholeDisc;
     let refused = |error, cfg: &Config| BankedRefusal {
         error,
         asked: key_snapshot(cfg),
+        scope: libfreemkv::keys::KeyScope::WholeDisc,
     };
     let answer = refused(no_key(), &cfg);
-    assert!(answer.stands(&cfg));
-    assert!(refused(libfreemkv::Error::KeyServiceTokenInvalid, &cfg).stands(&cfg));
+    assert!(answer.stands(&cfg, &scope));
+    let one_title = libfreemkv::keys::KeyScope::Titles(vec![0]);
+    assert!(!answer.stands(&cfg, &one_title), "another output or title");
+    assert!(refused(libfreemkv::Error::KeyServiceTokenInvalid, &cfg).stands(&cfg, &scope));
     for changed in [
         Config {
             keyserver_url: "https://other.example.org/decode".into(),
@@ -525,7 +529,7 @@ fn a_banked_refusal_stands_only_while_nothing_changed() {
         },
         local.clone(),
     ] {
-        assert!(!answer.stands(&changed));
+        assert!(!answer.stands(&changed, &scope));
     }
     for passing in [
         libfreemkv::Error::KeyServiceUnavailable,
@@ -536,13 +540,13 @@ fn a_banked_refusal_stands_only_while_nothing_changed() {
         disc_read_failure(),
     ] {
         let refusal = refused(passing, &cfg);
-        assert!(!refusal.stands(&cfg), "{refusal:?}");
+        assert!(!refusal.stands(&cfg, &scope), "{refusal:?}");
     }
     let answer = refused(no_key(), &local);
-    assert!(answer.stands(&local));
+    assert!(answer.stands(&local, &scope));
     assert!(!format!("{answer:?}").contains("example.org"));
     std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
-    assert!(!answer.stands(&local), "the keydb changed");
+    assert!(!answer.stands(&local, &scope), "the keydb changed");
 }
 
 // A key source failure on the resume path carries its code and status, and promises an
