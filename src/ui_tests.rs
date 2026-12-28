@@ -2378,6 +2378,7 @@ fn every_cmd_the_shells_dispatch_from_a_menu_is_reachable_from_the_layout() {
         Cmd::Settings,
         Cmd::About,
         Cmd::Docs,
+        Cmd::ShowLogFile,
         Cmd::CheckUpdates,
         Cmd::Quit,
     ];
@@ -6154,4 +6155,63 @@ fn a_background_open_of_a_file_is_announced() {
     app.open_async("/nonexistent/some-film.iso");
     let said: Vec<&str> = app.log[before..].iter().map(|l| l.text.as_str()).collect();
     assert!(said.iter().any(|l| l.contains("some-film.iso")), "{said:?}");
+}
+
+// Show Log File: an App whose log file is `path`, at `level` detail.
+fn app_logging_to(path: &std::path::Path, level: &str) -> App {
+    let mut app = App::new();
+    app.save_fn = |_| Ok(());
+    app.log_file = path.to_path_buf();
+    app.settings.log_level = level.into();
+    app
+}
+
+#[test]
+fn show_log_file_reveals_it_and_says_when_nothing_new_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log.txt");
+    std::fs::write(&log, "x").unwrap();
+    let reveal = Effect::Reveal(log.display().to_string());
+    for (level, notices) in [("Debug", 0), ("Verbose", 0), ("Normal", 1), ("Quiet", 1)] {
+        let mut app = app_logging_to(&log, level);
+        let lines = app.log.len();
+        let fx = app.dispatch(Cmd::ShowLogFile);
+        assert!(fx.contains(&reveal), "{level}: {fx:?}");
+        assert_eq!(app.log.len() - lines, notices, "{level}");
+    }
+    assert!(!blocked_while_running(&Cmd::ShowLogFile));
+}
+
+#[test]
+fn show_log_file_without_one_offers_debug_or_says_it_could_not_be_made() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log.txt");
+    let mut app = app_logging_to(&log, "Normal");
+    assert_eq!(app.dispatch(Cmd::ShowLogFile), [Effect::OfferDebugLog]);
+
+    let mut app = app_logging_to(&log, "Debug");
+    assert_eq!(app.dispatch(Cmd::ShowLogFile), [Effect::Redraw]);
+    let said = app.log.last().unwrap().text.clone();
+    assert!(said.contains(&log.display().to_string()), "{said}");
+}
+
+// The open Settings form is what the next commit is read from: it must hold Debug too.
+#[test]
+fn turning_debug_on_saves_it_and_an_open_settings_form_keeps_it() {
+    static SAVED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_logging_to(&dir.path().join("log.txt"), "Normal");
+    app.save_fn = |s| {
+        *SAVED.lock().unwrap() = s.log_level.clone();
+        Ok(())
+    };
+    opened_form(&mut app);
+    app.enable_debug_log();
+    settle_workers(&mut app);
+    assert_eq!(*SAVED.lock().unwrap(), "Debug");
+    let form = app.settings_form().clone();
+    assert_eq!(form.log_level, "Debug");
+    app.dispatch(Cmd::CommitSettings(Box::new(form)));
+    settle_workers(&mut app);
+    assert_eq!(app.settings.log_level, "Debug");
 }

@@ -350,8 +350,10 @@ error, 3 a damaged but usable `disc://` to `iso://` copy, 130 a second Ctrl-C.
 
 ## Getting a debug log (for bug reports)
 
-If something fails or hangs, re-run with `--log-level 3`. The log goes to
-`log.txt` in the current directory, or to the file named by `--log-file`.
+**Desktop app:** choose **Help ▸ Show Log File** (also in **Settings ▸ Advanced**). If there is no log yet, it offers to turn on Debug: accept, repeat what went wrong, and choose it again. The file is `log.txt` in `~/Library/Application Support/freemkv` (macOS), `%LOCALAPPDATA%\freemkv` (Windows) or `$XDG_DATA_HOME/freemkv` (Linux). When it passes 8 MB, the next start keeps it as `log.old.txt` and begins a new one.
+
+**Command line:** no log is written unless you ask. If something fails or hangs, re-run with `--log-level 3`. The log goes to
+`log.txt` in the folder you run the command from, or to the file named by `--log-file`.
 Nothing is written to the terminal, so stdout stays clean for piping.
 `RUST_LOG` overrides `--log-level` if set.
 

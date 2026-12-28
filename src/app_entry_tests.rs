@@ -1,6 +1,6 @@
 use super::{
     GUI_LOG_CAP_BYTES, chosen_language, display_present, gui_source, launch_language,
-    resolved_locale, trim_oversized_log, wants_gui, windowed_candidates,
+    resolved_locale, set_aside_oversized_log, wants_gui, windowed_candidates,
 };
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,7 @@ fn a_diagnostic_log_past_the_cap_is_started_over_not_appended_to() {
 
     // Under the cap: a session's history is worth keeping.
     std::fs::write(&log, vec![b'x'; 64]).unwrap();
-    trim_oversized_log(&log, 128);
+    set_aside_oversized_log(&log, 128);
     assert!(
         log.exists(),
         "a log below the cap must survive — this is the ordinary case"
@@ -63,19 +63,52 @@ fn a_diagnostic_log_past_the_cap_is_started_over_not_appended_to() {
 
     // Past it: started over rather than appended to for another session.
     std::fs::write(&log, vec![b'x'; 129]).unwrap();
-    trim_oversized_log(&log, 128);
+    set_aside_oversized_log(&log, 128);
     assert!(
         !log.exists(),
         "a log past the cap is appended to forever; nothing else rotates \
              or truncates it"
     );
+    assert_eq!(
+        std::fs::metadata(dir.join("log.old.txt")).unwrap().len(),
+        129,
+        "a restart must not erase the log a user is about to send"
+    );
 
     // A log that was never written is not an error.
-    trim_oversized_log(&log, 128);
+    set_aside_oversized_log(&log, 128);
 
     // A zero cap would throw the log away at every startup, capped or not.
     assert_ne!(GUI_LOG_CAP_BYTES, 0);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_windows_log_moves_out_of_the_settings_folder_once() {
+    let dir = std::env::temp_dir().join(format!("fmkv-oldlog-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (old, new) = (dir.join("old.txt"), dir.join("new.txt"));
+    std::fs::write(&old, "before").unwrap();
+    super::adopt_old_log(&old, &new);
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "before");
+    assert!(!old.exists());
+    // A log already in the new place is never replaced, and one path is left alone.
+    std::fs::write(&old, "stray").unwrap();
+    super::adopt_old_log(&old, &new);
+    super::adopt_old_log(&new, &new);
+    assert_eq!(std::fs::read_to_string(&new).unwrap(), "before");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_verbose_and_debug_write_the_log_file() {
+    let writes: Vec<_> = crate::ui::enum_options("log_level")
+        .into_iter()
+        .filter(|(c, _)| super::logs_to_file(c))
+        .map(|(c, _)| c)
+        .collect();
+    assert_eq!(writes, ["Verbose", "Debug"]);
 }
 
 fn argv(rest: &[&str]) -> Vec<String> {

@@ -341,6 +341,7 @@ impl Shell {
                 }
                 Effect::ShowSettings(st) => prefs::show(self, &st, None),
                 Effect::ShowAbout => self.show_about(),
+                Effect::OfferDebugLog => self.offer_debug_log(),
                 Effect::ShowTmdbSearch => tmdb_search::show(self),
                 Effect::StartTicking => self.start_tick(),
                 Effect::StopTicking => {
@@ -644,6 +645,35 @@ impl Shell {
     /// Closing mid-rip must not silently tear the rip down. "Stop & Quit" has
     /// the core cancel and WAIT (bounded) for the worker to put the file down,
     /// then closes; anything else keeps ripping.
+    /// `Effect::OfferDebugLog`: over the Settings window when that is open.
+    fn offer_debug_log(self: &Rc<Self>) {
+        let (title, body, yes) = crate::ui::log_off_question();
+        let parent = match self.prefs.borrow().as_ref() {
+            Some(p) => p.window(),
+            None => self.window.clone().upcast(),
+        };
+        let dlg = adw::MessageDialog::new(Some(&parent), Some(&title), Some(&body));
+        dlg.add_responses(&[
+            ("cancel", &crate::strings::get("gui.btn.cancel")),
+            ("on", &yes),
+        ]);
+        dlg.set_response_appearance("on", adw::ResponseAppearance::Suggested);
+        dlg.set_default_response(Some("on"));
+        dlg.set_close_response("cancel");
+        let me = self.clone();
+        dlg.choose(gio::Cancellable::NONE, move |r| {
+            if r != "on" {
+                return;
+            }
+            let fx = me.app_mut(|a| a.enable_debug_log());
+            me.perform(fx);
+            let form = me.app.borrow().settings_form().clone();
+            if let Some(p) = me.prefs.borrow().as_ref() {
+                p.populate(&form);
+            }
+        });
+    }
+
     fn confirm_quit(self: &Rc<Self>) {
         let g = crate::strings::get;
         let dlg = adw::MessageDialog::new(

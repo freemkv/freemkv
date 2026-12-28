@@ -58,13 +58,16 @@ fn derived_paths_stay_absolute_without_userprofile_or_appdata() {
 
     let profile = std::env::var_os("USERPROFILE");
     let appdata = std::env::var_os("APPDATA");
+    let local = std::env::var_os("LOCALAPPDATA");
     unsafe {
         std::env::remove_var("USERPROFILE");
         std::env::remove_var("APPDATA");
+        std::env::remove_var("LOCALAPPDATA");
     }
 
     let home = super::home_dir();
     let support = super::imp::support_dir();
+    let logs = super::imp::log_dir();
     let dest = super::default_dest_dir();
 
     unsafe {
@@ -74,12 +77,19 @@ fn derived_paths_stay_absolute_without_userprofile_or_appdata() {
         if let Some(v) = appdata {
             std::env::set_var("APPDATA", v);
         }
+        if let Some(v) = local {
+            std::env::set_var("LOCALAPPDATA", v);
+        }
     }
 
     assert!(home.is_absolute(), "home_dir went relative: {home:?}");
     assert!(
         support.is_absolute(),
         "support_dir went relative: {support:?}"
+    );
+    assert!(
+        logs.is_absolute() && logs.ends_with("AppData\\Local\\freemkv"),
+        "log_dir: {logs:?}"
     );
     assert!(
         dest.is_absolute(),

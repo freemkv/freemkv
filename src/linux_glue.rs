@@ -32,6 +32,7 @@ pub const ACTIONS: &[(&str, MenuAction)] = &[
     ("settings", MenuAction::Cmd(Cmd::Settings)),
     ("about", MenuAction::Cmd(Cmd::About)),
     ("docs", MenuAction::Cmd(Cmd::Docs)),
+    ("show-log-file", MenuAction::Cmd(Cmd::ShowLogFile)),
     ("check-updates", MenuAction::Cmd(Cmd::CheckUpdates)),
     ("quit", MenuAction::Cmd(Cmd::Quit)),
 ];

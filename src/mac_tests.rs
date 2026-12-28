@@ -25,6 +25,7 @@ fn the_menu_reaches_every_command_the_core_defines() {
         sel!(onPrefs:),
         sel!(onAbout:),
         sel!(onDocs:),
+        sel!(onShowLogFile:),
         sel!(onCheckUpdates:),
         sel!(onQuit:),
     ];
@@ -51,6 +52,7 @@ fn the_menu_reaches_every_command_the_core_defines() {
         Cmd::Settings,
         Cmd::About,
         Cmd::Docs,
+        Cmd::ShowLogFile,
         Cmd::CheckUpdates,
         Cmd::Quit,
     ] {

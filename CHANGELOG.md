@@ -2,13 +2,24 @@
 
 ## [1.8.15] — UNRELEASED
 
+### Added
+
+- **Show Log File** in the Help menu and in Settings ▸ Advanced opens the folder with the log file selected. When there is none yet, it offers to turn on Debug. (app only: the CLI writes its log where you tell it to, the server shows its own)
+
 ### Changed
 
 - **Ripping an opened ISO starts sooner:** on macOS and Linux the scan made at opening is used while the file is unchanged. (app only: the CLI and the server do not show a disc before the rip)
 - When the key service answers a rip with "not found" (404), the log says whether it accepted the token. (CLI, app, server)
+- **Log detail** applies as soon as it is changed, without a restart. A log over 8 MB is kept as `log.old.txt` when a new one is started; it was deleted. (app only: the CLI and the server have their own logs)
+- **On Windows the log file is in `%LOCALAPPDATA%\freemkv`** now, and no longer in `%APPDATA%`; an existing one is moved there. (app only: the CLI writes to the folder it is run from)
+- The log names the firmware revision and date of the drive. (CLI, app, server)
 
 ### Fixed
 
+- **The Windows app starts again.** The 1.8.14 app, installed or portable, x86_64 or ARM, ended at launch without a message: its icon was lost when it was built, and no window can be made without it. The release build now opens the finished app before it is published, and a failure at launch shows its reason. (app only: the CLI has no window)
+- **Windows without the Visual C++ runtime** can start freemkv: `VCRUNTIME140.dll` is no longer needed. (CLI, app only: the server does not ship for Windows)
+- **The Windows command line opened with a double-click** stays open and says where to get the app. Its window used to close at once. (CLI only: the app opens its own window)
+- **LG and ASUS drives stay unlocked when they refuse the Volume ID.** The unlock was dropped and the disc failed with E7024. The log says why the Volume ID could not be read. (CLI, app, server)
 - **HD DVD: a video file stored in several places on the disc** is decrypted correctly, and video after an unreadable spot is no longer written as garbage when the key information changed there: it is blanked and counted. (CLI, app, server)
 - **A rip refused because no key was found** is not looked up again when Start is pressed with nothing changed. Other titles, another output, a changed key setting, keydb or image file are asked for. (app only: the CLI and the server have their own)
 - **"Capture without keys" with an empty or unusable key service URL** says so, instead of reporting that no key was found. (server only: the setting is the server's)

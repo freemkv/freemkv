@@ -94,6 +94,7 @@ const IDM_DOCS: u16 = 2016;
 const IDM_CHECK_UPDATES: u16 = 2017;
 const IDM_ABOUT: u16 = 2018;
 const IDM_OPEN_FOLDER: u16 = 2019;
+const IDM_SHOW_LOG_FILE: u16 = 2020;
 
 // First command id of a language checklist popup; entry *i* is `+ i`. Well
 // clear of the `IDM_*` block: the checklist uses `TPM::RETURNCMD`, which
@@ -119,6 +120,7 @@ const MENU_CMD_IDS: &[u16] = &[
     IDM_TOGGLE_LOG,
     IDM_CLEAR_LOG,
     IDM_DOCS,
+    IDM_SHOW_LOG_FILE,
     IDM_CHECK_UPDATES,
     IDM_ABOUT,
 ];
@@ -143,6 +145,7 @@ fn cmd_for(id: u16) -> Option<Cmd> {
         IDM_TOGGLE_LOG => Cmd::ToggleLog,
         IDM_CLEAR_LOG => Cmd::ClearLog,
         IDM_DOCS => Cmd::Docs,
+        IDM_SHOW_LOG_FILE => Cmd::ShowLogFile,
         IDM_CHECK_UPDATES => Cmd::CheckUpdates,
         IDM_ABOUT => Cmd::About,
         _ => return None,
@@ -1293,6 +1296,7 @@ fn idm_for_action(action: &crate::ui::MenuAction) -> Option<u16> {
         MenuAction::Cmd(Cmd::ToggleLog) => IDM_TOGGLE_LOG,
         MenuAction::Cmd(Cmd::ClearLog) => IDM_CLEAR_LOG,
         MenuAction::Cmd(Cmd::Docs) => IDM_DOCS,
+        MenuAction::Cmd(Cmd::ShowLogFile) => IDM_SHOW_LOG_FILE,
         MenuAction::Cmd(Cmd::CheckUpdates) => IDM_CHECK_UPDATES,
         MenuAction::Cmd(Cmd::About) => IDM_ABOUT,
         MenuAction::StandardCut | MenuAction::StandardPaste => return None,
@@ -1927,6 +1931,37 @@ impl Shell {
         // The core latches, cancels, and waits (bounded) for the worker to put its output down.
         self.app_mut(|a| a.confirm_quit());
         true
+    }
+
+    // Help ▸ Show Log File and the button in Settings ▸ Advanced. An open Settings form is
+    // committed first, so a Log detail just picked there counts.
+    fn show_log_file(&self) {
+        self.prefs.commit(self, lay::FormCommit::FocusLost);
+        self.act(Cmd::ShowLogFile);
+    }
+
+    // `Effect::OfferDebugLog`: Yes turns Debug on, anything else changes nothing.
+    fn offer_debug_log(&self) {
+        let (title, body, _) = crate::ui::log_off_question();
+        let in_settings = self.prefs.wnd.hwnd().IsWindowVisible();
+        let owner = match in_settings {
+            true => self.prefs.wnd.hwnd(),
+            false => self.wnd.hwnd(),
+        };
+        let answer = owner.MessageBox(
+            &format!("{title}\n\n{body}"),
+            "freemkv",
+            co::MB::YESNO | co::MB::ICONQUESTION,
+        );
+        if answer.map(|a| a != co::DLGID::YES).unwrap_or(true) {
+            return;
+        }
+        let effects = self.app_mut(|a| a.enable_debug_log());
+        self.perform(effects);
+        if in_settings {
+            let form = self.app.borrow().settings_form().clone();
+            self.prefs.populate(&form);
+        }
     }
 
     /// The shell's entire job: hand the command to the core, perform the
@@ -2621,6 +2656,7 @@ impl Shell {
                     let st = self.app.borrow().settings.clone();
                     self.about.show(&st);
                 }
+                Effect::OfferDebugLog => self.offer_debug_log(),
                 Effect::ShowTmdbSearch => {
                     let search = self.app.borrow().view().search;
                     self.tmdb
@@ -3565,6 +3601,7 @@ struct Prefs {
     btn_keydb: gui::Button,
     btn_test: gui::Button,
     btn_test_tmdb: gui::Button,
+    btn_log_file: gui::Button,
     btn_browse_dest: gui::Button,
     btn_browse_keydb: gui::Button,
     btn_ok: gui::Button,
@@ -3774,6 +3811,7 @@ impl Prefs {
             "log_level",
             r.combo("log_level", &g("gui.set.log_detail"), 180),
         ));
+        let btn_log_file = r.button(&crate::ui::show_log_file_label(), 230);
 
         let tab_labels = [
             g("gui.tab.output"),
@@ -3832,6 +3870,7 @@ impl Prefs {
             btn_keydb,
             btn_test,
             btn_test_tmdb,
+            btn_log_file,
             btn_browse_dest,
             btn_browse_keydb,
             btn_ok,
@@ -4331,6 +4370,11 @@ impl Prefs {
             sh.act(Cmd::TestTmdb(me.field_value("tmdb_api_key")));
             Ok(())
         });
+        let sh = shell.clone();
+        self.btn_log_file.on().bn_clicked(move || {
+            sh.show_log_file();
+            Ok(())
+        });
         let me = self.clone();
         let sh = shell.clone();
         self.btn_test.on().bn_clicked(move || {
@@ -4451,6 +4495,7 @@ impl Prefs {
             .hwnd()
             .SetWindowText(&g("gui.set.test_connection"));
         let _ = (self.btn_test_tmdb.hwnd()).SetWindowText(&crate::ui::tmdb_labels().test);
+        let _ = (self.btn_log_file.hwnd()).SetWindowText(&crate::ui::show_log_file_label());
         self.fit_combos();
     }
 }
@@ -5381,7 +5426,23 @@ impl Shell {
 /// which is the only place the window is real and paintable.
 const TIMER_HARNESS: usize = 3;
 
+/// Open the shell. A panic on the way to the window is shown: this image has no console, so it
+/// would otherwise just not start.
 pub fn run() {
+    let Err(panic) = std::panic::catch_unwind(run_shell) else {
+        return;
+    };
+    let why = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("panic");
+    tracing::error!("the app could not start or stopped: {why}");
+    let _ = w::HWND::NULL.MessageBox(why, "freemkv", co::MB::ICONERROR);
+    std::process::exit(101);
+}
+
+fn run_shell() {
     // The gate image has no console, and a panic inside a window procedure aborts the
     // process; the hook leaves the message where the driver prints it.
     if let Ok(dir) = dev_env("FMKV_GATE") {

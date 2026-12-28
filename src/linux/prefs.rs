@@ -375,6 +375,12 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
     f.entry(&a2, "decrypt_threads", &g("gui.set.decrypt_threads"));
     let a3 = group("gui.set.group_logging", None);
     f.combo(&a3, "log_level", &g("gui.set.log_detail"));
+    let log_row = adw::ActionRow::builder()
+        .title(row_title(&crate::ui::show_log_file_label()))
+        .activatable(true)
+        .build();
+    log_row.add_suffix(&gtk::Image::from_icon_name("folder-open-symbolic"));
+    a3.add(&log_row);
     window.add(&page(
         "gui.tab.advanced",
         "preferences-system-symbolic",
@@ -402,6 +408,12 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
     keydb_row.connect_activated(move |_| p.update_keydb(&me));
     let (me, p) = (shell.clone(), prefs.clone());
     test_row.connect_activated(move |_| p.test_keyserver(&me));
+    // The form first, so a Log detail just picked counts.
+    let (me, p) = (shell.clone(), prefs.clone());
+    log_row.connect_activated(move |_| {
+        p.commit(&me);
+        me.act(Cmd::ShowLogFile);
+    });
     let (me, p) = (shell.clone(), prefs.clone());
     tmdb_row.connect_activated(move |_| {
         p.awaiting_tmdb.set(true);
@@ -475,7 +487,11 @@ fn in_entry_row(widget: &gtk::Widget) -> bool {
 }
 
 impl Prefs {
-    fn populate(&self, st: &crate::settings::Settings) {
+    pub(super) fn window(&self) -> gtk::Window {
+        self.window.clone().upcast()
+    }
+
+    pub(super) fn populate(&self, st: &crate::settings::Settings) {
         for (k, r) in &self.entries {
             r.set_text(&st.get(k));
         }

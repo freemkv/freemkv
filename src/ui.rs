@@ -1651,6 +1651,11 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
                     Some(Accel::bare("F1")),
                 ),
                 item(
+                    MenuAction::Cmd(Cmd::ShowLogFile),
+                    show_log_file_label(),
+                    None,
+                ),
+                item(
                     MenuAction::Cmd(Cmd::CheckUpdates),
                     g("gui.menu.check_updates", "Check for Updates…"),
                     None,
@@ -1658,6 +1663,35 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
             ],
         },
     ]
+}
+
+/// Help ▸ Show Log File, and the button in Settings ▸ Advanced.
+pub fn show_log_file_label() -> String {
+    crate::strings::get_or("gui.menu.show_log_file", "Show Log File")
+}
+
+/// What [`Effect::OfferDebugLog`] asks: the title, the text and the "yes" button.
+pub fn log_off_question() -> (String, String, String) {
+    use crate::strings::get_or;
+    (
+        get_or("gui.alert.log_off_title", "There is no log file yet."),
+        get_or(
+            "gui.alert.log_off_body",
+            "freemkv writes one only when Log detail is Verbose or Debug. Turn on Debug now? Then repeat what went wrong and choose Show Log File again.",
+        ),
+        get_or("gui.alert.log_turn_on", "Turn On Debug"),
+    )
+}
+
+// The canonical Log detail [`App::enable_debug_log`] sets.
+const DEBUG_LOG_LEVEL: &str = "Debug";
+
+// A stored Log detail as Settings shows it.
+fn log_level_label(level: &str) -> String {
+    let known = enum_options("log_level")
+        .into_iter()
+        .find(|(c, _)| *c == level);
+    known.map_or_else(|| level.to_string(), |(_, label)| label)
 }
 
 /// Commands that must be unavailable while a rip is in flight. Cancel is
@@ -1681,6 +1715,8 @@ pub fn blocked_while_running(cmd: &Cmd) -> bool {
             // during the one time (mid-rip) someone actually wants to watch it.
             | Cmd::ToggleLog
             | Cmd::ClearLog
+            // Nor does the log file: a rip that hangs is when it is wanted.
+            | Cmd::ShowLogFile
     )
 }
 
@@ -1702,6 +1738,8 @@ pub enum Cmd {
     Invert,
     ClearLog,
     ToggleLog,
+    /// Help ▸ Show Log File and Settings ▸ Advanced: the diagnostic log in the file manager.
+    ShowLogFile,
     Settings,
     About,
     Docs,
@@ -1760,6 +1798,7 @@ impl std::fmt::Debug for Cmd {
             Cmd::Invert => "Invert",
             Cmd::ClearLog => "ClearLog",
             Cmd::ToggleLog => "ToggleLog",
+            Cmd::ShowLogFile => "ShowLogFile",
             Cmd::Settings => "Settings",
             Cmd::About => "About",
             Cmd::Docs => "Docs",
@@ -2411,6 +2450,9 @@ pub enum Effect {
     /// Ask "a rip is in progress — Stop & Quit?". "Stop & Quit" calls
     /// [`App::confirm_quit`] and closes again; anything else keeps ripping.
     ConfirmQuit,
+    /// No log file yet, and Log detail writes none: ask with [`log_off_question`]. "Turn on"
+    /// calls [`App::enable_debug_log`]; anything else changes nothing.
+    OfferDebugLog,
     /// Present the TMDB search window ([`View::search`]).
     ShowTmdbSearch,
     /// Present the about window.
@@ -2756,6 +2798,8 @@ pub struct App {
     recheck: Option<(String, libfreemkv::Halt, std::sync::mpsc::Receiver<Recheck>)>,
     /// The operator chose "Stop & Quit": the close that follows is not asked again.
     quit_confirmed: bool,
+    /// The diagnostic log file [`Cmd::ShowLogFile`] shows — a seam like `save_fn`.
+    log_file: std::path::PathBuf,
     /// The Settings write — a seam so tests never touch the shared settings file.
     save_fn: fn(&Settings) -> Result<(), String>,
     /// Highest unreadable-sector count already announced, so the notice is
@@ -3270,6 +3314,7 @@ impl App {
             write_seq: 0,
             recheck: None,
             quit_confirmed: false,
+            log_file: crate::app_entry::gui_log_path(),
             save_fn: SAVE_SETTINGS,
             reported_bad: 0,
         };
@@ -3450,6 +3495,7 @@ impl App {
                 self.log_hidden = !self.log_hidden;
                 vec![Effect::Redraw]
             }
+            Cmd::ShowLogFile => self.show_log_file(),
             Cmd::Settings => {
                 self.settings_form = self.settings.clone();
                 // A fresh form shows the keydb's own status unless an update is running.
@@ -3513,6 +3559,60 @@ impl App {
         }
     }
 
+    // Show the log file, or say why there is none. An existing one is shown even when nothing
+    // is being written to it, with a line saying so.
+    fn show_log_file(&mut self) -> Vec<Effect> {
+        let writes = crate::app_entry::logs_to_file(&self.settings.log_level);
+        let path = self.log_file.display().to_string();
+        if self.log_file.is_file() {
+            if !writes {
+                let level = log_level_label(&self.settings.log_level);
+                self.say(
+                    LogKind::Notice,
+                    &crate::strings::fmt_or(
+                        "gui.log.log_file_stale",
+                        "Nothing new is written to the log file while Log detail is {level}.",
+                        &[("level", &level)],
+                    ),
+                );
+            }
+            return vec![Effect::Reveal(path), Effect::Redraw];
+        }
+        if !writes {
+            return vec![Effect::OfferDebugLog];
+        }
+        self.say(
+            LogKind::Notice,
+            &crate::strings::fmt_or(
+                "gui.log.log_file_failed",
+                "The log file could not be created: {path}",
+                &[("path", &path)],
+            ),
+        );
+        vec![Effect::Redraw]
+    }
+
+    /// The user answered [`Effect::OfferDebugLog`] with "Turn on": Debug detail from now on,
+    /// saved. An open Settings form must show it (see [`App::settings_form`]), or its next
+    /// commit would put the old value back.
+    pub fn enable_debug_log(&mut self) -> Vec<Effect> {
+        self.settings.log_level = DEBUG_LOG_LEVEL.into();
+        self.settings_form.log_level = DEBUG_LOG_LEVEL.into();
+        crate::app_entry::set_gui_log_level(DEBUG_LOG_LEVEL);
+        let path = self.log_file.display().to_string();
+        self.say(
+            LogKind::Result,
+            &crate::strings::fmt_or(
+                "gui.log.log_file_on",
+                "Log detail is now Debug. The log file is {path}",
+                &[("path", &path)],
+            ),
+        );
+        let mut fx = self.save_settings(false);
+        fx.push(Effect::Redraw);
+        fx
+    }
+
     /// The operator answered [`Effect::ConfirmQuit`] with "Stop & Quit": latch it,
     /// cancel the rip, and wait (bounded by `QUIT_GRACE`) for the worker to put
     /// its output down before the shell lets the process go.
@@ -3562,6 +3662,9 @@ impl App {
         }
         if self.settings == prior && !self.settings_unsaved {
             return vec![Effect::Redraw];
+        }
+        if self.settings.log_level != prior.log_level {
+            crate::app_entry::set_gui_log_level(&self.settings.log_level);
         }
         let mut fx = self.save_settings(true);
         self.tmdb_settings_changed(&prior);

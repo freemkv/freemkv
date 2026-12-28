@@ -109,6 +109,8 @@ fn cmd_for(a: Sel) -> Option<crate::ui::Cmd> {
         Cmd::About
     } else if a == sel!(onDocs:) {
         Cmd::Docs
+    } else if a == sel!(onShowLogFile:) {
+        Cmd::ShowLogFile
     } else if a == sel!(onCheckUpdates:) {
         Cmd::CheckUpdates
     } else if a == sel!(onQuit:) {
@@ -1233,6 +1235,16 @@ define_class!(
             self.act(crate::ui::Cmd::Docs);
         }
 
+        // Help ▸ Show Log File and the button in Settings ▸ Advanced. An open Settings form is
+        // committed first, so a Log detail just picked there counts.
+        #[unsafe(method(onShowLogFile:))]
+        fn on_show_log_file(&self, _s: Option<&AnyObject>) {
+            if self.prefs_visible() {
+                self.commit_prefs();
+            }
+            self.act(crate::ui::Cmd::ShowLogFile);
+        }
+
         #[unsafe(method(onFormat:))]
         fn on_format(&self, _s: Option<&AnyObject>) {
             let Some(p) = self.ivars().fmt_popup.borrow().clone() else {
@@ -1468,6 +1480,29 @@ impl Controller {
         choice
     }
 
+    fn prefs_visible(&self) -> bool {
+        let open = self.ivars().win_prefs.borrow().clone();
+        open.is_some_and(|w| w.isVisible())
+    }
+
+    // `Effect::OfferDebugLog`: the first button turns Debug on, the second changes nothing.
+    fn offer_debug_log(&self, mtm: MainThreadMarker) {
+        let (title, body, yes) = crate::ui::log_off_question();
+        let alert = NSAlert::new(mtm);
+        alert.setMessageText(&NSString::from_str(&title));
+        alert.setInformativeText(&NSString::from_str(&body));
+        alert.addButtonWithTitle(&NSString::from_str(&yes));
+        alert.addButtonWithTitle(&NSString::from_str(&crate::strings::get("gui.btn.cancel")));
+        if alert.runModal() != objc2_app_kit::NSAlertFirstButtonReturn {
+            return;
+        }
+        self.step(|a| a.enable_debug_log());
+        if self.prefs_visible() {
+            let form = self.ivars().app.borrow().settings_form().clone();
+            self.refill_prefs(mtm, &form);
+        }
+    }
+
     // Commit the Settings form without closing it; the core saves only what
     // changed. OK, Enter, leaving a field and the language switch all land here.
     fn commit_prefs(&self) {
@@ -1605,6 +1640,7 @@ impl Controller {
                     w.center();
                     w.makeKeyAndOrderFront(None);
                 }
+                E::OfferDebugLog => self.offer_debug_log(mtm),
                 E::ShowTmdbSearch => self.show_tmdb_search(mtm),
                 E::StartTicking => self.start_tick(),
                 E::StopTicking => {
@@ -2541,6 +2577,7 @@ fn selector_for_action(action: &crate::ui::MenuAction) -> Option<(Sel, bool)> {
         MenuAction::Cmd(Cmd::Settings) => (sel!(onPrefs:), true),
         MenuAction::Cmd(Cmd::About) => (sel!(onAbout:), true),
         MenuAction::Cmd(Cmd::Docs) => (sel!(onDocs:), true),
+        MenuAction::Cmd(Cmd::ShowLogFile) => (sel!(onShowLogFile:), true),
         MenuAction::Cmd(Cmd::CheckUpdates) => (sel!(onCheckUpdates:), true),
         MenuAction::Cmd(Cmd::Quit) => (sel!(onQuit:), true),
         MenuAction::StandardCut => (sel!(cut:), false),
@@ -4536,6 +4573,13 @@ fn build_prefs(
         "log_level",
         &crate::strings::get("gui.set.log_detail"),
         160.0,
+    );
+    t.button(
+        mtm,
+        &crate::ui::show_log_file_label(),
+        c,
+        sel!(onShowLogFile:),
+        230.0,
     );
     add_tab(&crate::strings::get("gui.tab.advanced"), t);
 

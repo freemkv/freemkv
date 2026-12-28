@@ -241,6 +241,8 @@ pub fn run(args: Vec<String>) {
         // `freemkv; echo $?` sees a failure. Explicit `help`/`--help`/`-h`
         // still exits 0 (handled below).
         usage();
+        #[cfg(windows)]
+        hold_own_console();
         exit(2);
     }
 
@@ -756,6 +758,27 @@ const TRACK_SINK_URL_LINES: &[(&str, &str)] = &[
         "  fvi://file.fvi           Per-frame video index",
     ),
 ];
+
+// Started by a double-click, the console is this process's own and closes with it: say where the
+// app is, and leave the text up until Enter. In a user's shell this does nothing.
+#[cfg(windows)]
+fn hold_own_console() {
+    use std::io::IsTerminal;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+    }
+    let mut pids = [0u32; 2];
+    // SAFETY: `pids` has room for the two ids the call is told it may write.
+    let attached = unsafe { GetConsoleProcessList(pids.as_mut_ptr(), 2) };
+    if attached != 1 || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return;
+    }
+    println!();
+    println!("{}", crate::strings::get("error.gui_not_in_build"));
+    println!("{}", crate::strings::get("usage.close_window"));
+    let _ = std::io::stdin().read_line(&mut String::new());
+}
 
 fn usage() {
     println!("freemkv {}", env!("CARGO_PKG_VERSION"));

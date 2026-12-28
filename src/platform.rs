@@ -44,6 +44,19 @@ pub fn support_dir() -> std::path::PathBuf {
     }
 }
 
+/// Where the desktop app writes its log file: [`support_dir`], except on Windows, where a log
+/// belongs in `%LOCALAPPDATA%` (`%APPDATA%` roams between PCs).
+pub fn log_dir() -> std::path::PathBuf {
+    #[cfg(any(test, not(windows)))]
+    {
+        support_dir()
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        imp::log_dir()
+    }
+}
+
 /// The default output folder offered for rips — the OS's own video folder.
 pub fn default_dest_dir() -> std::path::PathBuf {
     imp::default_dest_dir()
@@ -239,6 +252,15 @@ mod imp {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| home_dir().join("AppData").join("Roaming"))
+            .join("freemkv")
+    }
+
+    /// `%LOCALAPPDATA%\freemkv`, with the same fallback as [`support_dir`].
+    pub fn log_dir() -> PathBuf {
+        std::env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home_dir().join("AppData").join("Local"))
             .join("freemkv")
     }
 

@@ -178,19 +178,49 @@ pub fn resolved_locale(
     }
 }
 
-/// The GUI's diagnostic log, in the app-support dir.
+/// The GUI's diagnostic log, in the app's log folder.
 const GUI_LOG_NAME: &str = "log.txt";
+
+/// What an oversized log is kept as when a new one is started.
+const GUI_OLD_LOG_NAME: &str = "log.old.txt";
 
 // How large that log may already be at startup before it is started over. `rolling::never`
 // never rotates on its own.
 const GUI_LOG_CAP_BYTES: u64 = 8 * 1024 * 1024;
 
+/// The log file the desktop app writes at [`logs_to_file`] detail.
+pub fn gui_log_path() -> std::path::PathBuf {
+    crate::platform::log_dir().join(GUI_LOG_NAME)
+}
+
+// The trace level a Settings ▸ Log detail value writes to the file; `None` writes none.
+fn file_log_level(log_level: &str) -> Option<&'static str> {
+    match log_level {
+        "Debug" => Some("trace"),
+        "Verbose" => Some("debug"),
+        _ => None,
+    }
+}
+
+/// Whether this Log detail writes the log file: only "Verbose" and "Debug" do.
+pub fn logs_to_file(log_level: &str) -> bool {
+    file_log_level(log_level).is_some()
+}
+
 // Start a fresh diagnostic log when the existing one has already grown past `cap`, instead of
-// appending to it for another session. Best-effort: a log that can't be removed must not stop
-// the app.
-fn trim_oversized_log(path: &std::path::Path, cap: u64) {
+// appending to it for another session. The old one is kept beside it, so a restart never
+// erases what a user is about to send. Best-effort: it must not stop the app.
+fn set_aside_oversized_log(path: &std::path::Path, cap: u64) {
     if std::fs::metadata(path).is_ok_and(|m| m.len() > cap) {
-        let _ = std::fs::remove_file(path);
+        let _ = std::fs::rename(path, path.with_file_name(GUI_OLD_LOG_NAME));
+    }
+}
+
+// Before 1.8.15 Windows kept the log beside the settings, in `%APPDATA%`: move it along, so
+// the file a user finds is the one being written.
+fn adopt_old_log(old: &std::path::Path, new: &std::path::Path) {
+    if old != new && old.is_file() && !new.exists() {
+        let _ = std::fs::rename(old, new);
     }
 }
 
@@ -203,42 +233,89 @@ fn open_gui_log(dir: &std::path::Path) -> Option<tracing_appender::rolling::Roll
         .ok()
 }
 
-/// Diagnostic-log guard for the GUI (keeps the non-blocking writer alive).
-static GUI_LOG_GUARD: std::sync::OnceLock<tracing_appender::non_blocking::WorkerGuard> =
-    std::sync::OnceLock::new();
+type GuiLogFile = (
+    tracing_appender::non_blocking::NonBlocking,
+    tracing_appender::non_blocking::WorkerGuard,
+);
 
-/// Install a file tracing subscriber from the GUI's log settings. Only "Verbose"
-/// or the "Log debug messages" toggle turn it on (mapping to debug / trace);
-/// Quiet and Normal install nothing, exactly like the CLI's common path. The log
-/// is written to `log.txt` in the app-support dir, never the terminal.
+/// The open log file and its writer's guard. Opened by the first Log detail that writes one, so
+/// Quiet and Normal never create it.
+static GUI_LOG_FILE: std::sync::OnceLock<GuiLogFile> = std::sync::OnceLock::new();
+
+/// The installed subscriber's filter, changed live by [`set_gui_log_level`].
+static GUI_LOG_FILTER: std::sync::OnceLock<
+    tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
+> = std::sync::OnceLock::new();
+
+// Open the log file unless it already is; `false` when it cannot be.
+fn ensure_gui_log_file() -> bool {
+    if GUI_LOG_FILE.get().is_some() {
+        return true;
+    }
+    let path = gui_log_path();
+    let Some(dir) = path.parent() else {
+        return false;
+    };
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    adopt_old_log(&crate::settings::support_dir().join(GUI_LOG_NAME), &path);
+    set_aside_oversized_log(&path, GUI_LOG_CAP_BYTES);
+    let Some(file) = open_gui_log(dir) else {
+        return false;
+    };
+    let _ = GUI_LOG_FILE.set(tracing_appender::non_blocking(file));
+    true
+}
+
+/// Install the GUI's tracing subscriber and apply the saved Log detail. Only "Verbose" and
+/// "Debug" write (as debug / trace), to [`gui_log_path`] and never the terminal; Quiet and
+/// Normal record nothing and create no file, exactly like the CLI's common path.
 pub fn init_gui_logging(log_level: &str) {
+    use tracing_subscriber::fmt::writer::OptionalWriter;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
-    use tracing_subscriber::{EnvFilter, fmt};
+    use tracing_subscriber::{EnvFilter, fmt, reload};
 
-    let level = match log_level {
-        "Debug" => "trace",
-        "Verbose" => "debug",
-        // Quiet / Normal: no diagnostic file log.
-        _ => return,
+    let (filter, handle) = reload::Layer::new(EnvFilter::new("off"));
+    let writer = || match GUI_LOG_FILE.get() {
+        Some((file, _)) => OptionalWriter::some(file.clone()),
+        None => OptionalWriter::none(),
     };
-
-    let dir = crate::settings::support_dir();
-    if std::fs::create_dir_all(&dir).is_err() {
+    // try_init: never panic if a subscriber somehow already exists.
+    let installed = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_ansi(false).with_writer(writer))
+        .try_init();
+    if installed.is_err() {
         return;
     }
-    trim_oversized_log(&dir.join(GUI_LOG_NAME), GUI_LOG_CAP_BYTES);
-    let Some(file_appender) = open_gui_log(&dir) else {
+    let _ = GUI_LOG_FILTER.set(handle);
+    apply_gui_log_level(log_level, "freemkv started");
+}
+
+/// Apply a Log detail at once, without a restart. Does nothing where no GUI subscriber is
+/// installed (the CLI, the server, tests).
+pub fn set_gui_log_level(log_level: &str) {
+    apply_gui_log_level(log_level, "log detail changed");
+}
+
+fn apply_gui_log_level(log_level: &str, what: &str) {
+    let Some(filter) = GUI_LOG_FILTER.get() else {
         return;
     };
-    let (nb, guard) = tracing_appender::non_blocking(file_appender);
-    let _ = GUI_LOG_GUARD.set(guard);
-    let filter = EnvFilter::new(format!("error,freemkv={level},libfreemkv={level}"));
-    // try_init: never panic if a subscriber somehow already exists.
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_ansi(false).with_writer(nb))
-        .try_init();
+    let directives = match file_log_level(log_level) {
+        Some(level) if ensure_gui_log_file() => {
+            format!("error,freemkv={level},libfreemkv={level}")
+        }
+        _ => "off".to_string(),
+    };
+    if filter
+        .reload(tracing_subscriber::EnvFilter::new(directives))
+        .is_err()
+    {
+        return;
+    }
     // A log sent with a report must say which build wrote it.
     tracing::info!(
         target: "freemkv::app",
@@ -246,7 +323,7 @@ pub fn init_gui_logging(log_level: &str) {
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
         log_level,
-        "freemkv started"
+        "{what}"
     );
 }
 
