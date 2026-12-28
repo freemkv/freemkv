@@ -6081,6 +6081,66 @@ fn fewer_titles_than_needed_the_disc_are_asked_without_it() {
     );
 }
 
+// Start, and wait for the run it began to end; false when Start refused by itself.
+fn run_to_end(app: &mut App) -> bool {
+    app.start_run();
+    if app.run.is_none() {
+        return false;
+    }
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while app.run.is_some() {
+        assert!(std::time::Instant::now() < until, "the rip never finished");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.tick();
+    }
+    true
+}
+
+// A rip that itself ends in "no key" has its answer too: the same Start repeats it. Other
+// titles, another output, a changed keydb or a changed source file are asked for.
+#[test]
+fn a_run_refused_for_a_missing_key_is_not_asked_again_unchanged() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1), Some(K1)], 1);
+    let dir = TempDir::new("refusal-run");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let keydb = dir.path().join("keydb.cfg");
+    // A real keydb that lists another disc only.
+    write_keydb(&bd_image(&[Some(K2)], 2), &keydb, &K2);
+    let mut app = opened_refused(&iso, (Answer::Keydb, &[]), "");
+    let second = (app.tree.arena.iter())
+        .position(|n| n.type_s == "Title" && n.title_idx == 1)
+        .unwrap();
+    app.tree.toggle(second);
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
+    assert!(run_to_end(&mut app), "one title of the two");
+    assert_eq!(app.result_outcome, crate::engine::RunOutcome::Failed);
+    let answer = app.result_summary.clone();
+    assert!(answer.starts_with("E7022"), "{answer}");
+    assert!(!start_asks(&mut app), "the run's question has its answer");
+    assert_eq!(app.log.last().map(|l| l.text.clone()), Some(answer));
+    app.tree.toggle(second);
+    assert_eq!(app.tree.ticked_titles(), vec![0, 1]);
+    assert!(!start_asks(&mut app), "Open's answer stands beside it");
+
+    app.format = "Whole disc → decrypted folder".into();
+    assert!(run_to_end(&mut app), "the whole disc");
+    assert_eq!(app.result_outcome, crate::engine::RunOutcome::Failed);
+    assert!(!start_asks(&mut app), "the whole disc has its answer");
+
+    // The same name, another file, then the first one again.
+    let written = std::fs::metadata(&iso).unwrap().modified().unwrap();
+    std::fs::write(&iso, &bd_image(&[Some(K1); 3], 1).img.image).unwrap();
+    assert!(start_asks(&mut app), "the image changed");
+    fx.write(dir.path(), "disc.iso");
+    let file = std::fs::File::options().write(true).open(&iso).unwrap();
+    file.set_modified(written).unwrap();
+    drop(file);
+    assert!(!start_asks(&mut app), "the image is the refused one");
+    write_keydb(&fx, &keydb, &K1);
+    assert!(start_asks(&mut app), "the keydb changed");
+}
+
 // A path's open runs in the background: the log says so at once, since the page does not change
 // until the scan and the key lookup are done.
 #[test]
