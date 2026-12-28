@@ -6042,3 +6042,47 @@ fn the_desktop_shells_open_a_source_in_the_background() {
         }
     }
 }
+
+// "Insert the disc" answers for the titles that raised it, and for more: fewer titles, or titles
+// after a whole-disc output, may have a key that needs no Volume ID, so the sources come first.
+#[test]
+fn fewer_titles_than_needed_the_disc_are_asked_without_it() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1), Some(K2)], 1);
+    let dir = TempDir::new("vid-retry-fewer");
+    let iso = fx.write(dir.path(), "capture.iso");
+    sidecar(&fx, &iso, true);
+    // Written before Open, so nothing but the ticks changes.
+    write_keydb(&fx, &iso.with_file_name("keydb.cfg"), &K1);
+    let mut app = opened_refused(&iso, (Answer::OnlineNeedsVid, &[K1, K2]), "");
+    assert!(app.vid_retry, "Open asks for the disc");
+    let second = (app.tree.arena.iter())
+        .position(|n| n.type_s == "Title" && n.title_idx == 1)
+        .unwrap();
+    app.tree.toggle(second);
+    assert_eq!(app.tree.ticked_titles(), vec![0]);
+    app.start_run();
+    let run = app.run.clone().expect("the rip started");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !run.finished.load(Ordering::Acquire) {
+        assert!(std::time::Instant::now() < until, "the rip never finished");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let said = run.lines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    assert_eq!(
+        *run.outcome.lock().unwrap_or_else(|e| e.into_inner()),
+        crate::engine::RunOutcome::Completed,
+        "{said:?}"
+    );
+}
+
+// A path's open runs in the background: the log says so at once, since the page does not change
+// until the scan and the key lookup are done.
+#[test]
+fn a_background_open_of_a_file_is_announced() {
+    let mut app = App::new();
+    let before = app.log.len();
+    app.open_async("/nonexistent/some-film.iso");
+    let said: Vec<&str> = app.log[before..].iter().map(|l| l.text.as_str()).collect();
+    assert!(said.iter().any(|l| l.contains("some-film.iso")), "{said:?}");
+}
