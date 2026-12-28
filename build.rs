@@ -77,7 +77,30 @@ fn main() {
         manifest.display()
     );
 
+    link_vcruntime_statically();
     emit_icon_res();
+}
+
+/// Link Visual C++'s runtime into the executables, and take only the C runtime (part of Windows
+/// 10 and later) from the system: a clean PC has no `VCRUNTIME140.dll`, and Windows then refuses
+/// to start the program. Microsoft calls this the hybrid CRT. The full `crt-static` would need
+/// RUSTFLAGS, which the release build refuses.
+fn link_vcruntime_statically() {
+    for lib in [
+        "msvcrt",
+        "msvcrtd",
+        "libcmtd",
+        "vcruntime",
+        "vcruntimed",
+        "libvcruntimed",
+        "libucrt",
+        "libucrtd",
+    ] {
+        println!("cargo:rustc-link-arg-bins=/NODEFAULTLIB:{lib}.lib");
+    }
+    for lib in ["libcmt", "libvcruntime", "ucrt"] {
+        println!("cargo:rustc-link-arg-bins=/DEFAULTLIB:{lib}.lib");
+    }
 }
 
 /// Translate `res/freemkv.ico` into a `.res` file in `OUT_DIR` and hand it to
@@ -116,12 +139,14 @@ fn emit_icon_res() {
     let mut res = Vec::new();
     // Every .res opens with a null entry (type 0, name 0, no payload) that
     // marks the file as 32-bit format; `cvtres` rejects the file without it.
-    // Written literally rather than via `push_res_entry` because rc.exe emits
-    // it fully zeroed — including the language field, which every *real* entry
-    // sets to en-US.
+    // Type and name are ordinals (0xFFFF, 0) as rc.exe writes them: LLVM's linker
+    // knows a .res by that marker and drops one without it, with no error. The app
+    // then has no icon, and it cannot open its window without one (1.8.14).
     res.extend_from_slice(&0u32.to_le_bytes()); // data size
     res.extend_from_slice(&32u32.to_le_bytes()); // header size
-    res.resize(32, 0); // type, name and the trailing fields: all zero
+    res.extend_from_slice(&[0xFF, 0xFF, 0, 0]); // type
+    res.extend_from_slice(&[0xFF, 0xFF, 0, 0]); // name
+    res.resize(32, 0); // the trailing fields
 
     // GRPICONDIR: the same 6-byte preamble as the file, then one 14-byte entry
     // per image — identical to the file's 16-byte entry except the trailing
