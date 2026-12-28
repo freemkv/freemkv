@@ -1,0 +1,104 @@
+{
+  "container_only": {
+    "a1_dvd.mkv": {
+      "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+      "candidate": "9181f58b72937fcf430f0303e538ce80b0d1fe950b43a8fab188010ef411e684"
+    },
+    "a1_mpg.mkv": {
+      "baseline": "bc8c723e895bca687341834c637cf2deff8f5db4928d1fcade07617d6312aa1a",
+      "candidate": "1e8883ec9ab7336bc57f472b1d05894e421c2da7887023ae46eb062fc9ec9fca"
+    },
+    "a3_adts.mkv": {
+      "baseline": "dbc6a9864a521d2a0a115599f4872467f4449e46002c2a1d81a28f4adbb7ce84",
+      "candidate": "020595d43377ac3cb53199b796377b44a6b46f9cf3a45f12e8ba0335842f8bd8"
+    },
+    "a4_lpcm.mkv": {
+      "baseline": "24a85dda853c3eedf4fcfb21de14c40d96ff39d25b9907eca559cfe84a1136a9",
+      "candidate": "f1087ca09f5595413de04d84c808db0df72a6de7360bda46ecf99c14aafbf99e"
+    },
+    "a6_damaged.mkv": {
+      "baseline": "724dd7d2a43c82e01e61ccef7b1e041c88be16e1788d47940eda514e9fc08772",
+      "candidate": "243dd899cb43136c3237b5469b36658bf5b2a98f1c84abb2eb69d0ab63b6af43"
+    },
+    "a8_adts_pipe.mkv": {
+      "baseline": "b5f478ed5b4fed0fe2ce5f03f65e86e3c16dcd7080ee5f22af6dc5e4026ec5b1",
+      "candidate": "77ed1829863d7d4c0066e749086a9b6e3d29e003ac8ca8e5923945fa025d2c90"
+    },
+    "a8_lpcm_pipe.mkv": {
+      "baseline": "24a85dda853c3eedf4fcfb21de14c40d96ff39d25b9907eca559cfe84a1136a9",
+      "candidate": "f1087ca09f5595413de04d84c808db0df72a6de7360bda46ecf99c14aafbf99e"
+    },
+    "bd.mkv": {
+      "baseline": "3da3f797d78c959664f7177c95b3a1fd40fb94555a9baa1c227122691eb26abc",
+      "candidate": "9483a5a9bba1377b974de2ed39633b8285e6c66412cf75a228b5988154ac265d"
+    },
+    "dir_t2.mkv": {
+      "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+      "candidate": "9181f58b72937fcf430f0303e538ce80b0d1fe950b43a8fab188010ef411e684"
+    },
+    "dvd.mkv": {
+      "baseline": "11eef771ad1c7746f3e050dce0e9e4d3535ae1173a9a53868f5bf36c903b9d03",
+      "candidate": "96d49fb8d8f8f8c31f27d4e73ce48d2ab71ad2ccaa4ba4cecb3f1c3fa103186e"
+    },
+    "iso_t2.mkv": {
+      "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+      "candidate": "9181f58b72937fcf430f0303e538ce80b0d1fe950b43a8fab188010ef411e684"
+    },
+    "rt_stdio.mkv": {
+      "baseline": "c4a49816a2385a5d53e8b70d0b9bf67fda5901a4479fbc84bf615cbf194e728e",
+      "candidate": "e42bfc44992d3b31b796fc94f2ae108a174f5ab64da57567a4100e5daf115ab1"
+    },
+    "rtsrc.mkv": {
+      "baseline": "c8f4f7158f47ad897754915b11b46d5069cf3f6e27e12131852170bcc1a4e86c",
+      "candidate": "cff02de921aabdaadac566c9ce1d168d0fcc1ac759029819eb720593ac6e0065"
+    },
+    "sel_aeng.mkv": {
+      "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+      "candidate": "9181f58b72937fcf430f0303e538ce80b0d1fe950b43a8fab188010ef411e684"
+    },
+    "sel_anone.mkv": {
+      "baseline": "c53c87e4ee399ba06f1b29d2cf8b5a11f3b5d0c5e99ba9dff21f9ac80c2524a6",
+      "candidate": "e14aa9e99d2942f20aac1db6a3ff9101ebd29ac9a006c4e22b5159978a7bc717"
+    },
+    "sel_multi_t3.mkv": {
+      "baseline": "e63789626ec62737bb374fb2527163a05498f4987e8de3f12f16f00c2874f81f",
+      "candidate": "42dc4424f55d38be69ce3a118061a651d5784f29233abafa3d808e3e3f0ea3e1"
+    },
+    "sel_multi_t4.mkv": {
+      "baseline": "e259aa2bbaca2fa214bbc1b4c4f0a84f81b17b2b629142c724e91310cc8ee233",
+      "candidate": "0d6477d8c7638b31fa442a5b5891c5beeac2319d4905c4f827c2551058e6c18a"
+    },
+    "sel_seng.mkv": {
+      "baseline": "e9dc0098e235bf0945f4b90f13140146917700666710676849d95986a501512a",
+      "candidate": "aec9dcb1d8d5384d2e4597159460758ff5ea82b23d6c0750e9ed8dd8d9ba681f"
+    },
+    "sel_snone.mkv": {
+      "baseline": "c8f4f7158f47ad897754915b11b46d5069cf3f6e27e12131852170bcc1a4e86c",
+      "candidate": "cff02de921aabdaadac566c9ce1d168d0fcc1ac759029819eb720593ac6e0065"
+    },
+    "sel_sspa.mkv": {
+      "baseline": "9d2fc67a01ea1400c78b61f65952210b7b9b65ca72bd2715701fe97fa33011b8",
+      "candidate": "706194eca528bd4039fe6c6f39e0a472253757e788bef63965558ed3bda33fcb"
+    },
+    "uhd.mkv": {
+      "baseline": "1b9104806c44b4bed8bf06ae2f7e6b605b3a3e3ea46eff5579540cbb551204d9",
+      "candidate": "d8359dd9a26fca508a1bbf4f8dabac978465ac8ed5c2ade830c4b8d559017c3b"
+    }
+  },
+  "differences": {
+    "hddvd.mkv": {
+      "baseline": {
+        "bytes": 10891923572,
+        "content_timing_sha256": "c6877e1d4973593ef04547527cde18e67118849a68703edd6274114977ff5e27",
+        "sha256": "e854fb375c0ebc86304b388abacb8bc00e7718691058f6935c60bed433bd4042"
+      },
+      "candidate": {
+        "bytes": 10891923455,
+        "content_timing_sha256": "3488c89881e32718946aa5b908276c6984c1c4439fbcc8e00a25b03bdd4ebc5d",
+        "sha256": "4e1555274fbc594e273c183c6398f928f668f0065522012dad917b7568338ee5"
+      }
+    }
+  },
+  "stale_exceptions": [],
+  "unexpected": []
+}
