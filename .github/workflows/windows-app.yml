@@ -229,6 +229,7 @@ jobs:
           Write-Output "freemkv.com --version => $out"
           if ("$out" -notmatch [regex]::Escape($ver)) { throw "freemkv.com --version does not report $ver" }
           if (-not (Test-Path "$a-setup.exe")) { throw "$a-setup.exe was not built" }
+          ./freemkv/packaging/windows/opens-window.ps1 -Exe (Resolve-Path stage/freemkv.exe).Path
 
       # Round-trip the installer: files, shortcut and PATH land; uninstall
       # removes them and leaves the user's other PATH entries intact.
@@ -266,6 +267,7 @@ jobs:
           if ($bare -ne "$dir\freemkv.com") { throw "bare 'freemkv' resolves to $bare, want $dir\freemkv.com" }
           freemkv --version
           if ($LASTEXITCODE -ne 0) { throw "bare freemkv --version exited $LASTEXITCODE" }
+          ./freemkv/packaging/windows/opens-window.ps1 -Exe "$dir\freemkv.exe"
           Start-Process -Wait "$dir\unins000.exe" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
           # The uninstaller relaunches itself from %TEMP%, so -Wait can return early.
           $done = { -not (Test-Path "$dir\freemkv.exe") -and ((& $userPath) -split ';' -notcontains $dir) }
