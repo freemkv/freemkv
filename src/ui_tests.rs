@@ -1142,7 +1142,12 @@ fn explicit_async_open_reports_failure_on_tick() {
     let fx = app.open_async("/nonexistent/freemkv-async-open-test.iso");
     assert!(fx.contains(&Effect::StartTicking));
     assert!(app.opening());
-    assert_eq!(app.log.len(), before);
+    let announced: Vec<LogKind> = app.log[before..].iter().map(|l| l.kind).collect();
+    assert_eq!(
+        announced,
+        [LogKind::Detail],
+        "the open is announced, no more"
+    );
     for _ in 0..500 {
         app.tick();
         if !app.opening() {
@@ -1151,7 +1156,7 @@ fn explicit_async_open_reports_failure_on_tick() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(!app.opening());
-    assert!(app.log.len() > before);
+    assert!(app.log.len() > before + 1, "the failure is logged");
     assert!(matches!(app.page, Page::Empty));
 }
 
