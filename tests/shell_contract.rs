@@ -52,8 +52,7 @@ macro_rules! every_cmd {
     ($($v:ident),* $(,)?) => {
         fn every_cmd(fmt: &'static str, app: &App) -> Vec<Cmd> {
             fn _listed(c: Cmd) {
-                | Cmd::ShowLogFile
-        match c {
+                match c {
                     $(Cmd::$v)|*
                     | Cmd::SetFormat(_)
                     | Cmd::CommitSettings(_)
@@ -136,6 +135,7 @@ fn in_menu_bar(cmd: &Cmd) -> bool {
         | Cmd::Invert
         | Cmd::ClearLog
         | Cmd::ToggleLog
+        | Cmd::ShowLogFile
         | Cmd::Settings
         | Cmd::About
         | Cmd::Docs
