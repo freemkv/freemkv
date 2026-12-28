@@ -1002,8 +1002,8 @@ define_class!(
             let Some(button) = sender.and_then(|s| s.downcast_ref::<NSButton>()) else {
                 return;
             };
-            let source = self.ivars().app.borrow().home_drive_source(button.tag() as usize);
-            if let Some(source) = source { self.step(|a| a.open_async(&source)); }
+            let index = button.tag() as usize;
+            self.step(|a| a.open_home_drive(index));
         }
 
         #[unsafe(method(onHomePreferred:))]
@@ -1346,17 +1346,15 @@ define_class!(
         /// unavailable while a rip is in flight.
         #[unsafe(method(validateMenuItem:))]
         fn validate_menu_item(&self, item: &NSMenuItem) -> objc2::runtime::Bool {
-            // The run lives on the App now — the old shell-side field was a
-            // leftover that stayed None, so menus never disabled.
-            let running = self.ivars().app.borrow().running();
             let Some(action) = ({ item.action() }) else {
                 return objc2::runtime::Bool::YES;
             };
             // The RULE lives in the core; the shell only maps selectors to
             // commands, so macOS and Windows cannot disagree about it.
             let cmd = cmd_for(action);
-            let blocked = cmd.as_ref().is_some_and(crate::ui::blocked_while_running);
-            objc2::runtime::Bool::new(!(running && blocked))
+            let app = self.ivars().app.borrow();
+            let blocked = cmd.as_ref().is_some_and(|c| app.blocked(c));
+            objc2::runtime::Bool::new(!blocked)
         }
 
         #[unsafe(method(onDoneResult:))]

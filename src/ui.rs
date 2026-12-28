@@ -2668,9 +2668,9 @@ pub struct App {
     seed: Option<crate::engine::KeySet>,
     /// Open or the last run refused E7034: the next Start is the insert-the-disc Retry.
     vid_retry: bool,
-    /// The key settings and keydb that E7034 was given for. Under others the sources are asked
-    /// again first: they may hold a key that needs no Volume ID.
-    vid_asked: Option<crate::engine::KeySnapshot>,
+    /// What that E7034 was given for. For anything else the sources are asked again first:
+    /// they may hold a key that needs no Volume ID.
+    vid_asked: Option<VidAsked>,
     /// Open's key refusal, under the key settings it was given for (B2).
     open_refusal: Option<crate::engine::KeyRefusal>,
     /// The launch probe's in-flight scan, if one is running.
@@ -2683,7 +2683,11 @@ pub struct App {
     /// A background open still checking its source: what it opens as, or the refusal.
     resolving: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     opening: Option<std::sync::mpsc::Receiver<OpenedSource>>,
-    /// An explicit drive open waiting for the probe to let go of the drive.
+    /// Whether `opening` reads a drive.
+    opening_drive: bool,
+    /// A drive open the user closed, until its worker lets go of the drive.
+    ending: Option<std::sync::mpsc::Receiver<OpenedSource>>,
+    /// An explicit drive open waiting for the probe, or for `ending`, to let go of the drive.
     pending: Option<PendingOpen>,
     /// The in-flight background open's token (stop design v5 §4.3).
     open_token: Option<OpenToken>,
@@ -2955,6 +2959,22 @@ pub const PROBE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 /// §3.2: a recovery READ's Stop takes "60 s + K" (K ≤ 13 s), within 3 × 30 s.
 const PROBE_RELEASE: u32 = 3;
 
+/// What an E7034 answers for: the lookup's key settings and keydb, and what it looked up.
+struct VidAsked {
+    asked: crate::engine::KeySnapshot,
+    titles: Vec<usize>,
+    whole: bool,
+}
+
+impl VidAsked {
+    // Whether it answers for `titles` (or the whole disc) too: the same settings and keydb, and
+    // nothing that needed the Volume ID left out.
+    fn stands(&self, now: &crate::engine::KeySnapshot, titles: &[usize], whole: bool) -> bool {
+        self.asked == *now
+            && (whole || (!self.whole && self.titles.iter().all(|t| titles.contains(t))))
+    }
+}
+
 /// A drive is single-open, so a second scan while the probe holds it fails for a
 /// readable disc. The open waits; if it names the probe's own source it adopts the result.
 struct PendingOpen {
@@ -3210,6 +3230,8 @@ impl App {
             probe: None,
             resolving: None,
             opening: None,
+            opening_drive: false,
+            ending: None,
             pending: None,
             open_token: None,
             probe_window: PROBE_GRACE,
@@ -3355,11 +3377,15 @@ impl App {
         self.run.is_some()
     }
 
+    /// Whether `cmd` must wait for a rip, an eject or an open; only Close may end an open.
+    pub fn blocked(&self, cmd: &Cmd) -> bool {
+        blocked_while_running(cmd)
+            && (self.running() || self.ejecting.is_some() || (self.opening() && *cmd != Cmd::Close))
+    }
+
     /// The single entry point for every user action, on every platform.
     pub fn dispatch(&mut self, cmd: Cmd) -> Vec<Effect> {
-        if blocked_while_running(&cmd)
-            && (self.running() || self.ejecting.is_some() || (self.opening() && cmd != Cmd::Close))
-        {
+        if self.blocked(&cmd) {
             return vec![];
         }
         match cmd {
@@ -3374,7 +3400,11 @@ impl App {
                     }
                     return vec![Effect::Redraw];
                 }
-                self.opening = None;
+                // A closed drive open still holds the drive until its worker ends.
+                let closed = self.opening.take();
+                if self.opening_drive {
+                    self.ending = closed.or(self.ending.take());
+                }
                 self.close_source();
                 self.say(
                     LogKind::Result,
@@ -3815,6 +3845,8 @@ impl App {
         let picked = path.to_owned();
         match spawn_worker("resolve-source", move || resolve_source(&picked)) {
             Ok(rx) => {
+                let name = std::path::Path::new(path).file_name();
+                self.say_opening(&name.map_or(path.into(), |n| n.to_string_lossy()));
                 // A drive listing still out is dropped, and a refusal starts another.
                 self.home_generation = self.home_generation.wrapping_add(1);
                 self.home_discovery = None;
@@ -3823,6 +3855,27 @@ impl App {
             }
             Err(e) => self.scan_not_started(&e),
         }
+    }
+
+    /// Open the start screen's drive `index` in the background.
+    pub fn open_home_drive(&mut self, index: usize) -> Vec<Effect> {
+        let Some(source) = self.home_drive_source(index) else {
+            return vec![];
+        };
+        if !self.running() && !self.opening() && self.ejecting.is_none() {
+            let name = self.home_drives[index].display.clone();
+            self.say_opening(&name);
+        }
+        self.open_async(&source)
+    }
+
+    // The page shows nothing of a background open until it is done, so the log says it began.
+    fn say_opening(&mut self, what: &str) {
+        let what = crate::strings::sanitize_display(what);
+        self.say(
+            LogKind::Detail,
+            &crate::strings::fmt_or("rip.opening", "Opening {device}...", &[("device", &what)]),
+        );
     }
 
     // Collect a background open's source check: open it, or say why not and leave whatever is
@@ -3911,6 +3964,19 @@ impl App {
     }
 
     fn spawn_open(&mut self, path: &str) -> Vec<Effect> {
+        let drive = crate::engine::is_disc_source(path);
+        if drive && self.ending.is_some() {
+            self.say(
+                LogKind::Detail,
+                &crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…"),
+            );
+            self.pending = Some(PendingOpen {
+                path: path.to_owned(),
+                background: true,
+            });
+            return vec![Effect::Redraw, Effect::StartTicking];
+        }
+        self.opening_drive = drive;
         let path = path.to_owned();
         let keys = KeyConfig::from_settings(&self.settings);
         let scan = self.scan;
@@ -3949,6 +4015,23 @@ impl App {
             Err(e) => return self.scan_not_started(&e),
         }
         vec![Effect::Redraw, Effect::StartTicking]
+    }
+
+    // A closed drive open whose worker ended let go of the drive: an open that waited for it
+    // starts now. Its result is dropped.
+    fn poll_ending(&mut self) -> Vec<Effect> {
+        let ended = self
+            .ending
+            .as_ref()
+            .is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        if !ended {
+            return Vec::new();
+        }
+        self.ending = None;
+        match self.pending.take_if(|_| self.probe.is_none()) {
+            Some(open) => self.run_pending(open),
+            None => Vec::new(),
+        }
     }
 
     fn scan_not_started(&mut self, e: &std::io::Error) -> Vec<Effect> {
@@ -4607,7 +4690,11 @@ impl App {
                 // (KU §4.2), so Start scans a drive instead of asking again without the VID.
                 self.seed = sc.keys.clone();
                 self.vid_retry = sc.needs_disc;
-                self.vid_asked = sc.refusal.as_ref().map(|r| r.asked.clone());
+                self.vid_asked = sc.refusal.as_ref().map(|r| VidAsked {
+                    asked: r.asked.clone(),
+                    titles: r.titles.clone(),
+                    whole: false,
+                });
                 self.open_refusal = sc.refusal.clone();
                 if sc.needs_disc {
                     self.say(LogKind::Notice, &crate::engine::insert_disc_retry());
@@ -4885,12 +4972,20 @@ impl App {
             );
         }
         // The Retry after E7034 reads the disc's Volume ID from a drive (KU §4.2 Q4): the rip's
-        // worker finds the one with a disc, as listing them here sends each a command. With other
-        // key settings, or another keydb, the sources are asked first, without the disc.
-        let vid_stands = self.vid_retry && self.vid_asked.as_ref().is_none_or(|a| *a == now);
+        // worker finds the one with a disc, as listing them here sends each a command. Where that
+        // E7034 no longer answers, the sources are asked first, without the disc.
+        let whole = self.effective_format().starts_with("Whole disc");
+        let vid_asked = self.vid_asked.as_ref();
+        let vid_stands = self.vid_retry && vid_asked.is_none_or(|a| a.stands(&now, &titles, whole));
         let vid_from = (vid_stands && !drive_source).then(|| PROBE_SOURCE.to_string());
-        // An E7034 of this run is given for these.
-        self.vid_asked = Some(now);
+        if !vid_stands {
+            // An E7034 of this run is given for these.
+            self.vid_asked = Some(VidAsked {
+                asked: now,
+                titles: titles.clone(),
+                whole,
+            });
+        }
         // The rip resolves its own keys; the open recheck's lookup and verdict are moot now.
         if let Some((_, halt, _)) = self.recheck.take() {
             halt.cancel();
@@ -5091,6 +5186,7 @@ impl App {
         let mut probe_fx = self.poll_home();
         probe_fx.extend(self.poll_resolving());
         probe_fx.extend(self.poll_probe());
+        probe_fx.extend(self.poll_ending());
         probe_fx.extend(self.poll_eject());
         probe_fx.extend(self.poll_update());
         probe_fx.extend(self.poll_keydb());
@@ -5230,6 +5326,7 @@ impl App {
         self.home_discovery.is_some()
             || self.probe.is_some()
             || self.opening()
+            || self.ending.is_some()
             || self.ejecting.is_some()
             || self.update_check.is_some()
             || self.keydb.is_some()

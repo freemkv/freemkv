@@ -549,8 +549,9 @@ struct Memo {
     formats: String,
     /// What the log pane shows; `None` until the first render fills it.
     log: Option<LogShown>,
-    /// The `running` the menu enable states were last applied for.
-    menu_running: Option<bool>,
+    /// What the menu enable states were last applied for: whether a rip or eject, and whether
+    /// those or an open, hold commands back.
+    menu_blocked: Option<(bool, bool)>,
     /// The selection bar as last filled in; the menus are built from it.
     pick: Option<crate::ui::PickView>,
     /// The disc details row as last filled in.
@@ -746,11 +747,8 @@ impl Shell {
     }
 
     fn open_selected_home_drive(&self) {
-        let source = self
-            .selected_home_drive()
-            .and_then(|index| self.app.borrow().home_drive_source(index));
-        if let Some(source) = source {
-            self.perform(self.app_mut(|a| a.open_async(&source)));
+        if let Some(index) = self.selected_home_drive() {
+            self.perform(self.app_mut(|a| a.open_home_drive(index)));
         }
     }
     fn new() -> Self {
@@ -2318,24 +2316,24 @@ impl Shell {
         }
     }
 
-    // Grey out everything unavailable while a rip is in flight. The RULE comes
-    // from the core (`ui::blocked_while_running`), consulted per id — never a
+    // Grey out everything unavailable while a rip or an open is in flight. The
+    // RULE comes from the core (`ui::App::blocked`), consulted per id — never a
     // second hardcoded list. Cancel is deliberately never blocked.
     fn sync_menu_enabled(&self) {
         let Some(bar) = self.wnd.hwnd().GetMenu() else {
             return;
         };
-        let running = self.app.borrow().running();
-        if self.memo.borrow().menu_running == Some(running) {
+        let app = self.app.borrow();
+        // Close is the one command an open leaves enabled.
+        let state = (app.blocked(&Cmd::Close), app.blocked(&Cmd::Open));
+        if self.memo.borrow().menu_blocked == Some(state) {
             return;
         }
-        self.memo.borrow_mut().menu_running = Some(running);
+        self.memo.borrow_mut().menu_blocked = Some(state);
         for &id in MENU_CMD_IDS {
-            let blocked = cmd_for(id)
-                .as_ref()
-                .is_some_and(crate::ui::blocked_while_running);
+            let blocked = cmd_for(id).as_ref().is_some_and(|c| app.blocked(c));
             // EnableMenuItem searches submenus by command id.
-            let _ = bar.EnableMenuItem(w::IdPos::Id(id), !(running && blocked));
+            let _ = bar.EnableMenuItem(w::IdPos::Id(id), !blocked);
         }
     }
 
@@ -4541,7 +4539,7 @@ impl Shell {
         self.memo.borrow_mut().details = None;
         self.memo.borrow_mut().free_line = None;
         // The rebuilt menu bar starts all-enabled.
-        self.memo.borrow_mut().menu_running = None;
+        self.memo.borrow_mut().menu_blocked = None;
         let form = self.app.borrow().settings_form().clone();
         self.prefs.relocalize(&form);
         // The About box too: it is built once and cached, so nothing else ever
