@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- **DVD: missing audio and subtitle tracks (#127).** Some DVDs hold each episode twice, once per language, on the same video, and name in each version only that version's tracks. Since 1.8.0 freemkv listed only those. It now lists the other version's tracks too, after the title's own. A preferred language still picks the version made for it. (CLI, app, server)
 - **The Windows app starts again.** The 1.8.14 app, installed or portable, x86_64 or ARM, ended at launch without a message: its icon was lost when it was built, and no window can be made without it. The release build now opens the finished app before it is published, and a failure at launch shows its reason. (app only: the CLI has no window)
 - **Windows without the Visual C++ runtime** can start freemkv: `VCRUNTIME140.dll` is no longer needed. (CLI, app only: the server does not ship for Windows)
 - **The Windows command line opened with a double-click** stays open and says where to get the app. Its window used to close at once. (CLI only: the app opens its own window)
