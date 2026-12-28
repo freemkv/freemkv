@@ -1776,10 +1776,11 @@ fn a_keyless_image_waits_before_its_keys_are_asked_for_again() {
     assert!(!waits_for_keys(&cfg, &dir, now), "the keydb changed");
 }
 
-// A Stop of a queued image is not a mux failure: no card, no quarantine, no output, and the
-// capture stays queued. Nothing of the Stop is left for the next item.
+// A Stop of a queued image is not a mux failure: no quarantine, no output, and the capture
+// stays staged. It is not muxed again until the operator starts it, and nothing of the Stop
+// is left for the next item.
 #[test]
-fn a_stopped_hand_off_raises_no_card_and_stays_queued() {
+fn a_stopped_hand_off_stays_stopped_until_it_is_started() {
     use crate::server::ripper::staging;
     let _guard = crate::server::log::env_guard();
     let _g = crate::server::mover::TEST_STATE_LOCK
@@ -1805,11 +1806,6 @@ fn a_stopped_hand_off_raises_no_card_and_stays_queued() {
     check_and_mux(&cfg);
     let token_left = crate::server::ripper::device_halt("_mux").is_some();
     crate::server::ripper::unregister_halt("_mux");
-    let card = MUX_ERRORS
-        .lock()
-        .unwrap()
-        .remove(&dir.to_string_lossy().to_string());
-    assert!(card.is_none(), "a Stop raised a card: {card:?}");
     assert!(!token_left);
     let saved = staging::read_state(&dir).unwrap();
     assert_eq!(saved.state, staging::StagingState::Ripped);
@@ -1817,4 +1813,32 @@ fn a_stopped_hand_off_raises_no_card_and_stays_queued() {
     assert!(dir.join("Stopped_Film.iso").exists());
     let queued = pending_queue(&root);
     assert_eq!(queued.len(), 1, "{queued:?}");
+
+    // Later ticks leave it alone, under a card that offers the start.
+    check_and_mux(&cfg);
+    assert!(!dir.join("Stopped_Film.mkv").exists(), "it was muxed again");
+    assert_eq!(
+        staging::read_state(&dir).unwrap().state,
+        staging::StagingState::Ripped
+    );
+    let path = dir.to_string_lossy().to_string();
+    let card = MUX_ERRORS.lock().unwrap().get(&path).cloned();
+    let card = card.expect("a stopped item says so");
+    assert!(card.reason.contains("topped"), "{}", card.reason);
+
+    // "Clear all" tidies error cards; it neither starts the item nor hides it.
+    clear_all_mux_errors();
+    check_and_mux(&cfg);
+    assert!(!dir.join("Stopped_Film.mkv").exists());
+    assert!(MUX_ERRORS.lock().unwrap().contains_key(&path));
+
+    // The card's own button starts it: the next tick muxes it.
+    clear_mux_error(&path);
+    check_and_mux(&cfg);
+    assert!(!MUX_ERRORS.lock().unwrap().contains_key(&path));
+    assert_ne!(
+        staging::read_state(&dir).unwrap().state,
+        staging::StagingState::Ripped,
+        "the started item was not muxed"
+    );
 }

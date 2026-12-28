@@ -706,3 +706,63 @@ fn an_unchanged_refusal_is_not_asked_again_by_the_rip() {
     let log = crate::server::log::get_device_log(&s.device, 200).join("\n");
     assert!(!log.contains("Re-resolving keys"), "{log}");
 }
+
+// Stop pressed while the server scans a live drive: the scan ends at the next command, the
+// row is idle with no error, and no session is kept.
+#[test]
+fn a_stop_ends_a_live_scan_and_leaves_the_drive_idle() {
+    let _guard = state_lock();
+    let playlist = crate::ku_fixture::bd_image().img.files[1].0;
+    // At the scan's first read, and at its playlist's.
+    for (name, at) in [("stop-first", None), ("stop-playlist", Some(playlist))] {
+        let s = prepare(name, true, true, |_| {});
+        let halt = libfreemkv::Halt::new();
+        register_halt(&s.device, halt.clone());
+        let (t, _fake) = FakeTransport::new();
+        // `watch` panics on any read the scan sends after the Stop.
+        let t = t
+            .with_image(crate::ku_fixture::bd_image().img.image)
+            .watch(&halt)
+            .cancel_on(
+                move |cdb| {
+                    if cdb[0] != 0x28 {
+                        return false;
+                    }
+                    let lba = u32::from_be_bytes([cdb[2], cdb[3], cdb[4], cdb[5]]);
+                    let len = u32::from(u16::from_be_bytes([cdb[7], cdb[8]]));
+                    at.is_none_or(|at| lba <= at && at < lba + len.max(1))
+                },
+                &halt,
+            );
+        SCAN_DRIVE
+            .with(|slot| *slot.borrow_mut() = Some(libfreemkv::Drive::from_transport(Box::new(t))));
+        super::test_trace::traced(|| scan_disc_for(&s.cfg, &s.device, &s.device_path, false));
+        SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+        assert!(halt.is_cancelled(), "{name}: that read never came");
+        let row = s.row();
+        assert_eq!(row.status, "idle", "{name}: {}", row.last_error);
+        assert_eq!(row.last_error, "", "{name}");
+        assert!(row.disc_present, "{name}");
+        assert!(
+            take_session(&s.device).is_none(),
+            "{name}: a session was kept"
+        );
+    }
+}
+
+// A finished scan hands its drive to the rip free of the scan's own Stop token.
+#[test]
+fn a_late_stop_of_a_finished_scan_does_not_stop_the_rip() {
+    let _guard = state_lock();
+    let mut s = prepare("late-stop", true, true, |_| {});
+    let halt = libfreemkv::Halt::new();
+    register_halt(&s.device, halt.clone());
+    s.trace =
+        super::test_trace::traced(|| scan_disc_for(&s.cfg, &s.device, &s.device_path, false)).1;
+    SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+    assert_eq!(s.row().status, "idle", "{}", s.row().last_error);
+    halt.cancel();
+    unregister_halt(&s.device);
+    super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
+    assert_eq!(s.row().status, "done", "{}", s.row().last_error);
+}

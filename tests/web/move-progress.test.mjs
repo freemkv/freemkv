@@ -87,3 +87,8 @@ test('Retry says a retry was requested only when the server scheduled one', asyn
   assert.deepEqual(await clearedToast('move', {ok: true}), ['Delivery retry requested.', 'info']);
   assert.equal((await clearedToast('mux', {ok: true}))[1], 'info');
 });
+
+test('Starting a stopped mux says it starts, not that an error was cleared', async () => {
+  assert.match((await clearedToast('mux', {ok: true, started: true}))[0], /start/i);
+  assert.match((await clearedToast('mux', {ok: true, started: false}))[0], /Cleared/);
+});
