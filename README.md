@@ -56,7 +56,7 @@ verification, and per-platform steps.
 freemkv update-keys --url <keydb-url>
 ```
 
-Without `--keydb PATH`, `update-keys` also writes next to the program. Where you cannot write there (a `.deb`, the snap, a macOS app bundle), give `--keydb PATH` to `update-keys` and to every rip. The app reads the path in **Settings** instead: by default `keydb.cfg` in `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows) or `~/.local/share/freemkv` (Linux).
+Without `--keydb PATH`, `update-keys` also writes next to the program. Where you cannot write there (a `.deb`, the snap, a macOS app bundle), give `--keydb PATH` to `update-keys` and to every rip. The app reads the path shown in **Settings** instead: by default `keydb.cfg` in `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows) or `$XDG_DATA_HOME/freemkv` (Linux).
 
 ### 3. Rip
 

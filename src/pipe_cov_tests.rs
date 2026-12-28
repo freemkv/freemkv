@@ -514,7 +514,7 @@ fn a_keydb_option_that_names_no_file_is_reported() {
 fn a_key_service_that_does_not_resolve_now_is_not_called_rejected() {
     let keys = KeyConfig {
         keydb_path: None,
-        key_url: Some("https://no-such-host.invalid/keys".into()),
+        key_url: Some("https://no-such-host.test/keys".into()),
         key_auth: None,
     };
     let ((), text) = crate::output::capture(|| warn_ssrf_rejected(&keys, &loud()));

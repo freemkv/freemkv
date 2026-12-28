@@ -210,9 +210,9 @@ connects automatically. The direct download above connects with
 `freemkv:hardware-observe` if drives are not listed. Output is limited to your
 home directory (not its hidden folders) and removable media. The snap keeps
 its settings and key database under `~/snap/freemkv/current/`, so the
-`keydb.cfg` the app reads is
-`~/snap/freemkv/current/.local/share/freemkv/keydb.cfg`. On the command line,
-give that path with `--keydb` (see [Decryption keys](#decryption-keys)).
+`keydb.cfg` the app reads is there too: **Settings** shows its full path. On the
+command line, give that path with `--keydb` (see
+[Decryption keys](#decryption-keys)).
 
 **CLI — Debian/Ubuntu:**
 
@@ -276,9 +276,9 @@ freemkv info disc://                         # Show disc info
   Where you cannot write next to the program (a `.deb`, the snap, a macOS app
   bundle), give `--keydb PATH` to `update-keys` and to every rip.
 
-  The app reads the path in **Settings**, by default `keydb.cfg` in
+  The app reads the path shown in **Settings**, by default `keydb.cfg` in
   `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows)
-  or `~/.local/share/freemkv` (Linux).
+  or `$XDG_DATA_HOME/freemkv` (Linux).
 
 ## Building from source
 
