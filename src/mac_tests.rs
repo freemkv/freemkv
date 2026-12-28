@@ -851,7 +851,7 @@ fn the_app_has_a_delegate_that_gates_quit_and_ends_the_process_source_inspection
              none of the above is ever called"
     );
     // Both routes out must go through ONE confirmation, not two copies of
-    // it: a second inlined NSAlert is how ⌘Q and the close button drifted
+    // it: a second inlined question is how ⌘Q and the close button drifted
     // apart in the first place.
     let helper = format!("{}{}", "fn confirm_", "quit(&self) -> QuitChoice {");
     assert!(
@@ -859,12 +859,12 @@ fn the_app_has_a_delegate_that_gates_quit_and_ends_the_process_source_inspection
         "the shared confirm_quit helper is gone"
     );
     let alerts = src
-        .matches(&format!("{}{}", "NSAlert::", "new(mtm)"))
+        .matches(&format!("{}{}", "\"gui.alert.rip_", "title\""))
         .count();
     assert_eq!(
         alerts, 1,
-        "there are {alerts} NSAlert construction sites in this shell; the \
-             rip-in-progress question must be asked in exactly one place, or \
+        "the shell asks the rip-in-progress question in {alerts} places; it \
+             must be asked in exactly one place, or \
              the close path and the quit path can drift apart again"
     );
 }
