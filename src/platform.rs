@@ -44,17 +44,11 @@ pub fn support_dir() -> std::path::PathBuf {
     }
 }
 
-/// Where the desktop app writes its log file: [`support_dir`], except on Windows, where a log
-/// belongs in `%LOCALAPPDATA%` (`%APPDATA%` roams between PCs).
+/// Where the Windows app writes its log file: a log belongs in `%LOCALAPPDATA%`, as `%APPDATA%`
+/// roams between PCs. Elsewhere, and in tests, it is in [`support_dir`].
+#[cfg(all(windows, not(test)))]
 pub fn log_dir() -> std::path::PathBuf {
-    #[cfg(any(test, not(windows)))]
-    {
-        support_dir()
-    }
-    #[cfg(all(windows, not(test)))]
-    {
-        imp::log_dir()
-    }
+    imp::log_dir()
 }
 
 /// The default output folder offered for rips — the OS's own video folder.

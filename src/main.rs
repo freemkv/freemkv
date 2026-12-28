@@ -70,6 +70,9 @@ mod mac;
 mod platform;
 #[cfg(all(feature = "gui", target_os = "macos"))]
 mod settings;
+// `ui` changes the log level of the subscriber `run_gui` installs: the library's, so its module.
+#[cfg(all(feature = "gui", target_os = "macos"))]
+use freemkv::app_entry;
 #[cfg(all(feature = "gui", target_os = "macos"))]
 mod ui;
 

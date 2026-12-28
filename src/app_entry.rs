@@ -190,7 +190,11 @@ const GUI_LOG_CAP_BYTES: u64 = 8 * 1024 * 1024;
 
 /// The log file the desktop app writes at [`logs_to_file`] detail.
 pub fn gui_log_path() -> std::path::PathBuf {
-    crate::platform::log_dir().join(GUI_LOG_NAME)
+    #[cfg(all(windows, not(test)))]
+    let dir = crate::platform::log_dir();
+    #[cfg(not(all(windows, not(test))))]
+    let dir = crate::platform::support_dir();
+    dir.join(GUI_LOG_NAME)
 }
 
 // The trace level a Settings ▸ Log detail value writes to the file; `None` writes none.
@@ -259,7 +263,7 @@ fn ensure_gui_log_file() -> bool {
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    adopt_old_log(&crate::settings::support_dir().join(GUI_LOG_NAME), &path);
+    adopt_old_log(&crate::platform::support_dir().join(GUI_LOG_NAME), &path);
     set_aside_oversized_log(&path, GUI_LOG_CAP_BYTES);
     let Some(file) = open_gui_log(dir) else {
         return false;

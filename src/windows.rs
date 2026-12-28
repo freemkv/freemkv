@@ -1944,18 +1944,21 @@ impl Shell {
     fn offer_debug_log(&self) {
         let (title, body, _) = crate::ui::log_off_question();
         let in_settings = self.prefs.wnd.hwnd().IsWindowVisible();
-        let owner = match in_settings {
-            true => self.prefs.wnd.hwnd(),
-            false => self.wnd.hwnd(),
+        let owner = if in_settings {
+            self.prefs.wnd.hwnd()
+        } else {
+            self.wnd.hwnd()
         };
         let answer = owner.MessageBox(
             &format!("{title}\n\n{body}"),
             "freemkv",
             co::MB::YESNO | co::MB::ICONQUESTION,
         );
-        if answer.map(|a| a != co::DLGID::YES).unwrap_or(true) {
+        if !answer.is_ok_and(|a| a == co::DLGID::YES) {
             return;
         }
+        // The form is refilled below: what was changed in it so far is kept first.
+        self.prefs.commit(self, lay::FormCommit::FocusLost);
         let effects = self.app_mut(|a| a.enable_debug_log());
         self.perform(effects);
         if in_settings {
