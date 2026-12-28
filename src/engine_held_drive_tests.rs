@@ -1259,3 +1259,11 @@ fn every_scan_a_rip_makes_listens_to_stop() {
         }
     }
 }
+
+// freemkv#128: the Snap's sandbox refuses removable drives until its plug is connected.
+#[test]
+fn a_refused_write_in_the_snap_names_the_command_that_allows_removable_drives() {
+    let command = "sudo snap connect freemkv:removable-media";
+    assert!(permission_text(true).contains(command));
+    assert!(!permission_text(false).contains("snap"));
+}

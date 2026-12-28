@@ -138,6 +138,12 @@ pub(crate) mod snap {
         Some(moved.to_string_lossy().into_owned())
     }
 
+    /// Whether this process runs from the freemkv Snap (not another app's, whose terminal
+    /// hands its own variables down).
+    pub fn inside() -> bool {
+        std::env::var_os("SNAP_NAME").is_some_and(|name| name == "freemkv")
+    }
+
     // A revision dir: a store revision (`12`) or a locally installed one (`x3`).
     fn is_revision(name: &str) -> bool {
         let digits = name.strip_prefix('x').unwrap_or(name);

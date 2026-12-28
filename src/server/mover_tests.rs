@@ -4209,3 +4209,24 @@ fn saved_output_format_controls_iso_delivery_after_settings_change() {
         assert!(!dest.join("Frozen (2024)_2.mkv").exists());
     }
 }
+
+// A long copy is synced as it goes: one flush of the whole file at the end can take minutes on
+// a slow drive, and reports nothing while it runs.
+#[test]
+fn a_long_copy_is_synced_as_it_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.iso");
+    let destination = dir.path().join("destination.iso");
+    let len = 20 * 1024 * 1024;
+    std::fs::File::create(&source)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    let written = std::sync::atomic::AtomicU64::new(0);
+    let halt = libfreemkv::halt::Halt::new();
+    super::COPY_CHECKPOINTS.set(0);
+    let copied = super::copy_counting(&source, &destination, &written, &halt).unwrap();
+    assert_eq!(copied, len);
+    assert_eq!(destination.metadata().unwrap().len(), len);
+    assert_eq!(super::COPY_CHECKPOINTS.get(), 2);
+}

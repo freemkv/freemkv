@@ -766,3 +766,33 @@ fn a_late_stop_of_a_finished_scan_does_not_stop_the_rip() {
     super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
     assert_eq!(s.row().status, "done", "{}", s.row().last_error);
 }
+
+// Stop pressed while a rip opens and scans the drive itself: it ends at the next command.
+#[test]
+fn a_stop_ends_the_scan_of_a_rip_without_a_held_session() {
+    let _guard = state_lock();
+    let s = prepare("stop-rip-scan", true, true, |_| {});
+    let device = s.device.clone();
+    let reads = |c: &[u8]| c[0] == 0x28;
+    let (t, fake) = FakeTransport::new();
+    // The rip makes its own token, so the first read's hook looks it up.
+    let t = t
+        .with_image(crate::ku_fixture::bd_image().img.image)
+        .cancel_on(
+            move |cdb| {
+                if let Some(halt) = device_halt(&device).filter(|_| reads(cdb)) {
+                    halt.cancel();
+                }
+                false
+            },
+            &libfreemkv::Halt::new(),
+        );
+    SCAN_DRIVE
+        .with(|slot| *slot.borrow_mut() = Some(libfreemkv::Drive::from_transport(Box::new(t))));
+    super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
+    SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+    assert_eq!(fake.count(reads), 1, "the rip read on after the Stop");
+    let row = s.row();
+    assert_eq!(row.status, "idle", "{}", row.last_error);
+    assert_eq!(row.last_error, "");
+}

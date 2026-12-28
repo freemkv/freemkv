@@ -1061,11 +1061,11 @@ fn start_uses_the_scan_of_open_only_while_the_image_is_unchanged() {
         let kept = r.scan.as_ref().expect("Open keeps its scan");
         let shown = kept.0.lock().unwrap().as_ref().map(titles);
         let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso)).unwrap();
-        assert_eq!(Some(titles(&scan)) == shown, cfg!(unix), "the scan shown");
+        assert!(Some(titles(&scan)) == shown, "the scan shown");
         let st = Arc::new(RunState::default());
         let scope = libfreemkv::keys::KeyScope::Titles(vec![1]);
         let opened = open_rip_image(&r, scan, scope, &UiSink(st.clone()), &st).unwrap();
-        assert_eq!(opened.prescanned, cfg!(unix), "not scanned again");
+        assert!(opened.prescanned, "scanned again");
         assert_eq!(opened.disc.titles.len(), 2);
         drop(opened);
         run(&open()).0.expect("the rip");

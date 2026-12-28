@@ -769,6 +769,12 @@ fn copy_counting(
     )
 }
 
+// How many times a copy on this thread synced its temporary file before the final sync.
+#[cfg(test)]
+thread_local! {
+    static COPY_CHECKPOINTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 // copy_counting with the abort signal injected, for testability without touching the
 // process-global crate::server::SHUTDOWN (which every mover test shares).
 #[cfg(test)]

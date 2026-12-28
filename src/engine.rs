@@ -2365,6 +2365,12 @@ pub fn explain(code: u16) -> String {
     )
 }
 
+// Why the destination refused a write; `snap`: this is the Snap package, whose sandbox may be
+// the cause.
+fn permission_text(_snap: bool) -> String {
+    "No permission to write to the destination folder.".to_string()
+}
+
 // Explain why a title died, from RipOutcome::Failed's two-part cause. A
 // typed library failure has a code and `explain` handles it; a genuine OS
 // error has no E<code> (code: None) and keeps its meaning in `kind`.
@@ -2376,9 +2382,7 @@ fn describe_failure(code: Option<u16>, kind: std::io::ErrorKind) -> String {
         std::io::ErrorKind::StorageFull => {
             "The destination drive is full. Free some space and run it again.".to_string()
         }
-        std::io::ErrorKind::PermissionDenied => {
-            "No permission to write to the destination folder.".to_string()
-        }
+        std::io::ErrorKind::PermissionDenied => permission_text(crate::platform::snap::inside()),
         std::io::ErrorKind::NotFound => "The destination folder is no longer there.".to_string(),
         k => format!("Write failed ({k:?})."),
     }
