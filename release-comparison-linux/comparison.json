@@ -1,0 +1,127 @@
+{
+  "comparisons": {
+    "1.8.4": {
+      "container_only": {
+        "a1_dvd.mkv": {
+          "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+          "candidate": "a2666294a014b5c448b3ac68e33fa4c12e1e42e3bb2c26b0cc91e616f13fce3c"
+        },
+        "a1_mpg.mkv": {
+          "baseline": "bc8c723e895bca687341834c637cf2deff8f5db4928d1fcade07617d6312aa1a",
+          "candidate": "bbcd07bf0a33fd55d220dee4df3873c3c17f08ad0037cba451974cce7c9e6f4b"
+        },
+        "a3_adts.mkv": {
+          "baseline": "dbc6a9864a521d2a0a115599f4872467f4449e46002c2a1d81a28f4adbb7ce84",
+          "candidate": "0337ad0ef0d3281a6beafad03bb712c6f96610d4a3a8d35549e64b0a135f7edd"
+        },
+        "a4_lpcm.mkv": {
+          "baseline": "24a85dda853c3eedf4fcfb21de14c40d96ff39d25b9907eca559cfe84a1136a9",
+          "candidate": "0d579fba1bb3ff6bc3bb72b82cd86e7ff5a4c6d2365ae51f5171df4047ce4ff0"
+        },
+        "a6_damaged.mkv": {
+          "baseline": "724dd7d2a43c82e01e61ccef7b1e041c88be16e1788d47940eda514e9fc08772",
+          "candidate": "859a9ee802bb5222d2017ba5e35b8b53d3c1363717513fccdddc1eb615dc8cd3"
+        },
+        "a8_adts_pipe.mkv": {
+          "baseline": "b5f478ed5b4fed0fe2ce5f03f65e86e3c16dcd7080ee5f22af6dc5e4026ec5b1",
+          "candidate": "f72d35b6fb21a8c86e4722caa2bdcc1429c0213a9c88559f91731d3a875db0b5"
+        },
+        "a8_lpcm_pipe.mkv": {
+          "baseline": "24a85dda853c3eedf4fcfb21de14c40d96ff39d25b9907eca559cfe84a1136a9",
+          "candidate": "0d579fba1bb3ff6bc3bb72b82cd86e7ff5a4c6d2365ae51f5171df4047ce4ff0"
+        },
+        "dir_t2.mkv": {
+          "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+          "candidate": "a2666294a014b5c448b3ac68e33fa4c12e1e42e3bb2c26b0cc91e616f13fce3c"
+        },
+        "dvd.mkv": {
+          "baseline": "11eef771ad1c7746f3e050dce0e9e4d3535ae1173a9a53868f5bf36c903b9d03",
+          "candidate": "3b1c5b5f42f8c7dae8566adf88c7b9a366f3bf85ec3b5f43a7bee104a78aaf13"
+        },
+        "iso_t2.mkv": {
+          "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+          "candidate": "a2666294a014b5c448b3ac68e33fa4c12e1e42e3bb2c26b0cc91e616f13fce3c"
+        },
+        "rt_stdio.mkv": {
+          "baseline": "c4a49816a2385a5d53e8b70d0b9bf67fda5901a4479fbc84bf615cbf194e728e",
+          "candidate": "9e613cc49f5afeb54400a7b881063d8b3787c284db20f470c4761de02ecc7f10"
+        },
+        "rtsrc.mkv": {
+          "baseline": "c8f4f7158f47ad897754915b11b46d5069cf3f6e27e12131852170bcc1a4e86c",
+          "candidate": "b86d32bcb730c5d625481603ebb783853526e57b83de6a3d9b1f354b6f310aa4"
+        },
+        "sel_aeng.mkv": {
+          "baseline": "a95249904e0cc7b4bbda515549a6099defd592cbfbd9d6807bf19d556803fdfd",
+          "candidate": "a2666294a014b5c448b3ac68e33fa4c12e1e42e3bb2c26b0cc91e616f13fce3c"
+        },
+        "sel_anone.mkv": {
+          "baseline": "c53c87e4ee399ba06f1b29d2cf8b5a11f3b5d0c5e99ba9dff21f9ac80c2524a6",
+          "candidate": "a32a4f8c612d5a45d165bd36ede7e25ec0d0c943171adb9d095f46bface6244e"
+        },
+        "sel_multi_t3.mkv": {
+          "baseline": "e63789626ec62737bb374fb2527163a05498f4987e8de3f12f16f00c2874f81f",
+          "candidate": "fe8da2c3d749cc84c1e902fe45dd2d99b680a7e95ba15bbbb5362ea8893f2c2a"
+        },
+        "sel_multi_t4.mkv": {
+          "baseline": "e259aa2bbaca2fa214bbc1b4c4f0a84f81b17b2b629142c724e91310cc8ee233",
+          "candidate": "fa1f7586d265953133bb57f31e951680c5b8d9d7e5b542d75bc7ba00216d692f"
+        },
+        "sel_seng.mkv": {
+          "baseline": "e9dc0098e235bf0945f4b90f13140146917700666710676849d95986a501512a",
+          "candidate": "c92ab028515f4c3ff003b3f15737aea8b67fa1834802bf03edf70e0f19c0f267"
+        },
+        "sel_snone.mkv": {
+          "baseline": "c8f4f7158f47ad897754915b11b46d5069cf3f6e27e12131852170bcc1a4e86c",
+          "candidate": "b86d32bcb730c5d625481603ebb783853526e57b83de6a3d9b1f354b6f310aa4"
+        },
+        "sel_sspa.mkv": {
+          "baseline": "9d2fc67a01ea1400c78b61f65952210b7b9b65ca72bd2715701fe97fa33011b8",
+          "candidate": "0d4eca51d12a2a468a67d03f4b97629dba6d1c794413704f3f772576df02d1fc"
+        }
+      },
+      "differences": {
+        "bd.mkv": {
+          "baseline": {
+            "bytes": 33165969817,
+            "content_timing_sha256": "d8bc3a12b2ffe41f57654d22c3e66c79de9500ed5f58de7eaa9f79682b1059c3",
+            "sha256": "3da3f797d78c959664f7177c95b3a1fd40fb94555a9baa1c227122691eb26abc"
+          },
+          "candidate": {
+            "bytes": 33165885028,
+            "content_timing_sha256": "3b16f8dfee06d7fa9eca1c635d116a1b329cbebe046b0843fb1f9f357c65245a",
+            "sha256": "d3823d660c554145fb61a1f897ff200b78e8ca058c8ea97cea3ddcabed3e621e"
+          }
+        },
+        "hddvd.mkv": {
+          "baseline": {
+            "bytes": 10891923572,
+            "content_timing_sha256": "c6877e1d4973593ef04547527cde18e67118849a68703edd6274114977ff5e27",
+            "sha256": "e854fb375c0ebc86304b388abacb8bc00e7718691058f6935c60bed433bd4042"
+          },
+          "candidate": {
+            "bytes": 10891923455,
+            "content_timing_sha256": "3488c89881e32718946aa5b908276c6984c1c4439fbcc8e00a25b03bdd4ebc5d",
+            "sha256": "e7ae1d1febb897f51a7507b1ef81876c1b04e8c05252c4868c44d1c12d396f34"
+          }
+        },
+        "uhd.mkv": {
+          "baseline": {
+            "bytes": 52327969295,
+            "content_timing_sha256": "3ee9bb5dffd6aa1fa6414e9e3f0dc6503c9147dc9735f6206f2d0904fb05a22c",
+            "sha256": "1b9104806c44b4bed8bf06ae2f7e6b605b3a3e3ea46eff5579540cbb551204d9"
+          },
+          "candidate": {
+            "bytes": 52327907954,
+            "content_timing_sha256": "0ec4aed5991980591adffc512b421a733f05585a8c463fc34b641a81432eb462",
+            "sha256": "3adcf397a4eae49f1aeaca34ae750ae3c6e540c81269340cdddf9705aba32471"
+          }
+        }
+      },
+      "stale_exceptions": [],
+      "unexpected": [
+        "bd.mkv",
+        "uhd.mkv"
+      ]
+    }
+  }
+}
