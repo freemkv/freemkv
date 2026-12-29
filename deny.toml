@@ -12,6 +12,14 @@ ignore = [
     # new to take the same day, and 0.3.1, the next older one left, needs a memoffset with an
     # advisory (RUSTSEC-2023-0045). Move to 0.3.8 or later and drop this line.
     { crate = "field-offset@0.3.6", reason = "yanked; unused path, waiting for 0.3.8 to age" },
+    # tiny_http 0.12.0, fixed in 0.12.2 of 2026-12-28, which is too new to take yet. Update with
+    # `cargo update -p tiny_http` and drop both lines once it has aged.
+    # CR and LF in header values: no response header of the server holds request data, and it hands
+    # no request header on to another server.
+    { id = "RUSTSEC-2026-0729", reason = "not reachable; waiting for tiny_http 0.12.2 to age" },
+    # Transfer-Encoding other than chunked: matters only behind a proxy that passes such a request
+    # on and reads its length differently.
+    { id = "RUSTSEC-2026-0730", reason = "needs a lax proxy in front; waiting for tiny_http 0.12.2 to age" },
 ]
 
 [licenses]
