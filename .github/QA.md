@@ -122,7 +122,8 @@ Both produce a red build that looks like a defect and is not one.
 `ci.yml`'s `gui-gate` starts the Linux app (on a virtual display) and the Windows
 app. The app checks itself over a synthetic Blu-ray folder: the title tree, the
 Settings paths and every dropdown must show whole, in English, German and Arabic,
-at 100% and 150%. It also captures every screen for the `ui-screenshots` gallery.
+at 100% and at 150% (Windows) or 200% (Linux). It also captures every screen for the
+`ui-screenshots` gallery.
 
 It does not click through the app from outside, and there is no macOS leg: on
 macOS the app is linted and its tests run, but no window is opened. Both would
