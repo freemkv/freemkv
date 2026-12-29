@@ -772,8 +772,22 @@ fn a_stop_ends_a_live_scan_and_leaves_the_drive_idle() {
 fn a_stop_ends_a_scan_that_waits_for_the_keydb() {
     let _guard = state_lock();
     for (name, rip) in [("keydb-pipe", false), ("keydb-pipe-rip", true)] {
-        let s = prepare(name, true, false, |_| {});
+        // A rip works on the disc a scan identified.
+        let s = match rip {
+            true => scan(name, true, true, |_| {}),
+            false => prepare(name, true, false, |_| {}),
+        };
         let keydb = s.cfg.read().unwrap().keydb_path.clone().unwrap();
+        if rip {
+            assert_eq!(s.row().status, "idle", "{}", s.row().last_error);
+            drop_session(&s.device);
+            crate::server::log::forget_device(&s.device);
+            std::fs::remove_file(&keydb).unwrap();
+            let (t, _fake) = FakeTransport::new();
+            let t = t.with_image(crate::ku_fixture::bd_image().img.image);
+            let drive = libfreemkv::Drive::from_transport(Box::new(t));
+            SCAN_DRIVE.with(|slot| *slot.borrow_mut() = Some(drive));
+        }
         let c = std::ffi::CString::new(keydb.as_bytes()).unwrap();
         // SAFETY: `c` is a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
