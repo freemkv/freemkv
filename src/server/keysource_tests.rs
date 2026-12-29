@@ -499,10 +499,13 @@ fn decode_outcome_drives_the_down_vs_no_key_verdict() {
         reachability_from_decode(Status(200)),
         ServiceReachability::Answered
     );
-    assert_eq!(
-        reachability_from_decode(Status(304)),
-        ServiceReachability::Answered
-    );
+    // A wait or a busy service passes too, as its E7040 does.
+    for code in [408u16, 425] {
+        assert_eq!(
+            reachability_from_decode(Status(code)),
+            ServiceReachability::ServerError(code)
+        );
+    }
     // A transport failure is the ONLY "we never reached it" outcome.
     assert_eq!(
         reachability_from_decode(Transport),
@@ -517,8 +520,9 @@ fn decode_outcome_drives_the_down_vs_no_key_verdict() {
         reachability_from_decode(Status(429)),
         ServiceReachability::RateLimited
     );
-    // Anything else keeps its status rather than being guessed at.
-    for code in [400u16, 418, 451] {
+    // Anything else keeps its status rather than being guessed at, a redirect included: it is
+    // never followed, so the service itself did not answer.
+    for code in [302u16, 304, 400, 418, 451] {
         assert_eq!(
             reachability_from_decode(Status(code)),
             ServiceReachability::Unexpected(code)
