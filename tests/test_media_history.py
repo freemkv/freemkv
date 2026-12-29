@@ -121,7 +121,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual([entry['version'] for entry in spec['history']], ['1.8.4'])
         entry = spec['history'][0]
         self.assertTrue(history.gate.valid_revisions(entry['revisions']))
-        self.assertEqual(set(entry['expected_differences']), {'hddvd.mkv'})
+        self.assertEqual(set(entry['expected_differences']), {'bd.mkv', 'hddvd.mkv', 'uhd.mkv'})
         for diff in entry['expected_differences'].values():
             self.assertTrue(diff.get('reason'))
             self.assertEqual(len(diff.get('baseline', '')), 64)

@@ -28,12 +28,12 @@
         "bd.mkv": {
           "baseline": "d8bc3a12b2ffe41f57654d22c3e66c79de9500ed5f58de7eaa9f79682b1059c3",
           "candidate": "3b16f8dfee06d7fa9eca1c635d116a1b329cbebe046b0843fb1f9f357c65245a",
-          "reason": "1.8.15 writes each PGS subtitle to the file as soon as it is complete, next to its video, instead of when the next one starts: subtitle packets move forward in the file. Every packet's size, checksum and timestamps, and all video and audio packets in their order, are unchanged"
+          "reason": "1.8.15 writes each PGS subtitle to the file as soon as it is complete, next to its video, instead of when the next one starts: subtitle packets move forward in the file. Compared packet by packet with 1.8.4: all video and audio packets and their order are unchanged, and so are the size, checksum and timestamps of every subtitle; about a fifth of the subtitle durations differ, by 0.1 ms (one tick) in every one looked at"
         },
         "uhd.mkv": {
           "baseline": "3ee9bb5dffd6aa1fa6414e9e3f0dc6503c9147dc9735f6206f2d0904fb05a22c",
           "candidate": "0ec4aed5991980591adffc512b421a733f05585a8c463fc34b641a81432eb462",
-          "reason": "1.8.15 writes each PGS subtitle to the file as soon as it is complete, next to its video, instead of when the next one starts: subtitle packets move forward in the file. Every packet's size, checksum and timestamps, and all video and audio packets in their order, are unchanged"
+          "reason": "1.8.15 writes each PGS subtitle to the file as soon as it is complete, next to its video, instead of when the next one starts: subtitle packets move forward in the file. Compared packet by packet with 1.8.4: all video and audio packets and their order are unchanged, and so are the size, checksum and timestamps of every subtitle; about a fifth of the subtitle durations differ, by 0.1 ms (one tick) in every one looked at"
         }
       }
     }
