@@ -11,7 +11,7 @@
 //! stack page a `Page` is, whether a log redraw can append instead of rewrite.
 //! Anything that decides what the product DOES stays in `ui.rs`.
 
-use crate::ui::{Accel, Cmd, LogKind, MenuAction, Page, Row};
+use crate::ui::{Accel, Cmd, MenuAction, Page, Row};
 
 /// Every `gio` action the hamburger menu and the accelerators ride on, with
 /// the `MenuAction` it performs. One table so the action map, the menu model
@@ -104,12 +104,6 @@ pub fn accel_string(a: &Accel) -> String {
     s
 }
 
-/// Whether a dropped path is something the app can open: a directory (an
-/// extracted disc tree opens as `dir://`) or a file with a source extension.
-pub fn is_openable_source(path: &std::path::Path) -> bool {
-    path.is_dir() || path.to_str().is_some_and(crate::ui::is_openable_file)
-}
-
 /// The format dropdown's rows: the core's groups flattened in order, as the
 /// localized labels the dropdown shows. A `GtkDropDown` on 4.10 has no
 /// separators, so this is the Windows combo's shape, not the macOS popup's.
@@ -153,13 +147,6 @@ pub fn tree_shape(rows: &[Row]) -> (Vec<usize>, Vec<Vec<usize>>) {
 
 /// Row identity, excluding tick state: the core's, shared by every shell.
 pub use crate::ui::rows_sig;
-
-/// An explicit Open Disc, given the drives a worker enumerated off the UI
-/// thread: the log line and the URL to scan (`None` = no drive, stop). The
-/// core's own plan, so this shell cannot choose differently from `App::disc_source(true)`.
-pub fn disc_open_plan(drives: &[crate::engine::OpticalDrive]) -> (LogKind, String, Option<String>) {
-    crate::ui::disc_open_plan(drives)
-}
 
 /// What the log pane last showed: the core's sequence number of its first
 /// line (`View::log_first`) and how many lines it had.

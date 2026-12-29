@@ -245,13 +245,28 @@ define_class!(
                 .objectForKey(&key)
                 .and_then(|o| o.downcast::<NSString>().ok())
             {
-                objc2_app_kit::NSWorkspace::sharedWorkspace()
-                    .selectFile_inFileViewerRootedAtPath(None, &dir);
+                show_in_finder(&dir.to_string());
             }
             done.call(());
         }
     }
 );
+
+// The file to select and the folder to open for `path`: a folder opens itself, a file is
+// selected in its own folder, which an empty root stands for.
+fn finder_target(path: &str) -> (Option<&str>, &str) {
+    match std::path::Path::new(path).is_dir() {
+        true => (None, path),
+        false => (Some(path), ""),
+    }
+}
+
+fn show_in_finder(path: &str) {
+    let (file, folder) = finder_target(path);
+    let file = file.map(NSString::from_str);
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .selectFile_inFileViewerRootedAtPath(file.as_deref(), &NSString::from_str(folder));
+}
 
 // UNUserNotificationCenter raises (and aborts the process) outside an .app
 // bundle, e.g. `cargo run -- gui`, so every use is gated on this.
@@ -809,23 +824,14 @@ define_class!(
             let Some(p) = paths.into_iter().next() else {
                 return objc2::runtime::Bool::NO;
             };
-            // A DIRECTORY is a valid source: an extracted disc tree opens as
-            // `dir://`. Gating purely on extension rejected every folder,
-            // even though the engine accepts that source kind.
-            let ok = std::path::Path::new(&p).is_dir() || crate::ui::is_openable_file(&p);
-            if let Some(c) = self.ivars().borrow().as_ref() {
-                if ok {
-                    c.step(|a| a.open_async(&p));
-                } else {
-                    c.app_mut(|a| {
-                        a.say(
-                            crate::ui::LogKind::Notice,
-                            &crate::strings::fmt("gui.log.not_supported", &[("p", &p)]),
-                        )
-                    });
-                }
-            }
-            objc2::runtime::Bool::new(ok)
+            let controller = self.ivars().borrow();
+            let Some(c) = controller.as_ref() else {
+                return objc2::runtime::Bool::NO;
+            };
+            // Whether it can be opened is the core's to find out: its share may be stalled.
+            let taken = !c.ivars().app.borrow().blocked(&crate::ui::Cmd::Open);
+            c.step(|a| a.open_dropped(&p));
+            objc2::runtime::Bool::new(taken)
         }
     }
 );
@@ -996,7 +1002,7 @@ define_class!(
         /// SAME method, so the two entry points cannot behave differently.
         #[unsafe(method(onOpenDisc:))]
         fn on_open_disc(&self, _s: Option<&AnyObject>) {
-            self.open_disc(true);
+            self.step(|a| a.open_disc());
         }
 
         #[unsafe(method(onHomeOpen:))]
@@ -1017,7 +1023,7 @@ define_class!(
         }
 
         /// The launch probe, fired once off a one-shot timer after the window
-        /// is on screen. See `Controller::open_disc`.
+        /// is on screen.
         #[unsafe(method(onLaunchProbe:))]
         fn on_launch_probe(&self, _s: Option<&AnyObject>) {
             match freemkv::app_entry::launch_source() {
@@ -1546,26 +1552,6 @@ impl Controller {
         self.step(|a| a.dispatch(cmd));
     }
 
-    // Open the disc; drive/log decisions live in `ui::App::disc_source`.
-    // `announce_missing` is false for the probe. "Opening …" is not logged while
-    // an open is running: a second one would not start.
-    fn open_disc(&self, announce_missing: bool) {
-        let source = |a: &mut crate::ui::App| match announce_missing && a.opening() {
-            true => None,
-            false => a.disc_source(announce_missing),
-        };
-        let Some(url) = self.app_mut(source) else {
-            return;
-        };
-        self.step(|a| {
-            if announce_missing {
-                a.open_async(&url)
-            } else {
-                a.open_probe(&url)
-            }
-        });
-    }
-
     fn perform(&self, effects: Vec<crate::ui::Effect>) {
         use crate::ui::Effect as E;
         let mtm = MainThreadMarker::new().unwrap();
@@ -1592,10 +1578,7 @@ impl Controller {
                         self.app_mut(|a| a.output_dir = p);
                     }
                 }
-                E::Reveal(p) => {
-                    objc2_app_kit::NSWorkspace::sharedWorkspace()
-                        .selectFile_inFileViewerRootedAtPath(None, &NSString::from_str(&p));
-                }
+                E::Reveal(p) => show_in_finder(&p),
                 E::OpenUrl(u) => {
                     let opened = objc2_foundation::NSURL::URLWithString(&NSString::from_str(&u))
                         .is_some_and(|url| {

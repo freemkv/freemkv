@@ -1158,3 +1158,16 @@ fn settings_form_has_the_notify_toggle_and_no_capture_note() {
         "no Notify when a rip finishes checkbox"
     );
 }
+
+// Show Log File names a file, "Show in Finder" after a rip its folder: Finder opens the one with
+// the file selected, and the other itself.
+#[test]
+fn finder_selects_a_file_and_opens_a_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().to_str().unwrap();
+    assert_eq!(finder_target(folder), (None, folder));
+    let file = dir.path().join("log.txt");
+    std::fs::write(&file, "x").unwrap();
+    let file = file.to_str().unwrap();
+    assert_eq!(finder_target(file), (Some(file), ""));
+}

@@ -68,23 +68,6 @@ fn every_layout_accelerator_is_a_well_formed_gtk_string() {
 }
 
 #[test]
-fn a_drop_accepts_folders_and_source_files_in_any_case_only() {
-    let dir = std::env::temp_dir();
-    assert!(is_openable_source(&dir));
-    for ok in [
-        "/tmp/x/Movie.iso",
-        "/tmp/x/Movie.ISO",
-        "/tmp/x/a.MkV",
-        "/tmp/x/b.m2ts",
-    ] {
-        assert!(is_openable_source(std::path::Path::new(ok)), "{ok}");
-    }
-    for bad in ["/tmp/x/notes.txt", "/tmp/x/noext", "/tmp/x/a.iso.part"] {
-        assert!(!is_openable_source(std::path::Path::new(bad)), "{bad}");
-    }
-}
-
-#[test]
 fn the_format_rows_are_every_offered_format_in_order() {
     let groups = crate::ui::output_formats(true, true);
     let labels = flat_format_labels(&groups);
@@ -186,31 +169,6 @@ fn the_menu_gate_matches_the_core_dispatch_rule() {
     assert!(!action_enabled(Some(Cmd::Close), true, false));
     assert!(action_enabled(Some(Cmd::ToggleLog), true, true));
     assert!(action_enabled(None, true, true));
-}
-
-#[test]
-fn open_disc_names_one_drive_autodetects_several_and_stops_on_none() {
-    let drive = |d: &str| crate::engine::OpticalDrive {
-        device: d.into(),
-        display: format!("{d}  HL-DT-ST BD"),
-        list_line: format!("{d}  HL-DT-ST BD"),
-        legacy_label: "HL-DT-ST BD".into(),
-    };
-    let (k, _, url) = disc_open_plan(&[]);
-    assert_eq!((k, url), (LogKind::Notice, None));
-    let (k, line, url) = disc_open_plan(&[drive("/dev/sr0")]);
-    assert_eq!(
-        (k, url.as_deref()),
-        (LogKind::Detail, Some("disc:///dev/sr0"))
-    );
-    assert!(
-        line.contains("/dev/sr0") && !line.contains('\u{202e}'),
-        "{line}"
-    );
-    let (_, line, url) = disc_open_plan(&[drive("/dev/sr0"), drive("/dev/sr1")]);
-    assert_eq!(url.as_deref(), Some("disc://"));
-    assert!(line.contains("/dev/sr1"), "{line}");
-    assert!(!line.contains('\u{202e}'), "{line}");
 }
 
 #[test]

@@ -5862,7 +5862,7 @@ fn closing_while_the_folder_is_still_being_checked_drops_the_open() {
     assert!(app.opening());
     app.dispatch(Cmd::Close);
     assert!(!app.opening(), "still waiting for the share");
-    let _ = answer.send(Ok("/m/Disc".to_string()));
+    let _ = answer.send(Ok(("/m/Disc".to_string(), None)));
     app.tick();
     assert!(!app.opening(), "the closed folder opened by itself");
     assert!(app.source.is_empty());
@@ -6259,6 +6259,155 @@ fn a_raw_copy_starts_after_a_refusal_for_a_missing_key() {
     assert!(!start_asks(&mut app), "a decrypted image needs the key");
     app.settings.raw = true;
     assert!(start_asks(&mut app), "a raw image does not");
+}
+
+fn optical_drive(name: &str) -> crate::engine::OpticalDrive {
+    crate::engine::OpticalDrive {
+        device: name.into(),
+        display: format!("{name}  HL-DT-ST BD"),
+        list_line: format!("{name}  HL-DT-ST BD"),
+        legacy_label: "HL-DT-ST BD".into(),
+    }
+}
+
+#[test]
+fn open_disc_names_one_drive_autodetects_several_and_stops_on_none() {
+    let (k, _, url) = disc_open_plan(&[]);
+    assert_eq!((k, url), (LogKind::Notice, None));
+    let (k, line, url) = disc_open_plan(&[optical_drive("/dev/sr0")]);
+    assert_eq!(
+        (k, url.as_deref()),
+        (LogKind::Detail, Some("disc:///dev/sr0"))
+    );
+    assert!(line.contains("/dev/sr0"), "{line}");
+    let (_, line, url) = disc_open_plan(&[optical_drive("/dev/sr0"), optical_drive("/dev/sr1")]);
+    assert_eq!(url.as_deref(), Some("disc://"));
+    assert!(line.contains("/dev/sr1"), "{line}");
+}
+
+// A drive that is spinning up answers the listing late: Open Disc returns at once, a second
+// click meanwhile is ignored, and the tick opens what was found.
+#[test]
+fn open_disc_lists_the_drives_off_the_ui_thread() {
+    static ANSWER: AtomicBool = AtomicBool::new(false);
+    static LISTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    fn slow() -> Vec<crate::engine::OpticalDrive> {
+        LISTED.fetch_add(1, Ordering::SeqCst);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !ANSWER.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        vec![optical_drive("/nonexistent/sr0")]
+    }
+    let mut app = App::new();
+    (app.scan, app.drives_fn) = (drive_busy, slow);
+    let fx = app.open_disc();
+    assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
+    assert!(app.opening(), "the listing was waited for");
+    assert!(app.blocked(&Cmd::Open));
+    assert!(app.open_disc().is_empty(), "a second click listed again");
+    assert!(!app.tick().contains(&Effect::StopTicking));
+
+    ANSWER.store(true, Ordering::SeqCst);
+    tick_until_opened(&mut app);
+    assert_eq!(LISTED.load(Ordering::SeqCst), 1);
+    let (_, found, _) = disc_open_plan(&[optical_drive("/nonexistent/sr0")]);
+    let said: Vec<&str> = app.log.iter().map(|l| l.text.as_str()).collect();
+    let at = |line: &str| said.iter().position(|l| *l == line);
+    assert!(at(&found).is_some(), "{said:?}");
+    assert!(at(&found) < at("drive busy"), "{said:?}");
+}
+
+#[test]
+fn open_disc_without_a_drive_or_with_a_failed_listing_says_so() {
+    let failed = crate::strings::get_or(
+        "gui.log.drive_scan_failed",
+        "Could not list the optical drives (internal error).",
+    );
+    let none = disc_open_plan(&[]).1;
+    let lists: [(fn() -> Vec<crate::engine::OpticalDrive>, String); 2] =
+        [(Vec::new, none), (|| panic!("the listing died"), failed)];
+    for (list, want) in lists {
+        let mut app = App::new();
+        app.drives_fn = list;
+        app.open_disc();
+        tick_until_opened(&mut app);
+        let last = app.log.last().unwrap();
+        assert_eq!((last.kind, &last.text), (LogKind::Notice, &want));
+        assert!(app.source.is_empty());
+    }
+}
+
+// Close and Quit do not wait for the drives, and the list that comes in the end opens nothing.
+#[test]
+fn closing_or_quitting_while_the_drives_are_listed_opens_nothing() {
+    static SCANS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static ANSWERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static GATE: Mutex<()> = Mutex::new(());
+    fn gated() -> Vec<crate::engine::OpticalDrive> {
+        drop(GATE.lock().unwrap_or_else(|e| e.into_inner()));
+        ANSWERS.fetch_add(1, Ordering::SeqCst);
+        vec![optical_drive("/nonexistent/sr0")]
+    }
+    fn count(_: &str, _: &KeyConfig, _: &OpenToken, _: OpenTicks) -> Result<Scanned, String> {
+        SCANS.fetch_add(1, Ordering::SeqCst);
+        Err("scanned".into())
+    }
+    for (n, cmd) in [Cmd::Close, Cmd::QuitRequested].into_iter().enumerate() {
+        let mut app = App::new();
+        (app.scan, app.drives_fn) = (count, gated);
+        let held = GATE.lock().unwrap();
+        app.open_disc();
+        // A launch probe that ends meanwhile waits to see whether the open wants its disc.
+        let probe = in_flight_probe(&mut app);
+        finish_probe(&probe, Ok(probe_scan()));
+        app.tick();
+        assert!(app.source.is_empty() && app.probe.is_some());
+        let quits = cmd == Cmd::QuitRequested;
+        assert_eq!(app.dispatch(cmd).contains(&Effect::Quit), quits);
+        assert!(!app.opening(), "still waiting for the drives");
+        drop(held);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ANSWERS.load(Ordering::SeqCst) == n {
+            assert!(std::time::Instant::now() < until, "never listed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        app.tick();
+        assert!(!app.opening(), "the closed open began");
+    }
+    assert_eq!(SCANS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_drop_opens_folders_and_source_files_and_names_what_it_cannot_open() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("BDMV")).unwrap();
+    let folder = root.path().to_str().unwrap();
+    for ok in [
+        folder,
+        "/m/Movie.iso",
+        "/m/Movie.ISO",
+        "/m/a.MkV",
+        "/m/b.m2ts",
+    ] {
+        assert_eq!(resolve_dropped(ok).as_deref(), Ok(ok));
+    }
+    // A folder that is no disc tree has its own Notice.
+    let inside = root.path().join("BDMV").join("STREAM");
+    std::fs::create_dir(&inside).unwrap();
+    assert_eq!(
+        resolve_dropped(inside.to_str().unwrap()),
+        Err(not_disc_folder_notice())
+    );
+    for bad in ["/m/notes.txt", "/m/noext", "/m/a.iso.part"] {
+        let mut app = App::new();
+        let fx = app.open_dropped(bad);
+        assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
+        tick_until_opened(&mut app);
+        let last = app.log.last().unwrap();
+        let want = crate::strings::fmt("gui.log.not_supported", &[("p", bad)]);
+        assert_eq!((last.kind, &last.text), (LogKind::Notice, &want));
+    }
 }
 
 // Listing the drives sends each a command, and asking whether a dropped path is a folder waits

@@ -1361,6 +1361,15 @@ fn resolve_source(path: &str) -> Result<String, String> {
     }
 }
 
+// The source a dropped path opens as: a file with a source extension or a disc folder, and
+// anything else is refused.
+fn resolve_dropped(path: &str) -> Result<String, String> {
+    if is_openable_file(path) || std::path::Path::new(path).is_dir() {
+        return resolve_source(path);
+    }
+    Err(crate::strings::fmt("gui.log.not_supported", &[("p", path)]))
+}
+
 /// The Notice for a folder that is no disc tree (`read_disc_folder_root`).
 pub fn not_disc_folder_notice() -> String {
     crate::strings::get_or(
@@ -2434,9 +2443,9 @@ fn eject_action(source: &str) -> EjectAction {
 /// usually feeds the answer back in as a `Cmd`.
 #[derive(Debug, PartialEq)]
 pub enum Effect {
-    /// Show a file picker limited to `SOURCE_EXTS`; on choose → `Cmd::Open`.
+    /// Show a file picker limited to `SOURCE_EXTS`; on choose → [`App::open_async`].
     PickSource,
-    /// Show a folder picker for a disc folder; on choose → [`App::open`], which
+    /// Show a folder picker for a disc folder; on choose → [`App::open_async`], which
     /// accepts only a disc tree (`read_disc_folder_root`).
     PickSourceFolder,
     /// Show a folder picker; on choose → set the output directory.
@@ -2627,6 +2636,13 @@ const SAVE_SETTINGS: fn(&Settings) -> Result<(), String> = if cfg!(test) {
     Settings::save
 };
 
+/// The drives Open Disc finds. Unit tests have none.
+const OPEN_DRIVES: fn() -> Vec<crate::engine::OpticalDrive> = if cfg!(test) {
+    Vec::new
+} else {
+    crate::engine::list_optical_drives
+};
+
 /// How often the idle disc watch asks whether the open disc is still in its drive.
 const PRESENCE_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -2724,8 +2740,10 @@ pub struct App {
     /// there would show `Page::Progress` for a rip that is not happening, and
     /// a Cancel button wired to nothing.
     probe: Option<Arc<ProbeState>>,
-    /// A background open still checking its source: what it opens as, or the refusal.
-    resolving: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// A background open still checking its source, or Open Disc listing the drives.
+    resolving: Option<std::sync::mpsc::Receiver<Resolved>>,
+    /// The drive list Open Disc's worker asks for — a seam so tests never touch a drive.
+    drives_fn: fn() -> Vec<crate::engine::OpticalDrive>,
     opening: Option<std::sync::mpsc::Receiver<OpenedSource>>,
     /// Whether `opening` reads a drive.
     opening_drive: bool,
@@ -3043,9 +3061,12 @@ struct OpenedSource {
     preflight: Option<CheckedPreflight>,
 }
 
+/// What an open's source check found: the path to open, with the line to log first if any, or
+/// the Notice that refuses it.
+type Resolved = Result<(String, Option<(LogKind, String)>), String>;
+
 /// An explicit Open Disc, given the drives found: the log line and the URL to scan (`None` =
-/// no drive, stop). One or several drives is the rule the Linux shell shares, since it
-/// enumerates off the UI thread and cannot call [`App::disc_source`].
+/// no drive, stop).
 pub(crate) fn disc_open_plan(
     drives: &[crate::engine::OpticalDrive],
 ) -> (LogKind, String, Option<String>) {
@@ -3087,6 +3108,21 @@ pub(crate) fn disc_open_plan(
                 Some(PROBE_SOURCE.to_string()),
             )
         }
+    }
+}
+
+// Open Disc's source: list the drives and pick one.
+fn resolve_disc(list: fn() -> Vec<crate::engine::OpticalDrive>) -> Resolved {
+    // A panicked listing is a failure to report, not an empty drive list.
+    let drives = std::panic::catch_unwind(list).map_err(|_| {
+        crate::strings::get_or(
+            "gui.log.drive_scan_failed",
+            "Could not list the optical drives (internal error).",
+        )
+    })?;
+    match disc_open_plan(&drives) {
+        (kind, line, Some(url)) => Ok((url, Some((kind, line)))),
+        (_, line, None) => Err(line),
     }
 }
 
@@ -3276,6 +3312,7 @@ impl App {
             run_refusal: None,
             probe: None,
             resolving: None,
+            drives_fn: OPEN_DRIVES,
             opening: None,
             opening_drive: false,
             ending: None,
@@ -3564,6 +3601,10 @@ impl App {
     fn show_log_file(&mut self) -> Vec<Effect> {
         let writes = crate::app_entry::logs_to_file(&self.settings.log_level);
         let path = self.log_file.display().to_string();
+        // One deleted while the app runs is started anew.
+        if writes && !self.log_file.is_file() {
+            crate::app_entry::set_gui_log_level(&self.settings.log_level);
+        }
         if self.log_file.is_file() {
             if !writes {
                 let level = log_level_label(&self.settings.log_level);
@@ -3581,6 +3622,12 @@ impl App {
         if !writes {
             return vec![Effect::OfferDebugLog];
         }
+        self.say_log_file_failed();
+        vec![Effect::Redraw]
+    }
+
+    fn say_log_file_failed(&mut self) {
+        let path = self.log_file.display().to_string();
         self.say(
             LogKind::Notice,
             &crate::strings::fmt_or(
@@ -3589,7 +3636,6 @@ impl App {
                 &[("path", &path)],
             ),
         );
-        vec![Effect::Redraw]
     }
 
     /// The user answered [`Effect::OfferDebugLog`] with "Turn on": Debug detail from now on,
@@ -3598,16 +3644,19 @@ impl App {
     pub fn enable_debug_log(&mut self) -> Vec<Effect> {
         self.settings.log_level = DEBUG_LOG_LEVEL.into();
         self.settings_form.log_level = DEBUG_LOG_LEVEL.into();
-        crate::app_entry::set_gui_log_level(DEBUG_LOG_LEVEL);
-        let path = self.log_file.display().to_string();
-        self.say(
-            LogKind::Result,
-            &crate::strings::fmt_or(
-                "gui.log.log_file_on",
-                "Log detail is now Debug. The log file is {path}",
-                &[("path", &path)],
-            ),
-        );
+        if crate::app_entry::set_gui_log_level(DEBUG_LOG_LEVEL) {
+            let path = self.log_file.display().to_string();
+            self.say(
+                LogKind::Result,
+                &crate::strings::fmt_or(
+                    "gui.log.log_file_on",
+                    "Log detail is now Debug. The log file is {path}",
+                    &[("path", &path)],
+                ),
+            );
+        } else {
+            self.say_log_file_failed();
+        }
         let mut fx = self.save_settings(false);
         fx.push(Effect::Redraw);
         fx
@@ -3882,18 +3931,19 @@ impl App {
         vec![Effect::Redraw, Effect::StartTicking]
     }
 
-    /// The drive URL to open. An explicit request (`announce_missing`) enumerates drives and
-    /// logs what it found, or that there is none; the launch probe gets bare `disc://`, silently.
-    pub fn disc_source(&mut self, announce_missing: bool) -> Option<String> {
-        // A probe nobody asked for must not GUESS: bare `disc://` autodetects the
-        // drive with media, vs. naming drives[0] and risking an empty tray. Not
-        // enumerated here: `list_optical_drives` is a SCSI walk, left to the probe worker.
-        if !announce_missing {
-            return Some(PROBE_SOURCE.to_string());
-        }
-        let (kind, line, url) = disc_open_plan(&crate::engine::list_optical_drives());
-        self.say(kind, &line);
-        url
+    /// File ▸ Open Disc: list the drives on a worker, since each is sent a command; the tick
+    /// says what was found, or that there is none, and opens it (`disc_open_plan`).
+    pub fn open_disc(&mut self) -> Vec<Effect> {
+        let list = self.drives_fn;
+        self.resolve_in_background(None, move || resolve_disc(list))
+    }
+
+    /// Open a file or folder dropped on the window, or say that it is not a source.
+    pub fn open_dropped(&mut self, path: &str) -> Vec<Effect> {
+        let dropped = path.to_owned();
+        self.resolve_in_background(Some(path), move || {
+            resolve_dropped(&dropped).map(|path| (path, None))
+        })
     }
 
     /// Open a source before returning: scan it, rebuild the tree, report honestly on failure.
@@ -3940,19 +3990,35 @@ impl App {
 
     /// Check the source, scan and preflight away from the UI thread; tick applies the result.
     pub fn open_async(&mut self, path: &str) -> Vec<Effect> {
-        if self.running() || self.opening() || self.ejecting.is_some() {
-            return vec![];
-        }
         // A drive or another URL is no folder.
         if path.contains("://") {
-            return self.open_resolved(path);
+            return match self.blocked(&Cmd::Open) {
+                true => vec![],
+                false => self.open_resolved(path),
+            };
         }
-        // A path on a stalled mount can hold even this check for minutes.
         let picked = path.to_owned();
-        match spawn_worker("resolve-source", move || resolve_source(&picked)) {
+        self.resolve_in_background(Some(path), move || {
+            resolve_source(&picked).map(|path| (path, None))
+        })
+    }
+
+    // Find out what to open on a worker, as a path on a stalled mount or a slow drive can hold
+    // even that for minutes; `poll_resolving` takes the answer. `path` is what the log names.
+    fn resolve_in_background(
+        &mut self,
+        path: Option<&str>,
+        resolve: impl FnOnce() -> Resolved + Send + 'static,
+    ) -> Vec<Effect> {
+        if self.blocked(&Cmd::Open) {
+            return vec![];
+        }
+        match spawn_worker("resolve-source", resolve) {
             Ok(rx) => {
-                let name = std::path::Path::new(path).file_name();
-                self.say_opening(&name.map_or(path.into(), |n| n.to_string_lossy()));
+                if let Some(path) = path {
+                    let name = std::path::Path::new(path).file_name();
+                    self.say_opening(&name.map_or(path.into(), |n| n.to_string_lossy()));
+                }
                 // A drive listing still out is dropped, and a refusal starts another.
                 self.home_generation = self.home_generation.wrapping_add(1);
                 self.home_discovery = None;
@@ -3994,7 +4060,12 @@ impl App {
         };
         self.resolving = None;
         match resolved {
-            Ok(path) => self.open_resolved(&path),
+            Ok((path, found)) => {
+                if let Some((kind, line)) = found {
+                    self.say(kind, &line);
+                }
+                self.open_resolved(&path)
+            }
             Err(notice) => {
                 self.say(LogKind::Notice, &notice);
                 let mut fx = self.first_home_listing();

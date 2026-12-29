@@ -29,8 +29,7 @@ mod tmdb;
 /// Poll interval for a running job, in milliseconds. Matches the macOS timer.
 const TICK_MS: u32 = 200;
 const TIMER_TICK: usize = 1;
-/// One-shot: the launch probe for a disc already in the drive. See
-/// `Shell::open_disc` and the `wm_create` handler.
+/// One-shot: the launch probe for a disc already in the drive. See the `wm_create` handler.
 const TIMER_LAUNCH_PROBE: usize = 4;
 /// How long after the window exists the launch probe fires. Long enough for
 /// the empty page to be on screen first, short enough to feel like launch.
@@ -2734,7 +2733,8 @@ impl Shell {
             let me = self.clone();
             self.wnd.on().wm_command_acc_menu(id, move || {
                 match id {
-                    IDM_OPEN_DISC => me.open_disc(true),
+                    IDM_OPEN_DISC => me.open_disc(),
+                    IDM_SHOW_LOG_FILE => me.show_log_file(),
                     _ => {
                         if let Some(cmd) = cmd_for(id) {
                             me.act(cmd);
@@ -2794,8 +2794,6 @@ impl Shell {
         });
 
         // One shot, killed before it runs so a slow scan can't queue a second.
-        // `false` = no "no optical drive found" notice — nobody asked for this
-        // probe, so a driveless machine should see nothing.
         let me = self.clone();
         self.wnd.on().wm_timer(TIMER_LAUNCH_PROBE, move || {
             let _ = me.wnd.hwnd().KillTimer(TIMER_LAUNCH_PROBE);
@@ -2898,27 +2896,9 @@ impl Shell {
                         return Ok(());
                     }
                 };
-                // A DIRECTORY is a valid source (an extracted disc tree opens
-                // as `dir://`), and an extension-only allow-list rejects every
-                // one of them — the same gap the macOS shell had.
-                if std::path::Path::new(&path).is_dir()
-                    || crate::ui::SOURCE_EXTS.iter().any(|e| {
-                        std::path::Path::new(&path)
-                            .extension()
-                            .and_then(|x| x.to_str())
-                            .is_some_and(|x| x.eq_ignore_ascii_case(e))
-                    })
-                {
-                    let fx = me.app_mut(|a| a.open_async(&path));
-                    me.perform(fx);
-                } else {
-                    me.app_mut(|a| {
-                        a.say(
-                            LogKind::Notice,
-                            &crate::strings::fmt("gui.log.not_supported", &[("p", &path)]),
-                        )
-                    });
-                }
+                // Whether it can be opened is the core's to find out: its share may be stalled.
+                let fx = me.app_mut(|a| a.open_dropped(&path));
+                me.perform(fx);
             }
             Ok(())
         });
@@ -2958,7 +2938,7 @@ impl Shell {
         // runs, so the two entry points cannot behave differently.
         let me = self.clone();
         self.btn_open_disc.on().bn_clicked(move || {
-            me.open_disc(true);
+            me.open_disc();
             Ok(())
         });
         let me = self.clone();
@@ -3226,24 +3206,9 @@ impl Shell {
         }
     }
 
-    // Open the disc in the drive; the decision (which drive, what to log) is
-    // the core's (`ui::App::disc_source`). "Opening …" is not logged while an open
-    // is running: a second one would not start.
-    fn open_disc(&self, announce_missing: bool) {
-        let source = |a: &mut App| match announce_missing && a.opening() {
-            true => None,
-            false => a.disc_source(announce_missing),
-        };
-        let Some(url) = self.app_mut(source) else {
-            return;
-        };
-        let fx = self.app_mut(|a| {
-            if announce_missing {
-                a.open_async(&url)
-            } else {
-                a.open_probe(&url)
-            }
-        });
+    // Open the disc in the drive; which drive and what to log is the core's.
+    fn open_disc(&self) {
+        let fx = self.app_mut(|a| a.open_disc());
         self.perform(fx);
     }
 }
