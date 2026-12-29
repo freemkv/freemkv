@@ -3037,11 +3037,12 @@ struct VidAsked {
 }
 
 impl VidAsked {
-    // Whether it answers for `titles` (or the whole disc) too: the same settings and keydb, and
-    // nothing that needed the Volume ID left out.
+    // Whether it answers for `titles` (or the whole disc) too: no change seen in the settings and
+    // the keydb, and nothing that needed the Volume ID left out. A silent keydb share is no
+    // change, or no Start would ever read the disc.
     fn stands(&self, now: &Now, titles: &[usize], whole: bool) -> bool {
         (whole || (!self.whole && self.titles.iter().all(|t| titles.contains(t))))
-            && self.asked.get().is_some_and(|asked| asked == now.get())
+            && (self.asked.get()).is_some_and(|asked| asked.no_change_seen(now.get()))
     }
 }
 
@@ -3060,7 +3061,8 @@ impl Now {
 
     // The same, taken in the background for a later Start to compare with.
     fn in_background(self) -> Arc<std::sync::OnceLock<crate::engine::KeySnapshot>> {
-        if let Some(taken) = self.taken.into_inner() {
+        // One without an answer is taken anew, with more time.
+        if let Some(taken) = self.taken.into_inner().filter(|t| t.answered()) {
             return Arc::new(taken.into());
         }
         let (cell, keys) = (Arc::new(std::sync::OnceLock::new()), self.keys);

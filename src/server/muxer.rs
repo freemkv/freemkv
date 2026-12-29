@@ -355,7 +355,12 @@ fn waits_for_keys(cfg: &Config, dir: &Path, now: Instant) -> bool {
     // A stat, so taken with no lock held.
     let current = crate::server::keysource::key_snapshot(cfg);
     let mut holds = key_holds();
-    let waits = (holds.get(dir)).is_some_and(|h| now < h.until && h.asked == current);
+    // A keydb share that is silent is no change, or each tick would ask the key service. One that
+    // answers again is.
+    let waits = holds.get(dir).is_some_and(|h| {
+        let answers_again = current.answered() && !h.asked.answered();
+        now < h.until && !answers_again && h.asked.no_change_seen(&current)
+    });
     if !waits {
         holds.remove(dir);
     }
@@ -482,23 +487,34 @@ pub(crate) enum MuxStop {
 /// Stop the image being muxed and wait up to `wait` for the worker to let go of it. With
 /// `image`, a staging dir, stop only that one: a queued one is held back as a stopped one is.
 pub(crate) fn stop_mux(staging_dir: &Path, image: Option<&Path>, wait: Duration) -> MuxStop {
-    // Listed before the lock: this reads the staging share.
-    let queued = image.is_some_and(|dir| {
-        let jobs = pending_jobs(staging_dir);
-        jobs.iter()
-            .any(|job| job.queued_dir.as_deref() == Some(dir))
-    });
-    let mut worker = worker();
-    let running = worker.running.as_deref();
-    let runs = running.is_some_and(|dir| image.is_none_or(|i| i == dir));
-    if !runs {
-        let Some(dir) = image.filter(|_| queued) else {
+    let runs = |w: &Worker| {
+        let running = w.running.as_deref();
+        running.is_some_and(|dir| image.is_none_or(|i| i == dir))
+    };
+    let mut worker = self::worker();
+    while !runs(&worker) {
+        let Some(name) = image
+            .filter(|dir| dir.parent() == Some(staging_dir))
+            .and_then(Path::file_name)
+        else {
+            return MuxStop::NothingToStop;
+        };
+        // Looked at with no lock held: the staging share may be slow. If the worker took up a job
+        // meanwhile, it may have been this one: look again.
+        let job = worker.job;
+        drop(worker);
+        let queued = pending_job(staging_dir.join(name)).and_then(|job| job.queued_dir);
+        worker = self::worker();
+        if worker.job != job {
+            continue;
+        }
+        let Some(dir) = queued else {
             return MuxStop::NothingToStop;
         };
         // Under the worker's lock, so it either is held back or already runs.
-        stop_holds().insert(dir.to_path_buf());
+        stop_holds().insert(dir.clone());
         drop(worker);
-        hold_stopped(dir);
+        hold_stopped(&dir);
         return MuxStop::Stopped;
     }
     let job = worker.job;
@@ -1047,51 +1063,52 @@ pub(crate) fn pending_jobs(staging_dir: &Path) -> Vec<PendingMux> {
                 continue;
             }
         };
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        // Route queue membership through the unified state snapshot, not bare
-        // `.exists()`: "(queued)" iff `Ripped`, not muxing, and not terminal /
-        // handed to the mover (`has_done`/`has_review` catch the legacy crash window).
-        let Some(snap) = crate::server::ripper::staging::snapshot_staging_disc(&dir) else {
-            continue;
-        };
-        // Skip `.completed`/`.failed` (terminal), `.done`/`.review` (mutual
-        // exclusion — already in the Move queue), `.muxing` (live in the `_mux`
-        // tile), and `.aborted-loss` (resumable, shown via its own error card).
-        if !snap.has_ripped
-            || snap.needs_disc
-            || snap.has_muxing
-            || snap.completed
-            || snap.has_failed
-            || snap.has_done
-            || snap.has_review
-            || snap.has_aborted_loss
-        {
-            continue;
-        }
-        if let Ok(m) = read_marker(&dir) {
-            let held = stop_holds().contains(&dir);
-            let state = if held { "stopped" } else { "queued" };
-            out.push(PendingMux {
-                label: format!("{} ({state})", m.display_name),
-                queued_dir: (!held).then_some(dir),
-            });
-        } else {
-            // Malformed marker — still surface the dir name so the
-            // operator notices it sitting in the queue.
-            let name = dir
-                .file_name()
-                .map(|n| n.to_string_lossy().replace('_', " ").to_string())
-                .unwrap_or_default();
-            out.push(PendingMux {
-                label: format!("{} (malformed)", name),
-                queued_dir: None,
-            });
-        }
+        out.extend(pending_job(entry.path()));
     }
     out
+}
+
+// The queue's row for the staging dir `dir`, if it has one.
+fn pending_job(dir: std::path::PathBuf) -> Option<PendingMux> {
+    if !dir.is_dir() {
+        return None;
+    }
+    // Route queue membership through the unified state snapshot, not bare
+    // `.exists()`: "(queued)" iff `Ripped`, not muxing, and not terminal /
+    // handed to the mover (`has_done`/`has_review` catch the legacy crash window).
+    let snap = crate::server::ripper::staging::snapshot_staging_disc(&dir)?;
+    // Skip `.completed`/`.failed` (terminal), `.done`/`.review` (mutual
+    // exclusion — already in the Move queue), `.muxing` (live in the `_mux`
+    // tile), and `.aborted-loss` (resumable, shown via its own error card).
+    if !snap.has_ripped
+        || snap.needs_disc
+        || snap.has_muxing
+        || snap.completed
+        || snap.has_failed
+        || snap.has_done
+        || snap.has_review
+        || snap.has_aborted_loss
+    {
+        return None;
+    }
+    if let Ok(m) = read_marker(&dir) {
+        let held = stop_holds().contains(&dir);
+        let state = if held { "stopped" } else { "queued" };
+        return Some(PendingMux {
+            label: format!("{} ({state})", m.display_name),
+            queued_dir: (!held).then_some(dir),
+        });
+    }
+    // Malformed marker — still surface the dir name so the
+    // operator notices it sitting in the queue.
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().replace('_', " ").to_string())
+        .unwrap_or_default();
+    Some(PendingMux {
+        label: format!("{} (malformed)", name),
+        queued_dir: None,
+    })
 }
 
 // Mux one hand-off. Its resume takes the mux slot (which stops a Library remux) only once

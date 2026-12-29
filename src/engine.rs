@@ -177,6 +177,17 @@ impl KeySnapshot {
         });
         KeySnapshot(keys.clone(), state)
     }
+
+    /// Whether the keydb's mount answered the look.
+    pub(crate) fn answered(&self) -> bool {
+        !matches!(self.1, FileState::Unanswered)
+    }
+
+    /// Whether `now` shows no change since: the same settings, and the same keydb as far as its
+    /// mount answered. Equality is stricter: it holds only between two answered looks.
+    pub(crate) fn no_change_seen(&self, now: &KeySnapshot) -> bool {
+        self.0 == now.0 && (self.1 == now.1 || !self.answered() || !now.answered())
+    }
 }
 
 /// How long a look at the keydb or a source file may hold up work: a mount that has not
