@@ -386,7 +386,8 @@ jobs:
       - name: Tools
         run: |
           set -euo pipefail
-          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh "$([ "$DISC" = uhd ] && echo 56 || echo 38)" "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
+          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh "$([ "$DISC" = uhd ] && echo 55 || echo 38)" "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
+          echo $! >"$RUNNER_TEMP/disk-watch.pid" # setsid: also its process group
           bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin
           ffprobe -version | head -1
           bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
@@ -464,6 +465,13 @@ jobs:
           retention-days: 90
           if-no-files-found: warn
           overwrite: true
+      # The watcher is hidden from the runner's cleanup and the mounts may outlast it: the leg ends both.
+      - name: Stop the disk watcher and close the disc
+        if: always()
+        run: |
+          pid=$(cat "$RUNNER_TEMP/disk-watch.pid" 2>/dev/null) && kill -- "-$pid" 2>/dev/null || true
+          fusermount3 -uz "$PWD/isos/disc/$DISC.iso" 2>/dev/null || true
+          fusermount3 -uz "$RUNNER_TEMP/store" 2>/dev/null || true
 
   # The legs' answers together, against every pinned release.
   cli-matrix:

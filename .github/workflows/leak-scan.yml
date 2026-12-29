@@ -23,6 +23,7 @@ jobs:
         with:
           repository: freemkv/freemkv-ci
           token: ${{ secrets.ORG_DISPATCH_TOKEN }}
+          persist-credentials: false
           path: ci
       - name: Scan dev and main
         run: |

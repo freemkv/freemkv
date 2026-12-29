@@ -234,7 +234,7 @@ jobs:
       # Windows 10 and 11 bring the C runtime, but not Visual C++'s: a clean PC cannot start a
       # program that asks for it.
       - name: Needs no Visual C++ runtime
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && !inputs.backfill }}
         shell: pwsh
         run: |
           foreach ($f in 'stage/freemkv.exe','stage/freemkv.com') {

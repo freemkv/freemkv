@@ -749,7 +749,11 @@ class PromoteTests(GhHarness):
     RUSTC = ('rustc() { printf \'#!/bin/sh\\n! grep -q UNTAGGED "%s/CHANGELOG.md"\\n\' '
              '"$CARGO_MANIFEST_DIR" > "${!#}"; chmod +x "${!#}"; }\n')
 
+    # The candidate's test runs as `nobody`; here that is this shell, and any other sudo call fails.
+    SUDO = 'sudo() { [ "$1 $2 $3 $4" = "-u nobody env -i" ] || return 97; shift 4; "$@"; }\n'
+
     def test_the_candidates_changelog_is_checked_whatever_was_pushed_last(self):
+        fetch = "Fetch the CHANGELOG check of freemkv's candidate"
         step = "Check the CHANGELOG of freemkv's candidate"
         sha = 'd' * 40
         key = f'repos/freemkv/freemkv/contents/CHANGELOG.md?ref={sha}'
@@ -758,7 +762,8 @@ class PromoteTests(GhHarness):
             routes = {key: answer,
                       f'repos/freemkv/freemkv/contents/tests/changelog_coverage.rs?ref={sha}': '// the test\n'}
             with self.subTest(what):
-                result, _ = self.gh(routes, self.RUSTC + run_block('promote.yml', step),
+                script = self.RUSTC + self.SUDO + run_block('promote.yml', fetch) + run_block('promote.yml', step)
+                result, _ = self.gh(routes, script,
                                     files={'shas': f"libfreemkv {'c' * 40} ready\nfreemkv {sha} ready\n"})
                 self.assertEqual(result.returncode == 0, ok, result.stdout + result.stderr)
         # A dry run checks it too, and nothing is pushed before it.
@@ -766,6 +771,7 @@ class PromoteTests(GhHarness):
         at = text.index(f'- name: {step}\n')
         self.assertLess(at, text.index('- name: Promote dev → qa, in dependency order'))
         self.assertNotIn('if: ', text[at:].split('run: |', 1)[0])
+        self.assertNotIn('GH_TOKEN', text[at:].split('- name: Promote', 1)[0], "dev's code must not see the token")
 
     def test_only_the_base_commits_dev_runs_gate_a_docs_only_push(self):
         # The base was promoted already: its qa run is red until the sign-off, hash-matrix still runs.

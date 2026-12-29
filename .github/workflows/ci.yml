@@ -66,11 +66,11 @@ permissions:
 # EVERYTHING BUT MEDIA RUNS HERE, on every push to dev. qa.yml is only the
 # full-disc media sign-off, so a break must surface on dev: the macOS, Windows
 # and Intel jobs, the release-profile tests, the Windows build, CLI
-# integration, the GUI gate and freemkv-i18n's key drift all run on dev, and
-# again on qa (release-orchestrate gates on this workflow at the qa sha).
+# integration, the GUI gate and freemkv-i18n's key drift all run on dev. qa gets the
+# same commit, so this workflow does not run again there (see QA.md).
 
-# Jobs listed in the variables CI_LINUX_ARM and CI_MAC_ARM (ids, comma-separated, no spaces) run on our
-# own machines; the others, and every pull request from a fork, run on GitHub's.
+# Runner: CI_NATIVE is tried before CI_LINUX_X86 and CI_LINUX_ARM; CI_MAC_ARM picks macOS legs.
+# Comma-separated, no spaces; entries are the names runs-on tests. Unlisted and forks: GitHub.
 jobs:
   web-tests:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
