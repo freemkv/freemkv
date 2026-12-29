@@ -874,7 +874,7 @@ fn queue_view_prune_keeps_stale_but_recent_key_serveable() {
     let kept = map
         .get(&a)
         .and_then(|e| e.snapshot.as_ref())
-        .map(|s| s.views().0);
+        .map(|s| s.views.mux_queue.clone());
     assert!(
         kept.is_some_and(|mux| mux.iter().any(|s| s.contains("Kept"))),
         "the prune evicted a stale-but-recent key's snapshot; \

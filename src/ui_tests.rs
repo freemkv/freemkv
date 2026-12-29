@@ -6399,9 +6399,9 @@ fn open_disc_without_a_drive_or_with_a_failed_listing_says_so() {
         "Could not list the optical drives (internal error).",
     );
     let none = disc_open_plan(&[]).1;
-    let lists: [(fn() -> Vec<crate::engine::OpticalDrive>, String); 2] =
-        [(Vec::new, none), (|| panic!("the listing died"), failed)];
-    for (list, want) in lists {
+    type Drives = fn() -> Vec<crate::engine::OpticalDrive>;
+    let dies: Drives = || panic!("the listing died");
+    for (list, want) in [(Vec::new as Drives, none), (dies, failed)] {
         let mut app = App::new();
         app.drives_fn = list;
         app.open_disc();
