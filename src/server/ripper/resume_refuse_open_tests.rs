@@ -92,3 +92,20 @@ fn a_stop_while_a_key_refusal_is_worded_is_idle_not_an_error() {
     assert_eq!((status.as_str(), err.as_str()), ("idle", ""));
     assert!(!deferred && !failed);
 }
+
+// A queued image whose key source refused muxes by itself once the key settings or the keydb
+// change (`waits_for_keys`), so its log must not send the operator back to the rip.
+#[test]
+fn a_queued_image_without_keys_says_what_starts_its_mux() {
+    let refused = libfreemkv::Error::KeyServiceUnauthorized;
+    let device = format!("_refuse_open_{}_{}", refused.code(), false);
+    let (_, err, deferred, _) = refuse(refused, false);
+    let log = crate::server::log::get_device_log(&device, 50).join("\n");
+    crate::server::log::forget_device(&device);
+    assert!(deferred, "{err}");
+    assert!(!log.contains("resume the rip"), "{log}");
+    assert!(
+        log.contains("muxes by itself once the key settings or the keydb are fixed"),
+        "{log}"
+    );
+}

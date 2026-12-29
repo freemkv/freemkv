@@ -1842,3 +1842,300 @@ fn a_stopped_hand_off_stays_stopped_until_it_is_started() {
         "the started item was not muxed"
     );
 }
+
+// ── The Stop of the mux worker ───────────────────────────────────────────────
+
+// POST `path` to the web handler, as the page does: the status and the JSON reply.
+fn post(cfg: &Arc<RwLock<Config>>, path: &str) -> (u16, serde_json::Value) {
+    let (status, body) =
+        crate::server::web::web_tests::http::roundtrip(cfg, "POST", path, Some(""), &[]);
+    (status, serde_json::from_str(&body).unwrap_or_default())
+}
+
+// `path` as a query value.
+fn encoded(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    text.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
+fn card(dir: &Path) -> Option<MuxerError> {
+    let cards = MUX_ERRORS.lock().unwrap();
+    cards.get(&dir.to_string_lossy().to_string()).cloned()
+}
+
+// A staged image handed to the worker: `Heat (1995)` in `<root>/staging/Heat`, its ISO in
+// `<root>/job`, whose lease a test can hold to keep the worker waiting inside the job.
+fn hand_off_with_its_own_job(root: &Path) -> (Arc<RwLock<Config>>, std::path::PathBuf) {
+    use crate::server::ripper::staging;
+    let staging_root = root.join("staging");
+    let dir = staging_root.join("Heat");
+    let job = root.join("job");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(&job).unwrap();
+    staging::write_state(
+        &dir,
+        &staging::DiscState::new(staging::StagingState::Ripped),
+    );
+    let mut marker = sample_marker();
+    marker.iso_path = job.join("Heat.iso").to_string_lossy().into_owned();
+    marker.mapfile_path = job.join("Heat.iso.mapfile").to_string_lossy().into_owned();
+    write_marker(&dir, &marker).unwrap();
+    let cfg = Config {
+        staging_dir: staging_root.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    (Arc::new(RwLock::new(cfg)), dir)
+}
+
+// Run a worker tick on another thread and return once it waits inside its job.
+fn worker_waiting_in_its_job(cfg: &Arc<RwLock<Config>>) -> std::thread::JoinHandle<()> {
+    use crate::server::ripper::resume::LEASE_WAITERS;
+    LEASE_WAITERS.lock().unwrap().remove("_mux");
+    let cfg = cfg.clone();
+    let worker = std::thread::spawn(move || check_and_mux(&cfg));
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !LEASE_WAITERS.lock().unwrap().contains("_mux") {
+        assert!(
+            Instant::now() < deadline,
+            "the worker never reached its job"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    worker
+}
+
+// The page's Stop reaches the worker's token: the reply says it stopped, the image stays
+// staged under a card whose Start puts it back in the queue, and no token is left behind.
+#[test]
+fn a_stop_over_http_ends_the_running_mux_and_its_card_starts_it() {
+    use crate::server::ripper::{device_halt, resume, staging};
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", root.path());
+    }
+    let (cfg, dir) = hand_off_with_its_own_job(root.path());
+    let lease = staging::job_lease(&root.path().join("job"));
+    let held = lease.lock().unwrap();
+    let worker = worker_waiting_in_its_job(&cfg);
+    let (status, reply) = post(&cfg, "/api/stop/_mux");
+    // Whatever the reply was, the worker must end for the test to.
+    if let Some(halt) = device_halt("_mux") {
+        halt.cancel();
+    }
+    drop(held);
+    worker.join().unwrap();
+    resume::LEASE_WAITERS.lock().unwrap().remove("_mux");
+    let stopped = card(&dir);
+    let queued = pending_queue(dir.parent().unwrap());
+    let (_, started) = post(
+        &cfg,
+        &format!("/api/mux-errors/clear?path={}", encoded(&dir)),
+    );
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["stopped"], true, "{reply}");
+    assert!(device_halt("_mux").is_none(), "a stopped token was left");
+    assert!(stopped.is_some_and(|c| c.stopped), "no Stopped card");
+    assert!(queued[0].ends_with("(stopped)"), "{queued:?}");
+    assert_eq!(started["started"], true, "{started}");
+    assert!(card(&dir).is_none());
+    let queued = pending_queue(dir.parent().unwrap());
+    assert!(queued[0].ends_with("(queued)"), "{queued:?}");
+}
+
+// A Stop with nothing to stop says so, and leaves no cancelled token for the next image.
+#[test]
+fn a_stop_with_no_mux_running_stops_nothing_later() {
+    use crate::server::ripper::{device_halt, staging};
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", tmp.path());
+    }
+    let root = tmp.path().join("staging");
+    let dir = handed_off_capture(&root, "Later_Film", true);
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: root.to_string_lossy().to_string(),
+        keydb_path: Some(tmp.path().join("keydb.cfg").to_string_lossy().into_owned()),
+        output_format: "mkv".into(),
+        keep_iso: true,
+        ..Config::default()
+    }));
+    let (status, reply) = post(&cfg, "/api/stop/_mux");
+    assert_eq!((status, &reply["ok"]), (409, &serde_json::json!(false)));
+    assert!(device_halt("_mux").is_none());
+    let elsewhere = format!("/api/stop/_mux?path={}", encoded(tmp.path()));
+    assert_eq!(post(&cfg, &elsewhere).0, 409, "a folder that is no job");
+    assert!(card(tmp.path()).is_none());
+    check_and_mux(&cfg);
+    assert_ne!(
+        staging::read_state(&dir).unwrap().state,
+        staging::StagingState::Ripped,
+        "the next image was stopped too"
+    );
+}
+
+// An image still waiting behind another one can be stopped by its folder: the worker passes
+// it over until its card starts it.
+#[test]
+fn a_queued_image_is_stopped_by_its_folder() {
+    use crate::server::ripper::staging;
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", tmp.path());
+    }
+    let root = tmp.path().join("staging");
+    let dir = handed_off_capture(&root, "Queued_Film", true);
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: root.to_string_lossy().to_string(),
+        keydb_path: Some(tmp.path().join("keydb.cfg").to_string_lossy().into_owned()),
+        output_format: "mkv".into(),
+        keep_iso: true,
+        ..Config::default()
+    }));
+    let (status, reply) = post(&cfg, &format!("/api/stop/_mux?path={}", encoded(&dir)));
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["stopped"], true, "{reply}");
+    assert!(card(&dir).is_some_and(|c| c.stopped));
+    check_and_mux(&cfg);
+    let state = || staging::read_state(&dir).unwrap().state;
+    assert_eq!(state(), staging::StagingState::Ripped, "it was muxed");
+    assert!(clear_mux_error(&dir.to_string_lossy()));
+    check_and_mux(&cfg);
+    assert_ne!(
+        state(),
+        staging::StagingState::Ripped,
+        "Start muxed nothing"
+    );
+}
+
+// `_mux` is a name for the Stop alone: every other endpoint still takes real drives only.
+#[test]
+fn only_the_stop_endpoint_takes_the_mux_worker() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: tmp.path().to_string_lossy().to_string(),
+        ..Config::default()
+    }));
+    for action in ["scan", "rip", "eject", "title", "titles", "accept-loss"] {
+        let (status, _) = post(&cfg, &format!("/api/{action}/_mux"));
+        assert_eq!(status, 400, "{action}");
+    }
+    for name in ["_mux2", "_move", "_mux/x"] {
+        assert_eq!(post(&cfg, &format!("/api/stop/{name}")).0, 400, "{name}");
+    }
+}
+
+// Another error's card can take the Stopped card's place for a while. Once that error is
+// gone, the image is still stopped, and the card with its Start is the only way to start it.
+#[test]
+fn a_stopped_card_comes_back_after_another_error() {
+    use crate::server::ripper::staging;
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", root.path());
+    }
+    let (cfg, dir) = hand_off_with_its_own_job(root.path());
+    let path = dir.to_string_lossy().to_string();
+    hold_stopped(&dir);
+    let state = dir.join(staging::STATE_FILE);
+    let good = std::fs::read(&state).unwrap();
+    for dismiss in [false, true] {
+        std::fs::write(&state, b"{ not json").unwrap();
+        check_and_mux(&cfg);
+        assert!(card(&dir).is_some_and(|c| !c.stopped), "the other error");
+        if dismiss {
+            // Clearing that error is not a Start.
+            assert!(!clear_mux_error(&path), "clearing an error started it");
+        }
+        std::fs::write(&state, &good).unwrap();
+        check_and_mux(&cfg);
+        assert!(card(&dir).is_some_and(|c| c.stopped), "dismiss: {dismiss}");
+    }
+    assert!(clear_mux_error(&path), "Start");
+    assert!(card(&dir).is_none());
+}
+
+// A Start over deletes the stopped image, so nothing of its Stop may wait for the next
+// capture into the same folder.
+#[test]
+fn a_start_over_releases_the_stopped_image() {
+    use crate::server::ripper::staging;
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("Heat");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut st = staging::DiscState::new(staging::StagingState::Stopped);
+    staging::try_write_state(&dir, &st).unwrap();
+    hold_stopped(&dir);
+    st.reset_in_progress = true;
+    st.disc_identity = "abc".into();
+    staging::mutate_state(&dir, staging::StagingState::Stopped, |s| *s = st.clone()).unwrap();
+    assert!(staging::finish_interrupted_reset(&dir).unwrap());
+    assert!(card(&dir).is_none(), "the Stopped card outlived its image");
+    assert!(!release_stop_hold(&dir), "the hold outlived its image");
+}
+
+// The worker itself waits after a mux that got no keys: later ticks ask no key source, until
+// the keydb changes. The key put in unseen shows a tick that asked.
+#[test]
+fn a_worker_tick_without_keys_is_not_repeated_until_the_keydb_changes() {
+    use crate::server::ripper::staging;
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", tmp.path());
+    }
+    let root = tmp.path().join("staging");
+    let dir = handed_off_capture(&root, "Keyless_Film", true);
+    let keydb = tmp.path().join("keydb.cfg");
+    let good = std::fs::read(&keydb).unwrap();
+    // The same row for another disc, of the same length.
+    let hash_end = 2 + 40;
+    let mut other = good.clone();
+    other[2..hash_end].fill(b'1');
+    std::fs::write(&keydb, &other).unwrap();
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: root.to_string_lossy().to_string(),
+        key_source: "local".into(),
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        output_format: "mkv".into(),
+        keep_iso: true,
+        ..Config::default()
+    }));
+    let state = || staging::read_state(&dir).unwrap().state;
+    check_and_mux(&cfg);
+    assert_eq!(state(), staging::StagingState::Ripped);
+    assert!(card(&dir).is_some_and(|c| c.hint.contains("no decryption keys yet")));
+    crate::server::util::swap_unseen(&keydb, &good);
+    check_and_mux(&cfg);
+    assert_eq!(state(), staging::StagingState::Ripped, "asked again");
+    std::fs::write(&keydb, [&good[..], b"; changed\n"].concat()).unwrap();
+    check_and_mux(&cfg);
+    assert_ne!(state(), staging::StagingState::Ripped, "never asked again");
+}

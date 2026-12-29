@@ -2684,7 +2684,7 @@ fn percent_decode_rejects_non_hex_escape_payloads() {
 // ── Real HTTP integration: drive handle_request via a live server —
 // tiny_http::Request has no public constructor, so these tests bind a
 // loopback server and hand a received real Request to production code.
-mod http {
+pub(crate) mod http {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpStream;
@@ -2692,7 +2692,7 @@ mod http {
     // One real request/response round-trip through handle_request: binds
     // an ephemeral loopback server, spawns a client that writes the raw
     // request, and dispatches through production code. Returns (status, body).
-    fn roundtrip(
+    pub(crate) fn roundtrip(
         cfg: &Arc<RwLock<Config>>,
         method: &str,
         path: &str,

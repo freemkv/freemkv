@@ -2078,7 +2078,7 @@ fn wait_for_zero(counter: &AtomicUsize, timeout: std::time::Duration) -> bool {
 #[cfg(test)]
 #[allow(clippy::items_after_test_module)]
 #[path = "web_web_tests.rs"]
-mod web_tests;
+pub(crate) mod web_tests;
 
 fn text_response(request: tiny_http::Request, body: &str) {
     let header =

@@ -647,16 +647,21 @@ fn resume_requests_continue_a_partial_sweep_from_its_map() {
     }
 }
 
-// Write the fixture disc's key into the keydb `s` was configured with.
-fn add_key_to_keydb(s: &Scanned) {
+// The keydb row holding the fixture disc's key.
+fn key_row() -> String {
     let fx = crate::ku_fixture::bd_image();
     let hash = libfreemkv::hex::strip_hex_prefix(&fx.disc.aacs.as_ref().unwrap().disc_hash);
     let k1: String = crate::ku_fixture::K1
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect();
+    format!("0x{hash} = KU | U | 1-0x{k1}\n")
+}
+
+// Write the fixture disc's key into the keydb `s` was configured with.
+fn add_key_to_keydb(s: &Scanned) {
     let keydb = s.cfg.read().unwrap().keydb_path.clone().unwrap();
-    std::fs::write(keydb, format!("0x{hash} = KU | U | 1-0x{k1}\n")).unwrap();
+    std::fs::write(keydb, key_row()).unwrap();
 }
 
 // A keydb that gained the disc's key after the scan refused keys the rip: the scan's
@@ -695,14 +700,24 @@ fn a_key_source_changed_after_a_keyless_scan_keys_the_rip() {
     );
 }
 
-// With nothing changed the refusal stands: the rip asks no key source again.
+// With nothing changed the refusal stands: the rip asks no key source again. The key put in the
+// keydb unseen would be found by one that did.
 #[test]
 fn an_unchanged_refusal_is_not_asked_again_by_the_rip() {
     let _guard = state_lock();
-    let s = scan("refusal-stands", true, false, |_| {});
+    let s = prepare("refusal-stands", true, false, |_| {});
+    let keydb = s.cfg.read().unwrap().keydb_path.clone().unwrap();
+    let row = key_row();
+    // The same row for another disc: `0x`, then a SHA-1.
+    let other_disc = format!("0x{}{}", "1".repeat(40), &row[42..]);
+    std::fs::write(&keydb, other_disc).unwrap();
+    super::test_trace::traced(|| scan_disc_for(&s.cfg, &s.device, &s.device_path, false));
+    SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+    assert!(s.row().key_status.starts_with("Missing keys"));
+    crate::server::util::swap_unseen(std::path::Path::new(&keydb), row.as_bytes());
     super::test_trace::traced(|| rip_disc(&s.cfg, &s.device, &s.device_path, false));
     let row = s.row();
-    assert_eq!(row.status, "error");
+    assert_eq!(row.status, "error", "a key source was asked again");
     let log = crate::server::log::get_device_log(&s.device, 200).join("\n");
     assert!(!log.contains("Re-resolving keys"), "{log}");
 }
@@ -747,6 +762,53 @@ fn a_stop_ends_a_live_scan_and_leaves_the_drive_idle() {
             take_session(&s.device).is_none(),
             "{name}: a session was kept"
         );
+    }
+}
+
+// The keydb can be a pipe, or on a share that does not answer. The host certificates are read
+// from it before a scan's first command, and a Stop ends that read too.
+#[cfg(unix)]
+#[test]
+fn a_stop_ends_a_scan_that_waits_for_the_keydb() {
+    let _guard = state_lock();
+    for (name, rip) in [("keydb-pipe", false), ("keydb-pipe-rip", true)] {
+        let s = prepare(name, true, false, |_| {});
+        let keydb = s.cfg.read().unwrap().keydb_path.clone().unwrap();
+        let c = std::ffi::CString::new(keydb.as_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        if !rip {
+            register_halt(&s.device, libfreemkv::Halt::new());
+        }
+        let drive = SCAN_DRIVE.with(|slot| slot.borrow_mut().take());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (cfg, device, path) = (s.cfg.clone(), s.device.clone(), s.device_path.clone());
+        std::thread::spawn(move || {
+            SCAN_DRIVE.with(|slot| *slot.borrow_mut() = drive);
+            match rip {
+                true => rip_disc(&cfg, &device, &path, false),
+                false => scan_disc_for(&cfg, &device, &path, false),
+            }
+            let _ = tx.send(());
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let log = || crate::server::log::get_device_log(&s.device, 200).join("\n");
+        while !log().contains("Initializing...") {
+            assert!(std::time::Instant::now() < deadline, "{name}: {}", log());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // No line tells that the read began; the commands before it take no time here.
+        std::thread::sleep(Duration::from_millis(500));
+        device_halt(&s.device).expect("a token").cancel();
+        let ended = rx.recv_timeout(Duration::from_secs(10));
+        if ended.is_err() {
+            // A writer that comes and goes ends the read the Stop did not.
+            let _ = std::fs::File::options().write(true).open(&keydb);
+        }
+        assert!(ended.is_ok(), "{name}: the Stop never ended the keydb read");
+        let row = s.row();
+        assert_eq!(row.status, "idle", "{name}: {}", row.last_error);
+        assert_eq!(row.last_error, "", "{name}");
     }
 }
 

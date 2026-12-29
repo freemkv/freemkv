@@ -79,12 +79,15 @@ fn reply(status: &str, body: &[u8]) -> Vec<u8> {
     [head.as_bytes(), body].concat()
 }
 
-// What the app shows when the download itself failed with `e`.
-fn download_failed(e: &libfreemkv::Error) -> String {
+// What the app shows when the download itself failed with `code`: its catalog text too, with
+// the error's own data in it, as the CLI shows.
+fn download_failed(code: u16, detail: &str) -> String {
+    let text = crate::strings::error_message_with(u32::from(code), detail);
+    assert!(text.contains(detail) && text.len() > detail.len(), "{text}");
     crate::strings::fmt_or(
         "gui.log.keydb_download_failed",
         "Download failed: {error}",
-        &[("error", &e.to_string())],
+        &[("error", &format!("E{code} {text}"))],
     )
 }
 
@@ -105,13 +108,16 @@ fn a_reply_that_is_no_keydb_never_replaces_the_installed_one() {
     // An error page that would parse as a keydb is still an error.
     assert_eq!(
         update(reply("500 Internal Server Error", KEYDB)),
-        download_failed(&libfreemkv::Error::KeydbHttp { status: 500 })
+        download_failed(libfreemkv::error::E_KEYDB_HTTP, "500")
     );
     assert_eq!(
         update(reply("200 OK", b"")),
         crate::strings::get_or("gui.log.keydb_download_empty", "Download was empty")
     );
     let junk = update(reply("200 OK", b"<html>not a key database</html>"));
+    let invalid = libfreemkv::error::E_KEYDB_INVALID;
+    let why = crate::strings::error_message(u32::from(invalid));
+    assert!(junk.contains(&format!("E{invalid} {why}")), "{junk}");
     assert_ne!(
         junk,
         crate::strings::get_or("gui.log.keydb_download_empty", "Download was empty")
@@ -139,9 +145,10 @@ fn update_keydb_refuses_a_missing_url_or_destination_and_a_failed_download() {
     let url = format!("http://127.0.0.1:{port}/keydb.cfg");
     assert_eq!(
         super::update_keydb(&url, dest.to_str().unwrap()).unwrap_err(),
-        download_failed(&libfreemkv::Error::KeydbConnect {
-            host: format!("127.0.0.1:{port}")
-        })
+        download_failed(
+            libfreemkv::error::E_KEYDB_CONNECT,
+            &format!("127.0.0.1:{port}")
+        )
     );
     assert!(!dest.exists());
 }

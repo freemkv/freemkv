@@ -21,6 +21,9 @@ fn origins_and_proxy_are_scoped() {
         "/api/peers",
         "/api/rip/../settings",
         "/api/rip/%2f",
+        "/api/scan/_mux",
+        "/api/stop/_mux/x",
+        "/api/stop/_move",
         "/api/logs/download",
     ] {
         assert!(!allowed(&Method::Post, bad));
@@ -39,6 +42,8 @@ fn origins_and_proxy_are_scoped() {
     for path in [
         "/api/review/resolve",
         "/api/mux-errors/clear?path=x",
+        "/api/stop/_mux",
+        "/api/stop/_mux?path=x",
         "/api/mux-errors/clear-all",
         "/api/move-errors/clear?path=x",
         "/api/move-errors/clear-all",

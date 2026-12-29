@@ -3,22 +3,26 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import vm from 'node:vm';
 
-async function render(moves, sys = {}) {
+async function page(...names) {
   const context = vm.createContext({});
   const source = await readFile(new URL('../../src/server/web/assets/ripper.js', import.meta.url), 'utf8');
-  const module = new vm.SourceTextModule(source + '\nexport { moveHtml };', { context });
+  const module = new vm.SourceTextModule(source + '\nexport { ' + names.join(', ') + ' };', { context });
   await module.link(specifier => {
-    const names = specifier === './ui.js'
+    const imported = specifier === './ui.js'
       ? ['esc', 'escLinks', '$', 'put', 'fill', 'api', 'act', 'toast', 'twoStep', 'terminal', 'modal', 'bytes', 'plural', 'ICON']
       : specifier === './bus.js' ? ['subscribe']
       : specifier === './titles.js' ? ['openTitlesDialog', 'driveTitles']
       : ['connections', 'subscribeConnections', 'driveState', 'busyDriveCount'];
-    return new vm.SyntheticModule(names, function () {
-      for (const name of names) this.setExport(name, name === 'esc' ? String : () => {});
+    return new vm.SyntheticModule(imported, function () {
+      for (const name of imported) this.setExport(name, name === 'esc' ? String : () => {});
     }, { context });
   });
   await module.evaluate();
-  return module.namespace.moveHtml({ _move: moves }, sys);
+  return module.namespace;
+}
+
+async function render(moves, sys = {}) {
+  return (await page('moveHtml')).moveHtml({ _move: moves }, sys);
 }
 
 test('completed bytes finalize without stale speed; delivered rows collapse', async () => {
@@ -60,21 +64,7 @@ test('a stalled active filesystem call keeps its reason and disables Retry', asy
 });
 
 async function clearedToast(kind, response) {
-  const context = vm.createContext({});
-  const source = await readFile(new URL('../../src/server/web/assets/ripper.js', import.meta.url), 'utf8');
-  const module = new vm.SourceTextModule(source + '\nexport { clearedToast };', { context });
-  await module.link(specifier => {
-    const names = specifier === './ui.js'
-      ? ['esc', 'escLinks', '$', 'put', 'fill', 'api', 'act', 'toast', 'twoStep', 'terminal', 'modal', 'bytes', 'plural', 'ICON']
-      : specifier === './bus.js' ? ['subscribe']
-      : specifier === './titles.js' ? ['openTitlesDialog', 'driveTitles']
-      : ['connections', 'subscribeConnections', 'driveState', 'busyDriveCount'];
-    return new vm.SyntheticModule(names, function () {
-      for (const name of names) this.setExport(name, name === 'esc' ? String : () => {});
-    }, { context });
-  });
-  await module.evaluate();
-  return [...module.namespace.clearedToast(kind, response)];
+  return [...(await page('clearedToast')).clearedToast(kind, response)];
 }
 
 test('Retry says a retry was requested only when the server scheduled one', async () => {
@@ -91,4 +81,59 @@ test('Retry says a retry was requested only when the server scheduled one', asyn
 test('Starting a stopped mux says it starts, not that an error was cleared', async () => {
   assert.match((await clearedToast('mux', {ok: true, started: true}))[0], /start/i);
   assert.match((await clearedToast('mux', {ok: true, started: false}))[0], /Cleared/);
+});
+
+async function mux(state, sys = {}) {
+  return (await page('muxHtml')).muxHtml(state, sys);
+}
+
+test('a running mux has a Stop for its own image, while it reads and while it writes', async () => {
+  for (const _mux of [
+    {status: 'idle', disc_name: 'Heat', progress_pct: 0},
+    {status: 'ripping', disc_name: 'Heat', progress_pct: 40, speed_mbs: 0},
+  ]) {
+    const html = await mux({_mux, _mux_dir: '/staging/disc-1'});
+    assert.match(html, /Heat/, _mux.status);
+    assert.match(html, /data-muxstop="\/staging\/disc-1"[^>]*>Stop<\/button>/, _mux.status);
+  }
+});
+
+test('a waiting image can be stopped, one that is stopped already cannot', async () => {
+  const html = await mux({
+    _mux_queue: ['Heat (queued)', 'Alien (stopped)'],
+    _mux_queue_dirs: ['/staging/disc-1', null],
+  });
+  const [, heat, alien] = html.split('class="pipe-row"');
+  assert.match(heat, /Heat \(queued\).*data-muxstop="\/staging\/disc-1"[^>]*>Stop<\/button>/);
+  assert.match(alien, /Alien \(stopped\)/);
+  assert.doesNotMatch(alien, /Stop<\/button>/);
+});
+
+test('a server that cannot stop its mux shows no Stop', async () => {
+  const html = await mux({
+    _mux: {status: 'ripping', disc_name: 'Heat', progress_pct: 40},
+    _mux_queue: ['Alien (queued)'],
+  });
+  assert.match(html, /Heat/);
+  assert.match(html, /Alien/);
+  assert.doesNotMatch(html, /Stop<\/button>/);
+});
+
+test('a stopped mux is no error: it offers Start under a warning dot', async () => {
+  const row = async (stopped) => mux({}, {mux_errors: [
+    {path: '/staging/disc-1', reason: 'why', hint: 'what next', stopped},
+  ]});
+  const html = await row(true);
+  assert.match(html, /dot-warn/);
+  assert.doesNotMatch(html, /dot-bad/);
+  assert.match(html, /data-clear="mux" data-path="\/staging\/disc-1">Start<\/button>/);
+  const failed = await row(false);
+  assert.match(failed, /dot-bad/);
+  assert.match(failed, />Clear<\/button>/);
+});
+
+test('the reply to a Stop is told as it was', async () => {
+  const { stoppedToast } = await page('stoppedToast');
+  assert.match(stoppedToast({ok: true, stopped: true})[0], /Stopped/);
+  assert.match(stoppedToast({ok: true, stopped: false})[0], /ended/);
 });

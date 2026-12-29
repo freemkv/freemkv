@@ -609,6 +609,21 @@ fn debug_hides_the_key_service_url() {
     assert!(d.contains("keyserver_url: \"<redacted>\""), "{d}");
 }
 
+// Nor the keydb's own: a mirror's address can hold a user name, a password or a token.
+#[test]
+fn debug_hides_the_keydb_url() {
+    let s = Settings {
+        keydb_url: "https://user:s3cret@mirror.example/keydb.zip?key=t0k".into(),
+        ..Default::default()
+    };
+    let d = format!("{s:?}");
+    assert!(
+        !d.contains("mirror.example") && !d.contains("s3cret"),
+        "{d}"
+    );
+    assert!(d.contains("keydb_url: \"<redacted>\""), "{d}");
+}
+
 // serde's text for a value of the wrong type quotes the value. That text is logged, and an
 // unquoted token is such a value: where it is and what kind of error is enough.
 #[test]
