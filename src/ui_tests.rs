@@ -5927,6 +5927,26 @@ fn start_asks(app: &mut App) -> bool {
     true
 }
 
+// Start runs on the window's thread: a keydb on a mount that does not answer holds it up only
+// for a moment, and an earlier refusal is then no answer, as the keydb is unknown.
+#[test]
+fn start_does_not_wait_for_a_keydb_that_does_not_answer() {
+    use crate::ku_fixtures::*;
+    let fx = bd_image(&[Some(K1)], 1);
+    let dir = TempDir::new("start-stalled-keydb");
+    let iso = fx.write(dir.path(), "disc.iso");
+    let keydb = dir.path().join("keydb.cfg");
+    for keys in [&[K1][..], &[]] {
+        let mut app = opened_refused(&iso, (Answer::Keydb, keys), "");
+        assert_eq!(app.open_refusal.is_some(), keys.is_empty());
+        let stalled = crate::engine::stalled_mount::stall(&keydb);
+        let began = std::time::Instant::now();
+        assert!(start_asks(&mut app), "unknown is no answer: {keys:?}");
+        assert!(began.elapsed() < crate::engine::LOOK_WAIT, "{keys:?}");
+        drop(stalled);
+    }
+}
+
 // Open's "no key" answers for the titles it looked up. Fewer titles may all have a key, and a
 // whole-disc output needs other keys, so Start asks for those.
 #[test]

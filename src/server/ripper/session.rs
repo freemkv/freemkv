@@ -417,6 +417,7 @@ impl BankedRefusal {
         &self,
         cfg: &crate::server::config::Config,
         scope: &libfreemkv::keys::KeyScope,
+        halt: &libfreemkv::Halt,
     ) -> bool {
         use libfreemkv::error as c;
         let code = self.error.code();
@@ -424,7 +425,7 @@ impl BankedRefusal {
             && !c::key_service_may_recover(code)
             && code != c::E_KEY_SERVICE_RATE_LIMITED
             && self.scope == *scope
-            && self.asked == crate::server::keysource::key_snapshot(cfg)
+            && self.asked == crate::server::keysource::key_snapshot_under(cfg, halt)
     }
 }
 

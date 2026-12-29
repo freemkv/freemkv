@@ -1766,8 +1766,8 @@ pub enum Cmd {
     SearchTmdb,
 }
 
-// By hand, so the key in `TestTmdb` and the URL and token in `TestKeyserver` never reach a log;
-// `Settings` hides its own.
+// By hand, so the key in `TestTmdb`, the URL and token in `TestKeyserver` and the URL in
+// `UpdateKeydb` never reach a log; `Settings` hides its own.
 impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = match self {
@@ -1777,7 +1777,8 @@ impl std::fmt::Debug for Cmd {
             }
             Cmd::UpdateKeydb { url, path } => {
                 let mut shown = f.debug_struct("UpdateKeydb");
-                return shown.field("url", url).field("path", path).finish();
+                let url = crate::plan_core::redacted(Some(url));
+                return shown.field("url", &url).field("path", path).finish();
             }
             Cmd::TestKeyserver { url, token } => {
                 let url = crate::plan_core::redacted(Some(url));
@@ -3005,9 +3006,14 @@ pub const PROBE_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
 /// §3.2: a recovery READ's Stop takes "60 s + K" (K ≤ 13 s), within 3 × 30 s.
 const PROBE_RELEASE: u32 = 3;
 
-/// What an E7034 answers for: the lookup's key settings and keydb, and what it looked up.
+/// How long Start waits for the keydb's or the source's mount before it asks the key sources
+/// anew: it runs on the window's thread.
+const START_LOOK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What an E7034 answers for: the lookup's key settings and keydb, and what it looked up. A
+/// snapshot still being taken answers for nothing.
 struct VidAsked {
-    asked: crate::engine::KeySnapshot,
+    asked: Arc<std::sync::OnceLock<crate::engine::KeySnapshot>>,
     titles: Vec<usize>,
     whole: bool,
 }
@@ -3015,9 +3021,36 @@ struct VidAsked {
 impl VidAsked {
     // Whether it answers for `titles` (or the whole disc) too: the same settings and keydb, and
     // nothing that needed the Volume ID left out.
-    fn stands(&self, now: &crate::engine::KeySnapshot, titles: &[usize], whole: bool) -> bool {
-        self.asked == *now
-            && (whole || (!self.whole && self.titles.iter().all(|t| titles.contains(t))))
+    fn stands(&self, now: &Now, titles: &[usize], whole: bool) -> bool {
+        (whole || (!self.whole && self.titles.iter().all(|t| titles.contains(t))))
+            && self.asked.get().is_some_and(|asked| asked == now.get())
+    }
+}
+
+// The key settings and the keydb as they are at a Start. The keydb's mount may not answer, so it
+// is looked at only when an earlier answer is compared with them.
+struct Now {
+    keys: KeyConfig,
+    taken: std::cell::OnceCell<crate::engine::KeySnapshot>,
+}
+
+impl Now {
+    fn get(&self) -> &crate::engine::KeySnapshot {
+        let take = || crate::engine::KeySnapshot::within(&self.keys, START_LOOK, None);
+        self.taken.get_or_init(take)
+    }
+
+    // The same, taken in the background for a later Start to compare with.
+    fn in_background(self) -> Arc<std::sync::OnceLock<crate::engine::KeySnapshot>> {
+        if let Some(taken) = self.taken.into_inner() {
+            return Arc::new(taken.into());
+        }
+        let (cell, keys) = (Arc::new(std::sync::OnceLock::new()), self.keys);
+        let filled = cell.clone();
+        let _ = std::thread::Builder::new()
+            .name("key-snapshot".into())
+            .spawn(move || filled.set(crate::engine::KeySnapshot::of(&keys)));
+        cell
     }
 }
 
@@ -4798,7 +4831,7 @@ impl App {
                 self.seed = sc.keys.clone();
                 self.vid_retry = sc.needs_disc;
                 self.vid_asked = sc.refusal.as_ref().map(|r| VidAsked {
-                    asked: r.asked.clone(),
+                    asked: Arc::new(r.asked.clone().into()),
                     titles: r.titles.clone(),
                     whole: false,
                 });
@@ -4961,7 +4994,7 @@ impl App {
     // Open's or a rip's refusal, when asking again could only repeat it (KU §2.1 invariant 4): a
     // verdict on exactly these titles, or on the whole disc, under the key settings and keydb of
     // `now`, with the source file unchanged. A raw copy needs no keys.
-    fn refused_again(&self, titles: &[usize], now: &crate::engine::KeySnapshot) -> Option<String> {
+    fn refused_again(&self, titles: &[usize], now: &Now) -> Option<String> {
         let format = self.effective_format();
         let (whole, iso) = (
             format.starts_with("Whole disc"),
@@ -4979,8 +5012,9 @@ impl App {
                 !r.may_pass
                     && r.whole == whole
                     && (whole || set(titles) == set(&r.titles))
-                    && r.asked == *now
-                    && r.source == crate::engine::source_state(&self.source)
+                    && r.asked == *now.get()
+                    && r.source
+                        == crate::engine::source_state_within(&self.source, START_LOOK, None)
             })
             .map(|r| r.text.clone())
     }
@@ -5053,7 +5087,10 @@ impl App {
             );
             return vec![Effect::Redraw];
         }
-        let now = crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&self.settings));
+        let now = Now {
+            keys: KeyConfig::from_settings(&self.settings),
+            taken: Default::default(),
+        };
         if let Some(text) = self.refused_again(&titles, &now) {
             self.say(LogKind::Notice, &text);
             return vec![Effect::Redraw];
@@ -5105,7 +5142,7 @@ impl App {
         if !vid_stands {
             // An E7034 of this run is given for these.
             self.vid_asked = Some(VidAsked {
-                asked: now,
+                asked: now.in_background(),
                 titles: titles.clone(),
                 whole,
             });

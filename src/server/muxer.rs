@@ -10,7 +10,7 @@
 use crate::server::config::Config;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 /// Hand-off marker written by `ripper::rip_disc` after sweep + patch
@@ -220,9 +220,15 @@ pub(crate) fn clear_error_with_prefix(path: &str, prefix: &str) {
 /// re-surface it on the next tick; the dismissal is lifted on the dir's next
 /// fresh dispatch (or when it's pruned from staging). Only a path with a recorded error is
 /// dismissed, so arbitrary `?path=` values can't grow MUX_DISMISSED.
-/// A stopped image has no error to dismiss: clearing it starts it again. Whether it did.
+/// A stopped image has no error to dismiss: clearing its card starts it again. Whether it did.
+/// While another error's card stands in for that one, clearing it dismisses only the error.
 pub fn clear_mux_error(path: &str) -> bool {
-    if release_stop_hold(Path::new(path)) {
+    let another_error = MUX_ERRORS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(path)
+        .is_some_and(|e| !e.stopped);
+    if !another_error && release_stop_hold(Path::new(path)) {
         release_key_hold(Path::new(path));
         return true;
     }
@@ -370,8 +376,24 @@ fn stop_holds() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<std
 }
 
 fn hold_stopped(dir: &Path) {
+    let path = dir.to_string_lossy();
     stop_holds().insert(dir.to_path_buf());
-    record_error(&dir.to_string_lossy(), STOPPED_REASON, STOPPED_HINT);
+    // An error dismissed earlier must not hide the only way to start the image.
+    undismiss(&path);
+    record_error(&path, STOPPED_REASON, STOPPED_HINT);
+}
+
+// Whether `dir`'s image is stopped. Its card is put back if another error's took its place.
+fn still_stopped(dir: &Path) -> bool {
+    // Held while the card is written, so a Start meanwhile clears it again.
+    let holds = stop_holds();
+    if !holds.contains(dir) {
+        return false;
+    }
+    let path = dir.to_string_lossy();
+    undismiss(&path);
+    record_error_announced(&path, STOPPED_REASON, STOPPED_HINT, false);
+    true
 }
 
 /// Let the worker mux the stopped image in `dir` again, and drop its card. Whether it was
@@ -382,6 +404,120 @@ pub(crate) fn release_stop_hold(dir: &Path) -> bool {
         clear_error(&dir.to_string_lossy());
     }
     held
+}
+
+// The image the worker is at. A Stop is given under this lock and only while a job runs, so a
+// cancelled `_mux` token never waits for the next image.
+struct Worker {
+    running: Option<std::path::PathBuf>,
+    // Counts the jobs, so a Stop can tell its own from the next.
+    job: u64,
+    // The last job a Stop ended.
+    stopped_job: u64,
+}
+
+static WORKER: Mutex<Worker> = Mutex::new(Worker {
+    running: None,
+    job: 0,
+    stopped_job: 0,
+});
+static JOB_ENDED: Condvar = Condvar::new();
+
+const MUX_DEVICE: &str = "_mux";
+
+fn worker() -> std::sync::MutexGuard<'static, Worker> {
+    WORKER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The staging dir of the image being muxed, its scan and key lookup included.
+pub(crate) fn muxing_dir() -> Option<String> {
+    let running = worker().running.clone();
+    running.map(|dir| dir.to_string_lossy().into_owned())
+}
+
+// One image in the worker's hands, until dropped (on every exit, a panic included).
+struct WorkerJob {
+    stopped: bool,
+}
+
+impl WorkerJob {
+    // `None` when a Stop of the queued image came first.
+    fn begin(dir: &Path) -> Option<Self> {
+        let mut worker = worker();
+        if stop_holds().contains(dir) {
+            return None;
+        }
+        worker.running = Some(dir.to_path_buf());
+        worker.job += 1;
+        Some(WorkerJob { stopped: false })
+    }
+}
+
+impl Drop for WorkerJob {
+    fn drop(&mut self) {
+        let mut worker = worker();
+        // A Stop that came too late for this job is not the next one's.
+        crate::server::ripper::unregister_halt(MUX_DEVICE);
+        worker.running = None;
+        if self.stopped {
+            worker.stopped_job = worker.job;
+        }
+        JOB_ENDED.notify_all();
+    }
+}
+
+/// What came of a Stop of the mux worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuxStop {
+    /// The image stays staged, under a card that starts it again.
+    Stopped,
+    /// The job was over by itself, done or failed, before the Stop took hold.
+    Ended,
+    /// No such image is being muxed or waiting for it.
+    NothingToStop,
+    /// The job was told to stop and has not ended yet.
+    StillRunning,
+}
+
+/// Stop the image being muxed and wait up to `wait` for the worker to let go of it. With
+/// `image`, a staging dir, stop only that one: a queued one is held back as a stopped one is.
+pub(crate) fn stop_mux(staging_dir: &Path, image: Option<&Path>, wait: Duration) -> MuxStop {
+    // Listed before the lock: this reads the staging share.
+    let queued = image.is_some_and(|dir| {
+        let jobs = pending_jobs(staging_dir);
+        jobs.iter()
+            .any(|job| job.queued_dir.as_deref() == Some(dir))
+    });
+    let mut worker = worker();
+    let running = worker.running.as_deref();
+    let runs = running.is_some_and(|dir| image.is_none_or(|i| i == dir));
+    if !runs {
+        let Some(dir) = image.filter(|_| queued) else {
+            return MuxStop::NothingToStop;
+        };
+        // Under the worker's lock, so it either is held back or already runs.
+        stop_holds().insert(dir.to_path_buf());
+        drop(worker);
+        hold_stopped(dir);
+        return MuxStop::Stopped;
+    }
+    let job = worker.job;
+    crate::server::ripper::adopt_halt(MUX_DEVICE).cancel();
+    let until = Instant::now() + wait;
+    while worker.running.is_some() && worker.job == job {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return MuxStop::StillRunning;
+        }
+        worker = JOB_ENDED
+            .wait_timeout(worker, left)
+            .unwrap_or_else(|e| e.into_inner())
+            .0;
+    }
+    match worker.stopped_job == job {
+        true => MuxStop::Stopped,
+        false => MuxStop::Ended,
+    }
 }
 
 /// Worker entry point — spawn from `main` alongside the mover thread.
@@ -616,9 +752,9 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                 crate::server::ripper::staging::STATE_HELD_PREFIX,
             );
         }
-        match verdict {
+        let mut job = match verdict {
             MuxVerdict::Dispatch => {
-                if stop_holds().contains(&dir) {
+                if still_stopped(&dir) {
                     continue;
                 }
                 // No keys a moment ago: the card stays up, and nothing asks for them yet.
@@ -634,10 +770,14 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                 {
                     continue;
                 }
+                let Some(job) = WorkerJob::begin(&dir) else {
+                    continue;
+                };
                 // Stamp `.muxing` the INSTANT Dispatch commits (before reading the
                 // marker) so `muxing_status` covers the whole dispatch — writing it later
                 // left a TOCTOU where a web entry raced the state.json read-modify-write.
                 crate::server::ripper::staging::write_muxing_marker(&dir);
+                job
             }
             MuxVerdict::SkipAbortedLoss => {
                 // Delivered loss exceeded threshold — DON'T re-mux (deterministic,
@@ -670,7 +810,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             MuxVerdict::SkipTerminal | MuxVerdict::SkipNoMarker | MuxVerdict::SkipUnknown => {
                 continue;
             }
-        }
+        };
         // Own the `.muxing` lock (stamped at verdict-commit) for the rest of this
         // iteration. Created BEFORE `read_marker` so its Drop clears it on the
         // marker-read `continue` paths too — no stuck lock on a malformed marker.
@@ -710,9 +850,9 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         // operator dismissal so a genuinely new failure can surface again.
         undismiss(&dir.to_string_lossy());
         // Taken before the lookup: a change during it makes the worker ask again.
-        let asked = crate::server::keysource::key_snapshot(
-            &cfg_arc.read().unwrap_or_else(|e| e.into_inner()),
-        );
+        let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let halt = crate::server::ripper::adopt_halt(MUX_DEVICE);
+        let asked = crate::server::keysource::key_snapshot_under(&cfg, &halt);
         let outcome = mux_marker(cfg_arc, &dir, &marker);
         if outcome.failure_retryable {
             hold_for_keys(&dir, asked, Instant::now() + KEY_RETRY_INTERVAL);
@@ -743,6 +883,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             // A Stop is not a failure: no quarantine, and the image stays staged until the
             // operator starts it. The server's own shutdown stops it only for now.
             tracing::info!(staging = %dir.display(), title = %title, "mux worker: stopped");
+            job.stopped = true;
             if !crate::server::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
                 hold_stopped(&dir);
             }
@@ -862,6 +1003,20 @@ pub(crate) fn should_revert_origin_to_done(
 /// Scan the staging dir for pending mux jobs. Returns display names
 /// for the System page's Mux Queue panel.
 pub fn pending_queue(staging_dir: &Path) -> Vec<String> {
+    let jobs = pending_jobs(staging_dir);
+    jobs.into_iter().map(|job| job.label).collect()
+}
+
+/// A row of the mux queue.
+pub(crate) struct PendingMux {
+    /// The title and its state, as the page shows them.
+    pub(crate) label: String,
+    /// The staging dir of an image that waits for the worker; none for a stopped or broken one.
+    pub(crate) queued_dir: Option<std::path::PathBuf>,
+}
+
+/// The images waiting for the mux worker, stopped ones included.
+pub(crate) fn pending_jobs(staging_dir: &Path) -> Vec<PendingMux> {
     let entries = match std::fs::read_dir(staging_dir) {
         Ok(e) => e,
         Err(e) => {
@@ -919,7 +1074,10 @@ pub fn pending_queue(staging_dir: &Path) -> Vec<String> {
         if let Ok(m) = read_marker(&dir) {
             let held = stop_holds().contains(&dir);
             let state = if held { "stopped" } else { "queued" };
-            out.push(format!("{} ({state})", m.display_name));
+            out.push(PendingMux {
+                label: format!("{} ({state})", m.display_name),
+                queued_dir: (!held).then_some(dir),
+            });
         } else {
             // Malformed marker — still surface the dir name so the
             // operator notices it sitting in the queue.
@@ -927,7 +1085,10 @@ pub fn pending_queue(staging_dir: &Path) -> Vec<String> {
                 .file_name()
                 .map(|n| n.to_string_lossy().replace('_', " ").to_string())
                 .unwrap_or_default();
-            out.push(format!("{} (malformed)", name));
+            out.push(PendingMux {
+                label: format!("{} (malformed)", name),
+                queued_dir: None,
+            });
         }
     }
     out

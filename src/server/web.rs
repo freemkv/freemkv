@@ -494,6 +494,9 @@ fn handle_request(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
             return json_response(request, 400, r#"{"error":"invalid device name"}"#);
         }
         handle_eject(request, &device);
+    } else if is_post && path == "/api/stop/_mux" {
+        // The mux worker is no drive, and Stop is the one action it takes.
+        handle_stop_mux(request, cfg, &url);
     } else if is_post && url.starts_with("/api/stop/") {
         let device = url.trim_start_matches("/api/stop/");
         let device = percent_decode(device);
@@ -2098,17 +2101,26 @@ fn text_response(request: tiny_http::Request, body: &str) {
 // staleness window for turning N concurrent directory scans into one.
 struct QueueViewSnapshot {
     computed_at: std::time::Instant,
+    views: QueueViews,
+}
+
+// The Mux and Move queues as the page lists them.
+#[derive(Clone, Default)]
+struct QueueViews {
     mux_queue: Vec<String>,
+    // For each `mux_queue` row, the staging dir a Stop takes; none if it cannot be stopped.
+    mux_dirs: Vec<Option<String>>,
     move_queue: Vec<String>,
+    // The lengths before the display cap.
     mux_full: usize,
     move_full: usize,
 }
 
-impl QueueViewSnapshot {
-    fn views(&self) -> (Vec<String>, Vec<String>, usize, usize) {
+impl QueueViews {
+    fn lists(self) -> (Vec<String>, Vec<String>, usize, usize) {
         (
-            self.mux_queue.clone(),
-            self.move_queue.clone(),
+            self.mux_queue,
+            self.move_queue,
             self.mux_full,
             self.move_full,
         )
@@ -2216,22 +2228,26 @@ fn queue_view_cold_wait(dir: &str) -> std::time::Duration {
 }
 
 /// The scan a cache miss performs, behind a test-only instrumentation seam.
-fn scan_queue_views(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usize) {
+fn scan_queue_views(staging_dir: &str) -> QueueViews {
     #[cfg(test)]
     queue_scan_probe::enter(staging_dir);
-    build_queue_views(staging_dir)
+    queue_views(staging_dir)
 }
 
-// build_queue_views, shared across callers within QUEUE_VIEW_CACHE_TTL, single-flighted with no
+fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usize) {
+    queue_views_cached(staging_dir).lists()
+}
+
+// queue_views, shared across callers within QUEUE_VIEW_CACHE_TTL, single-flighted with no
 // lock held across the scan so a slow staging dir can't park /api/state (the HEALTHCHECK
 // probe).
-fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usize) {
+fn queue_views_cached(staging_dir: &str) -> QueueViews {
     // Phase 1 — decide, under the lock, whether THIS caller scans. The lock
     // is never held across `scan_queue_views`: a slow-to-enumerate staging
     // dir must not park `/api/state`, which `--healthcheck` probes.
     enum Decision {
         /// Serve this (possibly stale) snapshot; do not touch the disk.
-        Serve(Vec<String>, Vec<String>, usize, usize),
+        Serve(QueueViews),
         /// This caller owns the refresh.
         Scan,
         /// Cold key with a scan already in flight — wait for its result.
@@ -2260,33 +2276,27 @@ fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usi
                     .snapshot
                     .as_ref()
                     .filter(|s| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_TTL || live_refresh)
-                    .map(|s| s.views());
+                    .map(|s| s.views.clone());
                 // The takeover a dead marker permits is itself capped: past
                 // the max threads already inside `read_dir` for this key,
                 // adding another only burns another HTTP worker.
                 let may_scan = !live_refresh && entry.refreshers < QUEUE_VIEW_MAX_REFRESHERS;
                 match serve {
-                    Some((mux, mv, mux_full, move_full)) => {
-                        Decision::Serve(mux, mv, mux_full, move_full)
-                    }
+                    Some(views) => Decision::Serve(views),
                     // Stale (or cold) with no live refresher: take the key
                     // over, unless we are already at the refresher cap.
                     None if may_scan => Decision::Scan,
                     // Capped out but we have SOMETHING: never block a warm
                     // caller — hand back the stale view.
-                    None => match entry.snapshot.as_ref().map(|s| s.views()) {
-                        Some((mux, mv, mux_full, move_full)) => {
-                            Decision::Serve(mux, mv, mux_full, move_full)
-                        }
+                    None => match entry.snapshot.as_ref().map(|s| s.views.clone()) {
+                        Some(views) => Decision::Serve(views),
                         None => Decision::Wait,
                     },
                 }
             }
         };
         match decision {
-            Decision::Serve(mux, mv, mux_full, move_full) => {
-                return (mux, mv, mux_full, move_full);
-            }
+            Decision::Serve(views) => return views,
             Decision::Scan => {
                 let claimed_at = std::time::Instant::now();
                 let entry = map
@@ -2314,7 +2324,7 @@ fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usi
                         "queue view still cold after waiting for an in-flight staging scan; \
                          serving an empty queue view for this request"
                     );
-                    return (Vec::new(), Vec::new(), 0, 0);
+                    return QueueViews::default();
                 }
                 let (m, _) = QUEUE_VIEW_REFRESHED
                     .wait_timeout(map, std::time::Duration::from_millis(50))
@@ -2331,7 +2341,7 @@ fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usi
     };
 
     // Phase 2 — scan with NO lock held.
-    let (mux_queue, move_queue, mux_full, move_full) = scan_queue_views(staging_dir);
+    let views = scan_queue_views(staging_dir);
 
     // Phase 3 — publish. The single-flight marker is released by
     // `_refresh_guard` as this function returns.
@@ -2363,15 +2373,12 @@ fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usi
     if !superseded {
         entry.snapshot = Some(QueueViewSnapshot {
             computed_at: std::time::Instant::now(),
-            mux_queue: mux_queue.clone(),
-            move_queue: move_queue.clone(),
-            mux_full,
-            move_full,
+            views: views.clone(),
         });
     }
     drop(map);
     QUEUE_VIEW_REFRESHED.notify_all();
-    (mux_queue, move_queue, mux_full, move_full)
+    views
 }
 
 fn get_state_json(staging_dir: &str) -> String {
@@ -2411,9 +2418,14 @@ fn get_state_json_with_cards(
     // SINGLE-SOURCE STAGE VIEW (fix C): Mux/Move queues ride the SAME state
     // payload as the per-device tiles, pushed every SSE tick, so all three
     // views derive from one consistent snapshot — no more stale/disagreeing queues.
-    let (mux_queue, move_queue, _, _) = build_queue_views_cached(staging_dir);
-    obj["_mux_queue"] = serde_json::to_value(&mux_queue).unwrap_or_default();
-    obj["_move_queue"] = serde_json::to_value(&move_queue).unwrap_or_default();
+    let queues = queue_views_cached(staging_dir);
+    obj["_mux_queue"] = serde_json::to_value(&queues.mux_queue).unwrap_or_default();
+    obj["_mux_queue_dirs"] = serde_json::to_value(&queues.mux_dirs).unwrap_or_default();
+    obj["_move_queue"] = serde_json::to_value(&queues.move_queue).unwrap_or_default();
+    // What a Stop of the running mux names.
+    if let Some(dir) = crate::server::muxer::muxing_dir() {
+        obj["_mux_dir"] = dir.into();
+    }
     obj.to_string()
 }
 
@@ -2422,10 +2434,15 @@ fn get_state_json_with_cards(
 // math so the list and its overflow count can never drift apart.
 const QUEUE_DISPLAY_CAP: usize = 100;
 
+#[cfg(test)]
+fn build_queue_views(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usize) {
+    queue_views(staging_dir).lists()
+}
+
 // Builds the Mux-queue and Move-queue display lists, shared by get_state_json and
 // handle_system_info so both derive from one place. Mutual exclusion comes from state.json
 // itself.
-fn build_queue_views(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usize) {
+fn queue_views(staging_dir: &str) -> QueueViews {
     let active_move_dir = crate::server::mover::ACTIVE_MOVE_DIR
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -2460,15 +2477,27 @@ fn build_queue_views(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usi
         })
         .unwrap_or_default();
     // Mux queue: staging dirs with a `.ripped` hand-off and no terminal /
-    // move-queue / in-flight marker (see `pending_queue`).
-    let mut mux_queue = crate::server::muxer::pending_queue(std::path::Path::new(staging_dir));
+    // move-queue / in-flight marker (see `pending_jobs`).
+    let mut jobs = crate::server::muxer::pending_jobs(std::path::Path::new(staging_dir));
     // Uncapped totals captured before truncation so "+N more" math shares this
     // one snapshot with the displayed lists.
-    let move_full_count = move_queue.len();
-    let mux_full_count = mux_queue.len();
+    let (mux_full, move_full) = (jobs.len(), move_queue.len());
+    jobs.truncate(QUEUE_DISPLAY_CAP);
     move_queue.truncate(QUEUE_DISPLAY_CAP);
-    mux_queue.truncate(QUEUE_DISPLAY_CAP);
-    (mux_queue, move_queue, mux_full_count, move_full_count)
+    let (mux_queue, mux_dirs) = jobs
+        .into_iter()
+        .map(|job| {
+            let dir = job.queued_dir.map(|d| d.to_string_lossy().into_owned());
+            (job.label, dir)
+        })
+        .unzip();
+    QueueViews {
+        mux_queue,
+        mux_dirs,
+        move_queue,
+        mux_full,
+        move_full,
+    }
 }
 
 // The last `n` lines of `text`, oldest first.
@@ -4084,6 +4113,44 @@ fn prepare_stop(device: &str) -> Option<u64> {
         ripper::set_stop_cooldown(device);
     }
     entry_gen
+}
+
+// Stop the mux worker's image, or the one `path=` names, running or queued. Nothing here has a
+// drive: there is no rip thread to join, no cooldown and no row to reset (the worker removes its
+// own).
+fn handle_stop_mux(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, url: &str) {
+    use crate::server::muxer::MuxStop;
+    let query = url.split_once('?').map(|x| x.1).unwrap_or("");
+    let image = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("path="))
+        .map(|dir| std::path::PathBuf::from(percent_decode(dir)));
+    let staging_dir = cfg
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .staging_dir
+        .clone();
+    let stop = crate::server::muxer::stop_mux(
+        std::path::Path::new(&staging_dir),
+        image.as_deref(),
+        std::time::Duration::from_secs(60),
+    );
+    let (status, body) = match stop {
+        MuxStop::Stopped => (200, r#"{"ok":true,"stopped":true}"#),
+        MuxStop::Ended => (200, r#"{"ok":true,"stopped":false}"#),
+        MuxStop::NothingToStop => (
+            409,
+            r#"{"ok":false,"error":"no such mux is running or waiting"}"#,
+        ),
+        MuxStop::StillRunning => {
+            tracing::error!("the mux worker did not stop within 60s; it ends when it can");
+            (
+                200,
+                r#"{"ok":false,"error":"stop timed out: the mux is still running and stops when it can"}"#,
+            )
+        }
+    };
+    json_response(request, status, body);
 }
 
 fn handle_stop(request: tiny_http::Request, device: &str) {

@@ -136,7 +136,7 @@ impl std::fmt::Debug for KeptScan {
 /// invariant 4). It answers only for these titles or the whole disc, of this source file, under
 /// these key settings and this keydb, and only when it is a verdict (`may_pass` false);
 /// anything else is asked again.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct KeyRefusal {
     pub code: u16,
     /// What the log said then, said again at Start.
@@ -157,27 +157,153 @@ pub struct KeyRefusal {
 
 /// The key settings and the keydb file's state at one moment: a refusal given under one
 /// snapshot is not re-asked under the same one.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct KeySnapshot(KeyConfig, Option<(std::time::SystemTime, u64)>);
+#[derive(Debug, Clone, PartialEq)]
+pub struct KeySnapshot(KeyConfig, FileState);
 
 impl KeySnapshot {
     pub fn of(keys: &KeyConfig) -> Self {
+        Self::within(keys, LOOK_WAIT, None)
+    }
+
+    /// [`KeySnapshot::of`], waiting for the keydb's mount at most `limit` and not past a Stop.
+    pub(crate) fn within(
+        keys: &KeyConfig,
+        limit: std::time::Duration,
+        halt: Option<&libfreemkv::Halt>,
+    ) -> Self {
         let keydb = key_params(keys).keydb_path;
-        KeySnapshot(keys.clone(), keydb.and_then(file_state))
+        let state = keydb.map_or(FileState::Found(None), |path| {
+            file_state(std::path::Path::new(&path), limit, halt)
+        });
+        KeySnapshot(keys.clone(), state)
     }
 }
 
-fn file_state(path: impl AsRef<std::path::Path>) -> Option<(std::time::SystemTime, u64)> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok()?, m.len()))
+/// How long a look at the keydb or a source file may hold up work: a mount that has not
+/// answered by then may not answer at all.
+pub(crate) const LOOK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A file as one look found it: its modification time and size, or none. A look with no answer
+/// in time equals nothing, so what rests on the file is asked again.
+#[derive(Debug, Clone, Copy)]
+pub enum FileState {
+    Found(Option<(std::time::SystemTime, u64)>),
+    Unanswered,
+}
+
+impl PartialEq for FileState {
+    fn eq(&self, other: &Self) -> bool {
+        matches!((self, other), (FileState::Found(a), FileState::Found(b)) if a == b)
+    }
+}
+
+/// The looks begun at each path. One at a mount that does not answer can be left behind but
+/// not ended, so there are never more than [`MAX_LOOKS`] of them at a path.
+static LOOKS: Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
+    Mutex::new(std::collections::BTreeMap::new());
+const MAX_LOOKS: usize = 4;
+
+struct Look(std::path::PathBuf);
+
+impl Look {
+    fn begin(path: &std::path::Path) -> Option<Self> {
+        let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        let begun = looks.entry(path.to_path_buf()).or_insert(0);
+        (*begun < MAX_LOOKS).then(|| {
+            *begun += 1;
+            Look(path.to_path_buf())
+        })
+    }
+
+    fn at_the_file(&self) -> Option<(std::time::SystemTime, u64)> {
+        #[cfg(test)]
+        stalled_mount::hold(&self.0);
+        let m = std::fs::metadata(&self.0).ok()?;
+        Some((m.modified().ok()?, m.len()))
+    }
+}
+
+impl Drop for Look {
+    fn drop(&mut self) {
+        let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(begun) = looks.get_mut(&self.0) {
+            *begun -= 1;
+            if *begun == 0 {
+                looks.remove(&self.0);
+            }
+        }
+    }
+}
+
+/// The state of the file at `path`, read on a thread of its own: a stat of a mount that does
+/// not answer blocks for good. The wait for it ends after `limit`, or at a Stop.
+pub(crate) fn file_state(
+    path: &std::path::Path,
+    limit: std::time::Duration,
+    halt: Option<&libfreemkv::Halt>,
+) -> FileState {
+    let never = libfreemkv::Halt::new();
+    let halt = halt.unwrap_or(&never);
+    let end = std::time::Instant::now() + limit;
+    let look = loop {
+        if let Some(look) = Look::begin(path) {
+            break look;
+        }
+        if halt.is_cancelled() || std::time::Instant::now() >= end {
+            return FileState::Unanswered;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let begun = std::thread::Builder::new()
+        .name("file-state".into())
+        .spawn(move || {
+            let found = look.at_the_file();
+            drop(look);
+            let _ = tx.send(found);
+        });
+    if begun.is_err() {
+        return FileState::Unanswered;
+    }
+    let left = end.saturating_duration_since(std::time::Instant::now());
+    match halt.recv_timeout(&rx, left) {
+        Ok(libfreemkv::halt::Recv::Item(found)) => FileState::Found(found),
+        _ => FileState::Unanswered,
+    }
 }
 
 /// A source's path and its file's state: none for a drive, whose disc leaving closes it.
-pub type SourceState = (String, Option<(std::time::SystemTime, u64)>);
+pub type SourceState = (String, FileState);
 
+// The tests' own form: a lookup and Start each bound the wait themselves.
+#[allow(dead_code)]
 pub fn source_state(source: &str) -> SourceState {
-    let file = (!is_disc_source(source)).then(|| file_state(source));
-    (source.to_string(), file.flatten())
+    source_state_within(source, LOOK_WAIT, None)
+}
+
+/// [`source_state`], waiting at most `limit` and not past a Stop.
+pub(crate) fn source_state_within(
+    source: &str,
+    limit: std::time::Duration,
+    halt: Option<&libfreemkv::Halt>,
+) -> SourceState {
+    let state = match is_disc_source(source) {
+        true => FileState::Found(None),
+        false => file_state(std::path::Path::new(source), limit, halt),
+    };
+    (source.to_string(), state)
+}
+
+// What a key lookup for `source` begins with: a change during it makes the next Start ask again.
+fn lookup_begins(
+    keys: &KeyConfig,
+    source: &str,
+    halt: &libfreemkv::Halt,
+) -> (KeySnapshot, SourceState) {
+    (
+        KeySnapshot::within(keys, LOOK_WAIT, Some(halt)),
+        source_state_within(source, LOOK_WAIT, Some(halt)),
+    )
 }
 
 fn fmt_dur(secs: f64) -> String {
@@ -661,7 +787,7 @@ pub fn scan_with_keys_under(
     HOLD.release();
     // A FOLDER is an image-level source too: "Open Folder" / drag-and-drop.
     let src = fe::ImageSource::from_path(path);
-    let (asked, source) = (KeySnapshot::of(keys), source_state(path));
+    let (asked, source) = lookup_begins(keys, path, &tok.halt);
     let scan = fe::ImageScan::scan(&src, None).map_err(|e| coded_error(&e))?;
     let main = open_scope(scan.disc(), ticks);
     let o = crate::rip_keys::ImageOpen {
@@ -1543,7 +1669,7 @@ pub fn scan_disc_with_keys(
 ) -> Result<Scanned, String> {
     // An earlier Open's drive first: this open may be of the same drive.
     HOLD.release();
-    let (asked, from) = (KeySnapshot::of(keys), source_state(source));
+    let (asked, from) = lookup_begins(keys, source, &tok.halt);
     let (disc, mut session) = drive_scan(source, keys, tok)?;
     let main = open_scope(&disc, ticks);
     let scope = libfreemkv::keys::KeyScope::Titles(main.clone());
@@ -3780,7 +3906,7 @@ fn open_rip_image(
         drive_disc,
         halt: Some(watch.halt.clone()),
     };
-    let began = Lookup::begin(req);
+    let began = Lookup::begin(req, &watch.halt);
     let (opened, trace) = crate::rip_keys::open_scanned(scan, key_factory(&req.keys), o);
     drop(watch);
     log_walk(&trace, opened.as_ref().err(), &req.keys, sink);
@@ -3913,11 +4039,9 @@ struct Lookup {
 }
 
 impl Lookup {
-    fn begin(req: &RipRequest) -> Self {
-        Lookup {
-            asked: KeySnapshot::of(&req.keys),
-            source: source_state(&req.source),
-        }
+    fn begin(req: &RipRequest, halt: &libfreemkv::Halt) -> Self {
+        let (asked, source) = lookup_begins(&req.keys, &req.source, halt);
+        Lookup { asked, source }
     }
 
     // `key_refusal`, with a final "no key" kept for the next Start as Open's is.
@@ -4109,7 +4233,7 @@ fn whole_image_gate(format: &str, src: &std::path::Path) -> Result<(), String> {
 
 // A library failure as its code and catalog text, with its own data (a path, the sector of a
 // read error, the system's words) as `{detail}`: `Display` alone is the bare E-code.
-fn coded_error(e: &libfreemkv::Error) -> String {
+pub(crate) fn coded_error(e: &libfreemkv::Error) -> String {
     let text = match e {
         libfreemkv::Error::IoError { source } => source.to_string(),
         e => e.to_string(),
@@ -4568,7 +4692,7 @@ fn disc_rip_keys(
     let watch = CancelWatch::new(state);
     let sources = key_factory(&req.keys);
     let seed = req.seed.as_ref();
-    let began = Lookup::begin(req);
+    let began = Lookup::begin(req, &watch.halt);
     let (set, trace) =
         crate::rip_keys::resolve(disc, reader, scope, &sources, seed, Some(&watch.halt));
     drop(watch);
@@ -6248,6 +6372,10 @@ fn stopped_before_output(
         r => r,
     }
 }
+
+#[cfg(test)]
+#[path = "engine_stalled_mount_tests.rs"]
+pub(crate) mod stalled_mount;
 
 #[cfg(test)]
 #[path = "engine_run_state_poison_tests.rs"]

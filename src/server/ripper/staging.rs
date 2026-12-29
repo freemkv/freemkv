@@ -3006,6 +3006,8 @@ fn reset_capture_with(
 fn complete_reset(dir: &Path, mut fresh: DiscState, keep: bool) -> io::Result<()> {
     // The keys held for the old capture go with it: no mux of it will come to release them.
     crate::server::keysource::forget_rip_keys_under(dir);
+    // So does the Stop of its mux: its card would offer to start an image that is gone.
+    crate::server::muxer::release_stop_hold(dir);
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         if entry.file_name() == STATE_FILE {

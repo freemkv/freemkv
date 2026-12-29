@@ -1948,6 +1948,49 @@ fn a_stop_over_http_ends_the_running_mux_and_its_card_starts_it() {
     assert!(queued[0].ends_with("(queued)"), "{queued:?}");
 }
 
+// The page gets what its Stop button names: the folder of each image that waits, and of the one
+// being muxed, with its title from the start.
+#[test]
+fn the_state_names_the_images_a_stop_takes() {
+    use crate::server::ripper::{device_halt, resume, staging};
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", root.path());
+    }
+    let (cfg, dir) = hand_off_with_its_own_job(root.path());
+    let state = || -> serde_json::Value {
+        use crate::server::web::web_tests::http::roundtrip;
+        let (_, body) = roundtrip(&cfg, "GET", "/api/state", None, &[]);
+        serde_json::from_str(&body).unwrap()
+    };
+    let path = serde_json::json!(dir.to_string_lossy());
+    let waiting = state();
+    let lease = staging::job_lease(&root.path().join("job"));
+    let held = lease.lock().unwrap();
+    let worker = worker_waiting_in_its_job(&cfg);
+    let running = state();
+    if let Some(halt) = device_halt("_mux") {
+        halt.cancel();
+    }
+    drop(held);
+    worker.join().unwrap();
+    resume::LEASE_WAITERS.lock().unwrap().remove("_mux");
+    let ended = state();
+    release_stop_hold(&dir);
+    assert_eq!(waiting["_mux_queue_dirs"], serde_json::json!([path]));
+    assert!(waiting["_mux_dir"].is_null(), "{waiting}");
+    assert_eq!(running["_mux_dir"], path);
+    assert_eq!(running["_mux"]["disc_name"], "Border Town");
+    assert!(ended["_mux_dir"].is_null(), "{ended}");
+    let stopped = pending_jobs(dir.parent().unwrap());
+    assert_eq!(stopped[0].queued_dir.as_ref(), Some(&dir), "started again");
+}
+
 // A Stop with nothing to stop says so, and leaves no cancelled token for the next image.
 #[test]
 fn a_stop_with_no_mux_running_stops_nothing_later() {

@@ -1176,3 +1176,25 @@ fn only_online_mode_has_an_unusable_key_service_address() {
     }
     assert!(!unusable("online", "https://keys.example.org/decode"));
 }
+
+// A keydb on a mount that does not answer holds up no Stop, and is not reported missing.
+#[test]
+fn a_stop_ends_the_look_at_a_keydb_that_does_not_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let keydb = dir.path().join("keydb.cfg");
+    let cfg = Config {
+        key_source: "local".into(),
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    let asked = key_snapshot(&cfg);
+    assert_eq!(asked, key_snapshot(&cfg));
+    assert!(no_keydb(&keydb, None));
+    let _stalled = crate::engine::stalled_mount::stall(&keydb);
+    let halt = libfreemkv::Halt::new();
+    halt.cancel();
+    let began = std::time::Instant::now();
+    assert_ne!(key_snapshot_under(&cfg, &halt), asked, "unknown, not equal");
+    assert!(!no_keydb(&keydb, Some(&halt)), "unknown, not missing");
+    assert!(began.elapsed() < crate::engine::LOOK_WAIT, "waited on");
+}
