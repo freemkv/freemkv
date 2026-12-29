@@ -76,6 +76,7 @@ jobs:
         with:
           repository: freemkv/freemkv-ci
           token: ${{ secrets.ORG_DISPATCH_TOKEN }}
+          persist-credentials: false
           path: ci
       - name: Refuse if any public repo's dev carries private info
         run: bash ci/scripts/scan-public.sh dev $REPOS .github homebrew-tap
@@ -264,7 +265,7 @@ jobs:
       # The changelog workflow runs only on a push that changes CHANGELOG.md, so a later push of
       # another document hides its red run from the check above. The same test runs here, on the
       # commit to be promoted.
-      - name: Check the CHANGELOG of freemkv's candidate
+      - name: Fetch the CHANGELOG check of freemkv's candidate
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
         run: |
@@ -277,8 +278,15 @@ jobs:
               && [ -s "/tmp/changelog/$f" ] \
               || { echo "::error::freemkv: cannot read $f at ${sha:0:7}"; exit 1; }
           done
+
+      # The test is dev's code: no token in this step, and it runs as a user that cannot write the
+      # files or the environment of the steps after it.
+      - name: Check the CHANGELOG of freemkv's candidate
+        run: |
+          set -euo pipefail
+          sha=$(awk '$1 == "freemkv" {print $2}' /tmp/shas)
           CARGO_MANIFEST_DIR=/tmp/changelog rustc --edition 2024 --test /tmp/changelog/tests/changelog_coverage.rs -o /tmp/changelog/check
-          /tmp/changelog/check || { echo "::error::freemkv: the CHANGELOG of ${sha:0:7} fails its check, see above"; exit 1; }
+          sudo -u nobody env -i /tmp/changelog/check || { echo "::error::freemkv: the CHANGELOG of ${sha:0:7} fails its check, see above"; exit 1; }
 
       - name: Promote dev → qa, in dependency order
         if: ${{ inputs.dry_run == false }}

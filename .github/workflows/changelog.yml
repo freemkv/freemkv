@@ -17,8 +17,8 @@ concurrency:
 permissions:
   contents: read
 
-# Jobs listed in the variable CI_LINUX_ARM (ids, comma-separated, no spaces) run on our
-# own machines; the others, and every pull request from a fork, run on GitHub's.
+# Runner: a job listed in CI_NATIVE, else in CI_LINUX_ARM (comma-separated, no spaces), runs on our
+# own machines. Entries are the names runs-on tests, not always job ids. Unlisted and forks: GitHub.
 # The id of `coverage` is changelog-coverage.
 jobs:
   coverage:
