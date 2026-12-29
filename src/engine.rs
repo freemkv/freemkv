@@ -203,15 +203,15 @@ static LOOKS: Mutex<std::collections::BTreeMap<std::path::PathBuf, usize>> =
     Mutex::new(std::collections::BTreeMap::new());
 const MAX_LOOKS: usize = 4;
 
-struct Look(std::path::PathBuf);
+struct FileLook(std::path::PathBuf);
 
-impl Look {
+impl FileLook {
     fn begin(path: &std::path::Path) -> Option<Self> {
         let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
         let begun = looks.entry(path.to_path_buf()).or_insert(0);
         (*begun < MAX_LOOKS).then(|| {
             *begun += 1;
-            Look(path.to_path_buf())
+            FileLook(path.to_path_buf())
         })
     }
 
@@ -223,7 +223,7 @@ impl Look {
     }
 }
 
-impl Drop for Look {
+impl Drop for FileLook {
     fn drop(&mut self) {
         let mut looks = LOOKS.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(begun) = looks.get_mut(&self.0) {
@@ -246,7 +246,7 @@ pub(crate) fn file_state(
     let halt = halt.unwrap_or(&never);
     let end = std::time::Instant::now() + limit;
     let look = loop {
-        if let Some(look) = Look::begin(path) {
+        if let Some(look) = FileLook::begin(path) {
             break look;
         }
         if halt.is_cancelled() || std::time::Instant::now() >= end {

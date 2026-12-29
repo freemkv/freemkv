@@ -5957,7 +5957,7 @@ fn start_does_not_wait_for_a_keydb_that_does_not_answer() {
 // was too slow for either look: otherwise no Start would ever read the disc.
 #[test]
 fn a_keydb_that_does_not_answer_keeps_the_request_for_the_disc() {
-    let dir = TempDir::new("vid-stalled-keydb");
+    let dir = crate::ku_fixtures::TempDir::new("vid-stalled-keydb");
     let keydb = dir.path().join("keydb.cfg");
     let now = || Now {
         keys: KeyConfig {
