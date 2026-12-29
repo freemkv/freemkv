@@ -22,6 +22,7 @@ pub mod state;
 // re-export, but `lib.rs` and `tests/` do.
 #[allow(unused_imports)]
 pub use mux::{bounded_call, watchdog_bump_restart_count};
+pub(crate) use session::adopt_halt;
 #[allow(unused_imports)]
 pub use session::{
     RegisterError, device_halt, join_all_rip_threads, join_rip_thread, register_halt,
@@ -206,10 +207,10 @@ use crate::server::planner::{MediaMetadata, ScopeMode, TitleRequest};
 // Live-drive structure scan options: lookup-free, plus AACS host credentials for the
 // handshake. With capture_without_keys an unreadable AACS key file does not stop the
 // scan: the disc is captured raw (libfreemkv records E7031 and refuses keys).
-pub(crate) fn scan_opts_for(cfg: &Config) -> libfreemkv::ScanOptions {
+pub(crate) fn scan_opts_for(cfg: &Config, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
         raw_copy: cfg.capture_without_keys,
-        ..crate::server::keysource::drive_scan_opts(cfg)
+        ..crate::server::keysource::drive_scan_opts_with(cfg, halt)
     }
 }
 
@@ -1882,19 +1883,23 @@ fn scan_stopped(device: &str, halt: &libfreemkv::Halt) -> bool {
     true
 }
 
-// A rip's own open of the drive at `device_path`; a test may hand it a drive instead.
+// A rip's own open of the drive at `device_path`.
 fn open_rip_drive(
     device_path: &str,
     halt: &libfreemkv::Halt,
 ) -> freemkv_engine::Result<libfreemkv::Drive> {
-    #[cfg(test)]
-    if let Some(mut drive) = SCAN_DRIVE.with(|slot| slot.borrow_mut().take()) {
-        drive.attach(halt);
-        return Ok(drive);
-    }
-    let mut drive = freemkv_engine::drive::open(std::path::Path::new(device_path))?;
+    let mut drive = open_drive_at(device_path)?;
     drive.attach(halt);
     Ok(drive)
+}
+
+// The drive at `device_path`; a test may hand over one instead.
+fn open_drive_at(device_path: &str) -> freemkv_engine::Result<libfreemkv::Drive> {
+    #[cfg(test)]
+    if let Some(drive) = SCAN_DRIVE.with(|slot| slot.borrow_mut().take()) {
+        return Ok(drive);
+    }
+    freemkv_engine::drive::open(std::path::Path::new(device_path))
 }
 
 #[cfg(test)]
@@ -2009,7 +2014,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
 
     // Full scan — titles, streams, AACS keys
     crate::server::log::device_log(device, "Scanning titles...");
-    let scan_opts = scan_opts_for(&cfg_read);
+    let scan_opts = scan_opts_for(&cfg_read, &halt);
     // Arm the scan-phase watchdog: WARNs every 15s while scan/resolve runs,
     // torn down by the drop-guard when this block returns.
     let scan_wd = ScanWatchdog::arm(device);
@@ -2150,7 +2155,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let resolve_t0 = std::time::Instant::now();
     tracing::info!(device = %device, "resolve_keys: begin");
     // Taken before the resolve: a change during it makes the rip ask again.
-    let asked = crate::server::keysource::key_snapshot(&cfg_read);
+    let asked = crate::server::keysource::key_snapshot_under(&cfg_read, &halt);
     // Filled by this resolve and kept on the session: a retry (here or at the rip) reuses it.
     let mut key_reads = KeyReads::default();
     let keys = resolve_rip_keys(
@@ -3401,7 +3406,7 @@ fn rip_disc_inner(
                 tracing::warn!(device = %device, error = %e, "drive probe_disc failed (continuing)");
             }
 
-            let scan_opts = scan_opts_for(&cfg_read);
+            let scan_opts = scan_opts_for(&cfg_read, &scan_halt);
             crate::server::log::device_log(device, "Scanning titles...");
             // Scan-phase watchdog (same as scan_disc): WARNs every 15s while
             // scan/resolve runs, torn down by the drop-guard.
@@ -3449,7 +3454,7 @@ fn rip_disc_inner(
             let scope = rip_key_scope(&disc, &cfg_read, &TitleRequest::new(media, None, &[]));
             scan_wd.enter_resolve();
             resolved_now = true;
-            let asked = crate::server::keysource::key_snapshot(&cfg_read);
+            let asked = crate::server::keysource::key_snapshot_under(&cfg_read, &scan_halt);
             let mut key_reads = KeyReads::default();
             let keys = resolve_rip_keys(
                 device,
@@ -3666,11 +3671,12 @@ fn rip_disc_inner(
     // The rip's key set, resolved once at the scan (KU §2.1). A scope that outgrew the scan's
     // (a title override made it a TV rip) tops up only the titles it lacks.
     let key_scope = rip_key_scope(&disc, &cfg_read, &request);
+    let stop_token = device_halt(device).unwrap_or_default();
     // The scan's refusal answers for this rip only while nothing it rests on has changed.
     // One this rip was just given for the same scope is not asked again.
     let stale = refusal.as_ref().is_some_and(|r| match resolved_now {
         true => r.scope != key_scope,
-        false => !r.stands(&cfg_read, &key_scope),
+        false => !r.stands(&cfg_read, &key_scope, &stop_token),
     });
     let reresolve = seed_needs_reresolve(resume_decode_reach, banked_verdict) || stale;
     let mut seed_verdict = rip_seed_verdict(resume_decode_reach, banked_verdict);
@@ -4275,7 +4281,8 @@ fn rip_disc_inner(
             &mapfile_path,
             user_halt.clone(),
         );
-        let scan_opts = || scan_opts_for(&cfg_read);
+        let stop = libfreemkv::Halt::from_arc(user_halt.clone());
+        let scan_opts = || scan_opts_for(&cfg_read, &stop);
         let setup =
             passes::DriveSetup::of(&disc, &session.drive, &scan_opts, pass_sink.lost.clone());
         let mut host = passes::ServerPassHost {
@@ -6529,6 +6536,16 @@ fn announces_online_resolve(
         && *scope != libfreemkv::keys::KeyScope::None
 }
 
+// What a deferral that waiting alone cannot end tells the operator to do. The mux worker takes
+// a `queued` image up again when the key settings or the keydb change; any other needs a resume.
+fn deferred_until_fixed(queued: bool) -> &'static str {
+    if queued {
+        "Staging preserved; it muxes by itself once the key settings or the keydb are fixed."
+    } else {
+        "Staging preserved; resume the rip to mux once the cause above is fixed."
+    }
+}
+
 // (log line, state reason) for the resume path's keyless mux deferral, from the resume
 // decode's verdict (`decode_reach`); probes only when that decode made no HTTP answer.
 // A terminal verdict won't clear by waiting, so it must not promise an automatic mux.
@@ -6536,6 +6553,7 @@ pub(crate) fn deferred_keyless_texts(
     cfg: &Config,
     disc: &libfreemkv::Disc,
     decode_reach: Option<crate::server::keysource::ServiceReachability>,
+    queued: bool,
 ) -> (String, String) {
     const LEAD: &str = "Ripped to ISO — no keys, mux deferred";
     let reach = crate::server::keysource::uses_online(cfg).then(|| {
@@ -6547,10 +6565,7 @@ pub(crate) fn deferred_keyless_texts(
         .and_then(key_service_no_key_reason);
     if let Some(reason) = terminal {
         return (
-            format!(
-                "{LEAD}: {reason}\nStaging preserved; resume the rip to mux once the cause \
-                 above is fixed."
-            ),
+            format!("{LEAD}: {reason}\n{}", deferred_until_fixed(queued)),
             format!("{LEAD}: {reason}"),
         );
     }
@@ -6576,6 +6591,7 @@ pub(crate) fn deferred_keyless_texts(
 pub(crate) fn deferred_source_failure_texts(
     e: &libfreemkv::Error,
     decode_reach: Option<crate::server::keysource::ServiceReachability>,
+    queued: bool,
 ) -> (String, String) {
     use libfreemkv::error as c;
     let status = decode_reach
@@ -6590,7 +6606,7 @@ pub(crate) fn deferred_source_failure_texts(
     let next = if passes {
         "Staging preserved; will mux automatically once keys are available."
     } else {
-        "Staging preserved; resume the rip to mux once the cause above is fixed."
+        deferred_until_fixed(queued)
     };
     (format!("{reason}\n{next}"), reason)
 }

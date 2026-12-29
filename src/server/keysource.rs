@@ -16,9 +16,9 @@ use libfreemkv::aacs::trace::ResolutionTrace;
 
 use crate::server::config::Config;
 
-// The keyserver URL gate is `freemkv_keysources::validate_keyserver_url` (https-only + address rule):
-// settings save, `build_sources` and the probe all call it so they agree. web.rs keeps its own
-// guard for other operator URLs; the probe uses it only to pin DNS.
+// The keyserver URL's rule is keysources' own: https, and an address a request can go to. A rip
+// and `build_sources` apply it with no DNS lookup (`key_url_rejection`); only the settings save
+// and the probe also look the host up (`validate_keyserver_url`), the probe with pinned DNS.
 
 /// The configured keydb path, or the service's standard default location.
 ///
@@ -222,21 +222,15 @@ pub fn refresh_keydb(
     save_keydb(cfg, &body).map_err(KeydbError::Save)
 }
 
-/// A boot-time warning for a stored online `keyserver_url` the rip will refuse
-/// on scheme alone (e.g. an `http://` URL saved before https became mandatory).
+/// A boot-time warning for a stored online `keyserver_url` the rip will refuse, by the lookup's
+/// own check (e.g. an `http://` URL saved before https became mandatory).
 /// Only in online mode: a local-mode rip never consults the URL. Pure — no DNS —
 /// so it is safe on the startup path. It names the setting, never the address: the log
 /// is what an operator sends to support.
 pub fn keyserver_url_startup_warning(cfg: &Config) -> Option<String> {
-    if !uses_online(cfg) {
-        return None;
-    }
-    let url = cfg.keyserver_url.trim();
-    if url.is_empty() || url.starts_with("https://") {
-        return None;
-    }
+    freemkv_engine::keys::key_url_rejection(&key_params(cfg))?;
     Some(
-        "WARNING: the stored Keyserver URL is not https://, so the online key source is DISABLED for every rip. Re-enter an https:// address under Keyserver URL in Settings."
+        "WARNING: the stored Keyserver URL is not an https:// address a request can go to, so the online key source is DISABLED for every rip. Re-enter an https:// address under Keyserver URL in Settings."
             .to_string(),
     )
 }
@@ -247,15 +241,27 @@ pub fn keyserver_url_startup_warning(cfg: &Config) -> Option<String> {
 /// drive needs the cert even in online mode; an unlocked / firmware-unlocked
 /// drive takes the OEM Volume-ID path and ignores them).
 pub fn drive_scan_opts(cfg: &Config) -> libfreemkv::ScanOptions {
-    drive_scan_opts_for_keydb(&keydb_path(cfg))
+    drive_scan_opts_with(cfg, &libfreemkv::Halt::new())
+}
+
+/// [`drive_scan_opts`] under a job's Stop, which ends the wait for a keydb that does not answer.
+pub(crate) fn drive_scan_opts_with(
+    cfg: &Config,
+    halt: &libfreemkv::Halt,
+) -> libfreemkv::ScanOptions {
+    scan_opts_with_keydb(&keydb_path(cfg), halt)
 }
 
 /// Live-drive [`ScanOptions`](libfreemkv::ScanOptions) with host credentials
 /// sourced from a specific keydb path — the handshake's only keydb dependency
 /// (an unlocked / firmware-unlocked drive ignores them).
 pub fn drive_scan_opts_for_keydb(keydb: &Path) -> libfreemkv::ScanOptions {
+    scan_opts_with_keydb(keydb, &libfreemkv::Halt::new())
+}
+
+fn scan_opts_with_keydb(keydb: &Path, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
-        credentials: freemkv_engine::keys::drive_credentials(keydb),
+        credentials: freemkv_engine::keys::drive_credentials_with(keydb, halt),
         ..Default::default()
     }
 }
@@ -284,20 +290,38 @@ pub fn key_settings(cfg: &Config) -> crate::plan_core::KeySettings {
 /// What a key lookup under `cfg` is asked with: the key settings and the keydb file as it is
 /// now. A refusal given under one snapshot says nothing once this one differs.
 pub(crate) fn key_snapshot(cfg: &Config) -> crate::engine::KeySnapshot {
+    snapshot(cfg, None)
+}
+
+/// [`key_snapshot`] for a job: its Stop ends the wait for the keydb's mount.
+pub(crate) fn key_snapshot_under(
+    cfg: &Config,
+    halt: &libfreemkv::Halt,
+) -> crate::engine::KeySnapshot {
+    snapshot(cfg, Some(halt))
+}
+
+fn snapshot(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> crate::engine::KeySnapshot {
     let online = uses_online(cfg);
-    crate::engine::KeySnapshot::of(&crate::engine::KeyConfig {
+    let keys = crate::engine::KeyConfig {
         keydb_path: keydb_path(cfg).to_string_lossy().into_owned(),
         keyserver_url: cfg.keyserver_url.trim().to_string(),
         keyserver_token: cfg.keyserver_secret.clone(),
         online_only: online,
         local_only: !online,
-    })
+    };
+    crate::engine::KeySnapshot::within(&keys, crate::engine::LOOK_WAIT, halt)
 }
 
 /// The ordered key sources for `cfg` (see [`key_params`]). A keydb that does
 /// not exist yet and no usable online URL leaves every disc at NO KEY, so that
 /// case is logged loudly (issue #46).
 pub fn build_sources(cfg: &Config) -> Vec<Box<dyn KeySource>> {
+    sources_under(cfg, None)
+}
+
+// `build_sources`; a Stop ends the look for the keydb.
+fn sources_under(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> Vec<Box<dyn KeySource>> {
     let params = key_params(cfg);
     let sources = freemkv_engine::key_sources(&params);
     if params.online_only {
@@ -307,7 +331,7 @@ pub fn build_sources(cfg: &Config) -> Vec<Box<dyn KeySource>> {
                 "online key source selected but no usable https:// keyserver URL is set — every disc will report NO KEY until one is"
             );
         }
-    } else if !keydb_path(cfg).exists() {
+    } else if no_keydb(&keydb_path(cfg), halt) {
         tracing::warn!(
             phase = "key_resolve",
             keydb_path = %keydb_path(cfg).display(),
@@ -330,7 +354,7 @@ pub fn resolve_drive_keys(
     seed: Option<&libfreemkv::keys::KeyRing>,
     halt: Option<&libfreemkv::Halt>,
 ) -> Result<libfreemkv::keys::KeyRing, libfreemkv::Error> {
-    warn_if_no_key_source(cfg);
+    warn_if_no_key_source(cfg, halt);
     let factory = freemkv_engine::key_source_factory(&key_params(cfg));
     resolve_with(disc, drive, scope, &factory, seed, halt)
 }
@@ -451,8 +475,14 @@ impl libfreemkv::SectorSource for CachedReads<'_> {
 
 // A keydb that does not exist and no usable online URL leave every disc at NO KEY: say so
 // loudly (issue #46).
-fn warn_if_no_key_source(cfg: &Config) {
-    let _ = build_sources(cfg);
+fn warn_if_no_key_source(cfg: &Config, halt: Option<&libfreemkv::Halt>) {
+    let _ = sources_under(cfg, halt);
+}
+
+// Whether there is no keydb at `path`. A mount that does not answer has not said so.
+fn no_keydb(path: &Path, halt: Option<&libfreemkv::Halt>) -> bool {
+    crate::engine::file_state(path, crate::engine::LOOK_WAIT, halt)
+        == crate::engine::FileState::Found(None)
 }
 
 // A fresh rip's key set, from its `.ripped` hand-off to the mux worker's open of the same

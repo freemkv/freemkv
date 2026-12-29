@@ -78,6 +78,7 @@ fn allowed(method: &Method, target: &str) -> bool {
             path,
             "/api/review/resolve"
                 | "/api/mux-errors/clear"
+                | "/api/stop/_mux"
                 | "/api/mux-errors/clear-all"
                 | "/api/move-errors/clear"
                 | "/api/move-errors/clear-all"

@@ -513,11 +513,15 @@ fn a_banked_refusal_stands_only_while_nothing_changed() {
         asked: key_snapshot(cfg),
         scope: libfreemkv::keys::KeyScope::WholeDisc,
     };
+    let go = libfreemkv::Halt::new();
     let answer = refused(no_key(), &cfg);
-    assert!(answer.stands(&cfg, &scope));
+    assert!(answer.stands(&cfg, &scope, &go));
     let one_title = libfreemkv::keys::KeyScope::Titles(vec![0]);
-    assert!(!answer.stands(&cfg, &one_title), "another output or title");
-    assert!(refused(libfreemkv::Error::KeyServiceTokenInvalid, &cfg).stands(&cfg, &scope));
+    assert!(
+        !answer.stands(&cfg, &one_title, &go),
+        "another output or title"
+    );
+    assert!(refused(libfreemkv::Error::KeyServiceTokenInvalid, &cfg).stands(&cfg, &scope, &go));
     for changed in [
         Config {
             keyserver_url: "https://other.example.org/decode".into(),
@@ -529,7 +533,7 @@ fn a_banked_refusal_stands_only_while_nothing_changed() {
         },
         local.clone(),
     ] {
-        assert!(!answer.stands(&changed, &scope));
+        assert!(!answer.stands(&changed, &scope, &go));
     }
     for passing in [
         libfreemkv::Error::KeyServiceUnavailable,
@@ -540,13 +544,13 @@ fn a_banked_refusal_stands_only_while_nothing_changed() {
         disc_read_failure(),
     ] {
         let refusal = refused(passing, &cfg);
-        assert!(!refusal.stands(&cfg, &scope), "{refusal:?}");
+        assert!(!refusal.stands(&cfg, &scope, &go), "{refusal:?}");
     }
     let answer = refused(no_key(), &local);
-    assert!(answer.stands(&local, &scope));
+    assert!(answer.stands(&local, &scope, &go));
     assert!(!format!("{answer:?}").contains("example.org"));
     std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
-    assert!(!answer.stands(&local, &scope), "the keydb changed");
+    assert!(!answer.stands(&local, &scope, &go), "the keydb changed");
 }
 
 // A key source failure on the resume path carries its code and status, and promises an
@@ -556,6 +560,7 @@ fn a_deferred_source_failure_is_named() {
     let (log, state) = super::deferred_source_failure_texts(
         &libfreemkv::Error::KeyServiceUnauthorized,
         Some(R::Unauthorized(401)),
+        false,
     );
     for text in [&log, &state] {
         assert!(
@@ -565,7 +570,7 @@ fn a_deferred_source_failure_is_named() {
     }
     assert!(!log.contains("will mux automatically"), "{log}");
     let (log, _) =
-        super::deferred_source_failure_texts(&libfreemkv::Error::KeyServiceTimeout, None);
+        super::deferred_source_failure_texts(&libfreemkv::Error::KeyServiceTimeout, None, false);
     assert!(
         log.contains("E7039") && log.contains("will mux automatically"),
         "{log}"

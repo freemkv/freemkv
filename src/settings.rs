@@ -127,7 +127,10 @@ impl std::fmt::Debug for Settings {
             .field("abort_lost_secs", &self.abort_lost_secs)
             .field("key_source", &self.key_source)
             .field("keydb_path", &self.keydb_path)
-            .field("keydb_url", &self.keydb_url)
+            .field(
+                "keydb_url",
+                &crate::plan_core::redacted(Some(&self.keydb_url)),
+            )
             .field(
                 "keyserver_url",
                 &crate::plan_core::redacted(Some(&self.keyserver_url)),
@@ -704,7 +707,7 @@ pub fn update_keydb(url: &str, dest: &str) -> Result<String, String> {
         fmt_or(
             "gui.log.keydb_download_failed",
             "Download failed: {error}",
-            &[("error", &e.to_string())],
+            &[("error", &crate::engine::coded_error(&e))],
         )
     })?;
     if buf.is_empty() {
@@ -739,12 +742,19 @@ fn install_keydb(buf: &[u8], dest: &str) -> Result<String, String> {
             ],
         )),
         Err(e) => {
+            // The code with its catalog text; a write failure's own text follows below.
+            let unwritten = matches!(e, libfreemkv::Error::KeydbWrite { .. });
+            let text = crate::engine::coded_error(&e);
+            let code = match text.strip_prefix('E') {
+                Some(text) if !unwritten => text.to_string(),
+                _ => e.code().to_string(),
+            };
             let message = fmt_or(
                 "gui.log.keydb_rejected",
                 "keydb rejected: E{code}",
-                &[("code", &e.code().to_string())],
+                &[("code", &code)],
             );
-            if matches!(e, libfreemkv::Error::KeydbWrite { .. }) {
+            if unwritten {
                 Err(fmt_or(
                     "gui.log.keydb_replace_failed",
                     "{message} — {dest}: cannot replace keydb.cfg; check directory write permissions and sandbox access",

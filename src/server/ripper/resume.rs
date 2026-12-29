@@ -556,6 +556,11 @@ fn end_stopped(device: &str, display_name: &str, line: &str) {
     reset_status_after_ripping(device, "idle", display_name, "", "", None);
 }
 
+// Whether the image in `staging_dir` is the mux worker's, which takes it up again by itself.
+fn is_queued(staging_dir: &Path) -> bool {
+    staging::read_state(staging_dir).is_some_and(|st| st.state == staging::StagingState::Ripped)
+}
+
 // E7034: the keys need the disc's Volume ID and no drive supplied it.
 fn is_vid_needs_disc(e: &libfreemkv::Error) -> bool {
     matches!(e, libfreemkv::Error::AacsVidNeedsDisc)
@@ -611,7 +616,8 @@ fn refuse_resume_open(
         // A key source that failed says so itself: no scan of the image, no probe.
         e if super::is_key_source_failure_code(e.code()) => {
             let decode_reach = crate::server::keysource::take_online_decode_reachability();
-            let (log_line, reason) = super::deferred_source_failure_texts(e, decode_reach);
+            let (log_line, reason) =
+                super::deferred_source_failure_texts(e, decode_reach, is_queued(staging_dir));
             log(&log_line);
             defer_status_after_ripping(device, display_name, "", "", reason);
         }
@@ -620,7 +626,9 @@ fn refuse_resume_open(
             let halt = super::device_halt(device).unwrap_or_default();
             let scanned = crate::server::keysource::scan_staged(iso_path, &halt);
             let (log_line, reason) = match scanned {
-                Ok(disc) => super::deferred_keyless_texts(cfg, &disc, decode_reach),
+                Ok(disc) => {
+                    super::deferred_keyless_texts(cfg, &disc, decode_reach, is_queued(staging_dir))
+                }
                 Err(libfreemkv::Error::Halted) => {
                     end_stopped(device, display_name, MUX_STOPPED);
                     return;
@@ -1765,7 +1773,8 @@ fn resume_remux_within<S>(
     );
     if undecryptable && !super::output_is_iso_image(&cfg_read.output_format) {
         let decode_reach = crate::server::keysource::take_online_decode_reachability();
-        let (log_line, reason) = super::deferred_keyless_texts(&cfg_read, disc, decode_reach);
+        let (log_line, reason) =
+            super::deferred_keyless_texts(&cfg_read, disc, decode_reach, is_queued(&staging_dir));
         crate::server::log::device_log(device, &log_line);
         // status="ripping" is not set yet (the update_state further below); record
         // the deferral reason without flagging a hard failure.
@@ -2123,7 +2132,8 @@ fn resume_remux_within<S>(
             // Any other key refusal: a keyless deferral, as a refused open is.
             if super::io_key_refusal(&e).is_some() {
                 let reach = crate::server::keysource::take_online_decode_reachability();
-                let (log_line, reason) = super::deferred_keyless_texts(&cfg_read, disc, reach);
+                let (log_line, reason) =
+                    super::deferred_keyless_texts(&cfg_read, disc, reach, is_queued(&staging_dir));
                 crate::server::log::device_log(device, &log_line);
                 defer_status_after_ripping(device, &display_name, &disc_format, &duration, reason);
                 return;
@@ -2694,6 +2704,8 @@ pub(crate) fn remux_from_ripped_marker(
         mux_device,
         super::RipState {
             device: mux_device.to_string(),
+            // Names the mux in the page while its image and keys are still being read.
+            disc_name: marker.display_name.clone(),
             tmdb_title: marker.tmdb_title.clone(),
             tmdb_year: marker.tmdb_year,
             tmdb_poster: marker.tmdb_poster.clone(),

@@ -290,12 +290,16 @@ function paintCard(el, dev, s) {
 
 // ── Pipeline: mux, move, review ───────────────────────────────────────────
 
-function barRow(name, sub, pct) {
+function barRow(name, sub, pct, tail = '') {
   return '<div class="pipe-row"><span class="pulse"></span><div class="grow"><div class="name">' + esc(name) + '</div>'
-    + '<div class="bar" style="margin:.35rem 0 .2rem"><i style="width:' + (pct || 0) + '%"></i></div><div class="sub">' + esc(sub) + '</div></div></div>';
+    + '<div class="bar" style="margin:.35rem 0 .2rem"><i style="width:' + (pct || 0) + '%"></i></div><div class="sub">' + esc(sub) + '</div></div>' + tail + '</div>';
 }
-function queueRows(list) {
-  return (list || []).map(m => '<div class="pipe-row"><span class="dot dot-warn"></span><div class="grow"><div class="name" style="font-weight:500">' + esc(m) + '</div></div></div>').join('');
+// `dir` is the staging folder of the image to stop. A server that cannot stop it names none.
+function muxStop(dir) {
+  return dir ? '<button class="btn btn-ghost btn-sm" data-muxstop="' + esc(dir) + '">Stop</button>' : '';
+}
+function queueRows(list, dirs) {
+  return (list || []).map((m, i) => '<div class="pipe-row"><span class="dot dot-warn"></span><div class="grow"><div class="name" style="font-weight:500">' + esc(m) + '</div></div>' + muxStop(dirs && dirs[i]) + '</div>').join('');
 }
 function errorRows(list, kind) {
   if (!list || !list.length) return '';
@@ -310,10 +314,13 @@ function errorRows(list, kind) {
 function muxHtml(state, sys, empty = true) {
   const mx = state._mux;
   let h = '';
+  const dir = state._mux_dir;
   if (mx && mx.status === 'ripping' && mx.disc_name) {
-    h += barRow(mx.disc_name, [mx.progress_pct + '%', mx.speed_mbs > 0 ? fmtSpeed(mx.speed_mbs) : '', mx.eta ? mx.eta + ' remaining' : ''].filter(Boolean).join(' · '), mx.progress_pct);
+    h += barRow(mx.disc_name, [mx.progress_pct + '%', mx.speed_mbs > 0 ? fmtSpeed(mx.speed_mbs) : '', mx.eta ? mx.eta + ' remaining' : ''].filter(Boolean).join(' · '), mx.progress_pct, muxStop(dir));
+  } else if (dir) {
+    h += barRow((mx && mx.disc_name) || dir.split(/[\\/]/).pop(), 'Reading the image and its keys…', 0, muxStop(dir));
   }
-  h += queueRows(state._mux_queue != null ? state._mux_queue : sys.mux_queue);
+  h += queueRows(state._mux_queue != null ? state._mux_queue : sys.mux_queue, state._mux_queue_dirs);
   if (!h && empty) h = '<div class="muted small">Nothing waiting.</div>';
   return h + errorRows(sys.mux_errors, 'mux');
 }
@@ -587,6 +594,13 @@ function clearedToast(kind, r) {
   return ['Delivery retry requested.', 'info'];
 }
 
+// The toast for a mux Stop: the job may have ended by itself first.
+function stoppedToast(r) {
+  return r && r.stopped === false
+    ? ['The mux had already ended.', 'info']
+    : ['Stopped. The image is kept: Start muxes it again.', 'ok'];
+}
+
 // ── The page ───────────────────────────────────────────────────────────────
 
 export default {
@@ -703,6 +717,15 @@ export default {
         const r = await act(c, () => api('POST', ownedUrl('/api/' + kind + '-errors/clear?path=' + encodeURIComponent(c.dataset.path))), c.textContent);
         if (r !== undefined) toast(...clearedToast(kind, r));
         reload();
+        return;
+      }
+      const ms = e.target.closest('[data-muxstop]');
+      if (ms) {
+        twoStep(ms, async (b) => {
+          const r = await act(b, () => api('POST', ownedUrl('/api/stop/_mux?path=' + encodeURIComponent(b.dataset.muxstop))), 'Stop');
+          if (r !== undefined) toast(...stoppedToast(r));
+          reload();
+        });
         return;
       }
       const ca = e.target.closest('[data-clearall]');

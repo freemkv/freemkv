@@ -1699,15 +1699,15 @@ fn deferred_keyless_texts_use_the_decode_verdict() {
         ..Default::default()
     };
     let disc = encrypted_keyless_disc();
-    let (_, msg) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKeyForDisc));
+    let (_, msg) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKeyForDisc), false);
     assert!(
         msg.contains("HTTP 422") && msg.contains("has no key for this disc"),
         "the resume decode's 422 must be reported: {msg}"
     );
-    let (_, down) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unreachable));
+    let (_, down) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unreachable), false);
     assert!(down.contains("could not connect"), "{down}");
     // No decode verdict → probe fallback (NotAsked for a refused URL).
-    let (_, probed) = super::deferred_keyless_texts(&cfg, &disc, None);
+    let (_, probed) = super::deferred_keyless_texts(&cfg, &disc, None, false);
     assert!(probed.contains("never contacted"), "{probed}");
 }
 
@@ -1740,9 +1740,9 @@ fn local_key_source_with_saved_url_makes_no_online_probe() {
     ));
     // Online, the probe of the refused http:// URL says "never contacted";
     // local must not probe at all, so that text is absent.
-    let (_, online) = super::deferred_keyless_texts(&cfg("online"), &disc, None);
+    let (_, online) = super::deferred_keyless_texts(&cfg("online"), &disc, None, false);
     assert!(online.contains("never contacted"), "{online}");
-    let (_, local) = super::deferred_keyless_texts(&cfg("local"), &disc, None);
+    let (_, local) = super::deferred_keyless_texts(&cfg("local"), &disc, None, false);
     assert!(!local.contains("never contacted"), "{local}");
 }
 
@@ -1816,7 +1816,8 @@ fn scan_opts_raw_copy_follows_capture_without_keys() {
             keydb_path: Some("/nonexistent/autorip-test/keydb.cfg".into()),
             ..Default::default()
         };
-        assert_eq!(super::scan_opts_for(&cfg).raw_copy, capture);
+        let opts = super::scan_opts_for(&cfg, &libfreemkv::Halt::new());
+        assert_eq!(opts.raw_copy, capture);
     }
 }
 
@@ -1858,7 +1859,7 @@ fn deferred_keyless_texts_match_the_verdict() {
     let disc = encrypted_keyless_disc();
     // 422 on the resume path: the ISO is already captured and a key may appear
     // later, so no capture advice, no "fix the cause", and the auto-mux tail.
-    let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKeyForDisc));
+    let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKeyForDisc), false);
     for t in [&log, &state] {
         assert_eq!(t.to_lowercase().matches("no keys").count(), 1, "{t}");
         assert!(!t.contains("capture without keys"), "{t}");
@@ -1867,7 +1868,7 @@ fn deferred_keyless_texts_match_the_verdict() {
     }
     assert!(log.contains("will mux automatically"), "{log}");
     for v in [R::Unauthorized(403), R::NotLicensed] {
-        let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(v));
+        let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(v), false);
         for t in [&log, &state] {
             assert_eq!(t.to_lowercase().matches("no keys").count(), 1, "{v:?}: {t}");
             assert!(!t.contains("will mux automatically"), "{v:?}: {t}");
@@ -1877,7 +1878,7 @@ fn deferred_keyless_texts_match_the_verdict() {
             "{state}"
         );
     }
-    let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unreachable));
+    let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unreachable), false);
     assert!(log.contains("will mux automatically"), "{log}");
     assert!(state.contains("could not connect"), "{state}");
 }
