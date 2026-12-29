@@ -101,6 +101,22 @@ fn the_windows_log_moves_out_of_the_settings_folder_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// Where Log detail writes nothing, nothing has made the new folder either.
+#[test]
+fn the_old_log_moves_to_a_folder_that_is_not_there_yet() {
+    let dir = tempfile::tempdir().unwrap();
+    let (old, new) = (dir.path().join("log.txt"), dir.path().join("Local/log.txt"));
+    super::adopt_old_log(&old, &new);
+    assert!(!dir.path().join("Local").exists(), "made for no log");
+    std::fs::write(&old, "before").unwrap();
+    super::adopt_old_log(&old, &new);
+    assert_eq!(
+        std::fs::read_to_string(&new).ok().as_deref(),
+        Some("before")
+    );
+    assert!(!old.exists());
+}
+
 #[test]
 fn only_verbose_and_debug_write_the_log_file() {
     let writes: Vec<_> = crate::ui::enum_options("log_level")

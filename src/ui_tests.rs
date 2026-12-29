@@ -4570,6 +4570,12 @@ fn the_ready_screens_listing_never_releases_a_held_drive() {
     let at = src.find("\nfn discover_home_drives(").expect("the listing");
     let body = &src[at..at + src[at..].find("\n}\n").expect("end")];
     assert!(!body.contains("engine::disc_present("), "{body}");
+    // Nor by another name: only the check that leaves a held drive alone.
+    let other = body.replace("HOME_PRESENCE(", "");
+    assert!(!other.contains("PRESENCE("), "{body}");
+    let check =
+        "const HOME_PRESENCE: fn(&str) -> Option<bool> = crate::engine::disc_present_beside_hold;";
+    assert!(src.contains(check), "the listing asks another check");
 }
 
 fn home_status(app: &App) -> String {
@@ -6155,6 +6161,144 @@ fn a_background_open_of_a_file_is_announced() {
     app.open_async("/nonexistent/some-film.iso");
     let said: Vec<&str> = app.log[before..].iter().map(|l| l.text.as_str()).collect();
     assert!(said.iter().any(|l| l.contains("some-film.iso")), "{said:?}");
+}
+
+// Close frees the window at once, but the closed open's worker still holds the drive: the next
+// open of a drive waits for it instead of failing on a busy one, then runs by itself.
+#[test]
+fn a_drive_opened_again_waits_for_the_closed_open_to_let_go() {
+    static STARTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static LET_GO: AtomicBool = AtomicBool::new(false);
+    // Deaf to its Stop until LET_GO, as a drive in the middle of a command is.
+    fn deaf(path: &str, _: &KeyConfig, _: &OpenToken, _: OpenTicks) -> Result<Scanned, String> {
+        STARTED.lock().unwrap().push(path.to_owned());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !LET_GO.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        Ok(probe_scan())
+    }
+    let started = || STARTED.lock().unwrap().clone();
+    let mut app = App::new();
+    app.scan = deaf;
+    app.open_async("disc:///nonexistent/first");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while started().is_empty() {
+        assert!(std::time::Instant::now() < until, "the open never started");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    app.dispatch(Cmd::Close);
+    assert!(!app.opening(), "Close waited for the drive");
+
+    app.open_async("disc:///nonexistent/second");
+    assert!(app.opening.is_none(), "opened a drive still in use");
+    assert!(app.pending.is_some(), "the second open was dropped");
+    let waiting = crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…");
+    assert!(logged(&app, &waiting), "{:?}", app.log);
+    for _ in 0..5 {
+        assert!(!app.tick().contains(&Effect::StopTicking));
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert_eq!(started(), ["disc:///nonexistent/first"]);
+
+    LET_GO.store(true, Ordering::SeqCst);
+    tick_until_opened(&mut app);
+    assert_eq!(
+        started(),
+        ["disc:///nonexistent/first", "disc:///nonexistent/second"]
+    );
+    assert_eq!(app.source, "disc:///nonexistent/second");
+}
+
+// The start screen's Open on macOS and Windows: the row clicked, not the first drive.
+#[test]
+fn the_start_screens_open_takes_the_drive_it_names() {
+    static SCANNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    fn record(path: &str, _: &KeyConfig, _: &OpenToken, _: OpenTicks) -> Result<Scanned, String> {
+        SCANNED.lock().unwrap().push(path.to_owned());
+        Ok(probe_scan())
+    }
+    let mut app = App::new();
+    app.scan = record;
+    app.home_drives = identical_drives();
+    assert!(app.open_home_drive(9).is_empty(), "no such row");
+    assert!(!app.opening());
+
+    let fx = app.open_home_drive(1);
+    assert!(fx.contains(&Effect::StartTicking), "{fx:?}");
+    assert!(app.opening());
+    let shown = crate::strings::sanitize_display(&identical_drives()[1].display);
+    assert!(logged(&app, &shown), "{:?}", app.log);
+    tick_until_opened(&mut app);
+    assert_eq!(*SCANNED.lock().unwrap(), ["disc://dev1"]);
+    assert_eq!(app.source, "disc://dev1");
+}
+
+// A raw copy of the disc is written as it is and needs no keys: a "no key" for the whole disc
+// does not stand in its way.
+#[test]
+fn a_raw_copy_starts_after_a_refusal_for_a_missing_key() {
+    const DRIVE: &str = "disc:///nonexistent/raw-copy";
+    let out = tempfile::tempdir().unwrap();
+    let mut app = App::new();
+    app.output_dir = out.path().display().to_string();
+    app.settings.raw = false;
+    let mut sc = probe_scan();
+    sc.refusal = Some(crate::engine::KeyRefusal {
+        code: 7022,
+        text: "E7022 no key for this disc".into(),
+        titles: vec![0],
+        whole: true,
+        source: crate::engine::source_state(DRIVE),
+        may_pass: false,
+        asked: crate::engine::KeySnapshot::of(&KeyConfig::from_settings(&app.settings)),
+    });
+    app.apply_scan(DRIVE, Ok(sc), false);
+    app.format = "Whole disc → ISO image".into();
+    assert_eq!(app.effective_format(), "Whole disc → ISO image");
+    assert!(!start_asks(&mut app), "a decrypted image needs the key");
+    app.settings.raw = true;
+    assert!(start_asks(&mut app), "a raw image does not");
+}
+
+// Listing the drives sends each a command, and asking whether a dropped path is a folder waits
+// for its share: neither may hold the window. A source pin: CI has no window.
+#[test]
+fn no_shell_waits_for_a_drive_or_a_share_on_its_ui_thread() {
+    let mac = include_str!("mac.rs").replace("\r\n", "\n");
+    let win = include_str!("windows.rs").replace("\r\n", "\n");
+    let linux = include_str!("linux.rs").replace("\r\n", "\n");
+    for (shell, src) in [("mac.rs", &mac), ("windows.rs", &win), ("linux.rs", &linux)] {
+        assert!(!src.contains(".disc_source("), "{shell} lists the drives");
+    }
+    let body = |src: &str, from: &str, to: &str| {
+        let at = src.find(from).expect("the drop handler");
+        let end = src[at..].find(to).expect("its end");
+        src[at..at + end].to_string()
+    };
+    for (shell, handler) in [
+        (
+            "mac.rs",
+            body(&mac, "fn perform(&self, sender", "fn dropped_paths("),
+        ),
+        ("windows.rs", body(&win, ".wm_drop_files(", ".wm_close(")),
+    ] {
+        assert!(!handler.contains("is_dir()"), "{shell}: {handler}");
+    }
+}
+
+// Help ▸ Show Log File commits an open Settings form first, like the button in Settings: a Log
+// detail just picked there counts. A source pin: the menu needs a window.
+#[test]
+fn the_windows_menu_shows_the_log_file_the_way_settings_does() {
+    let win = include_str!("windows.rs").replace("\r\n", "\n");
+    let at = win.find("fn events(&self)").expect("the event wiring");
+    let end = win[at..].find("(IDM_COPY,").expect("the Edit menu");
+    let menu = &win[at..at + end];
+    assert!(
+        menu.contains("IDM_SHOW_LOG_FILE => me.show_log_file()"),
+        "{menu}"
+    );
 }
 
 // Show Log File: an App whose log file is `path`, at `level` detail.
