@@ -223,9 +223,13 @@ fn set_aside_oversized_log(path: &std::path::Path, cap: u64) {
 // Before 1.8.15 Windows kept the log beside the settings, in `%APPDATA%`: move it along, so
 // the file a user finds is the one being written.
 fn adopt_old_log(old: &std::path::Path, new: &std::path::Path) {
-    if old != new && old.is_file() && !new.exists() {
-        let _ = std::fs::rename(old, new);
+    if old == new || !old.is_file() || new.exists() {
+        return;
     }
+    if let Some(dir) = new.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::rename(old, new);
 }
 
 // Open the GUI log for append. `None` when it can't be opened (`rolling::never` would panic).
@@ -243,32 +247,42 @@ type GuiLogFile = (
 );
 
 /// The open log file and its writer's guard. Opened by the first Log detail that writes one, so
-/// Quiet and Normal never create it.
-static GUI_LOG_FILE: std::sync::OnceLock<GuiLogFile> = std::sync::OnceLock::new();
+/// Quiet and Normal never create it, and anew once it was deleted.
+static GUI_LOG_FILE: std::sync::RwLock<Option<GuiLogFile>> = std::sync::RwLock::new(None);
 
 /// The installed subscriber's filter, changed live by [`set_gui_log_level`].
 static GUI_LOG_FILTER: std::sync::OnceLock<
     tracing_subscriber::reload::Handle<tracing_subscriber::EnvFilter, tracing_subscriber::Registry>,
 > = std::sync::OnceLock::new();
 
-// Open the log file unless it already is; `false` when it cannot be.
+// Open the log file unless it already is; `false` when it cannot be. One deleted since would
+// take lines nobody can read, so it is opened anew.
 fn ensure_gui_log_file() -> bool {
-    if GUI_LOG_FILE.get().is_some() {
+    let path = gui_log_path();
+    let open = GUI_LOG_FILE
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_some();
+    if open && path.is_file() {
         return true;
     }
-    let path = gui_log_path();
     let Some(dir) = path.parent() else {
         return false;
     };
     if std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    adopt_old_log(&crate::platform::support_dir().join(GUI_LOG_NAME), &path);
     set_aside_oversized_log(&path, GUI_LOG_CAP_BYTES);
     let Some(file) = open_gui_log(dir) else {
         return false;
     };
-    let _ = GUI_LOG_FILE.set(tracing_appender::non_blocking(file));
+    let file = tracing_appender::non_blocking(file);
+    let deleted = GUI_LOG_FILE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(file);
+    // Its guard waits for its writer: not under the lock every log line takes.
+    drop(deleted);
     true
 }
 
@@ -281,8 +295,13 @@ pub fn init_gui_logging(log_level: &str) {
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::{EnvFilter, fmt, reload};
 
+    // Whatever the detail: Show Log File looks for it even when nothing is written.
+    adopt_old_log(
+        &crate::platform::support_dir().join(GUI_LOG_NAME),
+        &gui_log_path(),
+    );
     let (filter, handle) = reload::Layer::new(EnvFilter::new("off"));
-    let writer = || match GUI_LOG_FILE.get() {
+    let writer = || match &*GUI_LOG_FILE.read().unwrap_or_else(|e| e.into_inner()) {
         Some((file, _)) => OptionalWriter::some(file.clone()),
         None => OptionalWriter::none(),
     };
@@ -298,27 +317,27 @@ pub fn init_gui_logging(log_level: &str) {
     apply_gui_log_level(log_level, "freemkv started");
 }
 
-/// Apply a Log detail at once, without a restart. Does nothing where no GUI subscriber is
-/// installed (the CLI, the server, tests).
-pub fn set_gui_log_level(log_level: &str) {
-    apply_gui_log_level(log_level, "log detail changed");
+/// Apply a Log detail at once, without a restart. Returns whether the log file is written from
+/// now on: not at a detail that writes none, nor when the file could not be opened. Does
+/// nothing where no GUI subscriber is installed (the CLI, the server, tests).
+pub fn set_gui_log_level(log_level: &str) -> bool {
+    apply_gui_log_level(log_level, "log detail changed")
 }
 
-fn apply_gui_log_level(log_level: &str, what: &str) {
+fn apply_gui_log_level(log_level: &str, what: &str) -> bool {
     let Some(filter) = GUI_LOG_FILTER.get() else {
-        return;
+        return false;
     };
-    let directives = match file_log_level(log_level) {
-        Some(level) if ensure_gui_log_file() => {
-            format!("error,freemkv={level},libfreemkv={level}")
-        }
-        _ => "off".to_string(),
+    let level = file_log_level(log_level).filter(|_| ensure_gui_log_file());
+    let directives = match level {
+        Some(level) => format!("error,freemkv={level},libfreemkv={level}"),
+        None => "off".to_string(),
     };
     if filter
         .reload(tracing_subscriber::EnvFilter::new(directives))
         .is_err()
     {
-        return;
+        return false;
     }
     // A log sent with a report must say which build wrote it.
     tracing::info!(
@@ -329,6 +348,7 @@ fn apply_gui_log_level(log_level: &str, what: &str) {
         log_level,
         "{what}"
     );
+    level.is_some()
 }
 
 #[cfg(test)]

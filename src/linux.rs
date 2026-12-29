@@ -68,8 +68,6 @@ pub(crate) struct Shell {
     menu_label: RefCell<String>,
     actions: RefCell<Vec<(gio::SimpleAction, Option<Cmd>)>>,
     tick: RefCell<Option<glib::SourceId>>,
-    /// An Open Disc's drive enumeration is in flight.
-    finding_drives: Cell<bool>,
     /// True while `render` writes to widgets, so the change signals those
     /// writes emit are not mistaken for the user.
     painting: Cell<bool>,
@@ -115,7 +113,6 @@ fn build_ui(gapp: &adw::Application) {
         menu_label: RefCell::new(String::new()),
         actions: RefCell::new(Vec::new()),
         tick: RefCell::new(None),
-        finding_drives: Cell::new(false),
         painting: Cell::new(false),
         prefs: RefCell::new(None),
         tmdb: RefCell::new(None),
@@ -191,54 +188,8 @@ impl Shell {
         self.apply(|a| a.open_async(path));
     }
 
-    /// The launch probe enumerates nothing here. An explicit Open Disc lists
-    /// drives on a worker (a SCSI walk), then logs and opens as macOS/Windows.
-    fn open_disc(self: &Rc<Self>, announce_missing: bool) {
-        if !announce_missing {
-            self.apply(|a| match a.disc_source(false) {
-                Some(url) => a.open_probe(&url),
-                None => vec![],
-            });
-            return;
-        }
-        let ok = {
-            let a = self.app.borrow();
-            glue::action_enabled(Some(Cmd::Open), a.running(), a.opening())
-        };
-        if !ok || self.finding_drives.replace(true) {
-            return;
-        }
-        let me = self.clone();
-        glib::spawn_future_local(async move {
-            let drives = gio::spawn_blocking(crate::engine::list_optical_drives).await;
-            me.finding_drives.set(false);
-            // A panicked enumeration is a failure to report, not an empty drive list.
-            let Ok(drives) = drives else {
-                me.say(
-                    LogKind::Notice,
-                    &crate::strings::get_or(
-                        "gui.log.drive_scan_failed",
-                        "Could not list the optical drives (internal error).",
-                    ),
-                );
-                return;
-            };
-            let (kind, line, url) = glue::disc_open_plan(&drives);
-            me.apply(|a| match url {
-                None => {
-                    a.say(kind, &line);
-                    vec![]
-                }
-                // State may have changed during the walk: announce the open only if it began.
-                Some(u) => {
-                    let fx = a.open_async(&u);
-                    if !fx.is_empty() {
-                        a.say(kind, &line);
-                    }
-                    fx
-                }
-            });
-        });
+    fn open_disc(self: &Rc<Self>) {
+        self.apply(App::open_disc);
     }
 
     fn select_row(self: &Rc<Self>, idx: usize) {
@@ -542,7 +493,7 @@ impl Shell {
             let gate = glue::gating_cmd(ma);
             let ma = ma.clone();
             action.connect_activate(move |_, _| match &ma {
-                MenuAction::OpenDisc => me.open_disc(true),
+                MenuAction::OpenDisc => me.open_disc(),
                 MenuAction::Cmd(c) => me.act(c.clone()),
                 _ => {}
             });
@@ -614,19 +565,7 @@ impl Shell {
                 return false;
             };
             let p = path.to_string_lossy().into_owned();
-            let me = me.clone();
-            // Whether it is a folder is asked off this thread: a stalled mount can hold it.
-            glib::spawn_future_local(async move {
-                let openable = gio::spawn_blocking(move || glue::is_openable_source(&path)).await;
-                if matches!(openable, Ok(true)) {
-                    me.open_path(&p);
-                } else {
-                    me.say(
-                        LogKind::Notice,
-                        &crate::strings::fmt("gui.log.not_supported", &[("p", &p)]),
-                    );
-                }
-            });
+            me.apply(|a| a.open_dropped(&p));
             true
         });
         self.window.add_controller(drop);
@@ -642,9 +581,6 @@ impl Shell {
         }
     }
 
-    /// Closing mid-rip must not silently tear the rip down. "Stop & Quit" has
-    /// the core cancel and WAIT (bounded) for the worker to put the file down,
-    /// then closes; anything else keeps ripping.
     /// `Effect::OfferDebugLog`: over the Settings window when that is open.
     fn offer_debug_log(self: &Rc<Self>) {
         let (title, body, yes) = crate::ui::log_off_question();
@@ -674,6 +610,9 @@ impl Shell {
         });
     }
 
+    /// Closing mid-rip must not silently tear the rip down. "Stop & Quit" has
+    /// the core cancel and WAIT (bounded) for the worker to put the file down,
+    /// then closes; anything else keeps ripping.
     fn confirm_quit(self: &Rc<Self>) {
         let g = crate::strings::get;
         let dlg = adw::MessageDialog::new(

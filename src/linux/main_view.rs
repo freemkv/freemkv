@@ -149,7 +149,7 @@ pub(super) fn build(shell: &Rc<Shell>) -> Rc<MainView> {
     open_disc.add_css_class("pill");
     open_disc.add_css_class("suggested-action");
     let me = shell.clone();
-    open_disc.connect_clicked(move |_| me.open_disc(true));
+    open_disc.connect_clicked(move |_| me.open_disc());
     let open_file = gtk::Button::with_label(&g("gui.btn.open_file"));
     open_file.add_css_class("pill");
     let me = shell.clone();

@@ -41,24 +41,23 @@ sudo mv freemkv /usr/local/bin/
 
 [All downloads](https://github.com/freemkv/freemkv/releases)
 
-### 2. Set up decryption keys (UHD discs only)
+### 2. Set up decryption keys (Blu-ray and UHD)
 
 **DVD:** No setup needed. CSS decryption works out of the box.
 
-**Blu-ray (AACS 1.0):** No setup needed. Built-in keys cover the full MKB range.
-
-**4K UHD (AACS 2.0 / 2.1):** UHD discs use per-disc volume unique keys, so freemkv reads them from an optional `keydb.cfg`. Fetch the latest one and save it next to the `freemkv` program, or:
+**Blu-ray and 4K UHD (AACS):** These need a `keydb.cfg` with the disc keys. No AACS keys are built in. Save one in a folder you can write to:
 
 ```bash
-freemkv update-keys --url <keydb-url>
+freemkv update-keys --url <keydb-url> --keydb ~/keydb.cfg
 ```
 
-Used automatically once present.
+Then add `--keydb ~/keydb.cfg` to every rip. Without `--keydb`, both commands use the `keydb.cfg` next to the `freemkv` program itself, and in `/usr/local/bin` only root can write one there.
 
 ### 3. Rip
 
 ```bash
-freemkv disc:// mkv://Movie.mkv
+freemkv disc:// mkv://Movie.mkv                      # a DVD
+freemkv disc:// mkv://Movie.mkv --keydb ~/keydb.cfg  # a Blu-ray or UHD
 ```
 
 That's it. Scans the disc, decrypts, muxes to MKV with all streams and labels.
