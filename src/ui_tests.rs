@@ -5953,6 +5953,46 @@ fn start_does_not_wait_for_a_keydb_that_does_not_answer() {
     }
 }
 
+// After an E7034 the disc is asked for its Volume ID at the next Start, also when the keydb's share
+// was too slow for either look: otherwise no Start would ever read the disc.
+#[test]
+fn a_keydb_that_does_not_answer_keeps_the_request_for_the_disc() {
+    let dir = TempDir::new("vid-stalled-keydb");
+    let keydb = dir.path().join("keydb.cfg");
+    let now = || Now {
+        keys: KeyConfig {
+            keydb_path: keydb.display().to_string(),
+            ..Default::default()
+        },
+        taken: Default::default(),
+    };
+    let given = |now: Now| {
+        let asked = VidAsked {
+            asked: now.in_background(),
+            titles: vec![0],
+            whole: false,
+        };
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while asked.asked.get().is_none() {
+            assert!(std::time::Instant::now() < until, "no look was taken");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asked
+    };
+    let answered = given(now());
+    let stalled = crate::engine::stalled_mount::stall(&keydb);
+    let slow = now();
+    slow.get();
+    let unanswered = given(slow);
+    for asked in [&answered, &unanswered] {
+        assert!(asked.stands(&now(), &[0], false), "the share is silent");
+    }
+    drop(stalled);
+    assert!(unanswered.stands(&now(), &[0], false), "it answers now");
+    std::fs::write(&keydb, b"; new\n").unwrap();
+    assert!(!answered.stands(&now(), &[0], false), "another keydb");
+}
+
 // Open's "no key" answers for the titles it looked up. Fewer titles may all have a key, and a
 // whole-disc output needs other keys, so Start asks for those.
 #[test]

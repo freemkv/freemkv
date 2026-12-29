@@ -1740,6 +1740,36 @@ fn the_worker_loop_stops_on_shutdown() {
     worker.join().unwrap();
 }
 
+// A keydb share that does not answer is no change of the keydb: the image waits out its interval,
+// whichever key source is set. The share answering again is one.
+#[test]
+fn a_keydb_that_does_not_answer_leaves_a_keyless_image_waiting() {
+    let t = TempDir::new().unwrap();
+    let keydb = t.path().join("keydb.cfg");
+    std::fs::write(&keydb, b"; empty\n").unwrap();
+    for source in ["local", "online"] {
+        let cfg = Config {
+            key_source: source.into(),
+            keydb_path: Some(keydb.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let dir = t.path().join(source);
+        let now = Instant::now();
+        let answered = crate::server::keysource::key_snapshot(&cfg);
+        let stalled = crate::engine::stalled_mount::stall(&keydb);
+        let unanswered = crate::server::keysource::key_snapshot(&cfg);
+        for asked in [answered, unanswered] {
+            hold_for_keys(&dir, asked, now + KEY_RETRY_INTERVAL);
+            assert!(waits_for_keys(&cfg, &dir, now), "{source}");
+        }
+        drop(stalled);
+        assert!(
+            !waits_for_keys(&cfg, &dir, now),
+            "{source}: it answers again"
+        );
+    }
+}
+
 // A staged image without keys is not asked for at every 10-second tick: it waits out the
 // interval, or a change of the key settings or the keydb.
 #[test]
@@ -1989,6 +2019,27 @@ fn the_state_names_the_images_a_stop_takes() {
     assert!(ended["_mux_dir"].is_null(), "{ended}");
     let stopped = pending_jobs(dir.parent().unwrap());
     assert_eq!(stopped[0].queued_dir.as_ref(), Some(&dir), "started again");
+}
+
+// Stopping the running image looks at nothing on the staging share: it may be slow or not answer.
+#[test]
+fn a_stop_of_the_running_mux_does_not_list_the_staging_share() {
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let root = TempDir::new().unwrap();
+    // A folder that looks empty is looked at again for over a second.
+    for i in 0..10 {
+        std::fs::create_dir(root.path().join(format!("Empty_{i}"))).unwrap();
+    }
+    let dir = root.path().join("Running");
+    let job = WorkerJob::begin(&dir).unwrap();
+    let began = Instant::now();
+    let stop = stop_mux(root.path(), Some(&dir), Duration::ZERO);
+    let took = began.elapsed();
+    drop(job);
+    assert_eq!(stop, MuxStop::StillRunning);
+    assert!(took < Duration::from_secs(5), "{took:?}");
 }
 
 // A Stop with nothing to stop says so, and leaves no cancelled token for the next image.
