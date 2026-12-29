@@ -651,8 +651,15 @@ fn unencoded_credentials_never_show_as_the_host() {
 }
 
 // A keydb that `save` accepts must arrive whole: mirrors serve it uncompressed too, some 62 MiB
-// and growing. The number is keysources' own (private) `MAX_KEYDB_BYTES`.
+// and growing. `save` checks the size before the text, so junk of the cap's size is refused as
+// text and one byte more for its size.
 #[test]
 fn the_download_cap_is_the_size_a_save_accepts() {
-    assert_eq!(MAX_BODY_BYTES, 128 * 1024 * 1024);
+    let dir = tempfile::tempdir().unwrap();
+    let keydb = freemkv_keysources::KeydbSource::new(dir.path().join("keydb.cfg"));
+    let body = vec![0xFFu8; MAX_BODY_BYTES as usize + 1];
+    let at_the_cap = keydb.save(&body[1..]).unwrap_err();
+    assert!(matches!(at_the_cap, libfreemkv::Error::KeydbParse));
+    let over_it = keydb.save(&body).unwrap_err();
+    assert!(matches!(over_it, libfreemkv::Error::KeydbInvalid));
 }

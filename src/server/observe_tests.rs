@@ -267,3 +267,22 @@ fn flush_before_exit_is_bounded_and_idempotent() {
         started.elapsed()
     );
 }
+
+// The libraries' own one-off lines about a key lookup and a drive's open are for the operator:
+// they reach the log with debug off, while the rest of the libraries stays at warn.
+#[test]
+fn filter_off_lets_the_key_lookup_and_drive_lines_through() {
+    let seen = |filter: &str| {
+        let sub = Registry::default().with(EnvFilter::try_new(filter).unwrap());
+        tracing::subscriber::with_default(sub, || {
+            (
+                tracing::enabled!(target: "freemkv::keysource", tracing::Level::INFO),
+                tracing::enabled!(target: "freemkv::drive", tracing::Level::INFO),
+                tracing::enabled!(target: "freemkv::keysource", tracing::Level::DEBUG),
+                tracing::enabled!(target: "freemkv::drive", tracing::Level::DEBUG),
+                tracing::enabled!(target: "freemkv::engine", tracing::Level::INFO),
+            )
+        })
+    };
+    assert_eq!(seen(FILTER_OFF), (true, true, false, false, false));
+}

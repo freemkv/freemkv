@@ -718,6 +718,28 @@ fn keyserver_url_startup_warning_flags_only_non_https() {
     assert!(keyserver_url_startup_warning(&cfg("local", "http://k.example.org/d")).is_none());
 }
 
+// The boot warning and the lookup judge the URL alike: a pasted scheme in capitals is fine, an
+// address no request goes to is not.
+#[test]
+fn keyserver_url_startup_warning_agrees_with_the_lookup() {
+    for url in [
+        "HTTPS://keys.example.org/d",
+        "\u{200b}https://keys.example.org/d ",
+        "https://0.0.0.0/d",
+        "https:///d",
+        "ftp://keys.example.org/d",
+    ] {
+        let cfg = Config {
+            key_source: "online".into(),
+            keyserver_url: url.into(),
+            ..Config::default()
+        };
+        let warning = keyserver_url_startup_warning(&cfg);
+        assert_eq!(warning.is_some(), build_sources(&cfg).is_empty(), "{url:?}");
+        assert!(!warning.is_some_and(|w| w.contains(url)), "{url:?}");
+    }
+}
+
 // Cleartext http:// is a standing config fault: the online source is dropped.
 #[test]
 fn build_sources_drops_online_source_on_http_url() {

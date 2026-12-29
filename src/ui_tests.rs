@@ -3711,6 +3711,20 @@ fn the_key_service_test_command_hides_its_url_and_token() {
     assert!(!shown.contains("s3cret"), "{shown}");
 }
 
+// The keydb's address can hold a password or a token as well.
+#[test]
+fn the_keydb_update_command_hides_its_url() {
+    let update = Cmd::UpdateKeydb {
+        url: "https://user:s3cret@mirror.example/keydb.zip".into(),
+        path: "/data/keydb.cfg".into(),
+    };
+    let shown = format!("{update:?}");
+    assert!(shown.starts_with("UpdateKeydb"), "{shown}");
+    assert!(shown.contains("/data/keydb.cfg"), "{shown}");
+    assert!(!shown.contains("mirror.example"), "{shown}");
+    assert!(!shown.contains("s3cret"), "{shown}");
+}
+
 // Only an accepted token is a success; the other answers name what happened.
 #[test]
 fn a_key_service_test_succeeds_only_when_the_token_is_accepted() {

@@ -576,7 +576,16 @@ fn the_readme_lists_every_flag_that_takes_a_value() {
         .nth(1)
         .and_then(|section| section.split("```").nth(1))
         .unwrap();
+    // Each entry's own spellings, `-t, --title N`: `-t` is not found inside `--title`.
+    let listed: Vec<&str> = flags
+        .lines()
+        .flat_map(|line| line.split_whitespace().take_while(|w| w.starts_with('-')))
+        .map(|flag| flag.trim_end_matches(','))
+        .collect();
     for flag in super::VALUE_FLAGS {
-        assert!(flags.contains(flag), "README.md's Flags list lacks {flag}");
+        assert!(
+            listed.contains(flag),
+            "README.md's Flags list lacks {flag}: {listed:?}"
+        );
     }
 }

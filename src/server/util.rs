@@ -297,6 +297,20 @@ pub(crate) fn child_test(path: &str, env: &str) -> std::process::ExitStatus {
     out.status
 }
 
+/// Put `bytes` in the place of the file at `path`, of the same length and with the same
+/// modification time: the key snapshot sees no change, a key source that is asked again does.
+#[cfg(test)]
+pub(crate) fn swap_unseen(path: &std::path::Path, bytes: &[u8]) {
+    let old = std::fs::metadata(path).unwrap();
+    assert_eq!(old.len(), bytes.len() as u64);
+    let new = path.with_extension("swap");
+    std::fs::write(&new, bytes).unwrap();
+    let file = std::fs::File::options().write(true).open(&new).unwrap();
+    file.set_modified(old.modified().unwrap()).unwrap();
+    drop(file);
+    std::fs::rename(&new, path).unwrap();
+}
+
 #[cfg(test)]
 #[path = "util_tests.rs"]
 mod tests;

@@ -1035,8 +1035,8 @@ fn only_a_final_missing_key_of_a_run_is_kept() {
 }
 
 // Start rips from the scan Open showed while the image's file is the same, and from a new one
-// when another image took its place: the ticked titles are checked against that one. Windows
-// gives no change time, so there every scan is a new one.
+// when another image took its place: the ticked titles are checked against that one. Only
+// a file system without change times (FAT, exFAT) has every image scanned anew.
 #[test]
 fn start_uses_the_scan_of_open_only_while_the_image_is_unchanged() {
     let fx = bd_image(&[Some(K1), Some(K1)], 1);
