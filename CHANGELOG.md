@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.8.15] — UNRELEASED
+## [1.8.15] — 2026-12-30
 
 ### Added
 

@@ -91,6 +91,7 @@
     release date into the entry for the version it releases.
   -->
   <releases>
+    <release version="1.8.15" date="2026-12-30"/>
     <release version="1.8.14" date="2026-12-28"/>
     <release version="1.8.13" date="2026-12-25"/>
     <release version="1.8.12" date="2026-12-18"/>
