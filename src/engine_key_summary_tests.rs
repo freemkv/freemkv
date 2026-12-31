@@ -224,3 +224,36 @@ fn a_refusal_says_why_the_key_service_was_not_asked() {
         assert_eq!(super::online_not_asked(&both, e, &walk(&["keydb"])), None);
     }
 }
+
+// A keydb that is not there reads "no entry" in the walk: the log names the file looked for,
+// and says nothing of the kind for a keydb that was read.
+#[test]
+fn a_missing_keydb_is_named_in_the_log() {
+    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep};
+    let walk = |store_entries| {
+        let mut t = crate::rip_keys::Trace::new();
+        t.keys = vec![KeyStep {
+            who: "keydb".into(),
+            path: vec![KeyNode::NoEntry],
+            outcome: KeyOutcome::NoKey,
+            matched_entry: None,
+            store_entries,
+        }];
+        t
+    };
+    let cfg = |path: &std::path::Path| super::KeyConfig {
+        keydb_path: path.display().to_string(),
+        ..Default::default()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let there = dir.path().join("there.cfg");
+    std::fs::write(&there, b"").unwrap();
+    let gone = dir.path().join("keydb.cfg");
+    let said = super::keydb_not_there(&cfg(&gone), &walk(None)).expect("named");
+    assert!(said.contains(&gone.display().to_string()), "{said}");
+    for (path, entries) in [(&there, None), (&there, Some(5)), (&gone, Some(5))] {
+        assert_eq!(super::keydb_not_there(&cfg(path), &walk(entries)), None);
+    }
+    let unasked = crate::rip_keys::Trace::new();
+    assert_eq!(super::keydb_not_there(&cfg(&gone), &unasked), None);
+}

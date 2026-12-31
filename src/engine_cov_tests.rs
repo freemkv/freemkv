@@ -93,6 +93,14 @@ fn assert_extracted(
     assert_eq!(clips.len(), 1, "{res:?} {log:?}");
     let decrypted = without_cpi(std::fs::read(&clips[0]).unwrap()) == plain_clip(fx, 0);
     assert!(decrypted, "the clip comes out decrypted: {res:?} {log:?}");
+    // The window showed it: the bytes written and a full bar.
+    let shown = *st.prog.lock().unwrap();
+    let size: u64 = files_under(out)
+        .iter()
+        .map(|p| std::fs::metadata(p).unwrap().len())
+        .sum();
+    assert_eq!((shown.bytes_done, shown.bytes_total), (size, size));
+    assert_eq!(shown.title_pct, 100.0);
 }
 
 #[test]

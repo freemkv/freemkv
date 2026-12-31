@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.8.16] — UNRELEASED
+
+### Fixed
+
+- **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)
+- **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
+
 ## [1.8.15] — 2026-12-30
 
 ### Added

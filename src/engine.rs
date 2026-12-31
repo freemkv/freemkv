@@ -638,7 +638,7 @@ pub fn scan_stream_under(path: &str, keys: &KeyConfig, tok: &OpenToken) -> Resul
         // The refusal is all this open leaves in the log, so the walk behind it goes with it.
         let mut said = vec![format!("E{} {}", e.code(), explain(e.code()))];
         said.extend(crate::rip_keys::render_trace(&trace));
-        said.extend(online_not_asked(keys, Some(&e), &trace));
+        said.extend(walk_notes(keys, Some(&e), &trace));
         said.join("\n")
     })?;
     let info = fe::stream_info(&url, found.clone(), &tok.halt).map_err(|e| coded_error(&e))?;
@@ -871,7 +871,7 @@ fn scanned_with_keys(
     let mut sc = scanned_from_disc(disc, key_summary(disc, set));
     sc.details.extend(crate::rip_keys::render_trace(trace));
     sc.details
-        .extend(online_not_asked(&asked.0, keys.as_ref().err(), trace));
+        .extend(walk_notes(&asked.0, keys.as_ref().err(), trace));
     if let Some(note) = set.and_then(|s| crate::rip_keys::best_effort_note(&s.status())) {
         sc.details.push(note);
     }
@@ -4001,6 +4001,29 @@ pub(crate) fn online_not_asked(
     Some(format!("key: online > not asked: {why}"))
 }
 
+/// The keydb a lookup asked for but that is not there, with where it was looked for: the walk
+/// says "no entry" for it too, which reads as a keydb without this disc.
+pub(crate) fn keydb_not_there(keys: &KeyConfig, trace: &crate::rip_keys::Trace) -> Option<String> {
+    use libfreemkv::aacs::trace::KeyNode;
+    // A keydb that was read reports how many entries it has.
+    let unread = (trace.keys.iter())
+        .find(|s| s.who == "keydb")
+        .is_some_and(|s| s.path == [KeyNode::NoEntry] && s.store_entries.is_none());
+    let path = key_settings(keys).keydb_path?;
+    (unread && !std::path::Path::new(&path).exists())
+        .then(|| format!("key: keydb > there is no file {path}"))
+}
+
+// What the walk leaves unsaid: a keydb that is not there, a key service that was not asked.
+fn walk_notes(
+    keys: &KeyConfig,
+    refused: Option<&libfreemkv::Error>,
+    trace: &crate::rip_keys::Trace,
+) -> impl Iterator<Item = String> {
+    let missing = keydb_not_there(keys, trace);
+    (missing.into_iter()).chain(online_not_asked(keys, refused, trace))
+}
+
 /// The resolution's per-source walk, in the run log: why a key is missing (labels only), and
 /// why the key service was not asked when the lookup was `refused` without it.
 fn log_walk(
@@ -4010,10 +4033,9 @@ fn log_walk(
     sink: &UiSink,
 ) {
     use fe::Sink as _;
-    let skipped = online_not_asked(keys, refused, trace);
     for line in crate::rip_keys::render_trace(trace)
         .into_iter()
-        .chain(skipped)
+        .chain(walk_notes(keys, refused, trace))
     {
         sink.log(fe::Level::Info, &line);
     }
