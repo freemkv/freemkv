@@ -3111,23 +3111,9 @@ fn set_dropped_width(c: &gui::ComboBox, width: i32) {
     };
 }
 
-// The option table for a settings dropdown: `(canonical, localized_label)`
-// pairs. Canonical value persists; label is shown. Empty = not an enum combo.
-fn enum_options(key: &str) -> Vec<(&'static str, String)> {
-    match key {
-        // Output container, localized. Windows-only: this combo is FLAT with no
-        // separator rows, so the format list maps 1:1 onto indices; macOS's popup
-        // interleaves separators and maps by title, so this stays out of `ui`.
-        "container" => crate::ui::output_formats(true, true)
-            .into_iter()
-            .flatten()
-            .map(|c| (c, crate::ui::format_label(c)))
-            .collect(),
-        // Every other dropdown is the shared table, owned by the core so the
-        // two shells cannot offer different option sets.
-        _ => crate::ui::enum_options(key),
-    }
-}
+// The option table for a settings dropdown, flat like the GTK one, so its index maps
+// back to the canonical value.
+use crate::linux_glue::settings_options as enum_options;
 
 // A multi-select language picker: a button showing the chosen languages plus a checkable popup
 // menu behind it (Win32 has no checked-list combo box).
@@ -3783,16 +3769,11 @@ impl Prefs {
             c.set_check(st.get_bool(k));
         }
         for (k, c) in &self.combos {
-            let opts = enum_options(k);
-            let want = st.get(k);
             // Map the stored canonical to its menu index. A stored value that
             // matched nothing would leave the combo blank, so fall back to the
             // first row — every combo always shows a value.
-            let idx = opts
-                .iter()
-                .position(|(canon, _)| *canon == want)
-                .unwrap_or(0);
-            c.items().select(Some(idx as u32));
+            let row = crate::linux_glue::option_index(&enum_options(k), &st.get(k));
+            c.items().select(Some(row));
         }
         // Re-titled from the stored string every time, which is also what makes
         // a language change re-render "Any" in the new interface language.
