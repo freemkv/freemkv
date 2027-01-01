@@ -36,6 +36,7 @@
 - **A settings file that cannot be read is moved aside (`.json.bad`), whatever the cause,** where the next save could replace it. (app only: the CLI and the server do not use this file)
 - On macOS, the free space of a volume over 16 TB is right. (app only: the CLI does not check it, the server does not run on macOS)
 - **`freemkv info` says why a drive that is there could not be opened,** instead of "no drive found", and with `-v` why a disc's key data could not be read. It names languages that a disc gives by their other code (`ger`, `fre`), and no longer reports a wrong `--log-level` twice. (CLI only: the app and the server have their own disc display)
+- A track that MKV itself cannot store is no longer listed with the advice to use `mkv://`. (CLI, app only: the server has its own messages)
 
 ## [1.8.15] — 2026-12-30
 
