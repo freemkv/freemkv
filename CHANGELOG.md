@@ -19,6 +19,7 @@
 - **Free space at the output folder** is measured again after a rip, and for a folder typed on Windows or Linux. It kept its old value, or stayed at "—". (app only: the CLI and the server have no such line)
 - **Settings and About open at once** when the keydb is on a network share that does not answer; its status follows when it is read. (app only: the CLI and the server have no window)
 - The app no longer repaints its whole window five times a second while it waits for a drive, a download or a lookup. (app only: the CLI and the server have no window)
+- **Language "Auto"** picked in Settings takes the system's language at once. It turned to English until the next start. (app only: the CLI and the server have no such switch)
 
 ## [1.8.15] — 2026-12-30
 

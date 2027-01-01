@@ -553,10 +553,8 @@ impl Prefs {
     fn apply_language(self: &Rc<Self>, shell: &Rc<Shell>) {
         let tab = self.window.visible_page_name().map(|s| s.to_string());
         self.commit(shell);
-        let lang = shell.app.borrow().settings.language.clone();
-        // The LIVE switch; "auto" makes freemkv-i18n re-detect from the
-        // environment, exactly as the CLI and the startup path do.
-        crate::strings::set_locale(crate::ui::locale_code(&lang));
+        // The environment names Linux's locale, which "Auto" re-reads.
+        shell.app.borrow_mut().switch_language(|| None);
         self.window.close();
         shell.relocalize();
         let form = shell.app.borrow().settings_form().clone();

@@ -3572,11 +3572,7 @@ impl App {
             Cmd::ShowLogFile => self.show_log_file(),
             Cmd::Settings => {
                 self.settings_form = self.settings.clone();
-                // A fresh form shows the keydb's own status unless an update is running.
-                if self.keydb.is_none() {
-                    self.keydb_note = None;
-                }
-                self.keydb_status.forget();
+                self.fresh_keydb_line();
                 vec![Effect::ShowSettings(Box::new(self.settings_form.clone()))]
             }
             Cmd::CommitSettings(edited) => self.commit_form(*edited),
@@ -5603,6 +5599,22 @@ impl App {
         };
         fx.push(Effect::Redraw);
         fx
+    }
+
+    /// Speak the saved language from here on; "Auto" is the platform's own (`system_locale`),
+    /// or what the environment names.
+    pub fn switch_language(&mut self, system_locale: impl FnOnce() -> Option<String>) {
+        let tag = crate::app_entry::resolved_locale(&self.settings.language, system_locale);
+        crate::strings::set_locale(tag.as_deref().unwrap_or("auto"));
+        self.fresh_keydb_line();
+    }
+
+    // A fresh form shows the keydb's own status unless an update is running.
+    fn fresh_keydb_line(&mut self) {
+        if self.keydb.is_none() {
+            self.keydb_note = None;
+        }
+        self.keydb_status.forget();
     }
 
     /// Everything a shell needs to draw the current state.

@@ -4395,8 +4395,7 @@ impl Prefs {
                     return;
                 }
                 me.commit(&sh, lay::FormCommit::Enter);
-                let code = sh.app.borrow().settings.language.clone();
-                crate::strings::set_locale(crate::ui::locale_code(&code));
+                sh.app.borrow_mut().switch_language(system_locale_code);
                 sh.relocalize();
             };
             let on_close = apply.clone();

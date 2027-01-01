@@ -105,6 +105,19 @@ fn a_finished_rip_drops_the_free_space_measured_before_it() {
     assert!(app.view().free_space_line.ends_with("—"));
 }
 
+// "Auto" asked nobody: a Finder or Explorer launch has no `LANG`, so it turned to English.
+#[test]
+fn switching_to_auto_asks_the_system_for_its_locale() {
+    let mut app = App::new();
+    app.settings.language = "auto".into();
+    let asked = std::cell::Cell::new(false);
+    app.switch_language(|| {
+        asked.set(true);
+        Some("en".into())
+    });
+    assert!(asked.get());
+}
+
 #[test]
 fn titles_are_numbered_as_dash_t_numbers_them() {
     let title = |ti: usize| Row {

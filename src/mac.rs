@@ -1141,8 +1141,7 @@ define_class!(
             let tab_idx = self.ivars().tabs.borrow().as_ref().and_then(|tv| {
                 tv.selectedTabViewItem().map(|it| tv.indexOfTabViewItem(&it))
             });
-            let code = self.ivars().app.borrow().settings.language.clone();
-            crate::strings::set_locale(crate::ui::locale_code(&code));
+            self.ivars().app.borrow_mut().switch_language(system_locale_code);
             // Close the current (old-language) Settings window; relocalize
             // clears its cache so the reopen rebuilds it fresh.
             if let Some(w) = self.ivars().win_prefs.borrow_mut().take() {
