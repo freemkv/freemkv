@@ -360,7 +360,7 @@ jobs:
         with: { name: 'release-${{ matrix.asset }}' }
       - name: Upload
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: |
             ${{ matrix.asset }}.zip
@@ -649,7 +649,7 @@ jobs:
         with: { name: 'release-${{ matrix.asset }}' }
       - name: Upload
         if: github.ref_type == 'tag'
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           fail_on_unmatched_files: true
           files: |
@@ -666,7 +666,7 @@ jobs:
         run: gh release upload "$TAG" "$F" "$F.sha256" --clobber
       - name: Upload the legacy alias
         if: matrix.legacy && github.ref_type == 'tag'
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           fail_on_unmatched_files: true
           files: |
@@ -756,7 +756,7 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',update-homepage,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-latest"') }}
     steps:
       - name: Update org README with new version
-        uses: peter-evans/repository-dispatch@28959ce8df70de7be546dd1250a005dd32156697 # v4
+        uses: peter-evans/repository-dispatch@3f40440ec41d4ddbb8d5547227de8c83cd0ca85d # v4
         with:
           token: ${{ secrets.ORG_DISPATCH_TOKEN }}
           repository: freemkv/.github
