@@ -913,30 +913,15 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     let titles = iso_disc.as_ref().map(|(d, _)| d.titles.clone());
     let is_dir_dest = dest_is_directory(dest, &parsed_dest);
 
-    // Resolve the per-title indices to rip (None means a dir-creation error
-    // was printed; abort). `-t all` on a DISC scans once to learn the title
-    // count and carries each title's IDENTITY for `pipe_disc`'s re-scan to check.
-    let (title_nums, disc_identities) = if let (Some((d, _, _)), true) = (&disc_scan, all_titles) {
-        let ids: Vec<TitleIdentity> = d.titles.iter().map(TitleIdentity::of).collect();
-        match resolve_disc_all_titles(&title_nums, (!ids.is_empty()).then_some(ids)) {
-            Some(pair) => pair,
-            // `-t all` without a title list must fail loudly, never rip title 1 and exit 0.
-            None => {
-                out.raw(Always, &disc_scan_all_titles_failed());
-                return 1;
-            }
-        }
-    } else {
-        let identities = if automatic_title {
-            disc_scan
-                .as_ref()
-                .map(|(disc, _, _)| disc.titles.iter().map(TitleIdentity::of).collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        (title_nums, identities)
-    };
+    // A drive's titles are numbered by this scan: `-t all` counts them, and `pipe_disc` checks
+    // its own re-scan against the identity each number has here.
+    let disc_identities: Vec<TitleIdentity> = disc_scan
+        .iter()
+        .flat_map(|(disc, _, _)| disc.titles.iter().map(TitleIdentity::of))
+        .collect();
+    if is_disc {
+        title_nums = disc_title_nums(all_titles, &title_nums, disc_identities.len());
+    }
     // `--source-names`: each scanned title's source (`00024.mpls`), by 0-based title index,
     // the order `-t N` counts in.
     let sources: Option<Vec<String>> = scanned_titles
@@ -1479,14 +1464,6 @@ pub(crate) fn disc_title_nums(all_titles: bool, requested: &[usize], found: usiz
         return requested.to_vec();
     }
     (1..=found).collect()
-}
-
-fn resolve_disc_all_titles(
-    requested: &[usize],
-    scan: Option<Vec<TitleIdentity>>,
-) -> Option<(Vec<usize>, Vec<TitleIdentity>)> {
-    let ids = scan?;
-    Some((disc_title_nums(true, requested, ids.len()), ids))
 }
 
 /// How `build_jobs` lays out the files of several titles.

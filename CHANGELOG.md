@@ -24,6 +24,7 @@
 - **Decrypt threads set back to automatic** applies to the next rip. The earlier number stayed in use until the app was started again. (app only: the CLI has no such setting, the server applies its own)
 - The disc information no longer shows "MKB v0" when the version of the MKB could not be read. (CLI, app only: the server does not show it)
 - **Ripping into a folder never replaces an earlier file.** When `disc_t1.mkv`, or another of the run's files, is there, all of them get the same free number: `disc_t1 (2).mkv`, `disc_t2 (2).mkv`. So do the files that several titles make beside a file name. A single file named on the command line is still written to as it is. (CLI only: the app already did, the server names its own files)
+- **A title chosen with `-t` is checked again when the drive is read,** as with `-t all` and without `-t`: when the disc lists other titles by then, the rip stops instead of writing another title. (CLI only: the app already did, the server has no `-t`)
 
 ## [1.8.15] — 2026-12-30
 
