@@ -1,9 +1,9 @@
 //! Observability — single init point for the structured event log.
 //!
 //! Three sinks, written from the same tracing event stream:
-//! `{AUTORIP_DIR}/logs/autorip.log` (daily-rolling, human-readable),
-//! `{AUTORIP_DIR}/logs/autorip.jsonl` (size-capped, tailed by
-//! `/api/debug`), and stderr (compact, captured by Docker).
+//! `{AUTORIP_DIR}/logs/autorip.log` (human-readable) and
+//! `{AUTORIP_DIR}/logs/autorip.jsonl` (tailed by `/api/debug`), both
+//! size-capped, and stderr (compact, captured by Docker).
 //!
 //! Filter level via `AUTORIP_LOG_LEVEL` (env-filter syntax). Default
 //! [`FILTER_OFF`]: the daemon at info, the engine libraries at warn.
@@ -15,7 +15,6 @@
 //! `target: "autorip::…"` events are unchanged.
 
 use tracing_appender::non_blocking::WorkerGuard;
-use tracing_appender::rolling;
 use tracing_subscriber::reload;
 use tracing_subscriber::{EnvFilter, Registry, fmt, layer::SubscriberExt, util::SubscriberInitExt};
 
@@ -50,86 +49,56 @@ fn with_server_targets(spec: &str) -> String {
     out.join(",")
 }
 
-// Live-file size at which `autorip.jsonl` rotates to `autorip.jsonl.1`. Debug logging emits
-// thousands of lines a minute, so the cap must hold a useful window of it; 256 MiB is 50x the
-// system-log cap (log.rs) and bounds total disk use to about 512 MiB.
-const JSONL_ROTATE_BYTES: u64 = 256 * 1024 * 1024;
+// Size at which a log file rotates to `.1`. Debug logging emits thousands of lines a minute, so
+// the cap must hold a useful window of it; 256 MiB is 50x the system-log cap (log.rs) and bounds
+// each of the two logs to about 512 MiB.
+const LOG_ROTATE_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Append-only file that rotates itself to `<path>.1` (replacing any older one) before a
 /// write that would pass `limit`, then continues in a fresh file at `path`. Each `write` call
 /// lands whole in one file, so a line is never split as long as callers write one line per
 /// call (the tracing fmt layer does). Owned by the single non-blocking worker thread.
+/// Opened with the first line, and again with the next one after a failure, so a disk that was full
+/// or a folder that was read-only does not end the log.
 struct SizeCappedFile {
     path: std::path::PathBuf,
     limit: u64,
-    file: Option<std::fs::File>,
-    len: u64,
+    // The open file and its length.
+    file: Option<(std::fs::File, u64)>,
 }
 
-impl SizeCappedFile {
-    fn open(path: std::path::PathBuf, limit: u64) -> std::io::Result<Self> {
-        let file = Self::open_append(&path)?;
-        let len = file.metadata()?.len();
-        Ok(Self {
-            path,
-            limit,
-            file: Some(file),
-            len,
-        })
-    }
-
-    // A writer that discards everything, for when the log file cannot be opened.
-    fn disabled() -> Self {
-        Self {
-            path: std::path::PathBuf::new(),
-            limit: u64::MAX,
-            file: None,
-            len: 0,
-        }
-    }
-
-    fn open_append(path: &std::path::Path) -> std::io::Result<std::fs::File> {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-    }
-
-    fn rotate(&mut self) -> std::io::Result<()> {
-        let mut backup = self.path.clone().into_os_string();
-        backup.push(".1");
-        // Close the old handle first; a failed rename still reopens the live path below.
-        self.file = None;
-        let renamed = std::fs::rename(&self.path, &backup);
-        self.file = Some(Self::open_append(&self.path)?);
-        self.len = self
-            .file
-            .as_ref()
-            .map_or(0, |f| f.metadata().map_or(0, |m| m.len()));
-        renamed
-    }
+fn open_append(path: &std::path::Path) -> std::io::Result<(std::fs::File, u64)> {
+    let file = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    let len = file.metadata()?.len();
+    Ok((file, len))
 }
 
 impl std::io::Write for SizeCappedFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.file.is_none() {
-            return Ok(buf.len());
+        let add = buf.len() as u64;
+        let full = |&(_, len): &(_, u64)| len > 0 && len + add > self.limit;
+        if self.file.as_ref().is_some_and(full) {
+            // Closed before the rename. A failed one must not drop the line: it is appended.
+            self.file = None;
+            let mut backup = self.path.clone().into_os_string();
+            backup.push(".1");
+            let _ = std::fs::rename(&self.path, backup);
         }
-        if self.len > 0 && self.len + buf.len() as u64 > self.limit {
-            // A failed rotation must not drop the event; keep appending to whatever is open.
-            let _ = self.rotate();
-        }
-        let f = self.file.as_mut().ok_or(std::io::ErrorKind::NotFound)?;
-        f.write_all(buf)?;
-        self.len += buf.len() as u64;
+        let (file, len) = match self.file {
+            Some(ref mut open) => open,
+            None => self.file.insert(open_append(&self.path)?),
+        };
+        file.write_all(buf)?;
+        *len += add;
         Ok(buf.len())
     }
 
+    // Nothing is buffered.
     fn flush(&mut self) -> std::io::Result<()> {
-        match self.file.as_mut() {
-            Some(f) => f.flush(),
-            None => Ok(()),
-        }
+        Ok(())
     }
 }
 
@@ -191,34 +160,29 @@ pub fn init() {
 
     let mut guards: Vec<WorkerGuard> = Vec::new();
 
-    // Human-readable log: daily-rolled. Operators tailing for the day's
-    // events get a manageable file size; older days archive to disk.
-    let human_appender = rolling::daily(&log_dir, "autorip.log");
-    let (human_writer, human_guard) = tracing_appender::non_blocking(human_appender);
-    guards.push(human_guard);
+    let mut writer = |name: &str| {
+        let path = std::path::Path::new(&log_dir).join(name);
+        if let Err(e) = open_append(&path) {
+            eprintln!("{} cannot be written: {e}", path.display());
+        }
+        let (writer, guard) = tracing_appender::non_blocking(SizeCappedFile {
+            path,
+            limit: LOG_ROTATE_BYTES,
+            file: None,
+        });
+        guards.push(guard);
+        writer
+    };
+
     let human_layer = fmt::layer()
-        .with_writer(human_writer)
+        .with_writer(writer("autorip.log"))
         .with_ansi(false)
         .with_target(true)
         .with_thread_ids(true);
 
-    // Machine-readable JSONL: size-capped, never date-rolled. `/api/debug` tails a stable
-    // path, so the live file stays at `autorip.jsonl` and the previous one is `.1`.
-    let json_appender = match SizeCappedFile::open(
-        std::path::Path::new(&log_dir).join("autorip.jsonl"),
-        JSONL_ROTATE_BYTES,
-    ) {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("autorip.jsonl unavailable, JSON log disabled: {e}");
-            SizeCappedFile::disabled()
-        }
-    };
-    let (json_writer, json_guard) = tracing_appender::non_blocking(json_appender);
-    guards.push(json_guard);
     let json_layer = fmt::layer()
         .json()
-        .with_writer(json_writer)
+        .with_writer(writer("autorip.jsonl"))
         .with_target(true)
         .with_thread_ids(true);
 

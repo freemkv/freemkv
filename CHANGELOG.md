@@ -29,6 +29,7 @@
 - **The open log of a remux** shows its last lines without reopening it, and no longer jumps to the end while you read back. An open drive or system log shows the lines written after a restart of the server. (server only: its web pages)
 - A Retry that is not available stays greyed out, the Debug logging switch shows its new state at once and says when `AUTORIP_LOG_LEVEL` sets the level, and a tab in the background no longer makes the server list the staging folder every five seconds. (server only: its web pages)
 - **A webhook's own `Content-Type` replaces the built-in one** instead of being sent next to it, which some receivers refuse. (server only: webhooks are its)
+- **The server starts and keeps its logs when the log folder is not writable or the disk is full:** it crashed at start before, or never logged again. `autorip.log` now has a size limit (it grows to 256 MB, then starts anew and keeps one older file) in place of one file per day. (server only: its logs)
 
 ## [1.8.15] — 2026-12-30
 
