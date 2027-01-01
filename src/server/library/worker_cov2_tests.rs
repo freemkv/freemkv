@@ -584,7 +584,8 @@ fn the_remux_loop_waits_runs_a_job_and_drains_on_stop() {
         replace: false,
     }]);
     {
-        let _stop = crate::server::test_stop::after(1);
+        // The loop asks once, and the job once more when its planning fails: that is no stop.
+        let _stop = crate::server::test_stop::after(2);
         run(&lib, &cfg, &arbiter);
     }
     assert!(lib.running().is_none());

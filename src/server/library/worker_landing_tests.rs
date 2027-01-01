@@ -1042,7 +1042,10 @@ fn a_remux_with_loss_replaces_an_mkv_only_on_the_users_say_and_reports_the_loss(
                     None if staged => {
                         execute_staged(request, &sink, &stage, ordinal, |local, s| {
                             lose(s);
-                            engine_into_stage(local, s)
+                            // The engine reports the outcome its last event had.
+                            let mut report = engine_into_stage(local, s)?;
+                            (report.outcome.errors, report.outcome.lost_bytes) = (2, 4096);
+                            Ok(report)
                         })
                     }
                     None => {
