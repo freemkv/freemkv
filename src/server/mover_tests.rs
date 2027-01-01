@@ -22,7 +22,7 @@ fn mixed_collision_failures_back_off_and_uncertain_listing_preserves_hold() {
     super::clear_move_error(&path);
     super::record_error_with(&path, "collision", "fix destination", |_| {});
     super::schedule_failed_delivery(&path, &[super::MoveOutcome::Collision]);
-    assert!(super::move_retry_ready(&path, std::time::Instant::now()));
+    assert!(!super::move_retry_ready(&path, std::time::Instant::now()));
     for _ in 0..3 {
         super::schedule_failed_delivery(
             &path,
@@ -1035,6 +1035,33 @@ fn iso_dir_routes_iso_flat_to_its_own_root_relative() {
 }
 
 #[test]
+fn a_title_in_another_script_is_told_apart_by_its_tmdb_id() {
+    let mut cfg = cfg_with_dirs("/out/Movies", "/out/TV", "/out");
+    cfg.iso_dir = "isos".into();
+    let mut film = tmdb_movie("千と千尋の神隠し", 2001);
+    film.tmdb_id = 129;
+    let dest =
+        |film: &tmdb::TmdbResult, leaf| build_destination(&cfg, &Some(film.clone()), leaf, None);
+    assert_eq!(
+        dest(&film, "SPIRITED.iso"),
+        "/out/isos/untitled tmdb-129 (2001).iso"
+    );
+    assert_eq!(
+        dest(&film, "SPIRITED.mkv"),
+        "/out/Movies/untitled tmdb-129 (2001)/untitled tmdb-129 (2001).mkv"
+    );
+    film.tmdb_id = 0;
+    assert_eq!(dest(&film, "SPIRITED.iso"), "/out/isos/SPIRITED.iso");
+}
+
+#[test]
+fn a_reserved_name_is_taken_whatever_its_letter_case() {
+    let reserved = ["/nope/Alien (1979).mkv".into()];
+    assert!(is_reserved("/nope/alien (1979).mkv", &reserved));
+    assert!(!is_reserved("/nope/Aliens (1986).mkv", &reserved));
+}
+
+#[test]
 fn iso_dir_absolute_targets_another_disk() {
     // An ABSOLUTE iso_dir wins via Path::join (own disk / share).
     let mut cfg = cfg_with_dirs("/out/Movies", "/out/TV", "/out");
@@ -1977,6 +2004,19 @@ fn check_and_move_keeps_iso_for_a_tv_dir_with_keep_iso() {
         "keep_iso=true must promote the intermediate ISO alongside the \
              episode, not drop it to be destroyed by staging teardown"
     );
+
+    // The season's second disc: its ISO has the same name, its episode does not.
+    let disc_dir = staging.join("Endeavour_S05_D2");
+    std::fs::create_dir_all(&disc_dir).unwrap();
+    st.outputs = vec![ep_output("Endeavour_S05E02.mkv", Some(2), "Cartouche")];
+    crate::server::ripper::staging::write_state(&disc_dir, &st);
+    std::fs::write(disc_dir.join("Endeavour_S05E02.mkv"), vec![0x33u8; 4096]).unwrap();
+    std::fs::write(disc_dir.join("Endeavour.iso"), vec![0x44u8; 512]).unwrap();
+
+    check_and_move(&cfg);
+
+    assert!(series_dir.join("Endeavour S05E02 - Cartouche.mkv").exists());
+    assert!(series_dir.join("Endeavour_2.iso").exists());
 }
 
 // Minimal recursive file walk used only by

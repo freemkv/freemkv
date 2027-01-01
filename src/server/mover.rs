@@ -280,7 +280,10 @@ fn schedule_failed_delivery(path: &str, outcomes: &[MoveOutcome]) {
     if outcomes.iter().any(|outcome| {
         matches!(
             outcome,
-            MoveOutcome::Failed | MoveOutcome::SizeMismatch | MoveOutcome::PostCopyInvalid
+            MoveOutcome::Failed
+                | MoveOutcome::SizeMismatch
+                | MoveOutcome::PostCopyInvalid
+                | MoveOutcome::Collision
         )
     }) {
         schedule_move_retry(path);
@@ -1819,7 +1822,11 @@ fn check_and_move(cfg: &Config) {
         // Two discs of one boxset share a TMDB title/filename; `disc_variant`
         // gives disc 2 `Title (Year)_2.mkv` instead of a collision. ONE variant
         // covers the whole file set (MKV+ISO matched); a STAT failure aborts as `uncertain`.
+        // Only the ISO of a TV disc, named for its show alone, is numbered apart from the
+        // episodes, which have names of their own.
         if delivery.is_none() {
+            let by_episode = state_outputs.iter().any(|o| o.episode.is_some());
+            let apart = |src: &Path| by_episode && is_iso_file(&src.to_string_lossy());
             let mut uncertain = None;
             let mut residue = None;
             // Names another disc's journal froze are taken, published yet or not.
@@ -1845,30 +1852,33 @@ fn check_and_move(cfg: &Config) {
                     continue;
                 }
             };
-            let variant = crate::server::util::disc_variant(|n| {
-                if uncertain.is_some() || residue.is_some() {
-                    return false;
-                }
-                for (_, dest) in planned_moves.iter() {
-                    let candidate = dest_with_variant(dest, n);
-                    if is_reserved(&candidate, &reserved) {
+            let mut variant_of = |iso: bool| {
+                crate::server::util::disc_variant(|n| {
+                    if uncertain.is_some() || residue.is_some() {
                         return false;
                     }
-                    match unowned_dest_claim(&candidate) {
-                        DestClaim::Claimable => {}
-                        DestClaim::OtherFile => return false,
-                        DestClaim::EmptyFile => {
-                            residue = Some(candidate);
+                    for (_, dest) in planned_moves.iter().filter(|(src, _)| apart(src) == iso) {
+                        let candidate = dest_with_variant(dest, n);
+                        if is_reserved(&candidate, &reserved) {
                             return false;
                         }
-                        DestClaim::Unknown => {
-                            uncertain = Some(candidate);
-                            return false;
+                        match unowned_dest_claim(&candidate) {
+                            DestClaim::Claimable => {}
+                            DestClaim::OtherFile => return false,
+                            DestClaim::EmptyFile => {
+                                residue = Some(candidate);
+                                return false;
+                            }
+                            DestClaim::Unknown => {
+                                uncertain = Some(candidate);
+                                return false;
+                            }
                         }
                     }
-                }
-                true
-            });
+                    true
+                })
+            };
+            let variants = variant_of(false).zip(variant_of(true));
             if let Some(path) = residue {
                 record_error(
                     &dir_str,
@@ -1881,10 +1891,10 @@ fn check_and_move(cfg: &Config) {
                 hold_for_operator(&dir_str);
                 continue;
             }
-            match variant {
-                Some(n) => {
-                    for (_, dest) in planned_moves.iter_mut() {
-                        *dest = dest_with_variant(dest, n);
+            match variants {
+                Some((n, iso)) => {
+                    for (src, dest) in planned_moves.iter_mut() {
+                        *dest = dest_with_variant(dest, if apart(src) { iso } else { n });
                     }
                 }
                 None if uncertain.is_some() => {
@@ -1989,6 +1999,7 @@ fn check_and_move(cfg: &Config) {
                     "a planned output is missing before delivery",
                     "Restore the staged output; existing library files cannot establish ownership without a delivery journal.",
                 );
+                back_off_unjournaled(&dir_str);
                 continue;
             }
         }
@@ -2369,6 +2380,7 @@ fn check_and_move(cfg: &Config) {
                     &format!("cannot verify delivered ownership: {e}"),
                     "Staging metadata is retained; restore the exact delivered files before retrying.",
                 );
+                schedule_move_retry(&dir_str);
                 continue;
             }
         };
@@ -2571,16 +2583,20 @@ enum DestClaim {
 }
 
 // Whether `candidate` is one of `reserved`, as planned or through its folder's real path.
+// Letter case does not tell them apart: on a share or a Mac it is one file.
 fn is_reserved(candidate: &str, reserved: &[std::path::PathBuf]) -> bool {
+    let folded = |p: &Path| p.to_string_lossy().to_lowercase();
     let path = Path::new(candidate);
     let canonical = path
         .parent()
         .and_then(|p| p.canonicalize().ok())
         .zip(path.file_name())
-        .map(|(parent, name)| parent.join(name));
+        .map(|(parent, name)| folded(&parent.join(name)));
+    let path = folded(path);
     reserved
         .iter()
-        .any(|r| r == path || canonical.as_ref() == Some(r))
+        .map(|r| folded(r))
+        .any(|r| r == path || canonical.as_ref() == Some(&r))
 }
 
 // A new plan owns no existing files, even when their bytes happen to match.
@@ -2665,9 +2681,14 @@ pub(crate) fn build_destination(
     season: Option<u16>,
 ) -> String {
     use freemkv_engine::metadata::layout;
-    let meta = tmdb.as_ref().map(|result| MediaMetadata {
-        season,
-        ..MediaMetadata::from(result)
+    let named = |title: &str| title.chars().any(|c| c.is_ascii_alphanumeric());
+    let meta = tmdb.as_ref().map(|result| {
+        let mut meta = MediaMetadata::from(result);
+        // Names are ASCII: titles in another script would all be one `untitled`.
+        if !named(&meta.title) && meta.tmdb_id > 0 {
+            meta.title = format!("untitled tmdb-{}", meta.tmdb_id);
+        }
+        MediaMetadata { season, ..meta }
     });
     // Kept/output disc images archive to their own FLAT folder when `iso_dir` is configured,
     // sibling to the library, not beside the muxed title — one file per title, no per-title
@@ -2675,10 +2696,10 @@ pub(crate) fn build_destination(
     if is_iso_file(filename) && !cfg.iso_dir.is_empty() {
         let root = resolve_media_root(&cfg.output_dir, &cfg.iso_dir);
         let leaf = match &meta {
-            Some(meta) => format!("{}.iso", layout::title_with_year(meta)),
+            Some(meta) if named(&meta.title) => format!("{}.iso", layout::title_with_year(meta)),
             // No TMDB match: keep the (sanitized) source filename, mirroring the
             // no-tmdb fall-through the movie/tv branches use.
-            None => crate::server::util::sanitize_path_display(filename),
+            _ => crate::server::util::sanitize_path_display(filename),
         };
         return join_path(&root, &leaf);
     }

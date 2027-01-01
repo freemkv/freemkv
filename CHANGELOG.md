@@ -28,6 +28,9 @@
 - **Remux queue: a queue file that cannot be written is named as the reason nothing starts,** and a remux that fails at the last step because the share dropped is tried again. (server only: the library page)
 - **A share that hangs no longer blocks the server's start** when remuxes are queued. (server only: the library page)
 - **A TV folder that is not mounted no longer erases the audits of its episodes,** and an open page no longer downloads the whole list every minute when nothing changed. (server only: the library page)
+- **Delivery: episodes keep their names when the disc image is kept too.** From a season's second disc on, only the ISO is numbered (`_2`), not every episode. (server only: the delivery from staging)
+- **Delivery: films whose titles are in another script no longer share one name.** `untitled` is followed by the TMDB number; a kept ISO without one keeps its own name. Two rips whose titles differ only in capitals no longer wait for one name. (server only: the delivery from staging)
+- **Delivery: a name conflict is tried again after 30 s and 2 min, then waits for Retry,** instead of every 10 seconds for ever, and a NAS's own index folder in staging no longer blocks a finished rip. (server only: the delivery from staging)
 
 ## [1.8.15] — 2026-12-30
 
