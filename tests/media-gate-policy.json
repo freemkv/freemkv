@@ -40,7 +40,7 @@
   "runner_name_re": "^dispatcher-[0-9a-f]{12}-[0-9]+$",
   "runner_labels": ["self-hosted", "linux-arm"],
   "discs": ["dvd", "hddvd", "bd", "uhd"],
-  "harness": {"repository": "freemkv/freemkv-ci", "sha": "d84cebe85373b0fdbd21d1cc75eff9705004f9b9"},
+  "harness": {"repository": "freemkv/freemkv-ci", "sha": "bbcba8b3db35e32fc308789ec08ea8c7b37273eb"},
   "fixtures": {
     "dvd.iso": {"etag": "\"654654f402c699e73b76fe4806dea131-804\"", "part_size": 8388608, "parts": 804, "size": 6743590912, "version_id": null},
     "bd.iso": {"etag": "\"006f45b12b0824ba9843b2a61bb1bb47-4429\"", "part_size": 8388608, "parts": 4429, "size": 37151703040, "version_id": null},
