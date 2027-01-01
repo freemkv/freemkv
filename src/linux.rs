@@ -39,20 +39,34 @@ const WEBSITE: &str = "https://freemkv.org";
 
 /// Entry point called from `linux_app::run`. Blocks until the window is
 /// closed. Returns 0 on normal exit, non-zero if GTK could not start.
-pub fn run() -> i32 {
+/// `start_log` runs only where the window is: a second launch hands over to it.
+pub fn run(start_log: impl Fn() + 'static) -> i32 {
     if let Err(e) = adw::init() {
         eprintln!(
-            "freemkv: cannot start the desktop app ({e}); the GTK4/libadwaita \
-             runtime libraries are not available. The CLI still works."
+            "freemkv: cannot start the desktop app ({e}): no display could be opened \
+             (see WAYLAND_DISPLAY and DISPLAY). The CLI still works."
         );
         return 1;
     }
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    app.connect_startup(move |_| start_log());
     app.connect_activate(build_ui);
-    // Only argv[0]: GApplication would otherwise read `gui` as a file to open
-    // and refuse to start, since this app does not handle `open`.
+    app.connect_command_line(|app, line| {
+        app.activate();
+        // `build_ui` opens the first launch's own source, in place of the drive probe.
+        if line.is_remote()
+            && let Some(source) = line.arguments().get(1).and_then(|s| s.to_str())
+        {
+            app.activate_action(glue::OPEN_ACTION, Some(&source.to_variant()));
+        }
+        0
+    });
     let argv0 = std::env::args().next().unwrap_or_else(|| "freemkv".into());
-    app.run_with_args(&[argv0]).into()
+    let args = glue::launch_args(argv0, crate::app_entry::launch_source());
+    app.run_with_args(&args).into()
 }
 
 /// The GTK-side shell. Owns the widgets; the model is `app`, and nothing here
@@ -527,6 +541,15 @@ impl Shell {
             }
         });
         self.gapp.add_action(&reveal);
+
+        let open = gio::SimpleAction::new(glue::OPEN_ACTION, Some(glib::VariantTy::STRING));
+        let me = self.clone();
+        open.connect_activate(move |_, p| {
+            if let Some(source) = p.and_then(|v| v.get::<String>()) {
+                me.open_path(&source);
+            }
+        });
+        self.gapp.add_action(&open);
 
         let shortcuts = gio::SimpleAction::new(SHORTCUTS_ACTION, None);
         let me = self.clone();

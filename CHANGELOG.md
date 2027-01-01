@@ -21,6 +21,7 @@
 - **Linux: Open and the other commands that wait for an eject are greyed out while the disc is ejected,** and Open on a drive of the start screen is named in the log at once. (app only: the macOS and Windows interfaces already did)
 - **Linux: quitting with Settings open keeps the changes made in it.** (app only: the macOS and Windows Settings have OK and Cancel)
 - **Linux: Browse no longer freezes the window** when the output folder is on a share that does not answer, and a picked or dropped file or folder whose name is not UTF-8 is refused; a folder with a changed name was written beside it. (app only: the command line takes its paths as typed)
+- **Linux: `freemkv gui <file>` opens the file when the app is already running.** It only brought the window to the front. Such a second start also no longer moves the log file of the running app away. (app only: the command line opens no window)
 
 ## [1.8.15] — 2026-12-30
 
