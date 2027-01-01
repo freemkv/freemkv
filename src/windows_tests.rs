@@ -551,6 +551,34 @@ fn the_container_dropdown_stores_a_canonical_format_not_a_label() {
 
 // ── the real window ───────────────────────────────────────────────────
 
+// What the shell does on its own events, on the real window the widget sweep checked.
+fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let mut check = |name: &str, ok: bool| out.push((ok, name.to_string()));
+
+    // A language change reaches every label, note and button of the Settings form.
+    let form = sh.app.borrow().settings_form().clone();
+    let texts = |f: &mut dyn FnMut(&w::HWND)| {
+        sh.prefs.wnd.hwnd().EnumChildWindows(|h| {
+            let text = h.GetWindowText().unwrap_or_default();
+            let class = h.GetClassName().unwrap_or_default();
+            if !text.is_empty() && (class == "Static" || class == "Button") {
+                f(&h);
+            }
+            true
+        });
+    };
+    texts(&mut |h| {
+        let _ = h.SetWindowText("stale");
+    });
+    sh.prefs.relocalize(&form);
+    let mut stale = 0;
+    texts(&mut |h| stale += usize::from(h.GetWindowText().is_ok_and(|t| t == "stale")));
+    check("no-settings-text-outlives-a-language-change", stale == 0);
+
+    out
+}
+
 // Builds the real window and runs the SAME widget sweep `FMKV_SELFTEST`
 // runs, through the real message loop. One test: the window class name would collide.
 #[test]
@@ -594,7 +622,9 @@ fn the_real_controls_show_what_the_core_decided() {
         }
         me.render();
         pump(120);
-        *sink.borrow_mut() = Some(me.widget_checks());
+        let mut checks = me.widget_checks();
+        checks.extend(event_checks(&me));
+        *sink.borrow_mut() = Some(checks);
         w::PostQuitMessage(0);
         Ok(())
     });

@@ -3345,11 +3345,31 @@ impl LangPicker {
     }
 }
 
+/// A Settings control and its text.
+type FormText = (Box<dyn GuiWindow>, Text);
+
+/// A text of the form, looked up again on a language change: by catalog key, or the core's own.
+#[derive(Clone, Copy)]
+enum Text {
+    Key(&'static str),
+    Of(fn() -> String),
+}
+
+impl Text {
+    fn get(self) -> String {
+        match self {
+            Text::Key(key) => crate::strings::get(key),
+            Text::Of(text) => text(),
+        }
+    }
+}
+
 // Builds one labelled row per call, walking a y-cursor down a tab page — the
 // right-aligned label / control-to-its-right layout macOS Settings uses. The
 // `wd` widths callers pass are 96-DPI baselines, scaled here once.
 struct Rows<'a> {
     page: &'a gui::TabPage,
+    texts: &'a mut Vec<FormText>,
     s: lay::Scale,
     m: lay::FormMetrics,
     y: i32,
@@ -3358,10 +3378,11 @@ struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    fn new(page: &'a gui::TabPage, dpi: u32) -> Self {
+    fn new(page: &'a gui::TabPage, dpi: u32, texts: &'a mut Vec<FormText>) -> Self {
         let m = lay::form_metrics(dpi);
         Rows {
             page,
+            texts,
             s: lay::Scale::new(dpi),
             m,
             y: m.top,
@@ -3370,21 +3391,26 @@ impl<'a> Rows<'a> {
         }
     }
 
-    fn label(&self, text: &str) {
-        // Static decoration: owned by the page, never touched again.
-        let _ = gui::Label::new(
+    // Keep a control with its text, which `Prefs::relocalize` sets again.
+    fn keep(&mut self, c: impl GuiWindow + 'static, text: &Text) {
+        self.texts.push((Box::new(c), *text));
+    }
+
+    fn label(&mut self, text: &Text) {
+        let l = gui::Label::new(
             self.page,
             gui::LabelOpts {
-                text,
+                text: &text.get(),
                 position: (self.s.px(8), self.y + self.s.px(3)),
                 size: (self.gutter - self.s.px(16), self.s.px(18)),
                 control_style: co::SS::RIGHT,
                 ..Default::default()
             },
         );
+        self.keep(l, text);
     }
 
-    fn field(&mut self, text: &str, val: &str, wd: i32) -> gui::Edit {
+    fn field(&mut self, text: &Text, val: &str, wd: i32) -> gui::Edit {
         self.label(text);
         let e = gui::Edit::new(
             self.page,
@@ -3403,7 +3429,7 @@ impl<'a> Rows<'a> {
     // Same contract as `field`, but for a secret (keyserver bearer token):
     // `ES::PASSWORD` masks keystrokes with the system bullet character, fixing
     // a plain-text field legible during screen-sharing/recording.
-    fn field_secure(&mut self, text: &str, val: &str, wd: i32) -> gui::Edit {
+    fn field_secure(&mut self, text: &Text, val: &str, wd: i32) -> gui::Edit {
         self.label(text);
         let e = gui::Edit::new(
             self.page,
@@ -3423,7 +3449,7 @@ impl<'a> Rows<'a> {
     // A language checklist row — see `LangPicker`. Same `row_step`/`field_h`
     // as `field` (a taller control overflows the Settings window). Title is
     // set here, not in `populate`: `hwnd()` is still null until after `new`.
-    fn lang(&mut self, text: &str, val: &str, wd: i32) -> LangPicker {
+    fn lang(&mut self, text: &Text, val: &str, wd: i32) -> LangPicker {
         self.label(text);
         let title = crate::ui::lang_summary(val);
         let btn = gui::Button::new(
@@ -3450,18 +3476,20 @@ impl<'a> Rows<'a> {
     /// A path row: the label with the browse button that fills the field, then
     /// the field on a line of its own beneath them at the form's full width, so
     /// a long path reads whole instead of scrolled to one end.
-    fn path(&mut self, text: &str, val: &str) -> (gui::Edit, gui::Button) {
+    fn path(&mut self, text: &Text, val: &str) -> (gui::Edit, gui::Button) {
         self.label(text);
+        let browse = Text::Key("gui.btn.browse");
         let b = gui::Button::new(
             self.page,
             gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.browse"),
+                text: &browse.get(),
                 position: (self.gutter, self.y - self.s.px(1)),
                 width: self.s.px(34),
                 height: self.s.px(24),
                 ..Default::default()
             },
         );
+        self.keep(b.clone(), &browse);
         self.y += self.m.row_step;
         let e = gui::Edit::new(
             self.page,
@@ -3477,7 +3505,7 @@ impl<'a> Rows<'a> {
         (e, b)
     }
 
-    fn check(&mut self, text: &str) -> gui::CheckBox {
+    fn check(&mut self, text: &Text) -> gui::CheckBox {
         self.label(text);
         let c = gui::CheckBox::new(
             self.page,
@@ -3492,7 +3520,7 @@ impl<'a> Rows<'a> {
         c
     }
 
-    fn combo(&mut self, key: &str, text: &str, wd: i32) -> gui::ComboBox {
+    fn combo(&mut self, key: &str, text: &Text, wd: i32) -> gui::ComboBox {
         self.label(text);
         let labels: Vec<String> = enum_options(key).into_iter().map(|(_, l)| l).collect();
         let c = gui::ComboBox::new(
@@ -3508,32 +3536,34 @@ impl<'a> Rows<'a> {
         c
     }
 
-    fn button(&mut self, text: &str, wd: i32) -> gui::Button {
+    fn button(&mut self, text: &Text, wd: i32) -> gui::Button {
         let b = gui::Button::new(
             self.page,
             gui::ButtonOpts {
-                text,
+                text: &text.get(),
                 position: (self.gutter, self.y),
                 width: self.s.px(wd),
                 height: self.s.px(26),
                 ..Default::default()
             },
         );
+        self.keep(b.clone(), text);
         self.y += self.m.button_step;
         b
     }
 
     /// An explanatory note under a control — never a control that does nothing.
-    fn note(&mut self, text: &str) -> gui::Label {
+    fn note(&mut self, text: &Text) -> gui::Label {
         let l = gui::Label::new(
             self.page,
             gui::LabelOpts {
-                text,
+                text: &text.get(),
                 position: (self.s.px(16), self.y),
                 size: (self.width - self.s.px(32), self.s.px(32)),
                 ..Default::default()
             },
         );
+        self.keep(l.clone(), text);
         self.y += self.m.note_step;
         l
     }
@@ -3566,6 +3596,8 @@ struct Prefs {
     /// control that is built but not listed here is silently write-only: it
     /// shows the stored value and OK never reads it back.
     langs: Vec<(&'static str, LangPicker)>,
+    /// Every label, note and button of the form, for a live language change.
+    texts: Rc<Vec<FormText>>,
     lbl_keydb: gui::Label,
     btn_keydb: gui::Button,
     btn_test: gui::Button,
@@ -3577,9 +3609,18 @@ struct Prefs {
     btn_cancel: gui::Button,
 }
 
+/// The Settings tabs' titles, in order.
+const TAB_KEYS: [&str; 5] = [
+    "gui.tab.output",
+    "gui.tab.selection",
+    "gui.tab.recovery",
+    "gui.tab.keys",
+    "gui.tab.advanced",
+];
+
 impl Prefs {
     fn new(parent: &gui::WindowMain, st: &crate::settings::Settings) -> Self {
-        let g = crate::strings::get;
+        let g = Text::Key;
         // Wide enough that the longest label and its translations fit the gutter
         // without clipping. Built before the main window exists, so system DPI is
         // the only one available — also the DPI it stays at, laid out once.
@@ -3589,7 +3630,7 @@ impl Prefs {
         let wnd = gui::WindowModeless::new(
             parent,
             gui::WindowModelessOpts {
-                title: &g("gui.win.settings"),
+                title: &crate::strings::get("gui.win.settings"),
                 class_name: "FmkvPrefs",
                 size: (ww, wh),
                 // Deliberately NOT visible: shown on demand. winsafe cannot
@@ -3620,9 +3661,10 @@ impl Prefs {
         let mut checks: Vec<(&'static str, gui::CheckBox)> = Vec::new();
         let mut combos: Vec<(&'static str, gui::ComboBox)> = Vec::new();
         let mut langs: Vec<(&'static str, LangPicker)> = Vec::new();
+        let mut texts: Vec<FormText> = Vec::new();
 
         // ── Output ── engine Job.dest + the GUI's own naming
-        let mut r = Rows::new(&pages[0], dpi);
+        let mut r = Rows::new(&pages[0], dpi, &mut texts);
         combos.push((
             "container",
             r.combo("container", &g("gui.set.default_output"), 320),
@@ -3633,22 +3675,13 @@ impl Prefs {
             "filename_template",
             r.field(&g("gui.set.filename_template"), &st.filename_template, 240),
         ));
-        checks.push((
-            "organize_library",
-            r.check(&crate::strings::get_or(
-                "gui.set.organize_library",
-                "Organize into Movies/TV folders",
-            )),
-        ));
+        checks.push(("organize_library", r.check(&g("gui.set.organize_library"))));
         r.gap();
         checks.push(("keep_iso", r.check(&g("gui.set.keep_iso"))));
         checks.push(("auto_eject", r.check(&g("gui.set.auto_eject"))));
         checks.push((
             "notify_when_rip_finished",
-            r.check(&crate::strings::get_or(
-                "gui.set.notify_when_rip_finished",
-                "Notify when a rip finishes",
-            )),
+            r.check(&g("gui.set.notify_when_rip_finished")),
         ));
 
         r.gap();
@@ -3656,9 +3689,11 @@ impl Prefs {
             "tmdb_api_key",
             r.field_secure(&g("gui.set.tmdb_api_key"), &st.tmdb_api_key, 320),
         ));
-        let tmdb = crate::ui::tmdb_labels();
-        checks.push(("tmdb_auto", r.check(&tmdb.auto)));
-        let btn_test_tmdb = r.button(&tmdb.test, 170);
+        checks.push((
+            "tmdb_auto",
+            r.check(&Text::Of(|| crate::ui::tmdb_labels().auto)),
+        ));
+        let btn_test_tmdb = r.button(&Text::Of(|| crate::ui::tmdb_labels().test), 170);
 
         r.gap();
         combos.push((
@@ -3671,7 +3706,7 @@ impl Prefs {
         ));
 
         // ── Selection ── engine Job.selection
-        let mut r = Rows::new(&pages[1], dpi);
+        let mut r = Rows::new(&pages[1], dpi, &mut texts);
         combos.push((
             "selection",
             r.combo("selection", &g("gui.set.default_selection"), 240),
@@ -3688,12 +3723,12 @@ impl Prefs {
         fields.push((
             "presentation_language",
             r.field(
-                &crate::ui::presentation_language_label(),
+                &Text::Of(crate::ui::presentation_language_label),
                 &st.presentation_language,
                 240,
             ),
         ));
-        r.note(&crate::ui::presentation_language_hint());
+        r.note(&Text::Of(crate::ui::presentation_language_hint));
         langs.push((
             "audio_langs",
             r.lang(&g("gui.set.audio_langs"), &st.audio_langs, 240),
@@ -3702,7 +3737,7 @@ impl Prefs {
             "default_audio_language",
             r.combo(
                 "default_audio_language",
-                &crate::ui::default_audio_language_label(),
+                &Text::Of(crate::ui::default_audio_language_label),
                 240,
             ),
         ));
@@ -3716,15 +3751,12 @@ impl Prefs {
         ));
         checks.push((
             "persist_stream_preferences",
-            r.check(&crate::strings::get_or(
-                "gui.set.persist_stream_preferences",
-                "Remember title, audio and subtitle choices",
-            )),
+            r.check(&g("gui.set.persist_stream_preferences")),
         ));
         r.note(&g("gui.set.lang_prefs_note"));
 
         // ── Recovery ── engine Job.mode / abort_on_lost_secs / raw
-        let mut r = Rows::new(&pages[2], dpi);
+        let mut r = Rows::new(&pages[2], dpi, &mut texts);
         combos.push(("rip_mode", r.combo("rip_mode", &g("gui.set.rip_mode"), 240)));
         fields.push((
             "max_passes",
@@ -3742,7 +3774,7 @@ impl Prefs {
         checks.push(("force", r.check(&g("gui.set.overwrite"))));
 
         // ── Keys ── keydb + the online key service
-        let mut r = Rows::new(&pages[3], dpi);
+        let mut r = Rows::new(&pages[3], dpi, &mut texts);
         combos.push((
             "key_source",
             r.combo("key_source", &g("gui.set.key_source"), 260),
@@ -3755,7 +3787,8 @@ impl Prefs {
             r.field(&g("gui.set.keydb_url"), &st.keydb_url, 320),
         ));
         let btn_keydb = r.button(&g("gui.set.update_keydb"), 170);
-        let lbl_keydb = r.note(&st.keydb_status());
+        // Filled by `populate`.
+        let lbl_keydb = r.note(&Text::Of(String::new));
         r.gap();
         fields.push((
             "keyserver_url",
@@ -3768,7 +3801,7 @@ impl Prefs {
         let btn_test = r.button(&g("gui.set.test_connection"), 170);
 
         // ── Advanced
-        let mut r = Rows::new(&pages[4], dpi);
+        let mut r = Rows::new(&pages[4], dpi, &mut texts);
         combos.push(("language", r.combo("language", &g("gui.set.language"), 220)));
         fields.push((
             "decrypt_threads",
@@ -3780,15 +3813,9 @@ impl Prefs {
             "log_level",
             r.combo("log_level", &g("gui.set.log_detail"), 180),
         ));
-        let btn_log_file = r.button(&crate::ui::show_log_file_label(), 230);
+        let btn_log_file = r.button(&Text::Of(crate::ui::show_log_file_label), 230);
 
-        let tab_labels = [
-            g("gui.tab.output"),
-            g("gui.tab.selection"),
-            g("gui.tab.recovery"),
-            g("gui.tab.keys"),
-            g("gui.tab.advanced"),
-        ];
+        let tab_labels = TAB_KEYS.map(crate::strings::get);
         let page_pairs: Vec<(&str, gui::TabPage)> = tab_labels
             .iter()
             .map(|s| s.as_str())
@@ -3807,7 +3834,7 @@ impl Prefs {
         let btn_ok = gui::Button::new(
             &wnd,
             gui::ButtonOpts {
-                text: &g("gui.btn.ok"),
+                text: &crate::strings::get("gui.btn.ok"),
                 position: (ww - s.px(108), wh - s.px(44)),
                 width: s.px(96),
                 height: s.px(28),
@@ -3818,7 +3845,7 @@ impl Prefs {
         let btn_cancel = gui::Button::new(
             &wnd,
             gui::ButtonOpts {
-                text: &g("gui.btn.cancel"),
+                text: &crate::strings::get("gui.btn.cancel"),
                 position: (ww - s.px(212), wh - s.px(44)),
                 width: s.px(96),
                 height: s.px(28),
@@ -3835,6 +3862,7 @@ impl Prefs {
             combos,
             combo_w: Rc::new(RefCell::new(Vec::new())),
             langs,
+            texts: Rc::new(texts),
             lbl_keydb,
             btn_keydb,
             btn_test,
@@ -4429,23 +4457,17 @@ impl Prefs {
             .unwrap_or_default()
     }
 
-    // Re-text every label, tab and combo after a language change. macOS
-    // rebuilds its windows instead; winsafe cannot create controls after a
-    // window exists, so every new control must be added here too, not just `new`.
+    // Re-text every label, tab and combo after a language change. macOS rebuilds its
+    // windows instead; winsafe cannot create controls after a window exists. A control
+    // built by `Rows` is in `texts` already.
     fn relocalize(&self, st: &crate::settings::Settings) {
         let g = crate::strings::get;
         let _ = self.wnd.hwnd().SetWindowText(&g("gui.win.settings"));
-        for (i, key) in [
-            "gui.tab.output",
-            "gui.tab.selection",
-            "gui.tab.recovery",
-            "gui.tab.keys",
-            "gui.tab.advanced",
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (i, key) in TAB_KEYS.iter().enumerate() {
             let _ = self.tab.items().get(i as u32).set_text(&g(key));
+        }
+        for (c, text) in self.texts.iter() {
+            let _ = c.hwnd().SetWindowText(&text.get());
         }
         // Enum combos show localized labels; rebuild them, then re-select from
         // the canonical value so the pick survives the language change.
@@ -4457,16 +4479,6 @@ impl Prefs {
         self.populate(st);
         let _ = self.btn_ok.hwnd().SetWindowText(&g("gui.btn.ok"));
         let _ = self.btn_cancel.hwnd().SetWindowText(&g("gui.btn.cancel"));
-        let _ = self
-            .btn_keydb
-            .hwnd()
-            .SetWindowText(&g("gui.set.update_keydb"));
-        let _ = self
-            .btn_test
-            .hwnd()
-            .SetWindowText(&g("gui.set.test_connection"));
-        let _ = (self.btn_test_tmdb.hwnd()).SetWindowText(&crate::ui::tmdb_labels().test);
-        let _ = (self.btn_log_file.hwnd()).SetWindowText(&crate::ui::show_log_file_label());
         self.fit_combos();
     }
 }
