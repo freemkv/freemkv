@@ -86,7 +86,7 @@ pub struct RipState {
     #[serde(skip)]
     pub failure_space: bool,
     pub disc_format: String, // "uhd", "bluray", "dvd"
-    /// Whether an AACS disc requires bus encryption: "required", "not required" or "unknown";
+    /// Whether an AACS disc requires bus encryption: "Yes", "No" or "Unknown";
     /// empty for any other disc.
     pub bus_encryption: String,
     pub progress_pct: u8,

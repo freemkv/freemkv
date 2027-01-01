@@ -623,7 +623,7 @@ fn emit_encryption_line(out: &Output, disc: &Disc) -> bool {
     }
     if let Some(aacs) = &disc.aacs {
         let word = freemkv::engine::bus_encryption_word(aacs);
-        out.raw(Normal, &format!("Bus encryption: {word}"));
+        out.raw(Normal, &format!("Bus Encryption Required: {word}"));
     }
     true
 }

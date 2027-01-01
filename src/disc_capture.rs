@@ -503,8 +503,11 @@ pub(crate) fn issue_body(disc: &Disc, summary: &DiscSummary, zip_b64: &str) -> (
             None => body.push_str("MKB version:     (unknown)\n"),
         }
         match diag.bus_encryption {
-            Some(b) => body.push_str(&format!("Bus encryption:  {b}\n")),
-            None => body.push_str("Bus encryption:  (unknown)\n"),
+            Some(b) => body.push_str(&format!(
+                "Bus Encryption Required: {}\n",
+                if b { "Yes" } else { "No" }
+            )),
+            None => body.push_str("Bus Encryption Required: Unknown\n"),
         }
         body.push_str(&format!("VID available:   {}\n", diag.vid_available));
     } else {

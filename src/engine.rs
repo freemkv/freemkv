@@ -322,13 +322,13 @@ fn fmt_dur(secs: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-/// Whether the disc requires bus encryption, by its own certificate: "unknown" when none could
+/// Whether the disc requires bus encryption, by its own certificate: "Unknown" when none could
 /// be read. Shared by the CLI, every GUI and the server.
 pub fn bus_encryption_word(aacs: &libfreemkv::AacsState) -> &'static str {
     match aacs.bus_encryption_flag {
-        Some(true) => "required",
-        Some(false) => "not required",
-        None => "unknown",
+        Some(true) => "Yes",
+        Some(false) => "No",
+        None => "Unknown",
     }
 }
 
@@ -936,7 +936,10 @@ fn disc_details(disc: &libfreemkv::Disc, key_summary: &str) -> Vec<String> {
         _ => {}
     }
     if let Some(aacs) = &disc.aacs {
-        d.push(format!("Bus encryption: {}", bus_encryption_word(aacs)));
+        d.push(format!(
+            "Bus Encryption Required: {}",
+            bus_encryption_word(aacs)
+        ));
         d.push(format!("MKB v{}", aacs.mkb_version.unwrap_or(0)));
         d.push(format!("Disc hash: {}", aacs.disc_hash));
         if aacs.volume_id.iter().any(|&b| b != 0) {
@@ -956,7 +959,7 @@ fn disc_details(disc: &libfreemkv::Disc, key_summary: &str) -> Vec<String> {
 /// looks identical whether it came from a file or a physical drive.
 fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
     let bus = disc.aacs.as_ref().map_or_else(String::new, |a| {
-        format!("\nBus encryption: {}", bus_encryption_word(a))
+        format!("\nBus Encryption Required: {}", bus_encryption_word(a))
     });
     let mut rows = Vec::new();
     // The volume id is untrusted disc bytes that become `Scanned.label`, fed

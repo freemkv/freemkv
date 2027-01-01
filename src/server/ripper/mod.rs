@@ -2243,7 +2243,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
             if bus_encryption.is_empty() {
                 ""
             } else {
-                ", bus encryption "
+                ", Bus Encryption Required: "
             },
             bus_encryption
         ),

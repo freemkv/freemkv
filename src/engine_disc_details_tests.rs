@@ -102,12 +102,12 @@ fn the_aacs_block_shows_mkb_hash_and_a_non_zero_vid() {
     let lines = disc_details(&d, "unlocked via keydb");
     assert!(lines.contains(&"MKB v64".to_string()), "{lines:?}");
     assert!(
-        lines.contains(&"Bus encryption: required".to_string()),
+        lines.contains(&"Bus Encryption Required: Yes".to_string()),
         "{lines:?}"
     );
-    for (flag, want) in [(Some(false), "not required"), (None, "unknown")] {
+    for (flag, want) in [(Some(false), "No"), (None, "Unknown")] {
         d.aacs.as_mut().unwrap().bus_encryption_flag = flag;
-        let line = format!("Bus encryption: {want}");
+        let line = format!("Bus Encryption Required: {want}");
         assert!(disc_details(&d, "x").contains(&line), "{line}");
     }
     assert!(
