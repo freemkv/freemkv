@@ -188,7 +188,8 @@ jobs:
           fi
           if [ "${{ matrix.cross }}" = true ]; then
             bash .github/scripts/docker-here.sh open
-            cross build --release --target ${{ matrix.cli }} --bin freemkv
+            # The container writes into the folders that cross makes now.
+            (umask 000; cross build --release --target ${{ matrix.cli }} --bin freemkv)
           else
             cargo build --release --target ${{ matrix.cli }} --bin freemkv
           fi
