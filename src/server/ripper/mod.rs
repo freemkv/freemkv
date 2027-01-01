@@ -6676,16 +6676,22 @@ fn aacs_failure_message(err: Option<&libfreemkv::Error>) -> String {
              derivation path worked.",
         ),
 
-        // Host cert rejected by the drive's HRL (codes 7003/7005/7007/7015).
+        // Host cert rejected by the drive's HRL (codes 7003/7007/7015).
         // "Update keys" intentionally NOT suggested — the key source has the
         // cert, the drive HRL is blocking it; fresh keys don't change cert content.
-        ec::E_AACS_CERT_REJECTED
-        | ec::E_AACS_CERT_VERIFY
-        | ec::E_AACS_KEY_REJECTED
-        | ec::E_AACS_HOST_CERT_REJECTED => error_line(
-            code,
-            "The drive rejected every available host certificate. The drive needs a \
+        ec::E_AACS_CERT_REJECTED | ec::E_AACS_KEY_REJECTED | ec::E_AACS_HOST_CERT_REJECTED => {
+            error_line(
+                code,
+                "The drive rejected every available host certificate. The drive needs a \
              firmware unrevoke or raw-read mode to rip this disc.",
+            )
+        }
+
+        // The drive's own certificate failed: no host certificate can help.
+        ec::E_AACS_CERT_VERIFY => error_line(
+            code,
+            "The drive's own AACS certificate is not valid, so no host certificate can \
+             unlock it. Try another drive.",
         ),
 
         // Drive does not support raw-read mode AND no host certs are

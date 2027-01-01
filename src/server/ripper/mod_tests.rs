@@ -1195,11 +1195,12 @@ fn aacs_failure_cert_rejected_says_host_cert() {
 }
 
 #[test]
-fn aacs_failure_cert_verify_collapses_to_host_cert() {
+fn aacs_failure_cert_verify_blames_the_drives_own_certificate() {
     let e = Error::AacsCertVerify;
     let s = aacs_failure_message(Some(&e));
     assert!(s.starts_with("Error: E7005 "), "msg: {s}");
-    assert!(s.contains("host certificate"), "msg: {s}");
+    assert!(s.contains("The drive's own AACS certificate"), "msg: {s}");
+    assert!(!s.contains("rejected"), "msg: {s}");
 }
 
 // The disk-space preflight message must NOT carry a raw "EXXXX:" code prefix (no libfreemkv
