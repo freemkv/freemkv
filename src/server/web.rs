@@ -2631,6 +2631,7 @@ fn drive_summary() -> Vec<serde_json::Value> {
                 "disc_present": s.disc_present,
                 "disc": if s.tmdb_title.is_empty() { &s.disc_name } else { &s.tmdb_title },
                 "format": s.disc_format,
+                "bus_encryption": s.bus_encryption,
                 "key_status": s.key_status,
             })
         })

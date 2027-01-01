@@ -621,6 +621,10 @@ fn emit_encryption_line(out: &Output, disc: &Disc) -> bool {
         Some(EncLabel::GenericAacs) => out.print(Normal, "disc.aacs_encrypted"),
         None => return false,
     }
+    if let Some(aacs) = &disc.aacs {
+        let word = freemkv::engine::bus_encryption_word(aacs);
+        out.raw(Normal, &format!("Bus encryption: {word}"));
+    }
     true
 }
 
@@ -679,8 +683,7 @@ fn emit_aacs_block(
     status: Option<&libfreemkv::keys::KeySetStatus>,
 ) {
     out.blank(Normal);
-    // The crypto block leads with the MKB generation. Bus-encryption
-    // isn't surfaced — `Type: Uhd` already signals AACS 2.0.
+    // The crypto block leads with the MKB generation.
     out.raw(Normal, &format!("MKB v{}", aacs.mkb_version.unwrap_or(0)));
     out.raw(Normal, &format!("Disc hash: {}", aacs.disc_hash));
     // Volume ID (from the SCSI AACS handshake). Absent on an ISO scan

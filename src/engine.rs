@@ -322,6 +322,16 @@ fn fmt_dur(secs: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
+/// What the disc's own certificate says about bus encryption: "yes", "no", or "unknown" when no
+/// certificate could be read. Shared by the CLI, every GUI and the server.
+pub fn bus_encryption_word(aacs: &libfreemkv::AacsState) -> &'static str {
+    match aacs.bus_encryption_flag {
+        Some(true) => "yes",
+        Some(false) => "no",
+        None => "unknown",
+    }
+}
+
 /// The disc's format as people name it ("DVD", "Blu-ray", …), shared by the CLI and every GUI.
 pub fn format_name(f: &libfreemkv::DiscFormat) -> String {
     use libfreemkv::DiscFormat as F;
@@ -926,9 +936,7 @@ fn disc_details(disc: &libfreemkv::Disc, key_summary: &str) -> Vec<String> {
         _ => {}
     }
     if let Some(aacs) = &disc.aacs {
-        // Per-disc bus-encryption flag isn't surfaced here — Type: Uhd
-        // already signals AACS 2.0, and whether the drive actually applies
-        // bus encryption is an internal detail.
+        d.push(format!("Bus encryption: {}", bus_encryption_word(aacs)));
         d.push(format!("MKB v{}", aacs.mkb_version.unwrap_or(0)));
         d.push(format!("Disc hash: {}", aacs.disc_hash));
         if aacs.volume_id.iter().any(|&b| b != 0) {
@@ -947,6 +955,9 @@ fn disc_details(disc: &libfreemkv::Disc, key_summary: &str) -> Vec<String> {
 /// (`scan_with_keys`) and live-drive (`scan_disc_with_keys`) paths so a disc
 /// looks identical whether it came from a file or a physical drive.
 fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
+    let bus = disc.aacs.as_ref().map_or_else(String::new, |a| {
+        format!("\nBus encryption: {}", bus_encryption_word(a))
+    });
     let mut rows = Vec::new();
     // The volume id is untrusted disc bytes that become `Scanned.label`, fed
     // to the log pane and disc row text. Sanitise ONCE here, at the
@@ -970,10 +981,11 @@ fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
         checkable: false,
         title: usize::MAX,
         info: format!(
-            "Disc information\n\nType: {}\nLabel: {}\nProtection: {}\nTitles: {}",
+            "Disc information\n\nType: {}\nLabel: {}\nProtection: {}{}\nTitles: {}",
             format_name(&disc.format),
             label,
             summary,
+            bus,
             disc.titles.len()
         ),
         pid: None,

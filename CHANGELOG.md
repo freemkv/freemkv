@@ -10,6 +10,7 @@
 ### Changed
 
 - **Host certificates come from the same key sources as the keys, in the same order.** With only the online key service chosen, the certificates of a keydb on the disk are no longer used; choose "Local keydb, then online" in the app, or give `--keydb` together with `--key-url`, to use both. The server uses the one key source picked in its settings. (CLI, app, server)
+- **The disc's bus encryption flag is shown** in `freemkv info`, the app's disc information and log, the server's dashboard and log, and the disc structure report: yes, no, or unknown when the disc's certificate cannot be read.
 
 ### Fixed
 

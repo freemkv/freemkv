@@ -174,7 +174,7 @@ pub(crate) fn aacs_diag(disc: &Disc) -> AacsDiag {
                 disc_hash: (!hash.is_empty()).then(|| format!("0x{hash}")),
                 generation: Some(a.version),
                 mkb_version: a.mkb_version,
-                bus_encryption: Some(a.bus_encryption),
+                bus_encryption: a.bus_encryption_flag,
                 // Raw VID stays private — report only whether one was obtained.
                 vid_available: a.volume_id.iter().any(|&b| b != 0),
                 unread: false,
@@ -230,10 +230,10 @@ pub(crate) fn aacs_json(disc: &Disc) -> String {
             Some(v) => s.push_str(&format!("  \"mkb_version\": {v},\n")),
             None => s.push_str("  \"mkb_version\": null,\n"),
         }
-        s.push_str(&format!(
-            "  \"bus_encryption\": {},\n",
-            d.bus_encryption.unwrap_or(false)
-        ));
+        match d.bus_encryption {
+            Some(b) => s.push_str(&format!("  \"bus_encryption\": {b},\n")),
+            None => s.push_str("  \"bus_encryption\": null,\n"),
+        }
         s.push_str(&format!("  \"vid_available\": {},\n", d.vid_available));
         s.push_str(
             "  \"note\": \"disc_hash is the AACS keydb lookup key (SHA-1 of Unit_Key_RO.inf) in \
@@ -502,10 +502,10 @@ pub(crate) fn issue_body(disc: &Disc, summary: &DiscSummary, zip_b64: &str) -> (
             Some(v) => body.push_str(&format!("MKB version:     {v}\n")),
             None => body.push_str("MKB version:     (unknown)\n"),
         }
-        body.push_str(&format!(
-            "Bus encryption:  {}\n",
-            diag.bus_encryption.unwrap_or(false)
-        ));
+        match diag.bus_encryption {
+            Some(b) => body.push_str(&format!("Bus encryption:  {b}\n")),
+            None => body.push_str("Bus encryption:  (unknown)\n"),
+        }
         body.push_str(&format!("VID available:   {}\n", diag.vid_available));
     } else {
         body.push_str(&aacs_absent_reason(&diag));

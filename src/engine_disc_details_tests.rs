@@ -94,18 +94,22 @@ fn the_aacs_block_shows_mkb_hash_and_a_non_zero_vid() {
     let mut d = disc(true);
     let mut a = aacs();
     a.mkb_version = Some(64);
-    a.bus_encryption = true;
+    a.bus_encryption_flag = Some(true);
     a.disc_hash = "deadbeef".into();
     a.volume_id = [0xAB; 16];
     d.aacs = Some(a);
 
     let lines = disc_details(&d, "unlocked via keydb");
     assert!(lines.contains(&"MKB v64".to_string()), "{lines:?}");
-    // Bus-encryption flag isn't surfaced any more; Type: Uhd carries it.
     assert!(
-        !lines.iter().any(|l| l.contains("bus encryption")),
+        lines.contains(&"Bus encryption: yes".to_string()),
         "{lines:?}"
     );
+    for (flag, want) in [(Some(false), "no"), (None, "unknown")] {
+        d.aacs.as_mut().unwrap().bus_encryption_flag = flag;
+        let line = format!("Bus encryption: {want}");
+        assert!(disc_details(&d, "x").contains(&line), "{line}");
+    }
     assert!(
         lines.contains(&"Disc hash: deadbeef".to_string()),
         "{lines:?}"

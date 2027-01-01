@@ -86,6 +86,9 @@ pub struct RipState {
     #[serde(skip)]
     pub failure_space: bool,
     pub disc_format: String, // "uhd", "bluray", "dvd"
+    /// What an AACS disc's certificate says about bus encryption: "yes", "no" or "unknown";
+    /// empty for any other disc.
+    pub bus_encryption: String,
     pub progress_pct: u8,
     pub progress_gb: f64,
     pub speed_mbs: f64,
@@ -371,6 +374,7 @@ impl Default for RipState {
             failure_finalize: false,
             failure_space: false,
             disc_format: String::new(),
+            bus_encryption: String::new(),
             progress_pct: 0,
             progress_gb: 0.0,
             speed_mbs: 0.0,
@@ -649,6 +653,12 @@ pub fn update_state(device: &str, mut state: RipState) {
         {
             state.job_id = prev.job_id.clone();
             state.disc_identity = prev.disc_identity.clone();
+        }
+        if state.job_id == prev.job_id
+            && !state.job_id.is_empty()
+            && state.bus_encryption.is_empty()
+        {
+            state.bus_encryption = prev.bus_encryption.clone();
         }
         if state.job_id == prev.job_id
             && !state.job_id.is_empty()

@@ -156,6 +156,11 @@ fn the_disc_hash_is_normalised_to_its_keydb_row_form() {
     assert!(!d.vid_available);
     assert_eq!(d.mkb_version, None);
     assert_eq!(d.bus_encryption, Some(false));
+    let unread = libfreemkv::test_util::aacs_state()
+        .bus_encryption(true)
+        .bus_encryption_flag(None)
+        .build();
+    assert!(aacs_json(&disc_with(Some(unread))).contains("\"bus_encryption\": null"));
 }
 
 /// L10: the bundle names freemkv's own version, not libfreemkv's label.

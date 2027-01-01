@@ -2228,14 +2228,24 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
         .unwrap_or(&disc.volume_id)
         .to_string();
     let disc_format = disc.format.id().to_string();
+    let bus_encryption = disc
+        .aacs
+        .as_ref()
+        .map_or("", freemkv::engine::bus_encryption_word);
 
     crate::server::log::device_log(
         device,
         &format!(
-            "Scanned: {} ({}, {} titles)",
+            "Scanned: {} ({}, {} titles{}{})",
             disc_name,
             disc_format,
-            disc.titles.len()
+            disc.titles.len(),
+            if bus_encryption.is_empty() {
+                ""
+            } else {
+                ", bus encryption "
+            },
+            bus_encryption
         ),
     );
 
@@ -2291,6 +2301,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
             job_id,
             disc_identity: identity,
             disc_format,
+            bus_encryption: bus_encryption.to_string(),
             tmdb_title: tmdb.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
             tmdb_year: tmdb.as_ref().map(|t| t.year).unwrap_or(0),
             tmdb_media_type: tmdb.as_ref().map(|t| t.media_type),
