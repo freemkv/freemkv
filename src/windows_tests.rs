@@ -564,6 +564,30 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
         names.all(|l| l.hwnd().style().raw() & no_prefix != 0),
     );
 
+    // Space ticks and unticks the selected title.
+    let root = sh.tree.items().iter_root().next().unwrap();
+    let title = root.iter_children().next().unwrap();
+    let row = *title.data().borrow();
+    let _ = unsafe {
+        sh.tree.hwnd().SendMessage(msg::TvmSelectItem {
+            action: co::TVGN::CARET,
+            hitem: title.htreeitem(),
+        })
+    };
+    let space = || unsafe {
+        sh.tree.hwnd().SendMessage(msg::Wm {
+            msg_id: co::WM::KEYDOWN,
+            wparam: co::VK::SPACE.raw().into(),
+            lparam: 0,
+        });
+        sh.widget_state(row)
+    };
+    let (first, second) = (space(), space());
+    check(
+        "space-toggles-the-selected-title",
+        first != second && [first, second].contains(&Some(ST_CHECKED)),
+    );
+
     // On a monitor with twice the scale the open format list still shows its entries whole.
     let now = window_dpi(sh.wnd.hwnd());
     let move_to = |dpi: u32| {

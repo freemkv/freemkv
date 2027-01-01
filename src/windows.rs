@@ -1700,6 +1700,22 @@ impl Shell {
         }
     }
 
+    // Tick or untick `row`, if there is one. The direction and the cascade are the core's.
+    fn toggle_row(&self, row: Option<usize>) -> bool {
+        if let Some(row) = row {
+            self.app_mut(|a| a.tree.toggle(row));
+        }
+        row.is_some()
+    }
+
+    // The selected row, when it has a tick box.
+    fn selected_box(&self) -> Option<usize> {
+        let item = self.tree.items().iter_selected().next()?;
+        let row = *item.data().borrow();
+        let app = self.app.borrow();
+        app.tree.arena.get(row)?.checkable().then_some(row)
+    }
+
     // Which row the user just clicked the tick box of, if any. `nm_click` carries
     // no hit info, so it's resolved by hand; `msg::TvmHitTest` in winsafe 0.0.28
     // passes a pointer-to-a-pointer (a crate bug), so the raw message is sent.
@@ -3098,18 +3114,32 @@ impl Shell {
             Ok(())
         });
 
-        // Clicking the tick box: the core owns the cascade and the tri-state, so
-        // the shell only reports which row was clicked.
+        // Clicking the tick box. The second of two quick clicks arrives as a double click,
+        // which must not open or close the row as well.
         let me = self.clone();
         self.tree.on().nm_click(move || {
-            if let Some(row) = me.hit_state_icon() {
-                // Toggle DIRECTION is core policy, not a shell decision — this used
-                // to read `Off | Mixed` here while mac.rs read mixed as "off", so a
-                // partly-ticked title selected on Windows and cleared on macOS.
-                me.app_mut(|a| a.tree.toggle(row));
-            }
+            me.toggle_row(me.hit_state_icon());
             Ok(0)
         });
+        let me = self.clone();
+        self.tree
+            .on()
+            .nm_dbl_clk(move || Ok(i32::from(me.toggle_row(me.hit_state_icon()))));
+        // Space ticks the selected row: the tree's own tick boxes would, but have no third state.
+        let me = self.clone();
+        self.wnd
+            .on()
+            .wm_notify(ID_TREE, co::TVN::KEYDOWN, move |p| {
+                // `NMTVKEYDOWN`, which winsafe does not wrap.
+                #[repr(C)]
+                struct KeyDown {
+                    _hdr: w::NMHDR,
+                    vk: u16,
+                }
+                let space = unsafe { p.cast_nmhdr::<KeyDown>() }.vk == co::VK::SPACE.raw();
+                let row = space.then(|| me.selected_box()).flatten();
+                Ok(isize::from(me.toggle_row(row)))
+            });
 
         // The selected row is the core's, as on macOS.
         let me = self.clone();
