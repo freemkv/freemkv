@@ -12,7 +12,8 @@ use crate::output::{
     Level::{Always, Normal},
     Output,
 };
-use crate::strings::{self, fmt_damage_time};
+use crate::strings;
+use crate::strings::fmt_damage_time;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
