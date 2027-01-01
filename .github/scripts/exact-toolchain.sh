@@ -24,10 +24,23 @@ read_tc() {
   echo "$v"
 }
 
+# A self-hosted runner image without rustup gets it here, as rust-toolchain does.
+need_rustup() {
+  command -v rustup >/dev/null 2>&1 && return 0
+  local bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+  if [ ! -x "$bin/rustup" ]; then
+    curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs \
+      | sh -s -- --default-toolchain none --no-modify-path -y
+  fi
+  export PATH="$bin:$PATH"
+  if [ -n "${GITHUB_PATH:-}" ]; then echo "$bin" >> "$GITHUB_PATH"; fi
+}
+
 install() {
   local manifest="$1" v got comps=()
   shift
   v=$(read_tc "$manifest")
+  need_rustup
   local args=()
   for t in "$@"; do args+=(--target "$t"); done
   [ -z "${TC_COMPONENTS:-}" ] || comps=(--component "$TC_COMPONENTS")
