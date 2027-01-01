@@ -555,6 +555,11 @@ impl Shell {
     fn install_window_handlers(self: &Rc<Self>) {
         let me = self.clone();
         self.window.connect_close_request(move |_| {
+            // Settings goes with this window, without a close of its own.
+            let prefs = me.prefs.borrow().clone();
+            if let Some(p) = prefs {
+                p.commit(&me);
+            }
             // The core decides whether to ask; the answer comes back as a close.
             let fx = { me.app.borrow_mut() }.dispatch(Cmd::QuitRequested);
             if fx.contains(&Effect::ConfirmQuit) {
