@@ -193,7 +193,7 @@ fn errno_in(text: &str) -> Option<i32> {
 }
 
 /// One folder's state at the last check.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Mount {
     /// What the folder is for ("Staging", "Library", ...).
     pub role: &'static str,
@@ -245,26 +245,11 @@ impl Mount {
         let now = crate::server::util::epoch_secs();
         Mount {
             observed: observed_now(),
-            probe_generation: None,
-            write_failed: false,
-            write_passed: false,
             role,
             path: path.to_path_buf(),
-            ok: false,
-            problem: None,
-            writable: None,
-            free_bytes: None,
-            total_bytes: None,
-            latency_ms: None,
             checked_at: now,
-            state: State::Ok,
-            fault: None,
-            message: None,
-            hint: None,
             since: now,
-            last_ok: None,
-            last_error: None,
-            last_error_at: None,
+            ..Default::default()
         }
     }
 
@@ -745,16 +730,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    begin_until(key, Instant::now() + limit, probe)
-}
-
-/// [`begin`] with the deadline given, so a batch can share one deadline across its folders.
-pub fn begin_until<T, F>(key: &Path, deadline: Instant, probe: F) -> Pending<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    begin_with(key, Wait::Until(deadline), HANG_AFTER, probe)
+    begin_with(key, Wait::Until(Instant::now() + limit), HANG_AFTER, probe)
 }
 
 // How long a caller waits for an answer.
@@ -768,21 +744,13 @@ enum Wait {
     UntilHung,
 }
 
-// [`begin_until`] with the wait and the hang bound given.
+// [`begin`] with the wait and the hang bound given.
 fn begin_with<T, F>(key: &Path, wait: Wait, hang_after: Duration, probe: F) -> Pending<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
     begin_keyed(key, mount_key(key), wait, hang_after, probe)
-}
-
-fn begin_with_origin<T, F>(key: &Path, wait: Wait, hang_after: Duration, probe: F) -> Pending<T>
-where
-    T: Send + 'static,
-    F: FnOnce(u64) -> T + Send + 'static,
-{
-    begin_keyed_origin(key, mount_key(key), wait, hang_after, probe)
 }
 
 // [`begin_with`] on the mount given: the seam the tests use.
@@ -1219,12 +1187,7 @@ pub fn watched_role(path: &Path) -> Option<&'static str> {
 
 // Publish a probe's answer, whenever it comes, for a folder the health list shows or watches.
 fn publish_answer(mut m: Mount) {
-    let watched = WATCHED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(_, p)| *p == m.path)
-        .map(|(role, _)| *role);
+    let watched = watched_role(&m.path);
     let shown = LAST
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -1652,8 +1615,9 @@ where
         )));
     }
     let owned = dir.to_path_buf();
-    Ok(begin_with_origin(
+    Ok(begin_keyed_origin(
         dir,
+        mount_key(dir),
         wait,
         hang_after,
         move |generation| {
