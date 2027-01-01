@@ -1457,11 +1457,8 @@ fn resume_remux_within<S>(
         .as_ref()
         .map(|s| s.media_type)
         .unwrap_or_else(|| {
-            super::STATE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(device)
-                .and_then(|s| s.tmdb_media_type)
+            super::state::read_row(device, |s| s.tmdb_media_type)
+                .flatten()
                 .or_else(|| {
                     crate::server::muxer::read_marker(&staging_dir)
                         .ok()
@@ -1479,12 +1476,7 @@ fn resume_remux_within<S>(
         plan_outputs = saved.outputs.clone();
     }
     // The scan's raw label, for a job that saved none.
-    let state_label = super::STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .map(|s| s.disc_label.clone())
-        .unwrap_or_default();
+    let state_label = super::state::read_row(device, |s| s.disc_label.clone()).unwrap_or_default();
     // What the job is (operator > saved match > labels) and the operator's titles, remapped
     // onto this scan of the image; the replan and every hand-off below file under it.
     let request = resume_request(saved_state.as_ref(), &disc.titles, media_type, &state_label);
@@ -1858,12 +1850,7 @@ fn resume_remux_within<S>(
     // TMDB metadata source of truth: the DURABLE on-disk `.ripped` marker, NOT
     // in-memory STATE — STATE is populated by the fresh-rip scan and is EMPTY on
     // a cold operator-resume, so the durable marker is what we read from.
-    let row = super::STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .cloned()
-        .unwrap_or_default();
+    let row = super::state::read_row(device, super::RipState::clone).unwrap_or_default();
     let marker = crate::server::muxer::read_marker(&staging_dir).ok();
     // The kind, season and disc the hand-off files under are the plan's (`request`).
     let (tmdb_title, tmdb_year, tmdb_poster, tmdb_overview) = match &marker {
@@ -2369,11 +2356,7 @@ fn resume_remux_within<S>(
     // worker path seeds an empty codecs and only the mux fills it), so the
     // done card and the webhook below report the same codec string.
     let done_codecs = resolve_done_codecs(
-        super::STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(device)
-            .map(|rs| rs.codecs.clone()),
+        super::state::read_row(device, |rs| rs.codecs.clone()),
         card.codecs.clone(),
     );
 

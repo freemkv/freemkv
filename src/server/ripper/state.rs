@@ -606,6 +606,13 @@ pub fn device_known(device: &str) -> bool {
 // A display name can't identify a disc (boxset discs share one title): staging
 // lookups go through the scan's job, `staging_job_for_device`.
 
+/// What `read` takes from `device`'s row; `None` without one. Recovers a poisoned lock: the
+/// row writers do too, and a blank answer here would wipe what the card shows.
+pub(super) fn read_row<T>(device: &str, read: impl FnOnce(&RipState) -> T) -> Option<T> {
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.get(device).map(read)
+}
+
 pub fn is_busy(device: &str) -> bool {
     // Recover a poisoned guard instead of treating poison as "not busy":
     // this is the double-rip guard, and swallowing the error would let a

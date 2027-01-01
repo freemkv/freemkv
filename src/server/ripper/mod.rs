@@ -101,11 +101,7 @@ fn correction_dir(
     device: &str,
     expected_job: &str,
 ) -> std::io::Result<(std::path::PathBuf, RipState)> {
-    let row = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .cloned()
+    let row = state::read_row(device, RipState::clone)
         .ok_or_else(|| std::io::Error::other("unknown device"))?;
     if row.job_id.is_empty()
         || row.job_id != expected_job
@@ -1864,6 +1860,28 @@ fn mark_config_lock_poisoned(device: &str, op: &str) {
     );
 }
 
+// A scan or rip that got nowhere: `msg` in the device log and on a fresh error row.
+fn fail_row(device: &str, msg: String) {
+    crate::server::log::device_log(device, &msg);
+    update_state(
+        device,
+        RipState {
+            device: device.to_string(),
+            status: "error".to_string(),
+            last_error: msg,
+            ..Default::default()
+        },
+    );
+}
+
+// End the live row in error over `why`; what it shows of the disc stays.
+fn show_error(device: &str, why: impl Into<String>) {
+    update_state_with(device, |s| {
+        s.status = "error".to_string();
+        s.last_error = why.into();
+    });
+}
+
 /// Scan a disc — open, init, identify, TMDB, full scan. Stores session for rip.
 pub fn scan_disc(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str) {
     scan_disc_for(cfg, device, device_path, false);
@@ -1974,17 +1992,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let mut session = match opened {
         Ok(s) => s,
         Err(e) => {
-            let msg = format_lib_error("Cannot open drive", &e);
-            crate::server::log::device_log(device, &msg);
-            update_state(
-                device,
-                RipState {
-                    device: device.to_string(),
-                    status: "error".to_string(),
-                    last_error: msg,
-                    ..Default::default()
-                },
-            );
+            fail_row(device, format_lib_error("Cannot open drive", &e));
             return;
         }
     };
@@ -1998,17 +2006,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let disc_id = match identified {
         Ok(id) => id,
         Err(e) => {
-            let msg = format_lib_error("Could not read the disc", &e);
-            crate::server::log::device_log(device, &msg);
-            update_state(
-                device,
-                RipState {
-                    device: device.to_string(),
-                    status: "error".to_string(),
-                    last_error: msg,
-                    ..Default::default()
-                },
-            );
+            fail_row(device, format_lib_error("Could not read the disc", &e));
             return;
         }
     };
@@ -2047,32 +2045,15 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
         return;
     }
     if let Err(e) = scanned {
-        let msg = format_lib_error("Disc scan", &e);
-        crate::server::log::device_log(device, &msg);
-        update_state(
-            device,
-            RipState {
-                device: device.to_string(),
-                status: "error".to_string(),
-                last_error: msg,
-                ..Default::default()
-            },
-        );
+        fail_row(device, format_lib_error("Disc scan", &e));
         return;
     }
     // Decompose the session into the owned disc + live drive the rest of
     // scan_disc (the key resolve, unlocker matrix, store_session) uses.
     let Some(disc) = session.take_disc() else {
-        let msg = "Disc scan failed: the scan produced no disc".to_string();
-        crate::server::log::device_log(device, &msg);
-        update_state(
+        fail_row(
             device,
-            RipState {
-                device: device.to_string(),
-                status: "error".to_string(),
-                last_error: msg,
-                ..Default::default()
-            },
+            "Disc scan failed: the scan produced no disc".to_string(),
         );
         return;
     };
@@ -2082,17 +2063,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let mut drive = match session.into_drive() {
         Ok(d) => d,
         Err(e) => {
-            let msg = format_lib_error("Disc scan", &e);
-            crate::server::log::device_log(device, &msg);
-            update_state(
-                device,
-                RipState {
-                    device: device.to_string(),
-                    status: "error".to_string(),
-                    last_error: msg,
-                    ..Default::default()
-                },
-            );
+            fail_row(device, format_lib_error("Disc scan", &e));
             return;
         }
     };
@@ -2370,10 +2341,7 @@ fn scan_staging_job(
                         );
                         return None;
                     }
-                    update_state_with(device, |s| {
-                        s.status = "error".into();
-                        s.last_error = e;
-                    });
+                    show_error(device, e);
                     None
                 }
             }
@@ -2386,10 +2354,7 @@ fn scan_staging_job(
             let job = match jobs::fresh_unverified_job(cfg_read) {
                 Ok(job) => job,
                 Err(alloc) => {
-                    update_state_with(device, |s| {
-                        s.status = "error".into();
-                        s.last_error = alloc;
-                    });
+                    show_error(device, alloc);
                     return None;
                 }
             };
@@ -2526,21 +2491,8 @@ fn dispatch_rip_request(
                 resume::resume_remux(cfg, device, class);
                 drop_session(device);
             } else {
-                crate::server::log::device_log(
-                    device,
-                    "Resume requested but no resumable staging state found for this disc",
-                );
-                update_state(
-                    device,
-                    RipState {
-                        device: device.to_string(),
-                        status: "error".to_string(),
-                        last_error:
-                            "Resume requested but no resumable staging state found for this disc"
-                                .to_string(),
-                        ..Default::default()
-                    },
-                );
+                let why = "Resume requested but no resumable staging state found for this disc";
+                fail_row(device, why.to_string());
                 drop_session(device);
             }
         }
@@ -2581,13 +2533,10 @@ fn dispatch_rip_request(
                     device,
                     "Refusing to wipe staging: the mux worker is reading this disc's staged ISO (.ripped/.muxing). Wait for the mux to finish, then retry.",
                 );
-                update_state_with(device, |s| {
-                    s.status = "error".to_string();
-                    s.last_error =
-                        "Cannot wipe: staged ISO is owned by the mux worker. Retry after mux completes."
-                            .to_string();
-                });
-                drop_session(device);
+                refuse_with_error(
+                    device,
+                    "Cannot wipe: staged ISO is owned by the mux worker. Retry after mux completes.",
+                );
                 return;
             }
             rip_disc_inner(cfg, device, device_path, false, true, true);
@@ -2651,34 +2600,18 @@ fn staging_hold_stands_down(cfg: &Arc<RwLock<Config>>, device: &str, purpose: Gu
                 device,
                 "Disc already ripped (.completed marker present) — skipping unattended re-rip. Click Rip to force a fresh rip.",
             );
-            let prev = STATE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(device)
-                .cloned();
+            let prev = state::read_row(device, RipState::clone).unwrap_or_default();
             update_state(
                 device,
                 RipState {
                     device: device.to_string(),
                     status: "idle".to_string(),
                     disc_present: true,
-                    disc_name: prev
-                        .as_ref()
-                        .map(|p| p.disc_name.clone())
-                        .unwrap_or_default(),
-                    disc_format: prev
-                        .as_ref()
-                        .map(|p| p.disc_format.clone())
-                        .unwrap_or_default(),
-                    tmdb_title: prev
-                        .as_ref()
-                        .map(|p| p.tmdb_title.clone())
-                        .unwrap_or_default(),
-                    tmdb_year: prev.as_ref().map(|p| p.tmdb_year).unwrap_or(0),
-                    tmdb_poster: prev
-                        .as_ref()
-                        .map(|p| p.tmdb_poster.clone())
-                        .unwrap_or_default(),
+                    disc_name: prev.disc_name,
+                    disc_format: prev.disc_format,
+                    tmdb_title: prev.tmdb_title,
+                    tmdb_year: prev.tmdb_year,
+                    tmdb_poster: prev.tmdb_poster,
                     ..Default::default()
                 },
             );
@@ -2820,10 +2753,7 @@ const JOB_BUSY_REFUSED: &str = "Another drive or the mux worker is using this di
 
 // Error card for an operator request refused outright; releases the drive session.
 fn refuse_with_error(device: &str, why: &str) {
-    update_state_with(device, |s| {
-        s.status = "error".to_string();
-        s.last_error = why.to_string();
-    });
+    show_error(device, why);
     drop_session(device);
 }
 
@@ -2893,10 +2823,7 @@ fn hold_for_staging(
     }
     let text = staging_problem_text(problem);
     crate::server::log::device_log(device, &text);
-    update_state_with(device, |s| {
-        s.status = "error".into();
-        s.last_error = text.clone();
-    });
+    show_error(device, text);
 }
 
 // rip_disc_inner's staging check: whether the folder stops this rip, held for an insert
@@ -3207,14 +3134,11 @@ fn install_rip_halt(device: &str) {
     swap_halt_carrying_cancel(device, libfreemkv::Halt::new());
 }
 
-// Report a post-mux failure that leaves the staging dir RESUMABLE (not `.failed`), and set a
-// terminal `status` so `is_busy()` doesn't stick true forever.
-fn abort_post_mux_preserving_staging(device: &str, log_line: &str, last_error: &str) {
+// Log `line` and end the live row in error, keeping a cause it already names. For failures
+// that leave staging RESUMABLE: "error", not "failed", which pairs with a `.failed` marker.
+fn fail_keeping_cause(device: &str, log_line: &str, last_error: &str) {
     crate::server::log::device_log(device, log_line);
     update_state_with(device, |s| {
-        // "error", not "failed": `failed` pairs with a `.failed` marker, and
-        // neither call site here writes one. Matches the mux-time loss-abort
-        // return above, the other resumable-but-over exit from this function.
         s.status = "error".to_string();
         if s.last_error.is_empty() {
             s.last_error = last_error.to_string();
@@ -3225,10 +3149,7 @@ fn abort_post_mux_preserving_staging(device: &str, log_line: &str, last_error: &
 // Fire the drive-free `rip_complete` webhook: disc read finished, drive free. FIRST of three
 // pipeline hooks (rip → mux → move).
 fn fire_rip_complete_webhook(cfg: &Config, device: &str, iso_path_str: &str) {
-    let row = {
-        let s = state::STATE.lock().unwrap_or_else(|e| e.into_inner());
-        s.get(device).cloned().unwrap_or_default()
-    };
+    let row = state::read_row(device, RipState::clone).unwrap_or_default();
     let event = rip_complete_event(&row, iso_path_str);
     crate::server::webhook::send_rich(cfg, crate::server::webhook::WebhookEvent::Rip, &event);
 }
@@ -3323,10 +3244,7 @@ fn rip_disc_inner(
     let (job_id, job_path) = match (job_id, job_path) {
         (Ok(job), Ok(path)) => (job, path),
         (Err(e), _) | (_, Err(e)) => {
-            update_state_with(device, |s| {
-                s.status = "error".into();
-                s.last_error = e;
-            });
+            show_error(device, e);
             return;
         }
     };
@@ -3349,49 +3267,25 @@ fn rip_disc_inner(
             staging::reset_capture_preserving_metadata(&job_path, &verified_identity)
         };
         if let Err(e) = reset {
-            update_state_with(device, |s| {
-                s.status = "error".into();
-                s.last_error = format!("Cannot reset capture: {e}");
-            });
+            show_error(device, format!("Cannot reset capture: {e}"));
             return;
         }
     }
 
-    // Preserve UI state. Recover a poisoned STATE lock rather than dropping it
-    // (`.ok()` → None): the paired `update_state` below already recovers via
-    // into_inner, so this reader must too or poison blanks the disc-card metadata.
-    let prev = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .cloned();
+    // Preserve UI state.
+    let prev = state::read_row(device, RipState::clone).unwrap_or_default();
     update_state(
         device,
         RipState {
             device: device.to_string(),
             status: "scanning".to_string(),
             disc_present: true,
-            disc_name: prev
-                .as_ref()
-                .map(|p| p.disc_name.clone())
-                .unwrap_or_default(),
-            disc_format: prev
-                .as_ref()
-                .map(|p| p.disc_format.clone())
-                .unwrap_or_default(),
-            tmdb_title: prev
-                .as_ref()
-                .map(|p| p.tmdb_title.clone())
-                .unwrap_or_default(),
-            tmdb_year: prev.as_ref().map(|p| p.tmdb_year).unwrap_or(0),
-            tmdb_poster: prev
-                .as_ref()
-                .map(|p| p.tmdb_poster.clone())
-                .unwrap_or_default(),
-            tmdb_overview: prev
-                .as_ref()
-                .map(|p| p.tmdb_overview.clone())
-                .unwrap_or_default(),
+            disc_name: prev.disc_name,
+            disc_format: prev.disc_format,
+            tmdb_title: prev.tmdb_title,
+            tmdb_year: prev.tmdb_year,
+            tmdb_poster: prev.tmdb_poster,
+            tmdb_overview: prev.tmdb_overview,
             ..Default::default()
         },
     );
@@ -3420,17 +3314,7 @@ fn rip_disc_inner(
             let mut drive = match opened {
                 Ok(d) => d,
                 Err(e) => {
-                    let msg = format_lib_error("Cannot open drive", &e);
-                    crate::server::log::device_log(device, &msg);
-                    update_state(
-                        device,
-                        RipState {
-                            device: device.to_string(),
-                            status: "error".to_string(),
-                            last_error: msg,
-                            ..Default::default()
-                        },
-                    );
+                    fail_row(device, format_lib_error("Cannot open drive", &e));
                     return;
                 }
             };
@@ -3460,17 +3344,7 @@ fn rip_disc_inner(
             let disc = match scanned {
                 Ok(d) => d,
                 Err(e) => {
-                    let msg = format_lib_error("Disc scan", &e);
-                    crate::server::log::device_log(device, &msg);
-                    update_state(
-                        device,
-                        RipState {
-                            device: device.to_string(),
-                            status: "error".to_string(),
-                            last_error: msg,
-                            ..Default::default()
-                        },
-                    );
+                    fail_row(device, format_lib_error("Disc scan", &e));
                     return;
                 }
             };
@@ -3543,16 +3417,7 @@ fn rip_disc_inner(
                 device = %device,
                 "DriveSession had no disc — every code path that builds a session must set Some(disc); reaching this branch is a logic bug"
             );
-            crate::server::log::device_log(device, "Internal error: session has no disc");
-            update_state(
-                device,
-                RipState {
-                    device: device.to_string(),
-                    status: "error".to_string(),
-                    last_error: "Internal error: session has no disc".to_string(),
-                    ..Default::default()
-                },
-            );
+            fail_row(device, "Internal error: session has no disc".to_string());
             drop_session(device);
             return;
         }
@@ -3591,10 +3456,7 @@ fn rip_disc_inner(
     let saved_state = match started {
         Ok(st) => Some(st),
         Err(e) => {
-            update_state_with(device, |s| {
-                s.status = "error".into();
-                s.last_error = format!("Cannot begin capture: {e}");
-            });
+            show_error(device, format!("Cannot begin capture: {e}"));
             return;
         }
     };
@@ -3851,10 +3713,7 @@ fn rip_disc_inner(
                 device,
                 &format!("{msg}\nNo keys — not ripping. {advice}"),
             );
-            update_state_with(device, |s| {
-                s.status = "error".to_string();
-                s.last_error = error;
-            });
+            show_error(device, error);
             unregister_halt(device);
             return;
         }
@@ -3879,19 +3738,13 @@ fn rip_disc_inner(
     // streams only the selected title and never produces a whole-disc ISO.
     // Refuse the incoherent combination and point at multi-pass instead.
     if iso_output_needs_multipass(&output_format, cfg_read.max_retries) {
-        crate::server::log::device_log(
+        fail_keeping_cause(
             device,
             "ISO output requires multi-pass mode — single-pass streams only the \
              selected title and cannot capture a whole-disc image. Enable multi-pass \
              mode (Retry Passes > 0) to rip an ISO.",
+            "ISO output requires multi-pass mode (enable Retry Passes).",
         );
-        update_state_with(device, |s| {
-            s.status = "error".to_string();
-            if s.last_error.is_empty() {
-                s.last_error =
-                    "ISO output requires multi-pass mode (enable Retry Passes).".to_string();
-            }
-        });
         unregister_halt(device);
         return;
     }
@@ -3900,11 +3753,8 @@ fn rip_disc_inner(
 
     // Same job the guards and begin_capture used; a rescan in between refuses.
     if staging_job_for_device(device).as_deref() != Some(job_id.as_str()) {
-        update_state_with(device, |s| {
-            s.status = "error".into();
-            s.last_error =
-                "The staging job changed before capture started; refresh and retry".into();
-        });
+        let why = "The staging job changed before capture started; refresh and retry";
+        show_error(device, why);
         return;
     }
     let staging = cfg_read.staging_device_dir(&job_id);
@@ -3922,16 +3772,11 @@ fn rip_disc_inner(
         // Bail loudly instead of pressing on: a missing staging dir
         // makes the free-space preflight skip its check and the sweep
         // later dies with a confusing ENOENT/EACCES far from the cause.
-        crate::server::log::device_log(
+        fail_keeping_cause(
             device,
             &format!("Cannot create staging dir {staging}: {e}"),
+            &format!("cannot create staging dir: {e}"),
         );
-        update_state_with(device, |s| {
-            s.status = "error".to_string();
-            if s.last_error.is_empty() {
-                s.last_error = format!("cannot create staging dir: {e}");
-            }
-        });
         unregister_halt(device);
         return;
     }
@@ -3986,10 +3831,7 @@ fn rip_disc_inner(
             s.mapfile_path = mapfile_path_str.clone();
         }
     }) {
-        update_state_with(device, |s| {
-            s.status = "error".into();
-            s.last_error = e.to_string();
-        });
+        show_error(device, e.to_string());
         return;
     }
     if let Some(Ok(outputs)) = capture_plan.as_ref().map(|p| &p.outputs) {
@@ -4174,10 +4016,7 @@ fn rip_disc_inner(
                     );
                     staging::clear_restart_count(staging_disc_path);
                 }
-                update_state_with(device, |s| {
-                    s.status = "error".to_string();
-                    s.last_error = "FMTS forensic keys missing — not ripping.".to_string();
-                });
+                show_error(device, "FMTS forensic keys missing — not ripping.");
                 unregister_halt(device);
                 return;
             }
@@ -4267,10 +4106,7 @@ fn rip_disc_inner(
                 if avail < required {
                     let msg = disk_space_preflight_message(required, &staging, avail);
                     crate::server::log::device_log(device, &msg);
-                    update_state_with(device, |s| {
-                        s.status = "error".to_string();
-                        s.last_error = msg.clone();
-                    });
+                    show_error(device, msg);
                     unregister_halt(device);
                     drop_session(device);
                     return;
@@ -4380,10 +4216,7 @@ fn rip_disc_inner(
                 tracing::error!(device = %device, "recovery returned no pass verdict");
                 let msg = "Internal error: recovery returned no pass verdict";
                 crate::server::log::device_log(device, msg);
-                update_state_with(device, |s| {
-                    s.status = "error".to_string();
-                    s.last_error = msg.to_string();
-                });
+                show_error(device, msg);
                 unregister_halt(device);
                 return;
             }
@@ -4574,7 +4407,7 @@ fn rip_disc_inner(
             // `.done` pointing at a page-cache-only ISO. If fsync fails, withhold
             // the markers and preserve staging for retry.
             if !staging::durability_gate_passes(false, || staging::fsync_output_file(iso_path)) {
-                abort_post_mux_preserving_staging(
+                fail_keeping_cause(
                     device,
                     "Durability gate failed: could not fsync ISO image to stable storage; \
                      withholding .done/.completed and preserving staging for retry",
@@ -4603,7 +4436,7 @@ fn rip_disc_inner(
                     ..Default::default()
                 }];
             }) {
-                abort_post_mux_preserving_staging(
+                fail_keeping_cause(
                     device,
                     &format!(
                         "{marker_name} state write failed ({e}); ISO is staged but the mover cannot pick it up"
@@ -4862,10 +4695,7 @@ fn rip_disc_inner(
                 )
             };
             crate::server::log::device_log(device, &log_line);
-            update_state_with(device, |s| {
-                s.status = "error".to_string();
-                s.last_error = state_err;
-            });
+            show_error(device, state_err);
         }
         unregister_halt(device);
         return;
@@ -4956,10 +4786,7 @@ fn rip_disc_inner(
                         device,
                         &format!("{msg}\nStaging preserved ({staging}) for a resume."),
                     );
-                    update_state_with(device, |s| {
-                        s.status = "error".to_string();
-                        s.last_error = msg.clone();
-                    });
+                    show_error(device, msg);
                     unregister_halt(device);
                     return;
                 }
@@ -5005,10 +4832,7 @@ fn rip_disc_inner(
                         let msg =
                             format!("Mux refused for keys — staging preserved for a resume ({e}).");
                         crate::server::log::device_log(device, &msg);
-                        update_state_with(device, |s| {
-                            s.status = "error".to_string();
-                            s.last_error = msg.clone();
-                        });
+                        show_error(device, msg);
                         unregister_halt(device);
                         return;
                     }
@@ -5252,7 +5076,7 @@ fn rip_disc_inner(
             if !staging::durability_gate_passes(is_network, || {
                 staging::fsync_output_file(std::path::Path::new(&output_path))
             }) {
-                abort_post_mux_preserving_staging(
+                fail_keeping_cause(
                     device,
                     "Durability gate failed: could not fsync mux output to stable storage; \
                      withholding .done/.completed and preserving staging for retry",
@@ -5273,7 +5097,7 @@ fn rip_disc_inner(
             {
                 // The MKV is staged, but the mover keys off this marker — without
                 // it the file sits forever with no signal. Surface staged-but-unqueued.
-                abort_post_mux_preserving_staging(
+                fail_keeping_cause(
                     device,
                     &format!(
                         "{marker_name} marker write failed ({e}); MKV is staged but the mover cannot pick it up"
@@ -5749,10 +5573,7 @@ fn hold_capture_for_review(
         crate::server::keysource::hold_rip_keys(iso, set.clone());
     }
     let status = resume::review_status(reason, &held);
-    update_state_with(device, |s| {
-        s.status = "error".into();
-        s.last_error = status;
-    });
+    show_error(device, status);
 }
 
 // The capture's plan failed: hold it in Review and release the rip's halt. Nothing after the
@@ -5780,8 +5601,7 @@ fn hold_failed_plan(
 
 // The sweep damage figures the passes pushed into `device`'s STATE row.
 fn sweep_damage_from_state(device: &str) -> Option<mux::SweepDamageSnapshot> {
-    let s = state::STATE.lock().unwrap_or_else(|e| e.into_inner());
-    s.get(device).map(|rs| mux::SweepDamageSnapshot {
+    state::read_row(device, |rs| mux::SweepDamageSnapshot {
         errors: rs.errors,
         total_lost_ms: rs.total_lost_ms,
         main_lost_ms: rs.main_lost_ms,
@@ -6121,7 +5941,7 @@ fn hand_off_or_keep(
     match hand_off() {
         Ok(()) => HandOff::Handed,
         Err(e) if !inline => {
-            abort_post_mux_preserving_staging(
+            fail_keeping_cause(
                 device,
                 &format!(
                     ".ripped marker write failed ({e}); the episode set is kept staged for Resume"
