@@ -1107,32 +1107,12 @@ use crate::server::settings_schema::SECRET_SENTINEL;
 // but replace the path/query — where the secret token lives — with the
 // sentinel; a value containing the sentinel round-trips as "unchanged".
 pub(crate) fn mask_webhook_url(url: &str) -> String {
-    // Origin = everything up to the first '/', '?', or '#' after `scheme://`.
-    // Treating '?' and '#' as terminators prevents a token carried in a query
-    // string (`https://host?token=SECRET`) from slipping through unredacted.
-    if let Some(scheme_end) = url.find("://") {
-        let after = scheme_end + 3;
-        let origin_end = url[after..]
-            .find(['/', '?', '#'])
-            .map(|i| after + i)
-            .unwrap_or(url.len());
-        // If the authority carries HTTP basic-auth userinfo (`user:pass@host`),
-        // the masked value would otherwise LEAK the credentials to the client.
-        // Drop up to and including the last '@' so only `host[:port]` survives.
-        let authority = &url[after..origin_end];
-        let host_start = match authority.rfind('@') {
-            Some(at) => after + at + 1,
-            None => after,
-        };
-        return format!(
-            "{}{}/{}",
-            &url[..after],
-            &url[host_start..origin_end],
-            SECRET_SENTINEL
-        );
+    if !url.contains("://") {
+        // No scheme — nothing identifiable to preserve; fully mask.
+        return SECRET_SENTINEL.to_string();
     }
-    // No scheme — nothing identifiable to preserve; fully mask.
-    SECRET_SENTINEL.to_string()
+    let origin = crate::server::webhook::webhook_url_origin(url);
+    format!("{origin}/{SECRET_SENTINEL}")
 }
 
 // Mask a webhook URL, appending a stable `#<idx>` (its index in
@@ -1402,57 +1382,54 @@ pub(crate) fn validate_fetch_url(url: &str) -> Result<Vec<SocketAddr>, String> {
     }
     // Minimal scheme + authority parse — no URL crate dep, mirroring the
     // hand-rolled parsers already in this module.
-    let rest = if let Some(r) = url.strip_prefix("https://") {
+    let (authority, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (r, 443u16)
     } else if let Some(r) = url.strip_prefix("http://") {
         (r, 80u16)
     } else {
         return Err("URL must start with http:// or https://".to_string());
     };
-    let (authority, default_port) = rest;
     // Strip path/query/fragment — keep only the authority (host[:port]).
     let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
     // Strip userinfo if present (user:pass@host).
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.is_empty() {
-        return Err("URL has no host".to_string());
-    }
-    // Split host:port, handling bracketed IPv6 literals [::1]:8080.
-    let (host, port): (String, u16) = if let Some(stripped) = authority.strip_prefix('[') {
-        match stripped.split_once(']') {
-            Some((h, after)) => {
-                let p = after
-                    .strip_prefix(':')
-                    .map(|s| s.parse::<u16>().map_err(|_| "invalid port".to_string()))
-                    .transpose()?
-                    .unwrap_or(default_port);
-                (h.to_string(), p)
-            }
-            None => return Err("malformed IPv6 host".to_string()),
-        }
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        // Only treat the trailing ':' as a port separator if the right
-        // side is numeric (avoids mis-splitting a bare IPv6 literal,
+    let (host, port) = split_port(authority)?;
+    let (host, port) = match port.map(str::parse::<u16>) {
+        None => (host, default_port),
+        Some(Ok(port)) => (host, port),
+        Some(Err(_)) if authority.starts_with('[') => return Err("invalid port".to_string()),
+        // Only a numeric right side is a port (avoids mis-splitting a bare IPv6 literal,
         // though those should be bracketed).
-        match p.parse::<u16>() {
-            Ok(p) => (h.to_string(), p),
-            Err(_) => (authority.to_string(), default_port),
-        }
-    } else {
-        (authority.to_string(), default_port)
+        Some(Err(_)) => (authority, default_port),
     };
     if host.is_empty() {
         return Err("URL has no host".to_string());
     }
+    resolve_reachable(host, port, "connect")
+}
 
-    // Resolve once, with a bounded deadline (see resolve_with_timeout).
-    let addrs: Vec<SocketAddr> = resolve_with_timeout(&host, port)?;
+// Split host:port, handling bracketed IPv6 literals ([::1]:8080). No port: none is there.
+fn split_port(authority: &str) -> Result<(&str, Option<&str>), String> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']').ok_or("malformed IPv6 host")?;
+        return Ok((host, after.strip_prefix(':')));
+    }
+    Ok(match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    })
+}
+
+// Resolve once, with a bounded deadline (see resolve_with_timeout), and refuse addresses that
+// can never be a peer.
+fn resolve_reachable(host: &str, port: u16, verb: &str) -> Result<Vec<SocketAddr>, String> {
+    let addrs = resolve_with_timeout(host, port)?;
     if addrs.is_empty() {
         return Err(RESOLVE_NO_ADDRS_MSG.to_string());
     }
     for a in &addrs {
         if libfreemkv::mux::is_blocked_ip(a.ip()) {
-            return Err(format!("refusing to connect to invalid address {}", a.ip()));
+            return Err(format!("refusing to {verb} to invalid address {}", a.ip()));
         }
     }
     Ok(addrs)
@@ -1466,42 +1443,15 @@ pub(crate) fn validate_network_target(target: &str) -> Result<(), String> {
     if target.is_empty() {
         return Err("network target is empty".to_string());
     }
-    // Split host:port, handling bracketed IPv6 literals [::1]:9000.
-    let (host, port): (String, u16) = if let Some(stripped) = target.strip_prefix('[') {
-        match stripped.split_once(']') {
-            Some((h, after)) => {
-                let p = after
-                    .strip_prefix(':')
-                    .ok_or_else(|| "network target needs a port (host:port)".to_string())?
-                    .parse::<u16>()
-                    .map_err(|_| "invalid port".to_string())?;
-                (h.to_string(), p)
-            }
-            None => return Err("malformed IPv6 host".to_string()),
-        }
-    } else {
-        let (h, p) = target
-            .rsplit_once(':')
-            .ok_or_else(|| "network target needs a port (host:port)".to_string())?;
-        let p = p.parse::<u16>().map_err(|_| "invalid port".to_string())?;
-        (h.to_string(), p)
-    };
+    let (host, port) = split_port(target)?;
+    let port = port
+        .ok_or("network target needs a port (host:port)")?
+        .parse::<u16>()
+        .map_err(|_| "invalid port")?;
     if host.is_empty() {
         return Err("network target has no host".to_string());
     }
-
-    // Bounded DNS — same shared helper validate_fetch_url uses, so an
-    // unauthenticated settings POST can't freeze the handler on a slow resolver.
-    let addrs: Vec<SocketAddr> = resolve_with_timeout(&host, port)?;
-    if addrs.is_empty() {
-        return Err(RESOLVE_NO_ADDRS_MSG.to_string());
-    }
-    for a in &addrs {
-        if libfreemkv::mux::is_blocked_ip(a.ip()) {
-            return Err(format!("refusing to stream to invalid address {}", a.ip()));
-        }
-    }
-    Ok(())
+    resolve_reachable(host, port, "stream").map(|_| ())
 }
 
 // Cap on pinned addresses: ureq's fixed 16-slot ResolvedSocketAddrs panics (out-of-bounds) on a
@@ -1767,26 +1717,17 @@ fn sse_leave(id: u64) {
 // RAII admission token for a counted connection slot: decrements its counter
 // on drop so the slot frees on any exit path (return, panic-unwind).
 // try_acquire returns None when the cap is already reached.
-struct ConnGuard(&'static AtomicUsize);
+pub(crate) struct ConnGuard(&'static AtomicUsize);
 
 impl ConnGuard {
-    fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<ConnGuard> {
-        // A CAS loop that only increments while under the cap, so the count can never
-        // exceed `max`.
-        let mut n = counter.load(Ordering::SeqCst);
-        while n < max {
-            match counter.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(ConnGuard(counter)),
-                Err(now) => n = now,
-            }
-        }
-        None
+    pub(crate) fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<ConnGuard> {
+        crate::server::webhook::try_acquire_slot(counter, max).then(|| ConnGuard(counter))
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        crate::server::webhook::release_slot(self.0);
     }
 }
 
