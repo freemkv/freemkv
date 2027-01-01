@@ -67,20 +67,26 @@ fn load_distinguishes_no_file_from_a_good_file_from_an_unreadable_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-// A file that is not valid UTF-8 is still the user's settings: it must be moved aside,
-// not left for the next `save()` to overwrite with defaults.
+// A file that cannot be read is still the user's settings: it must be moved aside, not left for
+// the next `save()` to overwrite with defaults. A directory stands for one the OS will not read.
 #[test]
-fn a_non_utf8_settings_file_is_preserved_not_overwritten() {
-    let dir = scratch("nonutf8");
+fn a_settings_file_that_cannot_be_read_is_preserved_not_overwritten() {
+    let dir = scratch("unread");
     let path = dir.join("gui-settings.json");
-    std::fs::write(&path, b"{\"dest_dir\":\"C:\\Users\\Jos\xe9\"}").unwrap();
-    let (_, outcome) = Settings::load_from(&path);
-    match outcome {
-        LoadOutcome::Unreadable { preserved, .. } => {
-            assert!(preserved.is_some(), "the file must be moved aside");
-            assert!(!path.exists());
+    for readable in [true, false] {
+        if readable {
+            std::fs::write(&path, b"{\"dest_dir\":\"C:\\Users\\Jos\xe9\"}").unwrap();
+        } else {
+            std::fs::create_dir(&path).unwrap();
         }
-        other => panic!("expected Unreadable, got {other:?}"),
+        let (_, outcome) = Settings::load_from(&path);
+        match outcome {
+            LoadOutcome::Unreadable { preserved, .. } => {
+                assert!(preserved.is_some(), "the file must be moved aside");
+                assert!(!path.exists());
+            }
+            other => panic!("expected Unreadable, got {other:?}"),
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

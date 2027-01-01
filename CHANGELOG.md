@@ -33,6 +33,7 @@
 - A rip stopped for too much unreadable data says how much was lost. (app only: the CLI and the server have their own summaries)
 - **`freemkv --help | head -1` and a file name that is not valid UTF-8 no longer end in a crash message:** the first just stops, the second is a normal error. (CLI only: the app and the server take no such arguments)
 - **`update-keys` refuses an argument it does not know.** A mistyped `--keydb` was ignored, and the download replaced the default keydb. (CLI only: the app and the server have their own key settings)
+- **A settings file that cannot be read is moved aside (`.json.bad`), whatever the cause,** where the next save could replace it. (app only: the CLI and the server do not use this file)
 
 ## [1.8.15] — 2026-12-30
 
