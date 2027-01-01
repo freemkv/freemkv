@@ -442,9 +442,7 @@ impl TitlesSource {
         }
 
         let txt = row.cell(&ident);
-        let numeric = crate::ui::tree_columns()
-            .iter()
-            .any(|c| c.id == ident && c.numeric);
+        let numeric = crate::ui::numeric_column(&ident);
         // A label draws its text at its top, so it sits centred in a row-high box, level with
         // the row's checkbox and disclosure triangle.
         let boxv = { NSView::initWithFrame(NSView::alloc(mtm), r(0.0, 0.0, 200.0, ROW_H)) };
@@ -668,9 +666,6 @@ struct Ivars {
     /// set. Sharing the list would make `read_prefs_form` persist a single
     /// language name over the user's comma-separated codes.
     pf_langs: RefCell<Vec<(String, Retained<NSPopUpButton>)>>,
-    /// An Eject button, were one built. macOS has none (Eject is a menu command), so
-    /// this stays empty; `View::eject_visible` is still read through it.
-    eject_btn: RefCell<Option<Retained<NSButton>>>,
     fmt_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     // The selection bar's three choosers, and the view they were last filled from.
     pick_titles: RefCell<Option<Retained<NSPopUpButton>>>,
@@ -1612,14 +1607,10 @@ impl Controller {
         // pages
         let iv = self.ivars();
         if let Some(head) = iv.empty_head.borrow().as_ref() {
-            head.setStringValue(&NSString::from_str(&crate::ui::empty_heading(
-                v.disc_present,
-            )));
+            tmdb::set_text(head, &crate::ui::empty_heading(v.disc_present));
         }
         if let Some(sub) = iv.empty_sub.borrow().as_ref() {
-            sub.setStringValue(&NSString::from_str(&crate::ui::empty_description(
-                v.disc_present,
-            )));
+            tmdb::set_text(sub, &crate::ui::empty_description(v.disc_present));
         }
         if let Some(open) = iv.empty_open_disc.borrow().as_ref() {
             open.setHidden(!v.home_drives.is_empty());
@@ -1679,18 +1670,14 @@ impl Controller {
             }
             *iv.home_sig.borrow_mut() = Some(home);
         }
-        {
-            if let Some(x) = iv.page_empty.borrow().as_ref() {
-                x.setHidden(v.page != Page::Empty);
-            }
-            if let Some(x) = iv.page_main.borrow().as_ref() {
-                x.setHidden(v.page != Page::Titles);
-            }
-            if let Some(x) = iv.page_prog.borrow().as_ref() {
-                x.setHidden(v.page != Page::Progress);
-            }
-            if let Some(x) = iv.page_result.borrow().as_ref() {
-                x.setHidden(v.page != Page::Result);
+        for (page, view) in [
+            (Page::Empty, &iv.page_empty),
+            (Page::Titles, &iv.page_main),
+            (Page::Progress, &iv.page_prog),
+            (Page::Result, &iv.page_result),
+        ] {
+            if let Some(x) = view.borrow().as_ref() {
+                x.setHidden(v.page != page);
             }
         }
 
@@ -1743,9 +1730,6 @@ impl Controller {
             if let Some(b) = iv.run_btn.borrow().as_ref() {
                 b.setEnabled(v.can_run);
             }
-            if let Some(b) = iv.eject_btn.borrow().as_ref() {
-                b.setHidden(!v.eject_visible);
-            }
         }
 
         // progress
@@ -1754,7 +1738,7 @@ impl Controller {
                 let f = iv.fields.borrow();
                 for (i, val) in info.iter().enumerate() {
                     if let Some(l) = f.get(i) {
-                        l.setStringValue(&NSString::from_str(val));
+                        tmdb::set_text(l, val);
                     }
                 }
             }
@@ -1764,26 +1748,20 @@ impl Controller {
             if let Some(b) = iv.bar_all.borrow().as_ref() {
                 set_bar(b, v.bar_overall);
             }
-            if let Some(l) = iv.lbl_cur.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.caption_current));
-            }
-            if let Some(l) = iv.lbl_all.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.caption_overall));
-            }
-            if let Some(l) = iv.lbl_saving_cur.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.saving_current));
-            }
-            if let Some(l) = iv.lbl_saving_all.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.saving_overall));
-            }
             for x in iv.bar2_row.borrow().iter() {
                 x.setHidden(!v.show_overall_bar);
             }
-            if let Some(l) = iv.result_line.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.result_summary));
-            }
-            if let Some(h) = iv.result_head.borrow().as_ref() {
-                h.setStringValue(&NSString::from_str(&v.result_heading));
+            for (label, text) in [
+                (&iv.lbl_cur, &v.caption_current),
+                (&iv.lbl_all, &v.caption_overall),
+                (&iv.lbl_saving_cur, &v.saving_current),
+                (&iv.lbl_saving_all, &v.saving_overall),
+                (&iv.result_line, &v.result_summary),
+                (&iv.result_head, &v.result_heading),
+            ] {
+                if let Some(l) = label.borrow().as_ref() {
+                    tmdb::set_text(l, text);
+                }
             }
         }
 
@@ -2146,7 +2124,7 @@ impl Controller {
         // finds them equal, skips `apply`, and the disc comes back empty.
         self.ivars().tree_sig.set(None);
         *self.ivars().home_sig.borrow_mut() = None;
-        // Same for the log: the new text view holds only the build-time line.
+        // Same for the log: the new text view is empty.
         *self.ivars().log_shown.borrow_mut() = None;
         self.ivars().log_lens.borrow_mut().clear();
 
@@ -3189,112 +3167,63 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
         padd(&g);
 
         let bar_y = gy - 54.0;
-        let c1 = text(
-            mtm,
-            "Saving to MKV file",
-            r(PAD, bar_y + 20.0, 300.0, 14.0),
-            false,
-            false,
-        );
-        c1.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        padd(&c1);
-        let l1 = text(
-            mtm,
-            "Elapsed: 0:00:00 / Remaining : 0:00:00",
-            r(W - 330.0, bar_y + 20.0, 320.0, 15.0),
-            true,
-            false,
-        );
-        // Monospaced digits: the Elapsed/Remaining/% caption must not shift as
-        // its digits change width (a plain proportional font jumps every tick).
-        let cap_font =
-            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular) };
-        l1.setFont(Some(&cap_font));
-        mask(
-            &l1,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin,
-        );
-        padd(&l1);
-        let p1 = {
-            NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
-                r(PAD, bar_y, W - PAD * 2.0, 20.0),
-            )
+        // One bar with its two captions: what is being written, and the times.
+        let mk_bar = |caption: &str, caption_w: f64, y: f64| {
+            let saving = text(
+                mtm,
+                caption,
+                r(PAD, y + 20.0, caption_w, 14.0),
+                false,
+                false,
+            );
+            saving.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            padd(&saving);
+            let times = text(
+                mtm,
+                "Elapsed: 0:00:00 / Remaining : 0:00:00",
+                r(W - 330.0, y + 20.0, 320.0, 15.0),
+                true,
+                false,
+            );
+            // Monospaced digits: the Elapsed/Remaining/% caption must not shift as
+            // its digits change width (a plain proportional font jumps every tick).
+            let cap_font = unsafe {
+                NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular)
+            };
+            times.setFont(Some(&cap_font));
+            mask(
+                &times,
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin,
+            );
+            padd(&times);
+            let bar = {
+                NSProgressIndicator::initWithFrame(
+                    NSProgressIndicator::alloc(mtm),
+                    r(PAD, y, W - PAD * 2.0, 20.0),
+                )
+            };
+            unsafe {
+                bar.setStyle(objc2_app_kit::NSProgressIndicatorStyle::Bar);
+                bar.setIndeterminate(false);
+                bar.setControlSize(objc2_app_kit::NSControlSize::Regular);
+                bar.setMinValue(0.0);
+                bar.setMaxValue(100.0);
+                bar.setDoubleValue(0.0);
+                bar.setUsesThreadedAnimation(false);
+                bar.startAnimation(None);
+            }
+            mask(
+                &bar,
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+            padd(&bar);
+            (saving, times, bar)
         };
-        unsafe {
-            p1.setStyle(objc2_app_kit::NSProgressIndicatorStyle::Bar);
-            p1.setIndeterminate(false);
-            p1.setControlSize(objc2_app_kit::NSControlSize::Regular);
-            p1.setMinValue(0.0);
-            p1.setMaxValue(100.0);
-            p1.setDoubleValue(0.0);
-            p1.setUsesThreadedAnimation(false);
-            p1.startAnimation(None);
+        let (c1, l1, p1) = mk_bar("Saving to MKV file", 300.0, bar_y);
+        let (c2, l2, p2) = mk_bar("Saving all titles to MKV files", 320.0, bar_y - 46.0);
+        for v in [&*p2 as &NSView, &c2, &l2] {
+            c.ivars().bar2_row.borrow_mut().push(v.retain());
         }
-        mask(
-            &p1,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
-        );
-        padd(&p1);
-
-        let bar2_y = bar_y - 46.0;
-        let c2 = text(
-            mtm,
-            "Saving all titles to MKV files",
-            r(PAD, bar2_y + 20.0, 320.0, 14.0),
-            false,
-            false,
-        );
-        c2.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        padd(&c2);
-        let l2 = text(
-            mtm,
-            "Elapsed: 0:00:00 / Remaining : 0:00:00",
-            r(W - 330.0, bar2_y + 20.0, 320.0, 15.0),
-            true,
-            false,
-        );
-        let cap_font2 =
-            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular) };
-        l2.setFont(Some(&cap_font2));
-        mask(
-            &l2,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin,
-        );
-        padd(&l2);
-        let p2 = {
-            NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
-                r(PAD, bar2_y, W - PAD * 2.0, 20.0),
-            )
-        };
-        unsafe {
-            p2.setStyle(objc2_app_kit::NSProgressIndicatorStyle::Bar);
-            p2.setIndeterminate(false);
-            p2.setControlSize(objc2_app_kit::NSControlSize::Regular);
-            p2.setMinValue(0.0);
-            p2.setMaxValue(100.0);
-            p2.setDoubleValue(0.0);
-            p2.setUsesThreadedAnimation(false);
-            p2.startAnimation(None);
-        }
-        mask(
-            &p2,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
-        );
-        padd(&p2);
-        c.ivars()
-            .bar2_row
-            .borrow_mut()
-            .push(unsafe { Retained::cast_unchecked::<NSView>(p2.clone()) });
-        c.ivars()
-            .bar2_row
-            .borrow_mut()
-            .push(unsafe { Retained::cast_unchecked::<NSView>(c2.clone()) });
-        c.ivars()
-            .bar2_row
-            .borrow_mut()
-            .push(unsafe { Retained::cast_unchecked::<NSView>(l2.clone()) });
         let cancel = btn(
             mtm,
             &crate::strings::get("gui.btn.cancel"),
@@ -3327,8 +3256,6 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     };
     let tv =
         { NSTextView::initWithFrame(NSTextView::alloc(mtm), r(0.0, 0.0, W - PAD * 2.0, LOG_H)) };
-    let ready_line =
-        crate::strings::fmt("gui.log.ready", &[("version", env!("CARGO_PKG_VERSION"))]);
     {
         tv.setEditable(false);
         // Read-only but selectable: the log is the thing users paste into bug
@@ -3336,7 +3263,6 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
         tv.setSelectable(true);
         tv.setFont(Some(&NSFont::userFixedPitchFontOfSize(11.0).unwrap()));
     }
-    log_append(&tv, &ready_line, 2);
     {
         logscroll.setDocumentView(Some(&tv));
         logscroll.setHasVerticalScroller(true);

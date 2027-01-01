@@ -6115,13 +6115,18 @@ pub struct Column {
     pub min: f64,
 }
 
+/// Whether column `id` is right-aligned: the lengths and sizes.
+pub fn numeric_column(id: &str) -> bool {
+    matches!(id, "length" | "size")
+}
+
 /// The title tree's columns, the same on every shell.
 pub fn tree_columns() -> Vec<Column> {
-    let col = |id, title: String, width, min, numeric, flex| Column {
+    let col = |id, title: String, width, min, flex| Column {
         id,
         title,
         width,
-        numeric,
+        numeric: numeric_column(id),
         flex,
         min,
     };
@@ -6132,14 +6137,12 @@ pub fn tree_columns() -> Vec<Column> {
             190.0,
             110.0,
             false,
-            false,
         ),
         col(
             "lang",
             crate::strings::get_or("gui.col.lang", "Language"),
             76.0,
             76.0,
-            false,
             false,
         ),
         col(
@@ -6148,14 +6151,12 @@ pub fn tree_columns() -> Vec<Column> {
             260.0,
             150.0,
             false,
-            false,
         ),
         col(
             "notes",
             crate::strings::get_or("gui.col.notes", "Notes"),
             240.0,
             120.0,
-            false,
             true,
         ),
         col(
@@ -6163,7 +6164,6 @@ pub fn tree_columns() -> Vec<Column> {
             crate::strings::get_or("gui.col.duration", "Length"),
             66.0,
             66.0,
-            true,
             false,
         ),
         col(
@@ -6171,7 +6171,6 @@ pub fn tree_columns() -> Vec<Column> {
             crate::strings::get_or("gui.col.size", "Size"),
             66.0,
             66.0,
-            true,
             false,
         ),
     ]
@@ -6594,6 +6593,8 @@ pub struct View {
     pub result_summary: String,
     /// Heading for the result page — never "Finished" after a cancel.
     pub result_heading: String,
+    // macOS has no Eject button, only the menu command.
+    #[allow(dead_code)]
     pub eject_visible: bool,
     /// The Settings ▸ Keys note while it reports an update; `None` shows the
     /// keydb's status.
