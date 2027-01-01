@@ -31,6 +31,7 @@ points at the newest release.
 | Linux x86_64 | `freemkv-amd64.deb`, `freemkv-x86_64-linux.AppImage`, `freemkv-x86_64-linux.flatpak`, `freemkv-amd64.snap` | `freemkv-cli-amd64.deb`, `freemkv-cli-x86_64-linux` |
 | Linux arm64 (Raspberry Pi OS 64-bit) | `freemkv-arm64.deb`, `freemkv-aarch64-linux.AppImage` | `freemkv-cli-arm64.deb`, `freemkv-cli-aarch64-linux` |
 | Linux armv7 (Raspberry Pi OS 32-bit) | — | `freemkv-cli-armhf.deb`, `freemkv-cli-armv7-linux` |
+| FreeBSD 15 x86_64 (experimental) | — | `freemkv-cli-x86_64-freebsd` |
 | Server (Docker) | `ghcr.io/freemkv/freemkv-library` for linux/amd64, linux/arm64 and linux/arm/v7 | |
 
 The Linux CLI binaries are static (musl) and need no shared libraries. There
@@ -250,6 +251,43 @@ sudo usermod -aG cdrom "$USER"
 
 If your distro doesn't grant the `cdrom` group access to the SCSI generic
 node, install a udev rule (see autorip's INSTALL.md for the rule text).
+
+## FreeBSD (experimental)
+
+The command line only, for FreeBSD 15.1 or later on x86_64. It is new and **not yet tried on a
+real drive**: CI builds it and copies a disc image from a virtual CD drive. Drive unlocking, AACS
+and USB enclosures are untested there. Please report how your drive does.
+
+```sh
+ASSET=freemkv-cli-x86_64-freebsd
+fetch "https://github.com/freemkv/freemkv/releases/latest/download/${ASSET}"
+fetch "https://github.com/freemkv/freemkv/releases/latest/download/${ASSET}.sha256"
+sha256sum -c "${ASSET}.sha256"
+sudo install -m 755 "${ASSET}" /usr/local/bin/freemkv
+freemkv --version
+```
+
+It needs nothing but the base system. To build it yourself: `pkg install rust git`, then
+`cargo build --release`.
+
+freemkv reads the drive through its `pass` device (`disc:///dev/cd0` works too), which only root
+may open. To let a normal user in, add to `/etc/devfs.rules`:
+
+```
+[localrules=10]
+add path 'pass*' mode 0660 group operator
+```
+
+Then turn the rule on, join the group, and log out and back in:
+
+```sh
+sudo sysrc devfs_system_ruleset=localrules
+sudo service devfs restart
+sudo pw groupmod operator -m "$USER"
+```
+
+The rule covers the `pass` devices of hard disks too, so allow only users you trust with the
+whole machine. `/dev/cd*` and `/dev/xpt0` need no rule.
 
 ## Using it
 

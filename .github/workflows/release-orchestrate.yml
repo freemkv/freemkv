@@ -2139,9 +2139,12 @@ jobs:
               done
             done
 
-            # Not on the download page yet and built after the tag, so a missing
-            # snap warns instead of failing a release whose tags are already public.
-            local freemkv_optional=(freemkv-amd64.snap freemkv-amd64.snap.sha256)
+            # A missing one warns instead of failing a release whose tags are already
+            # public: the snap is not on the download page yet, FreeBSD is experimental.
+            local freemkv_optional=(
+              freemkv-amd64.snap freemkv-amd64.snap.sha256
+              freemkv-cli-x86_64-freebsd freemkv-cli-x86_64-freebsd.sha256
+            )
             if ! $DRY_RUN; then
               names=$(gh release view "v$VERSION" --repo "$GIT_ORG/freemkv" \
                         --json assets --jq '.assets[].name' 2>/dev/null || true)

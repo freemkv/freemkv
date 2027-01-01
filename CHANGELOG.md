@@ -6,6 +6,7 @@
 
 - **The online key service can supply the host certificate** that a drive needs to open a Blu-ray or UHD when its firmware is not unlocked. It is asked only when the keydb has no certificate that works, or is not used. A key service without certificates changes nothing. (CLI, app, server)
 - `freemkv info -v` takes `--key-url` and `--key-auth`, as a rip does. (CLI only: the app and the server have their own settings)
+- **FreeBSD: a command-line build for FreeBSD 15 on x86_64**, `freemkv-cli-x86_64-freebsd` (#144). It reads drives through CAM, as `disc://` or `disc:///dev/cd0`. New, and not yet tried on a real drive. INSTALL.md tells how to let a normal user open the drive. (CLI only: there is no FreeBSD app or server)
 
 ### Changed
 
