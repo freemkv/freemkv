@@ -366,5 +366,7 @@ fn ejects_and_the_media_check_touch_no_real_drive() {
     let said = lines(&st);
     assert_eq!(said.len(), 3, "{said:?}");
     assert!(said[2].starts_with("eject failed: "), "{said:?}");
-    assert_ne!(registry_disc_present(SRC), Some(true));
+    // A name no test opens: on macOS a drive being opened may have a disc, and tests run together.
+    let never_opened = "disc:///dev/fmkv-cov2-never-opened";
+    assert_ne!(registry_disc_present(never_opened), Some(true));
 }

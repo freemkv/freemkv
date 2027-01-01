@@ -256,7 +256,7 @@ fn whole_iso_selection_exemption_preserves_key_deferral_and_whole_disc_loss_gate
             .failure_reason
             .as_deref()
             .unwrap_or("")
-            .contains("disc loss"),
+            .contains("1 sectors of the disc could not be read"),
         "{:?}",
         outcome.failure_reason
     );

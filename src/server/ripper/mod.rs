@@ -5305,7 +5305,7 @@ fn rip_disc_inner(
             );
             crate::server::log::device_log(device, &format!("{reason}. A loss is a loss."));
             let staging_path = std::path::Path::new(&staging);
-            staging::mutate_state_if_present(staging_path, &stamp_handoff);
+            staging::mutate_state_if_present(staging_path, stamp_handoff);
             record_rip_loss_abort(device, staging_path, &reason);
             update_state_with(device, |s| {
                 s.status = "error".to_string();
@@ -5346,8 +5346,7 @@ fn rip_disc_inner(
             // crash barrier, so a crash can't leave a dir without a hand-off.
             // Carries mover metadata + season/tmdb_id/disc.
             let staging_disc_path = std::path::Path::new(&staging);
-            if let Err(e) =
-                staging::mark_handoff(staging_disc_path, title_confident, &stamp_handoff)
+            if let Err(e) = staging::mark_handoff(staging_disc_path, title_confident, stamp_handoff)
             {
                 // The MKV is staged, but the mover keys off this marker — without
                 // it the file sits forever with no signal. Surface staged-but-unqueued.

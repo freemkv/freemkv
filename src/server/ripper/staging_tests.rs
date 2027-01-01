@@ -2774,7 +2774,7 @@ fn startup_removes_an_interrupted_prunes_leftovers_from_unheld_jobs() {
     for name in ["Heat", "Held"] {
         let dir = root.join(name);
         fs::create_dir_all(&dir).unwrap();
-        try_write_state(&dir, &DiscState::new(StagingState::Stopped)).unwrap();
+        try_write_state(&dir, &DiscState::new(StagingState::Done)).unwrap();
         let iso = dir.join(format!("{name}.iso"));
         let map = dir.join(format!("{name}.iso.mapfile"));
         fs::write(&iso, b"image").unwrap();
