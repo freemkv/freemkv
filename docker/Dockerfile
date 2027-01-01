@@ -19,7 +19,7 @@ ARG TARGETARCH
 # amd64 and arm64 build natively in the official Rust image (CI builds arm64 on
 # an arm64 runner). Must be >= Cargo.toml's `rust-version` (1.98.1). An older
 # image fails resolution outright with an MSRV error.
-FROM rust:1.100.0-alpine@sha256:8d0e82abfdf9a38071e07cabc5afba4ddbe077631a80e4e742a760c38beadc33 AS build-native
+FROM rust:1.101.0-alpine@sha256:8d4d01b8a90fa378730b35ca7a07c6dae02c95a3b4ca5e4905807206f26ae997 AS build-native
 # musl-dev + gcc + make + cmake for mimalloc-sys C build; git for the sibling
 # clones of a SIBLING_REF build.
 RUN apk add --no-cache musl-dev gcc make cmake git
@@ -63,7 +63,7 @@ FROM build-${TARGETARCH} AS builder
 # Harvest stage — pull mount.nfs4 + its deps + busybox-static + applet
 # symlinks from an alpine image so the FROM scratch final has a working
 # shell for operator triage and a working in-container NFS mount.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS harvest
+FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS harvest
 # Every library mount.nfs4 links, wherever this Alpine keeps it: 3.24 moved some from /lib to /usr/lib.
 RUN apk add --no-cache nfs-utils busybox-static \
  && mkdir -p /out/sbin /out/lib /out/usr/lib /out/bin /out/etc /out/usr/local/bin \
