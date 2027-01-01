@@ -37,7 +37,7 @@
 - **After a move to a monitor with another scale,** the open Format and Titles lists are wide enough for their entries, and the icon in the title bar is sharp. (app only: the Windows interface)
 - **The tick boxes of the title list** follow every click of a quick double click, and the Space key. A second quick click was ignored, which left a title ticked or unticked against the choice. (app only: the Windows interface; macOS and Linux already did)
 - **Text selected in the log stays selected** when the log drops its oldest lines during a long rip. (app only: the Windows interface; macOS already did)
-- **A title whose mux ended unfinished without a Stop** is reported as failed (E9078) and its broken file is removed. It was kept and called cancelled. (app only: the CLI leaves the file, the server already did)
+- **A title whose mux ended unfinished without a Stop** is reported as failed. It was called cancelled. The app removes the broken file (E9078), the command line leaves it. (CLI, app only: the server already did)
 - **The summary of a rip says when titles lost data,** and names a disc that changed during the rip; only the log did. (app only: the CLI and the server have their own summaries)
 - **A drive that stops answering during a multi-pass rip** ends it with an error that says to power-cycle the drive and run again. The image and its mapfile are kept. It was reported as a finished rip, or its titles were made from the half-read image. (app only: the CLI and the server have their own verdicts)
 - **Stop ends the scan of a disc image,** when it is opened as well as at the start of a rip. (app only: it is the app's Stop button)
