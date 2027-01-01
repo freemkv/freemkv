@@ -2915,6 +2915,26 @@ impl Shell {
             Ok(())
         });
 
+        // Shutdown and sign-out ask too: a rip holds them up, and Windows shows the reason
+        // with its own "anyway". Then the rip stops as it does after File > Exit.
+        let me = self.clone();
+        self.wnd.on().wm(co::WM::QUERYENDSESSION, move |_| {
+            let ripping = me.app.borrow().running();
+            if ripping {
+                let why = crate::strings::get("gui.alert.rip_title");
+                let _ = me.wnd.hwnd().ShutdownBlockReasonCreate(&why);
+            }
+            Ok(isize::from(!ripping))
+        });
+        let me = self.clone();
+        self.wnd.on().wm_end_session(move |p| {
+            let _ = me.wnd.hwnd().ShutdownBlockReasonDestroy();
+            if p.is_session_being_ended {
+                me.app_mut(|a| a.confirm_quit());
+            }
+            Ok(())
+        });
+
         // The poller: a rip, and the core's background work.
         let me = self.clone();
         self.wnd.on().wm_timer(TIMER_TICK, move || {

@@ -591,6 +591,19 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
     );
     sh.prefs.hide();
 
+    // A rip, and only a rip, holds up a shutdown.
+    let may_end = || unsafe {
+        sh.wnd.hwnd().SendMessage(msg::Wm {
+            msg_id: co::WM::QUERYENDSESSION,
+            wparam: 0,
+            lparam: 0,
+        }) != 0
+    };
+    check("an-idle-app-lets-the-session-end", may_end());
+    sh.app_mut(|a| crate::gui_gate::show_rip(a, crate::gui_gate::Rip::Single));
+    check("a-rip-holds-the-session", !may_end());
+    sh.app_mut(|a| crate::gui_gate::end_rip(a, Page::Titles));
+
     out
 }
 
