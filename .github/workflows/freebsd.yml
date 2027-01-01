@@ -45,13 +45,7 @@ jobs:
           BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
           set -euo pipefail
-          for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
-            url="https://github.com/freemkv/$repo.git"
-            ref=dev
-            if git ls-remote --exit-code --heads "$url" "refs/heads/$BRANCH" >/dev/null; then ref=$BRANCH; fi
-            echo "$repo: $ref"
-            git clone -q --depth 1 --branch "$ref" "$url" "siblings/$repo"
-          done
+          OR_DEV=1 bash .github/scripts/clone-siblings.sh siblings "$BRANCH"
           mkdir -p .cargo
           {
             echo '[patch.crates-io]'

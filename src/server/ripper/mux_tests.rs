@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Duration;
 
 // The stall clock counts monotonic time since the last activity: a wall-clock step in
 // the frame stamp is activity (never a stall), and only a frozen stamp + byte count stalls.

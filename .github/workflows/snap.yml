@@ -104,9 +104,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$BUILD_REF" = qa ]; then ref=qa; else ref=dev; fi
-          for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
-            git clone --depth 1 --branch "$ref" "https://github.com/freemkv/$repo.git" "siblings/$repo"
-          done
+          bash .github/scripts/clone-siblings.sh siblings "$ref"
           mkdir -p .cargo
           {
             echo '[patch.crates-io]'
@@ -308,9 +306,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$BUILD_REF" = qa ]; then ref=qa; else ref=dev; fi
-          for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
-            git clone --depth 1 --branch "$ref" "https://github.com/freemkv/$repo.git" "siblings/$repo"
-          done
+          bash .github/scripts/clone-siblings.sh siblings "$ref"
           mkdir -p .cargo
           {
             echo '[patch.crates-io]'

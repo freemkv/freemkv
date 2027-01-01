@@ -1133,7 +1133,7 @@ fn refresh_keydb_honours_the_limit_its_caller_passes() {
 #[test]
 fn each_caller_passes_its_own_keydb_budget() {
     let daemon = include_str!("daemon.rs");
-    assert!(daemon.contains("refresh_keydb(cfg, url, crate::server::web::KEYDB_TRANSFER_BUDGET)"));
+    assert!(daemon.contains("refresh_keydb(cfg, &url, web::KEYDB_TRANSFER_BUDGET)"));
     let web = include_str!("web.rs");
     assert!(web.contains("refresh_keydb(cfg, &keydb_url, KEYDB_FETCH_TIMEOUT)"));
 }

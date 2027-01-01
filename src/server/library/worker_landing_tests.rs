@@ -1003,8 +1003,8 @@ fn linked_landing_failure_reenqueue_recovers_after_source_change_without_remux()
 }
 
 // A mux that finished but lost bytes of its source.
-fn lose(sink: &dyn Sink) {
-    let outcome = libfreemkv::MuxOutcome {
+fn lossy() -> libfreemkv::MuxOutcome {
+    libfreemkv::MuxOutcome {
         halted: false,
         completed: true,
         output_opened: true,
@@ -1013,11 +1013,14 @@ fn lose(sink: &dyn Sink) {
         lost_bytes: 4096,
         streams: 1,
         undelivered_streams: Vec::new(),
-    };
+    }
+}
+
+fn lose(sink: &dyn Sink) {
     sink.event(&Event::TitleDone {
         idx: 0,
         dest: "mkv:///elsewhere.mkv",
-        result: Ok(&outcome),
+        result: Ok(&lossy()),
     });
 }
 
@@ -1042,7 +1045,9 @@ fn a_remux_with_loss_replaces_an_mkv_only_on_the_users_say_and_reports_the_loss(
                     None if staged => {
                         execute_staged(request, &sink, &stage, ordinal, |local, s| {
                             lose(s);
-                            engine_into_stage(local, s)
+                            let mut report = engine_into_stage(local, s)?;
+                            report.outcome = lossy();
+                            Ok(report)
                         })
                     }
                     None => {
