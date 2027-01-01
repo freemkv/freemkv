@@ -383,16 +383,24 @@ pub fn system_locale_code() -> Option<String> {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetUserDefaultLocaleName(name: *mut u16, size: i32) -> i32;
+        fn GetUserPreferredUILanguages(
+            flags: u32,
+            count: *mut u32,
+            names: *mut u16,
+            len: *mut u32,
+        ) -> i32;
     }
-    // LOCALE_NAME_MAX_LENGTH is 85.
-    let mut buf = [0u16; 85];
-    let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-    if n <= 1 {
-        return None;
-    }
-    // The count includes the terminating NUL.
-    Some(String::from_utf16_lossy(&buf[..(n as usize - 1)]))
+    const MUI_LANGUAGE_NAME: u32 = 0x8;
+    let (mut count, mut len) = (0u32, 0u32);
+    // The first call answers the length; the list is NUL-separated, the preferred one first.
+    let mut read = |names: *mut u16, len: &mut u32| unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names, len) != 0
+    };
+    read(std::ptr::null_mut(), &mut len).then_some(())?;
+    let mut names = vec![0u16; len as usize];
+    read(names.as_mut_ptr(), &mut len).then_some(())?;
+    let first = names.split(|&c| c == 0).next()?;
+    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
 }
 
 // ── window icon ───────────────────────────────────────────────────────────

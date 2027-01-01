@@ -817,3 +817,9 @@ fn explorer_opens_a_folder_itself_and_highlights_a_file() {
         "/select,\"D:\\Movies\\log.txt\""
     );
 }
+
+#[test]
+fn auto_reads_one_display_language() {
+    let tag = system_locale_code().expect("Windows always has a display language");
+    assert!(!tag.is_empty() && !tag.contains('\0'), "{tag:?}");
+}
