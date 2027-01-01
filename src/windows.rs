@@ -713,7 +713,7 @@ impl Shell {
 
     fn open_selected_home_drive(&self) {
         if let Some(index) = self.selected_home_drive() {
-            self.perform(self.app_mut(|a| a.open_home_drive(index)));
+            self.apply(|a| a.open_home_drive(index));
         }
     }
     fn new() -> Self {
@@ -1753,6 +1753,12 @@ impl Shell {
         r
     }
 
+    // Change the core model and carry out what it answers; `perform` repaints at its end.
+    fn apply(&self, f: impl FnOnce(&mut App) -> Vec<Effect>) {
+        let effects = f(&mut self.app.borrow_mut());
+        self.perform(effects);
+    }
+
     // Whether the app may close now; the core decides whether to ask. Shared by
     // the window's X and File > Exit — one question, one place.
     fn may_quit(&self) -> bool {
@@ -1803,8 +1809,7 @@ impl Shell {
         }
         // The form is refilled below: what was changed in it so far is kept first.
         self.prefs.commit(self, lay::FormCommit::FocusLost);
-        let effects = self.app_mut(|a| a.enable_debug_log());
-        self.perform(effects);
+        self.apply(|a| a.enable_debug_log());
         if in_settings {
             let form = self.app.borrow().settings_form().clone();
             self.prefs.populate(&form);
@@ -1814,8 +1819,7 @@ impl Shell {
     /// The shell's entire job: hand the command to the core, perform the
     /// platform effects it asks for, redraw. No decisions here.
     fn act(&self, cmd: Cmd) {
-        let effects = self.app_mut(|a| a.dispatch(cmd));
-        self.perform(effects);
+        self.apply(|a| a.dispatch(cmd));
     }
 
     /// Apply a fully-decided `View` to the widgets. The ONLY place the shell
@@ -2165,8 +2169,7 @@ impl Shell {
             .zip(at)
             .and_then(|(v, i)| v.title_choice(i as usize));
         if let Some(mode) = mode {
-            let fx = self.app_mut(|a| a.pick_titles(mode));
-            self.perform(fx);
+            self.apply(|a| a.pick_titles(mode));
         }
     }
 
@@ -2186,8 +2189,7 @@ impl Shell {
             .as_ref()
             .and_then(|v| v.audio_choice(tag));
         if let Some(code) = choice {
-            let fx = self.app_mut(|a| a.pick_audio(code.as_deref()));
-            self.perform(fx);
+            self.apply(|a| a.pick_audio(code.as_deref()));
         }
     }
 
@@ -2207,8 +2209,7 @@ impl Shell {
             .as_ref()
             .and_then(|v| v.subs_choice(tag));
         if let Some(choice) = choice {
-            let fx = self.app_mut(|a| a.pick_subtitles(choice));
-            self.perform(fx);
+            self.apply(|a| a.pick_subtitles(choice));
         }
     }
 
@@ -2487,8 +2488,7 @@ impl Shell {
                         false => "gui.panel.source_msg",
                     });
                     if let Some(p) = self.pick(self.wnd.hwnd(), folder, &title, !folder) {
-                        let fx = self.app_mut(|a| a.open_async(&p));
-                        self.perform(fx);
+                        self.apply(|a| a.open_async(&p));
                     }
                 }
                 Effect::PickOutputDir => {
@@ -2660,8 +2660,8 @@ impl Shell {
         self.wnd.on().wm_timer(TIMER_LAUNCH_PROBE, move || {
             let _ = me.wnd.hwnd().KillTimer(TIMER_LAUNCH_PROBE);
             match crate::app_entry::launch_source() {
-                Some(src) => me.perform(me.app_mut(|a| a.open_async(src))),
-                None => me.perform(me.app_mut(|a| a.discover_home())),
+                Some(src) => me.apply(|a| a.open_async(src)),
+                None => me.apply(|a| a.discover_home()),
             }
             Ok(())
         });
@@ -2730,7 +2730,7 @@ impl Shell {
                 .and_then(|mut names| names.next().transpose());
             match first {
                 // Whether it can be opened is the core's to find out: its share may be stalled.
-                Ok(Some(path)) => me.perform(me.app_mut(|a| a.open_dropped(&path))),
+                Ok(Some(path)) => me.apply(|a| a.open_dropped(&path)),
                 Ok(None) => {}
                 Err(e) => me.notice(
                     "gui.log.drop_unreadable",
@@ -2785,16 +2785,20 @@ impl Shell {
         });
 
         // ── controls ──
-        let me = self.clone();
-        self.btn_open.on().bn_clicked(move || {
-            me.act(Cmd::Open);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_open_folder.on().bn_clicked(move || {
-            me.act(Cmd::OpenFolder);
-            Ok(())
-        });
+        for (button, cmd) in [
+            (&self.btn_open, Cmd::Open),
+            (&self.btn_open_folder, Cmd::OpenFolder),
+            (&self.btn_browse, Cmd::SetOutput),
+            (&self.btn_run, Cmd::Run),
+            (&self.btn_cancel, Cmd::Cancel),
+            (&self.btn_eject, Cmd::Eject),
+        ] {
+            let me = self.clone();
+            button.on().bn_clicked(move || {
+                me.act(cmd.clone());
+                Ok(())
+            });
+        }
         // The empty page's "Open disc" — the SAME method File ▸ Open disc
         // runs, so the two entry points cannot behave differently.
         let me = self.clone();
@@ -2820,29 +2824,8 @@ impl Shell {
         let me = self.clone();
         self.home_prefer.on().bn_clicked(move || {
             if let Some(index) = me.selected_home_drive() {
-                let fx = me.app_mut(|a| a.prefer_home_drive(index));
-                me.perform(fx);
+                me.apply(|a| a.prefer_home_drive(index));
             }
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_browse.on().bn_clicked(move || {
-            me.act(Cmd::SetOutput);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_run.on().bn_clicked(move || {
-            me.act(Cmd::Run);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_cancel.on().bn_clicked(move || {
-            me.act(Cmd::Cancel);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_eject.on().bn_clicked(move || {
-            me.act(Cmd::Eject);
             Ok(())
         });
         let me = self.clone();
@@ -2853,8 +2836,7 @@ impl Shell {
         });
         let me = self.clone();
         self.btn_done.on().bn_clicked(move || {
-            let fx = me.app_mut(|a| a.dismiss_result());
-            me.perform(fx);
+            me.apply(|a| a.dismiss_result());
             Ok(())
         });
 
@@ -2913,8 +2895,7 @@ impl Shell {
             edit.on().en_change(move || {
                 let t = edit2.text().unwrap_or_default();
                 if me.app.borrow().details.get(field) != t {
-                    let fx = me.app_mut(|a| a.set_detail(field, &t));
-                    me.perform(fx);
+                    me.apply(|a| a.set_detail(field, &t));
                 }
                 Ok(())
             });
@@ -2922,8 +2903,7 @@ impl Shell {
         let me = self.clone();
         self.cmb_details_kind.on().cbn_sel_change(move || {
             if let Some(at) = me.cmb_details_kind.items().selected_index() {
-                let fx = me.app_mut(|a| a.set_detail_kind(at as usize));
-                me.perform(fx);
+                me.apply(|a| a.set_detail_kind(at as usize));
             }
             Ok(())
         });
@@ -3083,8 +3063,7 @@ impl Shell {
 
     // Open the disc in the drive; which drive and what to log is the core's.
     fn open_disc(&self) {
-        let fx = self.app_mut(|a| a.open_disc());
-        self.perform(fx);
+        self.apply(|a| a.open_disc());
     }
 }
 
@@ -4382,57 +4361,40 @@ impl Shell {
                 let _ = old.DestroyMenu();
             }
         }
-        let _ = self
-            .lbl_empty_head
-            .hwnd()
-            .SetWindowText(&g("gui.page.empty_title"));
-        let _ = self
-            .lbl_empty_sub
-            .hwnd()
-            .SetWindowText(&g("gui.page.empty_subtitle"));
-        let _ = self
-            .btn_open_disc
-            .hwnd()
-            .SetWindowText(&g("gui.btn.open_disc"));
-        let _ = self.btn_open.hwnd().SetWindowText(&g("gui.btn.open_file"));
-        let _ = self
-            .btn_open_folder
-            .hwnd()
-            .SetWindowText(&crate::strings::get_or(
-                "gui.btn.open_folder",
-                "Open folder…",
-            ));
-        let _ = self
-            .home_open
-            .hwnd()
-            .SetWindowText(&crate::strings::get_or("gui.home.open", "Open"));
-        let _ = self
-            .home_prefer
-            .hwnd()
-            .SetWindowText(&crate::strings::get_or(
-                "gui.home.use_startup",
-                "Use at startup",
-            ));
-        let _ = self.lbl_out.hwnd().SetWindowText(&g("gui.group.output"));
+        for (control, text) in [
+            (self.lbl_empty_head.hwnd(), g("gui.page.empty_title")),
+            (self.lbl_empty_sub.hwnd(), g("gui.page.empty_subtitle")),
+            (self.btn_open_disc.hwnd(), g("gui.btn.open_disc")),
+            (self.btn_open.hwnd(), g("gui.btn.open_file")),
+            (
+                self.btn_open_folder.hwnd(),
+                crate::strings::get_or("gui.btn.open_folder", "Open folder…"),
+            ),
+            (
+                self.home_open.hwnd(),
+                crate::strings::get_or("gui.home.open", "Open"),
+            ),
+            (
+                self.home_prefer.hwnd(),
+                crate::strings::get_or("gui.home.use_startup", "Use at startup"),
+            ),
+            (self.lbl_out.hwnd(), g("gui.group.output")),
+            (self.grp_prog.hwnd(), g("gui.group.information")),
+            (self.btn_browse.hwnd(), g("gui.btn.browse")),
+            (self.btn_run.hwnd(), g("gui.btn.run_now")),
+            (self.btn_eject.hwnd(), g("gui.menu.eject")),
+            (self.btn_cancel.hwnd(), g("gui.btn.cancel")),
+            (self.btn_reveal.hwnd(), g("gui.btn.show_explorer")),
+            (self.btn_done.hwnd(), g("gui.btn.done")),
+        ] {
+            let _ = control.SetWindowText(&text);
+        }
         for (l, text) in self.lbl_pick.iter().zip(crate::ui::pick_labels()) {
             let _ = l.hwnd().SetWindowText(&format!("{text}:"));
         }
         for (l, text) in self.lbl_details.iter().zip(crate::ui::details_labels()) {
             let _ = l.hwnd().SetWindowText(&format!("{text}:"));
         }
-        let _ = self
-            .grp_prog
-            .hwnd()
-            .SetWindowText(&g("gui.group.information"));
-        let _ = self.btn_browse.hwnd().SetWindowText(&g("gui.btn.browse"));
-        let _ = self.btn_run.hwnd().SetWindowText(&g("gui.btn.run_now"));
-        let _ = self.btn_eject.hwnd().SetWindowText(&g("gui.menu.eject"));
-        let _ = self.btn_cancel.hwnd().SetWindowText(&g("gui.btn.cancel"));
-        let _ = self
-            .btn_reveal
-            .hwnd()
-            .SetWindowText(&g("gui.btn.show_explorer"));
-        let _ = self.btn_done.hwnd().SetWindowText(&g("gui.btn.done"));
         // The Information row labels are owned by the core, so they relocalize
         // from the same single source both shells use.
         for (l, text) in self.lbl_keys.iter().zip(crate::ui::InfoRows::labels()) {
@@ -4678,8 +4640,7 @@ impl Shell {
     }
 
     fn drive_open(&self, path: &str) {
-        let fx = self.app_mut(|a| a.open(path));
-        self.perform(fx);
+        self.apply(|a| a.open(path));
         pump(60);
     }
 
@@ -5197,8 +5158,7 @@ impl Shell {
         self.drive_set_output(shot_dir);
         let started = self.drive_click(&self.btn_run);
         std::thread::sleep(std::time::Duration::from_millis(400));
-        let fx = self.app_mut(|a| a.tick());
-        self.perform(fx);
+        self.apply(|a| a.tick());
         check(
             "click-run",
             started && view().page == Page::Progress,
@@ -5230,8 +5190,7 @@ impl Shell {
         let cancelled = self.drive_click(&self.btn_cancel);
         for _ in 0..25 {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let fx = self.app_mut(|a| a.tick());
-            self.perform(fx);
+            self.apply(|a| a.tick());
             if view().page == Page::Result {
                 break;
             }

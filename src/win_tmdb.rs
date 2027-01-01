@@ -283,8 +283,7 @@ impl SearchWindow {
         for (index, row) in self.rows.iter().enumerate() {
             let sh = shell.clone();
             row.choose.on().bn_clicked(move || {
-                let fx = sh.app_mut(|a| a.pick_tmdb(index));
-                sh.perform(fx);
+                sh.apply(|a| a.pick_tmdb(index));
                 Ok(())
             });
         }
@@ -301,8 +300,7 @@ impl SearchWindow {
 
     fn search(&self, sh: &Shell) {
         let query = self.field.text().unwrap_or_default();
-        let fx = sh.app_mut(|a| a.search_tmdb(&query));
-        sh.perform(fx);
+        sh.apply(|a| a.search_tmdb(&query));
     }
 
     fn dismiss(&self, sh: &Shell) {
