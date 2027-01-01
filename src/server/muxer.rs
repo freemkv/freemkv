@@ -1025,6 +1025,7 @@ fn origin_done_state(
         codecs: outcome.codecs.clone(),
         duration: outcome.duration.clone(),
         output_file: outcome.output_file.clone(),
+        notice: outcome.notice.clone(),
         // Combined sweep + mux-time loss (see `errors` above);
         // `marker.rip_lost_video_secs` alone would understate
         // it on a disc with accepted mux-phase decrypt loss.

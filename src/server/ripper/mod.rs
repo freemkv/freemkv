@@ -4089,7 +4089,8 @@ fn rip_disc_inner(
     // In-title loss from the abort gate, hoisted so the final status=done
     // update reuses it instead of recomputing from whole-disc bytes_unreadable
     // (which inflates the card when out-of-title menus are scratched).
-    let mut main_lost_ms_for_history_outer = 0.0f64;
+    let mut main_lost_ms = 0.0f64;
+    let mut blank_notice = String::new();
 
     // FMTS CaptureOnly deferral: set when the rip's set lacks the forensic keys with
     // capture-without-keys on. Muxing now would emit garbage — defer and preserve the ISO.
@@ -4485,13 +4486,15 @@ fn rip_disc_inner(
             return;
         }
 
-        let mut main_lost_ms_for_history = 0.0f64;
         if uses_multipass(cfg_read.max_retries) {
             // The engine's one loss verdict.
-            main_lost_ms_for_history = result.main_lost_ms;
-            // Mirror into the outer binding so the final done/stopped state update (after
-            // run_mux) can use the same in-title value without re-reading the mapfile.
-            main_lost_ms_for_history_outer = main_lost_ms_for_history;
+            main_lost_ms = result.main_lost_ms;
+            let blank = blank_packs(std::path::Path::new(&mapfile_path_str));
+            update_state_with(device, |s| {
+                s.errors = s.errors.saturating_add(blank.sectors);
+                s.notice.clone_from(&blank.notice);
+            });
+            blank_notice = blank.notice;
 
             // ISO output is whole-disc and must be byte-complete: the per-title
             // tolerance is ignored (forced to 0). MKV/M2TS use the configured value.
@@ -4503,13 +4506,13 @@ fn rip_disc_inner(
                     sweep_loss_text(
                         output_is_iso_image(&cfg_read.output_format),
                         result.lost_bytes,
-                        main_lost_ms_for_history,
+                        main_lost_ms,
                         effective_abort,
                     )
                 );
                 crate::server::log::device_log(
                     device,
-                    &format!("STRATEGY_FAILURE: abort_check FAILED — {reason}"),
+                    &format!("STRATEGY_FAILURE: abort_check FAILED — {reason}. {blank_notice}"),
                 );
 
                 crate::server::log::device_log(
@@ -4546,18 +4549,15 @@ fn rip_disc_inner(
                 return; // Skip mux entirely
             }
 
-            if main_lost_ms_for_history > 0.0 {
-                crate::server::log::device_log(
-                    device,
-                    &format!(
-                        "Main movie loss after retries: {:.2}s (threshold: {}s)",
-                        main_lost_ms_for_history / MILLIS_PER_SEC,
-                        effective_abort
-                    ),
-                );
-            } else {
-                crate::server::log::device_log(device, "All data recovered — proceeding with mux.");
-            }
+            crate::server::log::device_log(
+                device,
+                &recovery_line(
+                    result.complete,
+                    main_lost_ms,
+                    effective_abort,
+                    &blank_notice,
+                ),
+            );
         }
 
         // Mux gating: skip mux + return cleanly if user pressed stop.
@@ -4633,7 +4633,7 @@ fn rip_disc_inner(
             update_state_with(device, |s| {
                 s.status = "done".to_string();
                 s.output_file = iso_filename.clone();
-                s.notice = notice;
+                s.notice = format!("{notice} {}", s.notice).trim().to_string();
             });
             // Rip stage done (ISO delivery — no mux stage follows; the ISO is
             // the deliverable and the mover fires move_complete later). Fire
@@ -4683,7 +4683,7 @@ fn rip_disc_inner(
             abort_on_lost_secs: cfg_read.abort_on_lost_secs as u32,
             rip_elapsed_secs: 0.0, // mux worker re-derives elapsed from its own start
             rip_errors: 0,
-            rip_lost_video_secs: main_lost_ms_for_history / MILLIS_PER_SEC,
+            rip_lost_video_secs: main_lost_ms / MILLIS_PER_SEC,
             rip_last_sector: rip_last_lba.load(Ordering::Relaxed),
             origin_device: device.to_string(),
             sweep_errors: marker_damage.as_ref().map(|d| d.errors).unwrap_or(0),
@@ -4772,6 +4772,7 @@ fn rip_disc_inner(
                     tmdb_overview: tmdb_overview.clone(),
                     duration: duration.clone(),
                     codecs: codecs.clone(),
+                    notice: blank_notice,
                     ..Default::default()
                 },
             );
@@ -5241,8 +5242,8 @@ fn rip_disc_inner(
         // Use the in-title-scoped loss already computed by abort_lost_ms() (same
         // gate used above). Whole-disc `bad_bytes / bps` inflates the 'done' card
         // when out-of-title menus/trailers are scratched but the gate accepted it.
-        final_lost_secs = if main_lost_ms_for_history_outer > 0.0 {
-            main_lost_ms_for_history_outer / MILLIS_PER_SEC
+        final_lost_secs = if main_lost_ms > 0.0 {
+            main_lost_ms / MILLIS_PER_SEC
         } else {
             // Zero here means no bad sectors (or bytes_unreadable == 0); fall
             // back to the mux outcome's own lost_video_secs in that case.
@@ -5293,7 +5294,7 @@ fn rip_disc_inner(
     {
         let effective_abort =
             effective_abort_secs(&cfg_read.output_format, cfg_read.abort_on_lost_secs);
-        let read_lost_secs = main_lost_ms_for_history_outer / MILLIS_PER_SEC;
+        let read_lost_secs = main_lost_ms / MILLIS_PER_SEC;
         let total_lost_secs = read_lost_secs + demux_lost_secs;
         if mux_loss_aborts(
             completed,
@@ -5445,7 +5446,7 @@ fn rip_disc_inner(
     let (done_errors, done_lost_secs, done_demux_extra_ms) = done_headline(
         uses_multipass(cfg_read.max_retries),
         (final_errors, final_lost_secs),
-        main_lost_ms_for_history_outer,
+        main_lost_ms,
         (mux_outcome.errors, demux_lost_secs),
     );
 
@@ -5476,6 +5477,9 @@ fn rip_disc_inner(
             current_batch: final_current_batch,
             preferred_batch: batch,
             output_file: staging.clone(),
+            notice: format!("{blank_notice} {}", mux_outcome.notice)
+                .trim()
+                .to_string(),
             tmdb_title: tmdb_title.clone(),
             tmdb_year,
             tmdb_poster: tmdb_poster.clone(),
@@ -5905,6 +5909,57 @@ fn handoff_done_row(device: &str, card: RipState) -> RipState {
         bad_ranges_truncated: d.bad_ranges_truncated,
         largest_gap_ms: d.largest_gap_ms,
         ..card
+    }
+}
+
+// The encrypted packs no key opens, blank in a finished copy. All of its sectors were read, so
+// only the engine's count in the map's header tells of them (it has no public accessor).
+struct BlankPacks {
+    sectors: u32,
+    // For the operator; empty when there are none.
+    notice: String,
+}
+
+fn blank_packs(mapfile: &std::path::Path) -> BlankPacks {
+    use std::io::BufRead as _;
+    const UNIT_BYTES: u64 = 6144;
+    let count = |map: std::fs::File| {
+        (std::io::BufReader::new(map).lines().map_while(Result::ok))
+            .take_while(|line| line.starts_with('#'))
+            .find_map(|line| {
+                let count = line.strip_prefix("# freemkv-blanked:")?;
+                Some(count.trim().parse::<u64>().unwrap_or(1))
+            })
+    };
+    let packs = (std::fs::File::open(mapfile).ok().and_then(count)).unwrap_or(0);
+    let bytes = packs.saturating_mul(UNIT_BYTES);
+    let notice = match packs {
+        0 => String::new(),
+        _ => format!(
+            "The copy finished, but {packs} encrypted {} (about {:.2} MB) could not be decrypted and {} blank in it. Another pass does not change that; a fresh copy with the right keys can.",
+            crate::strings::plural(packs as usize, "pack", "packs"),
+            bytes as f64 / 1_000_000.0,
+            crate::strings::plural(packs as usize, "is", "are"),
+        ),
+    };
+    BlankPacks {
+        sectors: u32::try_from(bytes / crate::server::util::SECTOR_BYTES).unwrap_or(u32::MAX),
+        notice,
+    }
+}
+
+// How a capture that goes on ended, for the log. Only a `complete` one is a clean rip.
+fn recovery_line(complete: bool, lost_ms: f64, effective_abort: u64, blank: &str) -> String {
+    // Beside blank packs NaN is the loss those cost, which has no time.
+    if lost_ms > 0.0 || (lost_ms.is_nan() && blank.is_empty()) {
+        let (lost, limit) = (fmt_loss(lost_ms), fmt_threshold(effective_abort));
+        format!("Main movie loss after retries: {lost} ({limit}). {blank}")
+    } else if !blank.is_empty() {
+        blank.to_string()
+    } else if complete {
+        "All data recovered — proceeding with mux.".to_string()
+    } else {
+        "No loss in the main movie; the disc has unread sectors elsewhere.".to_string()
     }
 }
 

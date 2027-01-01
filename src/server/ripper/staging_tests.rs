@@ -2570,6 +2570,18 @@ fn prune_reports_missing_and_unreadable_state_but_not_absent_captures() {
     });
 }
 
+// A capture whose loss could not be measured keeps a state that can be read back.
+#[test]
+fn an_unmeasured_loss_survives_the_state_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = DiscState::new(StagingState::Ripped);
+    st.rip.lost_video_secs = f64::NAN;
+    try_write_state(dir.path(), &st).unwrap();
+    let back = read_state(dir.path()).expect("the state must stay readable");
+    assert!(back.rip.lost_video_secs.is_nan());
+    assert_eq!(back.rip.sweep_main_lost_ms, 0.0);
+}
+
 // A missing or unreadable plan cannot authorize destroying the capture needed to replan.
 #[test]
 fn prune_preserves_capture_without_trusted_state() {

@@ -205,6 +205,12 @@ pub struct Output {
     pub moved: bool,
 }
 
+// A loss that could not be measured is NaN, which JSON has only as `null`.
+fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let loss: Option<f64> = serde::Deserialize::deserialize(d)?;
+    Ok(loss.unwrap_or(f64::NAN))
+}
+
 /// Rip/sweep telemetry carried across the hand-off (was the `RippedMarker`
 /// `rip_*` / `sweep_*` fields). Every field is `#[serde(default)]` so a marker
 /// written by an older/leaner path still parses.
@@ -214,15 +220,15 @@ pub struct RipStats {
     pub elapsed_secs: f64,
     #[serde(default)]
     pub errors: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nan_if_null")]
     pub lost_video_secs: f64,
     #[serde(default)]
     pub last_sector: u64,
     #[serde(default)]
     pub sweep_errors: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nan_if_null")]
     pub sweep_total_lost_ms: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "nan_if_null")]
     pub sweep_main_lost_ms: f64,
     #[serde(default)]
     pub sweep_num_bad_ranges: u32,

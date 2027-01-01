@@ -3315,6 +3315,31 @@ fn mux_loss_gate_fires_only_on_mux_contributed_loss_over_threshold() {
     assert!(!mux_loss_aborts(true, false, f64::NAN, f64::NAN, 0));
 }
 
+// The line that ends a capture calls only a complete one recovered in full.
+#[test]
+fn blank_packs_are_never_all_data_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = dir.path().join("Heat.iso.mapfile");
+    std::fs::write(&map, "# Mapfile\n# freemkv-blanked: 200\n0x0 ? 1 0\n").unwrap();
+    let blank = blank_packs(&map);
+    assert_eq!(blank.sectors, 600);
+    let line = recovery_line(false, f64::NAN, 0, &blank.notice);
+    assert!(
+        line.contains("200 encrypted packs (about 1.23 MB)"),
+        "{line}"
+    );
+    assert!(line.contains("blank"), "{line}");
+
+    std::fs::write(&map, "# Mapfile\n0x0 ? 1 0\n").unwrap();
+    let none = blank_packs(&map);
+    assert_eq!((none.sectors, &*none.notice), (0, ""));
+    assert!(recovery_line(true, 0.0, 0, "").starts_with("All data recovered"));
+    for (lost, says) in [(0.0, "elsewhere"), (f64::NAN, "unknown"), (1500.0, "1.50s")] {
+        let line = recovery_line(false, lost, 5, "");
+        assert!(line.contains(says) && !line.contains("All data"), "{line}");
+    }
+}
+
 #[test]
 fn an_iso_says_its_loss_in_sectors_of_the_disc() {
     let iso = sweep_loss_text(true, 3 * 2048, 0.0, 0);

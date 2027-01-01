@@ -317,6 +317,7 @@ fn apply_success_fields(outcome: &mut MuxHandoffOutcome, rs: &super::RipState) {
     outcome.codecs = rs.codecs.clone();
     outcome.duration = rs.duration.clone();
     outcome.output_file = rs.output_file.clone();
+    outcome.notice = rs.notice.clone();
     outcome.bad_ranges = rs.bad_ranges.clone();
     outcome.bad_ranges_truncated = rs.bad_ranges_truncated;
     outcome.lost_video_secs = rs.lost_video_secs;
@@ -1798,12 +1799,17 @@ fn resume_remux_within<S>(
             return;
         }
     };
+    let blank = super::blank_packs(&mapfile_path);
+    if !blank.notice.is_empty() {
+        crate::server::log::device_log(device, &blank.notice);
+    }
     // Sweep damage snapshot, re-derived from the mapfile and scoped to the
     // title being muxed.
     let sweep_damage_for_resume = {
         let (bad_ranges, num_bad_ranges, bad_ranges_truncated, total_lost_ms, largest_gap_ms) =
             super::state::build_bad_ranges(&map, &title, title_bytes_per_sec);
         let errors = (map.stats().bytes_unreadable / crate::server::util::SECTOR_BYTES) as u32;
+        let errors = errors.saturating_add(blank.sectors);
         super::mux::SweepDamageSnapshot {
             errors,
             total_lost_ms,
@@ -1980,6 +1986,8 @@ fn resume_remux_within<S>(
         );
         super::update_state_with(device, |s| {
             s.status = "done".to_string();
+            s.notice = blank.notice;
+            s.errors = done_sweep_damage.errors;
             s.output_file = iso_name;
         });
         // Honor auto_eject on the resume ISO path the same way the
@@ -2356,7 +2364,7 @@ fn resume_remux_within<S>(
     let done_errors = done_sweep_damage.errors.saturating_add(mux_outcome.errors);
     let done_lost_video_secs =
         done_sweep_damage.main_lost_ms / crate::server::util::MILLIS_PER_SEC + demux_lost_secs;
-    let mut notice = mux_outcome.notice;
+    let mut notice = format!("{} {}", mux_outcome.notice, blank.notice);
     if !not_made.is_empty() {
         let names: Vec<&str> = not_made.iter().map(|o| o.filename.as_str()).collect();
         notice = format!("Not made: {}. {notice}", names.join(", "));
@@ -2484,7 +2492,7 @@ fn resume_remux_within<S>(
             disc_format: disc_format.clone(),
             progress_pct: 100,
             output_file: staging_str.clone(),
-            notice,
+            notice: notice.trim().to_string(),
             duration: duration.clone(),
             // Carry the TMDB metadata + codecs into the done card, mirroring
             // rip_disc's terminal state — without these the done-card for a
@@ -2582,6 +2590,8 @@ pub(crate) struct MuxHandoffOutcome {
     pub codecs: String,
     pub duration: String,
     pub output_file: String,
+    // What the file lacks, as the card says it.
+    pub notice: String,
     // Full bad-ranges drilldown (+ truncation count).
     pub bad_ranges: Vec<super::state::BadRange>,
     pub bad_ranges_truncated: u32,
