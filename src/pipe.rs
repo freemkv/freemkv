@@ -1084,10 +1084,7 @@ fn preflight_validate(
             // An explicitly named device must exist. (Auto-detect — device None —
             // is left to `find_drive`, which has its own "no drive" message.)
             if !p.exists() {
-                return Err(strings::fmt(
-                    "error.device_not_found",
-                    &[("path", &p.display().to_string())],
-                ));
+                return Err(strings::path_text("error.device_not_found", p));
             }
         }
         libfreemkv::StreamUrl::Iso { path } => {
@@ -1115,13 +1112,7 @@ fn preflight_validate(
     if let Some(path) = parsed_dest.path()
         && let Err(e) = freemkv::platform::check_dest(path)
     {
-        return Err(strings::fmt(
-            "error.dest_not_writable",
-            &[
-                ("path", &path.display().to_string()),
-                ("error", &e.to_string()),
-            ],
-        ));
+        return Err(strings::path_io_error("error.dest_not_writable", path, &e));
     }
 
     // 5. Destination writability for a single-file output. Directory dests
@@ -1159,10 +1150,7 @@ fn validate_dir_dest(path: &std::path::Path, dest: &str, force: bool) -> Result<
         return Err(strings::fmt("error.dir_dest_invalid", &[("dest", dest)]));
     }
     if path.is_file() {
-        return Err(strings::fmt(
-            "error.dir_dest_is_file",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dir_dest_is_file", path));
     }
     // Side-effect-free preflight: don't create the directory here. `dir_jobs`
     // does `create_dir_all` at write time, so creating it here only risks a
@@ -1173,105 +1161,55 @@ fn validate_dir_dest(path: &std::path::Path, dest: &str, force: bool) -> Result<
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             // An unreadable directory can't be shown empty: the guard would pass blind.
             Err(e) => {
-                return Err(strings::fmt(
-                    "error.dest_not_writable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ));
+                return Err(strings::path_io_error("error.dest_not_writable", path, &e));
             }
         };
         if non_empty {
-            return Err(strings::fmt(
-                "error.dir_dest_not_empty",
-                &[("path", &path.display().to_string())],
-            ));
+            return Err(strings::path_text("error.dir_dest_not_empty", path));
         }
     }
     Ok(())
 }
 
+// The metadata of a source that has to be there, or `not_found` / `not_readable` about it.
+fn input_metadata(
+    path: &std::path::Path,
+    not_found: &str,
+    not_readable: &str,
+) -> Result<std::fs::Metadata, String> {
+    std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => strings::path_text(not_found, path),
+        _ => strings::path_io_error(not_readable, path, &e),
+    })
+}
+
 fn validate_dir_input(path: &std::path::Path) -> Result<(), String> {
-    let md = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(strings::fmt(
-                "error.dir_not_found",
-                &[("path", &path.display().to_string())],
-            ));
-        }
-        Err(e) => {
-            return Err(strings::fmt(
-                "error.dir_not_readable",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("error", &e.to_string()),
-                ],
-            ));
-        }
-    };
+    let md = input_metadata(path, "error.dir_not_found", "error.dir_not_readable")?;
     if !md.is_dir() {
-        return Err(strings::fmt(
-            "error.dir_is_file",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dir_is_file", path));
     }
     Ok(())
 }
 
 fn validate_iso_input(path: &std::path::Path) -> Result<(), String> {
-    let md = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(strings::fmt(
-                "error.iso_not_found",
-                &[("path", &path.display().to_string())],
-            ));
-        }
-        Err(e) => {
-            return Err(strings::fmt(
-                "error.iso_not_readable",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("error", &e.to_string()),
-                ],
-            ));
-        }
-    };
+    let md = input_metadata(path, "error.iso_not_found", "error.iso_not_readable")?;
     if md.is_dir() {
-        return Err(strings::fmt(
-            "error.iso_is_dir",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.iso_is_dir", path));
     }
     if md.len() == 0 {
-        return Err(strings::fmt(
-            "error.iso_empty",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.iso_empty", path));
     }
     // Readability: opening for read is cheap and catches permission errors that
     // `metadata` (which only needs directory-traverse) would miss.
-    if let Err(e) = std::fs::File::open(path) {
-        return Err(strings::fmt(
-            "error.iso_not_readable",
-            &[
-                ("path", &path.display().to_string()),
-                ("error", &e.to_string()),
-            ],
-        ));
-    }
-    Ok(())
+    std::fs::File::open(path)
+        .map(drop)
+        .map_err(|e| strings::path_io_error("error.iso_not_readable", path, &e))
 }
 
 fn validate_file_dest(path: &std::path::Path) -> Result<(), String> {
     // An existing directory at the file path can't receive a single-file write.
     if path.is_dir() {
-        return Err(strings::fmt(
-            "error.dest_is_dir_as_file",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dest_is_dir_as_file", path));
     }
     // The parent directory must exist. `parent()` is None for a bare filename
     // (e.g. `out.mkv`) → parent is the current dir, which exists; treat empty
@@ -1281,50 +1219,23 @@ fn validate_file_dest(path: &std::path::Path) -> Result<(), String> {
         _ => std::path::Path::new("."),
     };
     if !parent.exists() {
-        return Err(strings::fmt(
-            "error.dest_parent_missing",
-            &[("path", &parent.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dest_parent_missing", parent));
     }
     // Writability probe: try to create (then remove) the target — the honest
     // test for permissions/read-only filesystems. Only probe when the target
     // doesn't exist yet, so we never truncate real prior output during a dry check.
-    if path.exists() {
-        match std::fs::OpenOptions::new().append(true).open(path) {
-            Ok(_) => {}
-            Err(e) => {
-                return Err(strings::fmt(
-                    "error.dest_not_writable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ));
-            }
-        }
+    let mut open = std::fs::OpenOptions::new();
+    let probe = if path.exists() {
+        open.append(true).open(path)
     } else {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(_) => {
-                // Remove the just-created probe file so the real mux creates it
-                // fresh (with its size hint / fallocate). Best-effort cleanup.
-                let _ = std::fs::remove_file(path);
-            }
-            Err(e) => {
-                return Err(strings::fmt(
-                    "error.dest_not_writable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ));
-            }
-        }
-    }
-    Ok(())
+        // Remove the just-created probe file so the real mux creates it
+        // fresh (with its size hint / fallocate). Best-effort cleanup.
+        let created = open.write(true).create_new(true).open(path);
+        created.inspect(|_| drop(std::fs::remove_file(path)))
+    };
+    probe
+        .map(drop)
+        .map_err(|e| strings::path_io_error("error.dest_not_writable", path, &e))
 }
 
 pub(crate) fn disc_title_nums(all_titles: bool, requested: &[usize], found: usize) -> Vec<usize> {
@@ -1422,13 +1333,7 @@ fn build_jobs<'a>(
         if let Err(e) = std::fs::create_dir_all(dest_dir) {
             out.raw(
                 Always,
-                &strings::fmt(
-                    "error.cannot_create_dir",
-                    &[
-                        ("path", &dest_dir.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ),
+                &strings::path_io_error("error.cannot_create_dir", dest_dir, &e),
             );
             return None;
         }
@@ -2262,10 +2167,8 @@ impl freemkv_engine::Sink for WholeDiscSink<'_> {
             E::Phase { name: "copy" } => self.copy_header(),
             E::Phase { name: "extract" } => {
                 if let freemkv_engine::Output::Tree { path } = &self.output {
-                    self.out.raw(
-                        Normal,
-                        &strings::fmt("dir.extracting", &[("path", &path.display().to_string())]),
-                    );
+                    self.out
+                        .raw(Normal, &strings::path_text("dir.extracting", path));
                     self.out.blank(Normal);
                 }
             }
@@ -2313,10 +2216,8 @@ impl WholeDiscSink<'_> {
             );
         }
         if let freemkv_engine::Output::Image { path, null: false } = &self.output {
-            self.out.raw(
-                Normal,
-                &strings::fmt("rip.output", &[("path", &path.display().to_string())]),
-            );
+            self.out
+                .raw(Normal, &strings::path_text("rip.output", path));
         }
         self.out.blank(Normal);
     }

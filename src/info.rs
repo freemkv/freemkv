@@ -316,13 +316,7 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
     if let Err(e) = std::fs::create_dir_all(&profile_dir) {
         eprintln!(
             "{}",
-            strings::fmt(
-                "error.cannot_create_dir",
-                &[
-                    ("path", &profile_dir.display().to_string()),
-                    ("error", &e.to_string())
-                ]
-            )
+            strings::path_io_error("error.cannot_create_dir", &profile_dir, &e)
         );
         crate::cli_entry::exit(1);
     }
@@ -485,13 +479,7 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
     if let Err(e) = std::fs::write(&toml_path, &toml) {
         eprintln!(
             "{}",
-            strings::fmt(
-                "error.cannot_write",
-                &[
-                    ("path", &toml_path.display().to_string()),
-                    ("error", &e.to_string())
-                ]
-            )
+            strings::path_io_error("error.cannot_write", &toml_path, &e)
         );
         crate::cli_entry::exit(1);
     }
@@ -575,13 +563,7 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
     if let Err(e) = std::fs::write(&zip_path, &zip_data) {
         eprintln!(
             "{}",
-            strings::fmt(
-                "error.cannot_write",
-                &[
-                    ("path", &zip_path.display().to_string()),
-                    ("error", &e.to_string())
-                ]
-            )
+            strings::path_io_error("error.cannot_write", &zip_path, &e)
         );
         crate::cli_entry::exit(1);
     }
@@ -715,13 +697,7 @@ pub(crate) fn present_for_submission(
         "{}",
         strings::fmt("drive.submit_saved", &[("dir", profile_name)])
     );
-    println!(
-        "{}",
-        strings::fmt(
-            "drive.submit_zip",
-            &[("path", &zip_path.display().to_string())]
-        )
-    );
+    println!("{}", strings::path_text("drive.submit_zip", zip_path));
     if !zip_inlined {
         println!(
             "{}",
@@ -1066,13 +1042,7 @@ pub(crate) fn save_bin(dir: &std::path::Path, name: &str, data: &[u8], written: 
         // the drift this catalog exists to prevent.
         eprintln!(
             "{}",
-            strings::fmt(
-                "error.cannot_write",
-                &[
-                    ("path", path.display().to_string().as_str()),
-                    ("error", e.to_string().as_str()),
-                ],
-            )
+            strings::path_io_error("error.cannot_write", &path, &e)
         );
         crate::cli_entry::exit(1);
     }

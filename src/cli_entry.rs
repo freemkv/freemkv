@@ -1038,13 +1038,7 @@ fn update_keys(args: &[String]) {
                     ]
                 )
             );
-            println!(
-                "{}",
-                crate::strings::fmt(
-                    "keys.saved",
-                    &[("path", &result.path.display().to_string())]
-                )
-            );
+            println!("{}", crate::strings::path_text("keys.saved", &result.path));
         }
         Err(e) => fatal("error.op_update_keys", &crate::pipe::fmt_err(&e)),
     }

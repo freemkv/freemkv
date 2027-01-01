@@ -30,6 +30,22 @@ pub fn fmt_or(key: &str, english: &str, args: &[(&str, &str)]) -> String {
     s
 }
 
+/// A catalog string about a path (`{path}`).
+pub fn path_text(key: &str, path: &std::path::Path) -> String {
+    fmt(key, &[("path", &path.display().to_string())])
+}
+
+/// [`path_text`] with why it failed (`{error}`).
+pub fn path_io_error(key: &str, path: &std::path::Path, error: &dyn std::fmt::Display) -> String {
+    fmt(
+        key,
+        &[
+            ("path", &path.display().to_string()),
+            ("error", &error.to_string()),
+        ],
+    )
+}
+
 /// `one` when `n` is 1, else `many`: the noun after a count, so a message reads
 /// "1 title" and "2 titles" rather than "title(s)".
 #[allow(dead_code)]
