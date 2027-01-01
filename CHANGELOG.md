@@ -22,6 +22,19 @@
 - **Linux: quitting with Settings open keeps the changes made in it.** (app only: the macOS and Windows Settings have OK and Cancel)
 - **Linux: Browse no longer freezes the window** when the output folder is on a share that does not answer, and a picked or dropped file or folder whose name is not UTF-8 is refused; a folder with a changed name was written beside it. (app only: the command line takes its paths as typed)
 - **Linux: `freemkv gui <file>` opens the file when the app is already running.** It only brought the window to the front. Such a second start also no longer moves the log file of the running app away. (app only: the command line opens no window)
+- **A file dialog that cannot be opened** says so in the log; nothing happened at all. (app only: the Windows interface; Linux already did)
+- The Browse dialogs of Settings hold the Settings window while they are open, so a folder chosen after OK is no longer lost. (app only: the Windows interface)
+- **A file whose name is not valid Unicode** opened with the app no longer keeps it from starting: the window opens, and the log says that the source cannot be read. (app only: the Windows interface)
+- **"Show in Explorer" opens the folder of the rip** instead of its parent folder with it highlighted, also for a destination typed with forward slashes. (app only: the Windows interface)
+- **Language "Auto" follows the Windows display language** at startup. It followed the regional format, so an English Windows with German dates started in German. (app only: the Windows interface)
+- **A language picked in Settings** also changes the row labels and notes of the Settings window; they kept the old language until the next start. (app only: the Windows interface; macOS and Linux already did)
+- **Cancel in Settings discards a text typed just before it.** The edit was saved when the click took the cursor out of its field. (app only: the Windows interface; macOS already did)
+- **Shutting down or signing out during a rip** is held up by Windows with the reason, instead of ending the rip without a question. "Shut down anyway" stops the rip as Exit does. (app only: the Windows interface; macOS already asked)
+- **An "&" in a file name** is shown on the progress and result pages; it was dropped. (app only: the Windows interface)
+- **The first window fits the screen.** On a laptop screen, such as 1920x1080 at 150%, it was larger than the screen, with the log or the title bar out of sight. (app only: the Windows interface)
+- **After a move to a monitor with another scale,** the open Format and Titles lists are wide enough for their entries, and the icon in the title bar is sharp. (app only: the Windows interface)
+- **The tick boxes of the title list** follow every click of a quick double click, and the Space key. A second quick click was ignored, which left a title ticked or unticked against the choice. (app only: the Windows interface; macOS and Linux already did)
+- **Text selected in the log stays selected** when the log drops its oldest lines during a long rip. (app only: the Windows interface; macOS already did)
 
 ## [1.8.15] — 2026-12-30
 

@@ -220,7 +220,7 @@ fn a_mirror_row_shows_its_tick_disabled() {
 
 // ── the incremental log pane ──────────────────────────────────────────
 // `render` used to re-append the whole log whenever a line arrived: O(n)
-// per line, O(n^2) over a rip. Only a clear or a front trim may rebuild.
+// per line, O(n^2) over a rip. Only a clear may rebuild.
 fn log_of(lines: &[&str]) -> Vec<LogLine> {
     lines
         .iter()
@@ -246,7 +246,7 @@ fn a_new_line_appends_only_the_tail() {
 }
 
 #[test]
-fn a_clear_or_trim_rebuilds_and_a_fresh_pane_rebuilds() {
+fn a_clear_rebuilds_a_trim_cuts_and_a_fresh_pane_rebuilds() {
     let full = Some(LogShown {
         first: 0,
         len: 5_000,
@@ -260,7 +260,7 @@ fn a_clear_or_trim_rebuilds_and_a_fresh_pane_rebuilds() {
     );
     assert_eq!(
         log_plan(full, 1_000, 5_200),
-        LogPlan::Rebuild,
+        LogPlan::Trim(4_000),
         "front-trimmed at the cap yet longer than what was shown"
     );
 }
@@ -551,6 +551,135 @@ fn the_container_dropdown_stores_a_canonical_format_not_a_label() {
 
 // ── the real window ───────────────────────────────────────────────────
 
+// What the shell does on its own events, on the real window the widget sweep checked.
+fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
+    let mut out = Vec::new();
+    let mut check = |name: &str, ok: bool| out.push((ok, name.to_string()));
+
+    // An `&` in a file name shows as one.
+    let mut names = sh.lbl_vals.iter().chain([&sh.lbl_result_line]);
+    let no_prefix = co::SS::NOPREFIX.raw();
+    check(
+        "file-names-keep-their-ampersand",
+        names.all(|l| l.hwnd().style().raw() & no_prefix != 0),
+    );
+
+    // Space ticks and unticks the selected title.
+    let root = sh.tree.items().iter_root().next().unwrap();
+    let title = root.iter_children().next().unwrap();
+    let row = *title.data().borrow();
+    let _ = unsafe {
+        sh.tree.hwnd().SendMessage(msg::TvmSelectItem {
+            action: co::TVGN::CARET,
+            hitem: title.htreeitem(),
+        })
+    };
+    let space = || unsafe {
+        sh.tree.hwnd().SendMessage(msg::Wm {
+            msg_id: co::WM::KEYDOWN,
+            wparam: co::VK::SPACE.raw().into(),
+            lparam: 0,
+        });
+        sh.widget_state(row)
+    };
+    let (first, second) = (space(), space());
+    check(
+        "space-toggles-the-selected-title",
+        first != second && [first, second].contains(&Some(ST_CHECKED)),
+    );
+
+    // Text selected in the log stays selected when the core drops the oldest lines.
+    sh.app_mut(|a| {
+        a.dispatch(Cmd::ClearLog);
+        (0..4_990).for_each(|i| a.say(LogKind::Detail, &format!("line {i}")));
+    });
+    let place = || sh.drive_log().find("line 4900").map_or(-1, |at| at as i32);
+    let before = place();
+    sh.log.set_selection(before, before + 9);
+    sh.app_mut(|a| (0..20).for_each(|_| a.say(LogKind::Detail, "more")));
+    let log = sh.app.borrow().view().log;
+    check("the-log-was-trimmed", log.len() < 4_990 && place() < before);
+    check(
+        "a-trimmed-log-shows-the-rest",
+        sh.drive_log() == log_text(&log),
+    );
+    check(
+        "the-selection-stays-on-its-text",
+        sh.log_selection() == (place(), place() + 9),
+    );
+
+    // On a monitor with twice the scale the open format list still shows its entries whole.
+    let now = window_dpi(sh.wnd.hwnd());
+    let move_to = |dpi: u32| {
+        let rc = sh.wnd.hwnd().GetWindowRect().unwrap();
+        unsafe {
+            sh.wnd.hwnd().SendMessage(msg::Wm {
+                msg_id: co::WM::DPICHANGED,
+                wparam: dpi as usize,
+                lparam: &rc as *const w::RECT as isize,
+            })
+        };
+    };
+    move_to(now * 2);
+    let text = combo_text_width(&sh.cmb_format, &combo_items(&sh.cmb_format));
+    let list = unsafe { sh.cmb_format.hwnd().SendMessage(msg::CbGetDroppedWidth {}) };
+    check(
+        "the-open-list-follows-the-dpi",
+        list.is_ok_and(|list| list as i32 > text),
+    );
+    move_to(now);
+
+    // A language change reaches every label, note and button of the Settings form.
+    let form = sh.app.borrow().settings_form().clone();
+    let texts = |f: &mut dyn FnMut(&w::HWND)| {
+        sh.prefs.wnd.hwnd().EnumChildWindows(|h| {
+            let text = h.GetWindowText().unwrap_or_default();
+            let class = h.GetClassName().unwrap_or_default();
+            if !text.is_empty() && (class == "Static" || class == "Button") {
+                f(&h);
+            }
+            true
+        });
+    };
+    texts(&mut |h| {
+        let _ = h.SetWindowText("stale");
+    });
+    sh.prefs.relocalize(&form);
+    let mut stale = 0;
+    texts(&mut |h| stale += usize::from(h.GetWindowText().is_ok_and(|t| t == "stale")));
+    check("no-settings-text-outlives-a-language-change", stale == 0);
+
+    // Cancel discards the field it takes the focus from.
+    sh.prefs.show(&form);
+    let mut fields = sh.prefs.fields.iter();
+    let (_, drive) = fields.find(|(k, _)| *k == "preferred_drive").unwrap();
+    let _ = drive.focus();
+    let had_focus = w::HWND::GetFocus().as_ref() == Some(drive.hwnd());
+    let _ = drive.set_text("discarded");
+    let _ = sh.prefs.btn_cancel.focus();
+    check("the-settings-field-took-the-focus", had_focus);
+    check(
+        "cancel-saves-nothing",
+        *sh.app.borrow().settings_form() == form,
+    );
+    sh.prefs.hide();
+
+    // A rip, and only a rip, holds up a shutdown.
+    let may_end = || unsafe {
+        sh.wnd.hwnd().SendMessage(msg::Wm {
+            msg_id: co::WM::QUERYENDSESSION,
+            wparam: 0,
+            lparam: 0,
+        }) != 0
+    };
+    check("an-idle-app-lets-the-session-end", may_end());
+    sh.app_mut(|a| crate::gui_gate::show_rip(a, crate::gui_gate::Rip::Single));
+    check("a-rip-holds-the-session", !may_end());
+    sh.app_mut(|a| crate::gui_gate::end_rip(a, Page::Titles));
+
+    out
+}
+
 // Builds the real window and runs the SAME widget sweep `FMKV_SELFTEST`
 // runs, through the real message loop. One test: the window class name would collide.
 #[test]
@@ -594,7 +723,9 @@ fn the_real_controls_show_what_the_core_decided() {
         }
         me.render();
         pump(120);
-        *sink.borrow_mut() = Some(me.widget_checks());
+        let mut checks = me.widget_checks();
+        checks.extend(event_checks(&me));
+        *sink.borrow_mut() = Some(checks);
         w::PostQuitMessage(0);
         Ok(())
     });
@@ -805,4 +936,21 @@ fn the_keyserver_token_field_is_secure_source_inspection_only() {
              bearer token would render in a plain edit control again, fully \
              legible during screen-sharing or a recording"
     );
+}
+
+// ── Explorer and the system language ──────────────────────────────────
+
+#[test]
+fn explorer_opens_a_folder_itself_and_highlights_a_file() {
+    assert_eq!(explorer_arg(r"D:\Movies", true), "\"D:\\Movies\"");
+    assert_eq!(
+        explorer_arg("D:/Movies/log.txt", false),
+        "/select,\"D:\\Movies\\log.txt\""
+    );
+}
+
+#[test]
+fn auto_reads_one_display_language() {
+    let tag = system_locale_code().expect("Windows always has a display language");
+    assert!(!tag.is_empty() && !tag.contains('\0'), "{tag:?}");
 }

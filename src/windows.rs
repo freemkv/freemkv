@@ -383,28 +383,34 @@ pub fn system_locale_code() -> Option<String> {
     }
     #[link(name = "kernel32")]
     unsafe extern "system" {
-        fn GetUserDefaultLocaleName(name: *mut u16, size: i32) -> i32;
+        fn GetUserPreferredUILanguages(
+            flags: u32,
+            count: *mut u32,
+            names: *mut u16,
+            len: *mut u32,
+        ) -> i32;
     }
-    // LOCALE_NAME_MAX_LENGTH is 85.
-    let mut buf = [0u16; 85];
-    let n = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
-    if n <= 1 {
-        return None;
-    }
-    // The count includes the terminating NUL.
-    Some(String::from_utf16_lossy(&buf[..(n as usize - 1)]))
+    const MUI_LANGUAGE_NAME: u32 = 0x8;
+    let (mut count, mut len) = (0u32, 0u32);
+    // The first call answers the length; the list is NUL-separated, the preferred one first.
+    let mut read = |names: *mut u16, len: &mut u32| unsafe {
+        GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &mut count, names, len) != 0
+    };
+    read(std::ptr::null_mut(), &mut len).then_some(())?;
+    let mut names = vec![0u16; len as usize];
+    read(names.as_mut_ptr(), &mut len).then_some(())?;
+    let first = names.split(|&c| c == 0).next()?;
+    (!first.is_empty()).then(|| String::from_utf16_lossy(first))
 }
 
 // ── window icon ───────────────────────────────────────────────────────────
 
 // Attach the embedded icon to the window (title bar/Alt-Tab/taskbar), not just the class icon.
-// Best-effort.
-fn set_icons(hwnd: &w::HWND) {
+// Best-effort. Called again on a DPI change, which frees the icons it replaces.
+fn set_icons(hwnd: &w::HWND, dpi: u32) {
     let Ok(hinst) = w::HINSTANCE::GetModuleHandle(None) else {
         return;
     };
-    let dpi = hwnd.GetDpiForWindow();
-
     // (which slot, which metric pair)
     let slots = [
         (co::ICON_SZ::SMALL, co::SM::CXSMICON, co::SM::CYSMICON),
@@ -424,13 +430,12 @@ fn set_icons(hwnd: &w::HWND) {
         );
         let Ok(mut icon) = loaded else { continue };
 
-        // Leak deliberately: the icon must outlive this call for the window's
-        // whole (one per process) lifetime, else the guard drops the HICON the
-        // title bar points at. Not `LR::SHARED`, which is unreliable at this size.
+        // Leak deliberately: the window keeps the icon until the next one replaces it, else the
+        // guard drops the HICON the title bar points at. Not `LR::SHARED`, which is unreliable
+        // at this size.
         let hicon = icon.leak();
-        unsafe {
-            hwnd.SendMessage(msg::WmSetIcon { size: slot, hicon });
-        }
+        let old = unsafe { hwnd.SendMessage(msg::WmSetIcon { size: slot, hicon }) };
+        drop(old.map(|old| unsafe { w::guard::DestroyIconGuard::new(old) }));
     }
 }
 
@@ -573,6 +578,8 @@ enum LogPlan {
     Keep,
     /// Append `log[n..]`; everything before it is already on screen.
     Append(usize),
+    /// Cut the lines dropped from the front, which leaves `log[..n]`, then append `log[n..]`.
+    Trim(usize),
     Rebuild,
 }
 
@@ -587,9 +594,14 @@ struct LogShown {
 
 // `None` means the pane's content is unknown (fresh view): rebuild.
 fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
-    match shown {
-        Some(s) if s.first == first && s.len == len => LogPlan::Keep,
-        Some(s) if s.first == first && s.len < len => LogPlan::Append(s.len),
+    let Some(s) = shown else {
+        return LogPlan::Rebuild;
+    };
+    // How many of the shown lines are still in the log.
+    match (s.first + s.len as u64).saturating_sub(first) as usize {
+        kept if s.first == first && kept == len => LogPlan::Keep,
+        kept if s.first == first && kept < len => LogPlan::Append(kept),
+        kept if s.first < first && 0 < kept && kept < len => LogPlan::Trim(kept),
         _ => LogPlan::Rebuild,
     }
 }
@@ -1092,7 +1104,8 @@ impl Shell {
                 gui::LabelOpts {
                     text: "",
                     size: (s.px(lay::W - 200), s.px(16)),
-                    control_style: co::SS::LEFT | co::SS::ENDELLIPSIS,
+                    // A file name's `&` is shown, not taken for an accelerator.
+                    control_style: co::SS::LEFT | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
                     ..Default::default()
                 },
             ));
@@ -1151,7 +1164,7 @@ impl Shell {
             gui::LabelOpts {
                 text: "",
                 size: (s.px(lay::W - lay::PAD * 2), s.px(20)),
-                control_style: co::SS::CENTER | co::SS::ENDELLIPSIS,
+                control_style: co::SS::CENTER | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
                 ..Default::default()
             },
         );
@@ -1501,6 +1514,25 @@ impl Shell {
         put(&self.btn_done, l.btn_done);
     }
 
+    // Shrink and move a window that its monitor has no room for. Not in the harness, whose
+    // captures keep one size on every screen.
+    fn fit_work_area(&self) {
+        let hwnd = self.wnd.hwnd();
+        let monitor = hwnd.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST);
+        if let (Ok(window), Ok(info)) = (hwnd.GetWindowRect(), monitor.GetMonitorInfo()) {
+            let rect = |r: w::RECT| lay::Rect {
+                x: r.left,
+                y: r.top,
+                w: r.right - r.left,
+                h: r.bottom - r.top,
+            };
+            put(
+                &self.wnd,
+                lay::fit_work_area(rect(window), rect(info.rcWork)),
+            );
+        }
+    }
+
     fn relayout_now(&self) {
         if let Ok(rc) = self.wnd.hwnd().GetClientRect() {
             self.relayout(rc.right, rc.bottom);
@@ -1513,11 +1545,14 @@ impl Shell {
         self.apply_dpi_at(window_dpi(self.wnd.hwnd()));
     }
 
-    /// The things besides the rectangles that scale: the type, the tri-state
-    /// tick glyphs in the tree's state image list, and the tree's row height and
-    /// indent. Called from `WM_CREATE` and again from every `WM_DPICHANGED`.
+    /// The things besides the rectangles that scale: the type, the window's icons, the open
+    /// lists' widths, the tri-state tick glyphs in the tree's state image list, and the tree's
+    /// row height and indent. Called from `WM_CREATE` and again from every `WM_DPICHANGED`.
     fn apply_dpi_at(&self, dpi: u32) {
         apply_ui_font(self.wnd.hwnd(), dpi);
+        set_icons(self.wnd.hwnd(), dpi);
+        fit_list(&self.cmb_format, dpi);
+        fit_list(&self.cmb_pick_titles, dpi);
         let _ = build_check_images(&self.tree, dpi);
         // After the font: a new font puts the tree back on its own row height.
         let s = lay::Scale::new(dpi);
@@ -1670,6 +1705,22 @@ impl Shell {
                 }
             }
         }
+    }
+
+    // Tick or untick `row`, if there is one. The direction and the cascade are the core's.
+    fn toggle_row(&self, row: Option<usize>) -> bool {
+        if let Some(row) = row {
+            self.app_mut(|a| a.tree.toggle(row));
+        }
+        row.is_some()
+    }
+
+    // The selected row, when it has a tick box.
+    fn selected_box(&self) -> Option<usize> {
+        let item = self.tree.items().iter_selected().next()?;
+        let row = *item.data().borrow();
+        let app = self.app.borrow();
+        app.tree.arena.get(row)?.checkable().then_some(row)
     }
 
     // Which row the user just clicked the tick box of, if any. `nm_click` carries
@@ -2192,28 +2243,31 @@ impl Shell {
                 self.log.set_selection(n, n);
                 (true, true)
             }
-            LogPlan::Append(from) => {
+            LogPlan::Append(from) | LogPlan::Trim(from) => {
                 // Appending moves the selection to the end, so text the user is selecting or
-                // copying is selected again after, as the macOS and GTK logs keep theirs. Raw
-                // EM_GETSEL: `msg::EmGetSel` passes its references' addresses, not the u32s'.
-                let (mut start, mut end) = (0u32, 0u32);
-                unsafe {
-                    self.log.hwnd().SendMessage(msg::Wm {
-                        msg_id: co::EM::GETSEL.into(),
-                        wparam: &mut start as *mut u32 as usize,
-                        lparam: &mut end as *mut u32 as isize,
-                    });
+                // copying is selected again after, as the macOS and GTK logs keep theirs.
+                let (mut start, mut end) = self.log_selection();
+                let replace = |from: i32, to: i32, text: w::WString| {
+                    self.log.set_selection(from, to);
+                    unsafe {
+                        self.log.hwnd().SendMessage(msg::EmReplaceSel {
+                            can_be_undone: false,
+                            replacement_text: text,
+                        })
+                    };
+                };
+                let mut n = self.log.hwnd().GetWindowTextLength().unwrap_or(0);
+                if matches!(plan, LogPlan::Trim(_)) {
+                    let kept = log_text(&v.log[..from]).encode_utf16().count() as i32;
+                    let cut = (n - kept).max(0);
+                    // An allocated empty string: `from_str("")` would pass a null pointer.
+                    replace(0, cut, w::WString::new_alloc_buf(1));
+                    n -= cut;
+                    (start, end) = ((start - cut).max(0), (end - cut).max(0));
                 }
-                let n = self.log.hwnd().GetWindowTextLength().unwrap_or(0);
-                self.log.set_selection(n, n);
-                unsafe {
-                    self.log.hwnd().SendMessage(msg::EmReplaceSel {
-                        can_be_undone: false,
-                        replacement_text: w::WString::from_str(log_tail_text(&v.log, from)),
-                    });
-                }
+                replace(n, n, w::WString::from_str(log_tail_text(&v.log, from)));
                 if start != end {
-                    self.log.set_selection(start as i32, end as i32);
+                    self.log.set_selection(start, end);
                 }
                 (true, start == end)
             }
@@ -2237,6 +2291,20 @@ impl Shell {
         self.relayout_now();
     }
 
+    // The characters selected in the log pane, `start..end`. Raw EM_GETSEL: `msg::EmGetSel`
+    // passes its references' addresses, not the u32s'.
+    fn log_selection(&self) -> (i32, i32) {
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            self.log.hwnd().SendMessage(msg::Wm {
+                msg_id: co::EM::GETSEL.into(),
+                wparam: &mut start as *mut u32 as usize,
+                lparam: &mut end as *mut u32 as isize,
+            });
+        }
+        (start as i32, end as i32)
+    }
+
     // Fill the selection bar's choosers from the view: the Titles list, and the
     // closed text of Audio and Subtitles (their menus are built when opened).
     fn fill_pick_bar(&self, pick: Option<&crate::ui::PickView>) {
@@ -2250,17 +2318,7 @@ impl Shell {
         if combo_items(&self.cmb_pick_titles) != labels {
             self.cmb_pick_titles.items().delete_all();
             let _ = self.cmb_pick_titles.items().add(&labels);
-            let box_w = self
-                .cmb_pick_titles
-                .hwnd()
-                .GetWindowRect()
-                .map_or(0, |r| r.right - r.left);
-            let text_w = combo_text_width(&self.cmb_pick_titles, &labels);
-            let dpi = window_dpi(self.wnd.hwnd());
-            set_dropped_width(
-                &self.cmb_pick_titles,
-                lay::combo_widths(dpi, box_w, text_w, box_w).1,
-            );
+            fit_list(&self.cmb_pick_titles, window_dpi(self.wnd.hwnd()));
         }
         self.cmb_pick_titles
             .items()
@@ -2390,17 +2448,7 @@ impl Shell {
             let _ = self.cmb_format.items().add(&wanted);
             self.memo.borrow_mut().formats = sig;
             // The box keeps its layout width; the open list shows every format in full.
-            let box_w = self
-                .cmb_format
-                .hwnd()
-                .GetWindowRect()
-                .map_or(0, |r| r.right - r.left);
-            let text_w = combo_text_width(&self.cmb_format, &wanted);
-            let dpi = window_dpi(self.wnd.hwnd());
-            set_dropped_width(
-                &self.cmb_format,
-                lay::combo_widths(dpi, box_w, text_w, box_w).1,
-            );
+            fit_list(&self.cmb_format, window_dpi(self.wnd.hwnd()));
         }
         let want_label = crate::ui::format_label(&v.format);
         let idx = wanted.iter().position(|t| *t == want_label);
@@ -2485,14 +2533,23 @@ fn log_tail_text(log: &[LogLine], from: usize) -> String {
 
 // ── platform effects ──────────────────────────────────────────────────────
 
-/// `explorer /select,"<path>"` opens the containing folder with the item
-/// highlighted — the Explorer equivalent of macOS's "reveal in Finder".
+// Explorer's argument for `p`: a folder opens itself, a file is highlighted in its own folder.
+// Explorer takes no forward slashes.
+fn explorer_arg(p: &str, folder: bool) -> String {
+    let p = p.replace('/', "\\");
+    match folder {
+        true => format!("\"{p}\""),
+        false => format!("/select,\"{p}\""),
+    }
+}
+
+/// Show a file or folder in Explorer — the equivalent of macOS's "reveal in Finder".
 fn reveal_in_explorer(p: &str) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
     // `raw_arg` bypasses Rust's argument quoting: explorer.exe needs the
     // literal `/select,"<path>"` form, which normal escaping would mangle.
     std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{p}\""))
+        .raw_arg(explorer_arg(p, std::path::Path::new(p).is_dir()))
         .spawn()
         .map(drop)
 }
@@ -2553,20 +2610,43 @@ impl Shell {
     /// Show the real Windows common dialog (`IFileOpenDialog`), so the open
     /// experience is the OS's own — the same dialog every other Windows program
     /// shows, not a drawn imitation.
-    fn pick(&self, folder: bool, title: &str, filter_source: bool) -> Option<String> {
+    /// `owner` is the window the dialog holds while it is open.
+    fn pick(
+        &self,
+        owner: &w::HWND,
+        folder: bool,
+        title: &str,
+        filter_source: bool,
+    ) -> Option<String> {
+        Self::pick_path(owner, folder, title, filter_source).unwrap_or_else(|e| {
+            self.notice(
+                "gui.log.pick_failed",
+                "Could not open the file chooser: {e}",
+                &[("e", &e.to_string())],
+            );
+            None
+        })
+    }
+
+    // `Ok(None)` is a cancelled dialog.
+    fn pick_path(
+        owner: &w::HWND,
+        folder: bool,
+        title: &str,
+        filter_source: bool,
+    ) -> w::HrResult<Option<String>> {
         let dlg = w::CoCreateInstance::<w::IFileOpenDialog>(
             &co::CLSID::FileOpenDialog,
             None::<&w::IUnknown>,
             co::CLSCTX::INPROC_SERVER,
-        )
-        .ok()?;
-        let mut opts = dlg.GetOptions().ok()? | co::FOS::FORCEFILESYSTEM;
+        )?;
+        let mut opts = dlg.GetOptions()? | co::FOS::FORCEFILESYSTEM;
         opts |= if folder {
             co::FOS::PICKFOLDERS
         } else {
             co::FOS::FILEMUSTEXIST
         };
-        dlg.SetOptions(opts).ok()?;
+        dlg.SetOptions(opts)?;
         let _ = dlg.SetTitle(title);
         if !folder && filter_source {
             // The sink list comes from the core, so the picker can never accept
@@ -2583,56 +2663,46 @@ impl Shell {
                 ("*.*".to_string(), "*.*".to_string()),
             ]);
         }
-        if !dlg.Show(self.wnd.hwnd()).ok()? {
-            return None;
+        if !dlg.Show(owner)? {
+            return Ok(None);
         }
-        dlg.GetResult()
-            .ok()?
-            .GetDisplayName(co::SIGDN::FILESYSPATH)
-            .ok()
+        let path = dlg.GetResult()?.GetDisplayName(co::SIGDN::FILESYSPATH)?;
+        Ok(Some(path))
+    }
+
+    // Say in the log what went wrong: a failure nobody sees is itself a bug.
+    fn notice(&self, key: &str, english: &str, args: &[(&str, &str)]) {
+        let text = crate::strings::fmt_or(key, english, args);
+        self.app_mut(|a| a.say(LogKind::Notice, &text));
     }
 
     fn perform(&self, effects: Vec<Effect>) {
         for e in effects {
             match e {
-                Effect::PickSource => {
-                    if let Some(p) =
-                        self.pick(false, &crate::strings::get("gui.panel.source_msg"), true)
-                    {
-                        let fx = self.app_mut(|a| a.open_async(&p));
-                        self.perform(fx);
-                    }
-                }
-                Effect::PickSourceFolder => {
-                    if let Some(p) =
-                        self.pick(true, &crate::strings::get("gui.panel.folder_msg"), false)
-                    {
+                Effect::PickSource | Effect::PickSourceFolder => {
+                    let folder = e == Effect::PickSourceFolder;
+                    let title = crate::strings::get(match folder {
+                        true => "gui.panel.folder_msg",
+                        false => "gui.panel.source_msg",
+                    });
+                    if let Some(p) = self.pick(self.wnd.hwnd(), folder, &title, !folder) {
                         let fx = self.app_mut(|a| a.open_async(&p));
                         self.perform(fx);
                     }
                 }
                 Effect::PickOutputDir => {
-                    if let Some(p) =
-                        self.pick(true, &crate::strings::get("gui.panel.output_msg"), false)
-                    {
+                    let title = crate::strings::get("gui.panel.output_msg");
+                    if let Some(p) = self.pick(self.wnd.hwnd(), true, &title, false) {
                         self.app_mut(|a| a.output_dir = p);
                     }
                 }
                 Effect::Reveal(p) => {
                     if let Err(e) = reveal_in_explorer(&p) {
-                        // Silent failure is itself a bug: a failed reveal used to
-                        // vanish into `let _ =`, leaving a user who clicked "show
-                        // in folder" with no clue what went wrong.
-                        self.app_mut(|a| {
-                            a.say(
-                                LogKind::Notice,
-                                &crate::strings::fmt_or(
-                                    "gui.log.reveal_failed",
-                                    "Could not open the folder in Explorer: {e}",
-                                    &[("e", &e.to_string())],
-                                ),
-                            )
-                        });
+                        self.notice(
+                            "gui.log.reveal_failed",
+                            "Could not open the folder in Explorer: {e}",
+                            &[("e", &e.to_string())],
+                        );
                     }
                 }
                 Effect::OpenUrl(u) => {
@@ -2641,16 +2711,11 @@ impl Shell {
                             .hwnd()
                             .ShellExecute("open", &u, None, None, co::SW::SHOWNORMAL)
                     {
-                        self.app_mut(|a| {
-                            a.say(
-                                LogKind::Notice,
-                                &crate::strings::fmt_or(
-                                    "gui.log.open_url_failed",
-                                    "Could not open {url}: {e}",
-                                    &[("url", &u), ("e", &e.to_string())],
-                                ),
-                            )
-                        });
+                        self.notice(
+                            "gui.log.open_url_failed",
+                            "Could not open {url}: {e}",
+                            &[("url", &u), ("e", &e.to_string())],
+                        );
                     }
                 }
                 Effect::ShowSettings(st) => self.prefs.show(&st),
@@ -2775,8 +2840,6 @@ impl Shell {
             me.apply_dpi();
             me.sync_tree_head();
             me.apply_tree_direction();
-            // Title-bar icons need the window, so they belong here too.
-            set_icons(me.wnd.hwnd());
             me.wnd.hwnd().DragAcceptFiles(true);
             // Nothing is open at launch: show the empty state rather than a
             // tree of invented rows.
@@ -2785,6 +2848,7 @@ impl Shell {
             // launch (only File > Open disc did that). Fixed via a one-shot timer,
             // not inline in WM_CREATE, so the empty page paints before the scan.
             if launch_probe_enabled() {
+                me.fit_work_area();
                 let _ = me
                     .wnd
                     .hwnd()
@@ -2863,42 +2927,18 @@ impl Shell {
             // Swallow-and-log, never `?`: an `Err` here unwinds into `run()`'s
             // error arm, which MessageBoxes and exits, bypassing quit-confirm/
             // drain and discarding a rip in progress. Log a failed enumeration.
-            let mut names = match hdrop.DragQueryFile() {
-                Ok(n) => n,
-                Err(e) => {
-                    me.app_mut(|a| {
-                        a.say(
-                            LogKind::Notice,
-                            &crate::strings::fmt_or(
-                                "gui.log.drop_unreadable",
-                                "Could not read the dropped item: {e}",
-                                &[("e", &e.to_string())],
-                            ),
-                        )
-                    });
-                    return Ok(());
-                }
-            };
-            if let Some(path) = names.next() {
-                let path = match path {
-                    Ok(p) => p,
-                    Err(e) => {
-                        me.app_mut(|a| {
-                            a.say(
-                                LogKind::Notice,
-                                &crate::strings::fmt_or(
-                                    "gui.log.drop_unreadable",
-                                    "Could not read the dropped item: {e}",
-                                    &[("e", &e.to_string())],
-                                ),
-                            )
-                        });
-                        return Ok(());
-                    }
-                };
+            let first = hdrop
+                .DragQueryFile()
+                .and_then(|mut names| names.next().transpose());
+            match first {
                 // Whether it can be opened is the core's to find out: its share may be stalled.
-                let fx = me.app_mut(|a| a.open_dropped(&path));
-                me.perform(fx);
+                Ok(Some(path)) => me.perform(me.app_mut(|a| a.open_dropped(&path))),
+                Ok(None) => {}
+                Err(e) => me.notice(
+                    "gui.log.drop_unreadable",
+                    "Could not read the dropped item: {e}",
+                    &[("e", &e.to_string())],
+                ),
             }
             Ok(())
         });
@@ -2911,6 +2951,26 @@ impl Shell {
                 return Ok(()); // keep ripping
             }
             me.wnd.hwnd().DestroyWindow()?;
+            Ok(())
+        });
+
+        // Shutdown and sign-out ask too: a rip holds them up, and Windows shows the reason
+        // with its own "anyway". Then the rip stops as it does after File > Exit.
+        let me = self.clone();
+        self.wnd.on().wm(co::WM::QUERYENDSESSION, move |_| {
+            let ripping = me.app.borrow().running();
+            if ripping {
+                let why = crate::strings::get("gui.alert.rip_title");
+                let _ = me.wnd.hwnd().ShutdownBlockReasonCreate(&why);
+            }
+            Ok(isize::from(!ripping))
+        });
+        let me = self.clone();
+        self.wnd.on().wm_end_session(move |p| {
+            let _ = me.wnd.hwnd().ShutdownBlockReasonDestroy();
+            if p.is_session_being_ended {
+                me.app_mut(|a| a.confirm_quit());
+            }
             Ok(())
         });
 
@@ -3078,18 +3138,32 @@ impl Shell {
             Ok(())
         });
 
-        // Clicking the tick box: the core owns the cascade and the tri-state, so
-        // the shell only reports which row was clicked.
+        // Clicking the tick box. The second of two quick clicks arrives as a double click,
+        // which must not open or close the row as well.
         let me = self.clone();
         self.tree.on().nm_click(move || {
-            if let Some(row) = me.hit_state_icon() {
-                // Toggle DIRECTION is core policy, not a shell decision — this used
-                // to read `Off | Mixed` here while mac.rs read mixed as "off", so a
-                // partly-ticked title selected on Windows and cleared on macOS.
-                me.app_mut(|a| a.tree.toggle(row));
-            }
+            me.toggle_row(me.hit_state_icon());
             Ok(0)
         });
+        let me = self.clone();
+        self.tree
+            .on()
+            .nm_dbl_clk(move || Ok(i32::from(me.toggle_row(me.hit_state_icon()))));
+        // Space ticks the selected row: the tree's own tick boxes would, but have no third state.
+        let me = self.clone();
+        self.wnd
+            .on()
+            .wm_notify(ID_TREE, co::TVN::KEYDOWN, move |p| {
+                // `NMTVKEYDOWN`, which winsafe does not wrap.
+                #[repr(C)]
+                struct KeyDown {
+                    _hdr: w::NMHDR,
+                    vk: u16,
+                }
+                let space = unsafe { p.cast_nmhdr::<KeyDown>() }.vk == co::VK::SPACE.raw();
+                let row = space.then(|| me.selected_box()).flatten();
+                Ok(isize::from(me.toggle_row(row)))
+            });
 
         // The selected row is the core's, as on macOS.
         let me = self.clone();
@@ -3230,6 +3304,13 @@ fn combo_text_width(c: &gui::ComboBox, labels: &[String]) -> i32 {
         .unwrap_or(0)
 }
 
+/// Let a combo's open list show each of its entries in full. Windows never makes the list
+/// narrower than the box.
+fn fit_list(c: &gui::ComboBox, dpi: u32) {
+    let text_w = combo_text_width(c, &combo_items(c));
+    set_dropped_width(c, lay::combo_widths(dpi, 0, text_w, 0).1);
+}
+
 /// Let a combo's open list run wider than the box (`CB_SETDROPPEDWIDTH`).
 fn set_dropped_width(c: &gui::ComboBox, width: i32) {
     let _ = unsafe {
@@ -3344,11 +3425,31 @@ impl LangPicker {
     }
 }
 
+/// A Settings control and its text.
+type FormText = (Box<dyn GuiWindow>, Text);
+
+/// A text of the form, looked up again on a language change: by catalog key, or the core's own.
+#[derive(Clone, Copy)]
+enum Text {
+    Key(&'static str),
+    Of(fn() -> String),
+}
+
+impl Text {
+    fn get(self) -> String {
+        match self {
+            Text::Key(key) => crate::strings::get(key),
+            Text::Of(text) => text(),
+        }
+    }
+}
+
 // Builds one labelled row per call, walking a y-cursor down a tab page — the
 // right-aligned label / control-to-its-right layout macOS Settings uses. The
 // `wd` widths callers pass are 96-DPI baselines, scaled here once.
 struct Rows<'a> {
     page: &'a gui::TabPage,
+    texts: &'a mut Vec<FormText>,
     s: lay::Scale,
     m: lay::FormMetrics,
     y: i32,
@@ -3357,10 +3458,11 @@ struct Rows<'a> {
 }
 
 impl<'a> Rows<'a> {
-    fn new(page: &'a gui::TabPage, dpi: u32) -> Self {
+    fn new(page: &'a gui::TabPage, dpi: u32, texts: &'a mut Vec<FormText>) -> Self {
         let m = lay::form_metrics(dpi);
         Rows {
             page,
+            texts,
             s: lay::Scale::new(dpi),
             m,
             y: m.top,
@@ -3369,21 +3471,26 @@ impl<'a> Rows<'a> {
         }
     }
 
-    fn label(&self, text: &str) {
-        // Static decoration: owned by the page, never touched again.
-        let _ = gui::Label::new(
+    // Keep a control with its text, which `Prefs::relocalize` sets again.
+    fn keep(&mut self, c: impl GuiWindow + 'static, text: &Text) {
+        self.texts.push((Box::new(c), *text));
+    }
+
+    fn label(&mut self, text: &Text) {
+        let l = gui::Label::new(
             self.page,
             gui::LabelOpts {
-                text,
+                text: &text.get(),
                 position: (self.s.px(8), self.y + self.s.px(3)),
                 size: (self.gutter - self.s.px(16), self.s.px(18)),
                 control_style: co::SS::RIGHT,
                 ..Default::default()
             },
         );
+        self.keep(l, text);
     }
 
-    fn field(&mut self, text: &str, val: &str, wd: i32) -> gui::Edit {
+    fn field(&mut self, text: &Text, val: &str, wd: i32) -> gui::Edit {
         self.label(text);
         let e = gui::Edit::new(
             self.page,
@@ -3402,7 +3509,7 @@ impl<'a> Rows<'a> {
     // Same contract as `field`, but for a secret (keyserver bearer token):
     // `ES::PASSWORD` masks keystrokes with the system bullet character, fixing
     // a plain-text field legible during screen-sharing/recording.
-    fn field_secure(&mut self, text: &str, val: &str, wd: i32) -> gui::Edit {
+    fn field_secure(&mut self, text: &Text, val: &str, wd: i32) -> gui::Edit {
         self.label(text);
         let e = gui::Edit::new(
             self.page,
@@ -3422,7 +3529,7 @@ impl<'a> Rows<'a> {
     // A language checklist row — see `LangPicker`. Same `row_step`/`field_h`
     // as `field` (a taller control overflows the Settings window). Title is
     // set here, not in `populate`: `hwnd()` is still null until after `new`.
-    fn lang(&mut self, text: &str, val: &str, wd: i32) -> LangPicker {
+    fn lang(&mut self, text: &Text, val: &str, wd: i32) -> LangPicker {
         self.label(text);
         let title = crate::ui::lang_summary(val);
         let btn = gui::Button::new(
@@ -3449,18 +3556,20 @@ impl<'a> Rows<'a> {
     /// A path row: the label with the browse button that fills the field, then
     /// the field on a line of its own beneath them at the form's full width, so
     /// a long path reads whole instead of scrolled to one end.
-    fn path(&mut self, text: &str, val: &str) -> (gui::Edit, gui::Button) {
+    fn path(&mut self, text: &Text, val: &str) -> (gui::Edit, gui::Button) {
         self.label(text);
+        let browse = Text::Key("gui.btn.browse");
         let b = gui::Button::new(
             self.page,
             gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.browse"),
+                text: &browse.get(),
                 position: (self.gutter, self.y - self.s.px(1)),
                 width: self.s.px(34),
                 height: self.s.px(24),
                 ..Default::default()
             },
         );
+        self.keep(b.clone(), &browse);
         self.y += self.m.row_step;
         let e = gui::Edit::new(
             self.page,
@@ -3476,7 +3585,7 @@ impl<'a> Rows<'a> {
         (e, b)
     }
 
-    fn check(&mut self, text: &str) -> gui::CheckBox {
+    fn check(&mut self, text: &Text) -> gui::CheckBox {
         self.label(text);
         let c = gui::CheckBox::new(
             self.page,
@@ -3491,7 +3600,7 @@ impl<'a> Rows<'a> {
         c
     }
 
-    fn combo(&mut self, key: &str, text: &str, wd: i32) -> gui::ComboBox {
+    fn combo(&mut self, key: &str, text: &Text, wd: i32) -> gui::ComboBox {
         self.label(text);
         let labels: Vec<String> = enum_options(key).into_iter().map(|(_, l)| l).collect();
         let c = gui::ComboBox::new(
@@ -3507,32 +3616,34 @@ impl<'a> Rows<'a> {
         c
     }
 
-    fn button(&mut self, text: &str, wd: i32) -> gui::Button {
+    fn button(&mut self, text: &Text, wd: i32) -> gui::Button {
         let b = gui::Button::new(
             self.page,
             gui::ButtonOpts {
-                text,
+                text: &text.get(),
                 position: (self.gutter, self.y),
                 width: self.s.px(wd),
                 height: self.s.px(26),
                 ..Default::default()
             },
         );
+        self.keep(b.clone(), text);
         self.y += self.m.button_step;
         b
     }
 
     /// An explanatory note under a control — never a control that does nothing.
-    fn note(&mut self, text: &str) -> gui::Label {
+    fn note(&mut self, text: &Text) -> gui::Label {
         let l = gui::Label::new(
             self.page,
             gui::LabelOpts {
-                text,
+                text: &text.get(),
                 position: (self.s.px(16), self.y),
                 size: (self.width - self.s.px(32), self.s.px(32)),
                 ..Default::default()
             },
         );
+        self.keep(l.clone(), text);
         self.y += self.m.note_step;
         l
     }
@@ -3565,6 +3676,8 @@ struct Prefs {
     /// control that is built but not listed here is silently write-only: it
     /// shows the stored value and OK never reads it back.
     langs: Vec<(&'static str, LangPicker)>,
+    /// Every label, note and button of the form, for a live language change.
+    texts: Rc<Vec<FormText>>,
     lbl_keydb: gui::Label,
     btn_keydb: gui::Button,
     btn_test: gui::Button,
@@ -3576,9 +3689,18 @@ struct Prefs {
     btn_cancel: gui::Button,
 }
 
+/// The Settings tabs' titles, in order.
+const TAB_KEYS: [&str; 5] = [
+    "gui.tab.output",
+    "gui.tab.selection",
+    "gui.tab.recovery",
+    "gui.tab.keys",
+    "gui.tab.advanced",
+];
+
 impl Prefs {
     fn new(parent: &gui::WindowMain, st: &crate::settings::Settings) -> Self {
-        let g = crate::strings::get;
+        let g = Text::Key;
         // Wide enough that the longest label and its translations fit the gutter
         // without clipping. Built before the main window exists, so system DPI is
         // the only one available — also the DPI it stays at, laid out once.
@@ -3588,7 +3710,7 @@ impl Prefs {
         let wnd = gui::WindowModeless::new(
             parent,
             gui::WindowModelessOpts {
-                title: &g("gui.win.settings"),
+                title: &crate::strings::get("gui.win.settings"),
                 class_name: "FmkvPrefs",
                 size: (ww, wh),
                 // Deliberately NOT visible: shown on demand. winsafe cannot
@@ -3619,9 +3741,10 @@ impl Prefs {
         let mut checks: Vec<(&'static str, gui::CheckBox)> = Vec::new();
         let mut combos: Vec<(&'static str, gui::ComboBox)> = Vec::new();
         let mut langs: Vec<(&'static str, LangPicker)> = Vec::new();
+        let mut texts: Vec<FormText> = Vec::new();
 
         // ── Output ── engine Job.dest + the GUI's own naming
-        let mut r = Rows::new(&pages[0], dpi);
+        let mut r = Rows::new(&pages[0], dpi, &mut texts);
         combos.push((
             "container",
             r.combo("container", &g("gui.set.default_output"), 320),
@@ -3632,22 +3755,13 @@ impl Prefs {
             "filename_template",
             r.field(&g("gui.set.filename_template"), &st.filename_template, 240),
         ));
-        checks.push((
-            "organize_library",
-            r.check(&crate::strings::get_or(
-                "gui.set.organize_library",
-                "Organize into Movies/TV folders",
-            )),
-        ));
+        checks.push(("organize_library", r.check(&g("gui.set.organize_library"))));
         r.gap();
         checks.push(("keep_iso", r.check(&g("gui.set.keep_iso"))));
         checks.push(("auto_eject", r.check(&g("gui.set.auto_eject"))));
         checks.push((
             "notify_when_rip_finished",
-            r.check(&crate::strings::get_or(
-                "gui.set.notify_when_rip_finished",
-                "Notify when a rip finishes",
-            )),
+            r.check(&g("gui.set.notify_when_rip_finished")),
         ));
 
         r.gap();
@@ -3655,9 +3769,11 @@ impl Prefs {
             "tmdb_api_key",
             r.field_secure(&g("gui.set.tmdb_api_key"), &st.tmdb_api_key, 320),
         ));
-        let tmdb = crate::ui::tmdb_labels();
-        checks.push(("tmdb_auto", r.check(&tmdb.auto)));
-        let btn_test_tmdb = r.button(&tmdb.test, 170);
+        checks.push((
+            "tmdb_auto",
+            r.check(&Text::Of(|| crate::ui::tmdb_labels().auto)),
+        ));
+        let btn_test_tmdb = r.button(&Text::Of(|| crate::ui::tmdb_labels().test), 170);
 
         r.gap();
         combos.push((
@@ -3670,7 +3786,7 @@ impl Prefs {
         ));
 
         // ── Selection ── engine Job.selection
-        let mut r = Rows::new(&pages[1], dpi);
+        let mut r = Rows::new(&pages[1], dpi, &mut texts);
         combos.push((
             "selection",
             r.combo("selection", &g("gui.set.default_selection"), 240),
@@ -3687,12 +3803,12 @@ impl Prefs {
         fields.push((
             "presentation_language",
             r.field(
-                &crate::ui::presentation_language_label(),
+                &Text::Of(crate::ui::presentation_language_label),
                 &st.presentation_language,
                 240,
             ),
         ));
-        r.note(&crate::ui::presentation_language_hint());
+        r.note(&Text::Of(crate::ui::presentation_language_hint));
         langs.push((
             "audio_langs",
             r.lang(&g("gui.set.audio_langs"), &st.audio_langs, 240),
@@ -3701,7 +3817,7 @@ impl Prefs {
             "default_audio_language",
             r.combo(
                 "default_audio_language",
-                &crate::ui::default_audio_language_label(),
+                &Text::Of(crate::ui::default_audio_language_label),
                 240,
             ),
         ));
@@ -3715,15 +3831,12 @@ impl Prefs {
         ));
         checks.push((
             "persist_stream_preferences",
-            r.check(&crate::strings::get_or(
-                "gui.set.persist_stream_preferences",
-                "Remember title, audio and subtitle choices",
-            )),
+            r.check(&g("gui.set.persist_stream_preferences")),
         ));
         r.note(&g("gui.set.lang_prefs_note"));
 
         // ── Recovery ── engine Job.mode / abort_on_lost_secs / raw
-        let mut r = Rows::new(&pages[2], dpi);
+        let mut r = Rows::new(&pages[2], dpi, &mut texts);
         combos.push(("rip_mode", r.combo("rip_mode", &g("gui.set.rip_mode"), 240)));
         fields.push((
             "max_passes",
@@ -3741,7 +3854,7 @@ impl Prefs {
         checks.push(("force", r.check(&g("gui.set.overwrite"))));
 
         // ── Keys ── keydb + the online key service
-        let mut r = Rows::new(&pages[3], dpi);
+        let mut r = Rows::new(&pages[3], dpi, &mut texts);
         combos.push((
             "key_source",
             r.combo("key_source", &g("gui.set.key_source"), 260),
@@ -3754,7 +3867,8 @@ impl Prefs {
             r.field(&g("gui.set.keydb_url"), &st.keydb_url, 320),
         ));
         let btn_keydb = r.button(&g("gui.set.update_keydb"), 170);
-        let lbl_keydb = r.note(&st.keydb_status());
+        // Filled by `populate`.
+        let lbl_keydb = r.note(&Text::Of(String::new));
         r.gap();
         fields.push((
             "keyserver_url",
@@ -3767,7 +3881,7 @@ impl Prefs {
         let btn_test = r.button(&g("gui.set.test_connection"), 170);
 
         // ── Advanced
-        let mut r = Rows::new(&pages[4], dpi);
+        let mut r = Rows::new(&pages[4], dpi, &mut texts);
         combos.push(("language", r.combo("language", &g("gui.set.language"), 220)));
         fields.push((
             "decrypt_threads",
@@ -3779,15 +3893,9 @@ impl Prefs {
             "log_level",
             r.combo("log_level", &g("gui.set.log_detail"), 180),
         ));
-        let btn_log_file = r.button(&crate::ui::show_log_file_label(), 230);
+        let btn_log_file = r.button(&Text::Of(crate::ui::show_log_file_label), 230);
 
-        let tab_labels = [
-            g("gui.tab.output"),
-            g("gui.tab.selection"),
-            g("gui.tab.recovery"),
-            g("gui.tab.keys"),
-            g("gui.tab.advanced"),
-        ];
+        let tab_labels = TAB_KEYS.map(crate::strings::get);
         let page_pairs: Vec<(&str, gui::TabPage)> = tab_labels
             .iter()
             .map(|s| s.as_str())
@@ -3806,7 +3914,7 @@ impl Prefs {
         let btn_ok = gui::Button::new(
             &wnd,
             gui::ButtonOpts {
-                text: &g("gui.btn.ok"),
+                text: &crate::strings::get("gui.btn.ok"),
                 position: (ww - s.px(108), wh - s.px(44)),
                 width: s.px(96),
                 height: s.px(28),
@@ -3817,7 +3925,7 @@ impl Prefs {
         let btn_cancel = gui::Button::new(
             &wnd,
             gui::ButtonOpts {
-                text: &g("gui.btn.cancel"),
+                text: &crate::strings::get("gui.btn.cancel"),
                 position: (ww - s.px(212), wh - s.px(44)),
                 width: s.px(96),
                 height: s.px(28),
@@ -3834,6 +3942,7 @@ impl Prefs {
             combos,
             combo_w: Rc::new(RefCell::new(Vec::new())),
             langs,
+            texts: Rc::new(texts),
             lbl_keydb,
             btn_keydb,
             btn_test,
@@ -4274,7 +4383,10 @@ impl Prefs {
             let me = self.clone();
             let sh = shell.clone();
             f.on().en_kill_focus(move || {
-                me.commit(&sh, lay::FormCommit::FocusLost);
+                // Focus on its way to Cancel is not an edit: Cancel discards the form.
+                if w::HWND::GetFocus().as_ref() != Some(me.btn_cancel.hwnd()) {
+                    me.commit(&sh, lay::FormCommit::FocusLost);
+                }
                 Ok(())
             });
         }
@@ -4315,7 +4427,8 @@ impl Prefs {
         let me = self.clone();
         let sh = shell.clone();
         self.btn_browse_dest.on().bn_clicked(move || {
-            if let Some(d) = sh.pick(true, &crate::strings::get("gui.panel.output_msg"), false) {
+            let title = crate::strings::get("gui.panel.output_msg");
+            if let Some(d) = sh.pick(me.wnd.hwnd(), true, &title, false) {
                 me.set_field("dest_dir", &d);
             }
             Ok(())
@@ -4324,7 +4437,8 @@ impl Prefs {
         let sh = shell.clone();
         self.btn_browse_keydb.on().bn_clicked(move || {
             // Any file type — a keydb is not a source media type.
-            if let Some(p) = sh.pick(false, &crate::strings::get("gui.set.keydb_path"), false) {
+            let title = crate::strings::get("gui.set.keydb_path");
+            if let Some(p) = sh.pick(me.wnd.hwnd(), false, &title, false) {
                 me.set_field("keydb_path", &p);
             }
             Ok(())
@@ -4426,23 +4540,17 @@ impl Prefs {
             .unwrap_or_default()
     }
 
-    // Re-text every label, tab and combo after a language change. macOS
-    // rebuilds its windows instead; winsafe cannot create controls after a
-    // window exists, so every new control must be added here too, not just `new`.
+    // Re-text every label, tab and combo after a language change. macOS rebuilds its
+    // windows instead; winsafe cannot create controls after a window exists. A control
+    // built by `Rows` is in `texts` already.
     fn relocalize(&self, st: &crate::settings::Settings) {
         let g = crate::strings::get;
         let _ = self.wnd.hwnd().SetWindowText(&g("gui.win.settings"));
-        for (i, key) in [
-            "gui.tab.output",
-            "gui.tab.selection",
-            "gui.tab.recovery",
-            "gui.tab.keys",
-            "gui.tab.advanced",
-        ]
-        .iter()
-        .enumerate()
-        {
+        for (i, key) in TAB_KEYS.iter().enumerate() {
             let _ = self.tab.items().get(i as u32).set_text(&g(key));
+        }
+        for (c, text) in self.texts.iter() {
+            let _ = c.hwnd().SetWindowText(&text.get());
         }
         // Enum combos show localized labels; rebuild them, then re-select from
         // the canonical value so the pick survives the language change.
@@ -4454,16 +4562,6 @@ impl Prefs {
         self.populate(st);
         let _ = self.btn_ok.hwnd().SetWindowText(&g("gui.btn.ok"));
         let _ = self.btn_cancel.hwnd().SetWindowText(&g("gui.btn.cancel"));
-        let _ = self
-            .btn_keydb
-            .hwnd()
-            .SetWindowText(&g("gui.set.update_keydb"));
-        let _ = self
-            .btn_test
-            .hwnd()
-            .SetWindowText(&g("gui.set.test_connection"));
-        let _ = (self.btn_test_tmdb.hwnd()).SetWindowText(&crate::ui::tmdb_labels().test);
-        let _ = (self.btn_log_file.hwnd()).SetWindowText(&crate::ui::show_log_file_label());
         self.fit_combos();
     }
 }
