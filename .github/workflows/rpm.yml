@@ -58,7 +58,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - name: Pick the release
         id: pick
         env:
@@ -111,11 +111,15 @@ jobs:
   build:
     needs: debs
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',rpm-build,') && '["self-hosted","linux-x86","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
-    container: fedora:40
+    defaults: { run: { shell: 'in-image.sh {0}' } }
     outputs:
       legs: ${{ steps.legs.outputs.legs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fedora 40
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/scripts/in-image.sh setup fedora:40
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: debs, path: debs }
       - name: Convert
@@ -172,12 +176,16 @@ jobs:
         include: ${{ fromJSON(needs.build.outputs.legs) }}
     name: install (${{ matrix.name }})
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',rpm-install-x86,') && matrix.runner == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=2G"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',rpm-install-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=2G"]' || toJSON(matrix.runner)) }}
-    container: ${{ matrix.image }}
+    defaults: { run: { shell: 'in-image.sh {0}' } }
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: A clean ${{ matrix.image }}
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/scripts/in-image.sh setup "${{ matrix.image }}"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: rpm-package, path: rpms }
       - name: CLI package installs, is static and runs
-        shell: bash
         env:
           ARCH: ${{ matrix.arch }}
           PM: ${{ matrix.pm }}
@@ -197,7 +205,6 @@ jobs:
           test "$status" -eq 2
       - name: App package replaces the CLI and runs
         if: matrix.app
-        shell: bash
         env:
           ARCH: ${{ matrix.arch }}
           PM: ${{ matrix.pm }}
@@ -217,7 +224,6 @@ jobs:
           freemkv --version
       - name: Launch the installed GUI without a terminal
         if: matrix.app && matrix.pm == 'dnf'
-        shell: bash
         run: |
           set -euo pipefail
           useradd --create-home tester
@@ -238,7 +244,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: rpm-package, path: rpm-package }
       - name: Attach the installed and validated packages to the release

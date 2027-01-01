@@ -44,6 +44,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         if: runner.environment != 'self-hosted' || runner.os == 'Linux'
         with: { python-version: '3.12' }
+      - if: runner.environment == 'self-hosted'
+        run: bash checkouts/freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -135,7 +137,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: flatpak-package, path: flatpak-package }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

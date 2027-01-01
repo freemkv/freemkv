@@ -57,7 +57,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - name: Preflight — qa green on all eight, main coherent, media evidence
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}

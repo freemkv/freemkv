@@ -535,10 +535,15 @@ fn tv_episode_leaf_neutralises_hostile_episode_names() {
             matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none(),
             "leaf {leaf:?} from {hostile:?} must be a single normal component"
         );
-        assert!(
-            leaf.starts_with("Show S01E02 - ") && leaf.ends_with(".mkv"),
-            "leaf {leaf:?} must keep the episode prefix and extension"
-        );
+        // A name with no ASCII letter or digit is left out of the leaf, not shown as `untitled`.
+        if hostile.chars().any(|c| c.is_ascii_alphanumeric()) {
+            assert!(
+                leaf.starts_with("Show S01E02 - ") && leaf.ends_with(".mkv"),
+                "leaf {leaf:?} must keep the episode prefix and extension"
+            );
+        } else {
+            assert_eq!(leaf, "Show S01E02.mkv", "from {hostile:?}");
+        }
         let dest = build_destination(&cfg, &tmdb, &leaf, Some(1));
         assert_eq!(
             dest,

@@ -5,6 +5,8 @@
 #       Reads freemkv's rust-version, which must be an exact X.Y.Z, installs it
 #       with rustup, exports RUSTUP_TOOLCHAIN, and asserts rustc reports it.
 #       TC_COMPONENTS="clippy,rustfmt" adds components.
+#   exact-toolchain.sh rustup
+#       Only brings rustup where a machine has none, for dtolnay/rust-toolchain: its own way fails on our Macs.
 #   exact-toolchain.sh assert-env <target> [crate-dir]
 #       Fails if the environment or a cargo config could change the compiled
 #       code, then prints the C toolchain the target's C code builds with.
@@ -24,13 +26,30 @@ read_tc() {
   echo "$v"
 }
 
+# The Windows tools of our Macs, where the job does not have them on PATH: cargo-xwin and LLVM, without its clang,
+# which would take the place of Apple's.
+mac_windows_tools() {
+  [ "$(uname -s)" = Darwin ] && [ -n "${XWIN_SDK_VERSION:-}" ] && [ -n "${GITHUB_PATH:-}" ] || return 0
+  ! command -v cargo-xwin >/dev/null 2>&1 || ! command -v clang-cl >/dev/null 2>&1 || return 0
+  local bin="$RUNNER_TEMP/windows-tools" t
+  mkdir -p "$bin"
+  for t in /usr/local/bin/cargo-xwin /usr/local/share/ci-agent/llvm-*/bin/*; do
+    case "${t##*/}" in clang|clang++|clang-cpp|clang-[0-9]*|"*") continue ;; esac
+    ln -sf "$t" "$bin/"
+  done
+  export PATH="$bin:$PATH"
+  echo "$bin" >> "$GITHUB_PATH"
+}
+
 # A self-hosted runner image without rustup gets it here, as rust-toolchain does.
 need_rustup() {
+  mac_windows_tools
   command -v rustup >/dev/null 2>&1 && return 0
   local bin="${CARGO_HOME:-$HOME/.cargo}/bin"
   if [ ! -x "$bin/rustup" ]; then
+    # Our Macs name a mirror in RUSTUP_UPDATE_ROOT, by http, which the installer refuses for its own download.
     curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs \
-      | sh -s -- --default-toolchain none --no-modify-path -y
+      | env -u RUSTUP_UPDATE_ROOT sh -s -- --default-toolchain none --no-modify-path -y
   fi
   export PATH="$bin:$PATH"
   if [ -n "${GITHUB_PATH:-}" ]; then echo "$bin" >> "$GITHUB_PATH"; fi
@@ -157,7 +176,8 @@ assert_env() {
 
 case "${1:-}" in
   install)    shift; [ $# -ge 1 ] || die "Usage" "install <Cargo.toml> [target...]"; install "$@" ;;
+  rustup)     need_rustup; rustup --version ;;
   assert-env) shift; [ $# -ge 1 ] || die "Usage" "assert-env <target> [crate-dir]"; assert_env "$@" ;;
   version)    shift; [ $# -ge 1 ] || die "Usage" "version <Cargo.toml>"; read_tc "$1" ;;
-  *) die "Usage" "exact-toolchain.sh install|assert-env|version ..." ;;
+  *) die "Usage" "exact-toolchain.sh install|rustup|assert-env|version ..." ;;
 esac
