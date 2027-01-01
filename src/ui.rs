@@ -810,10 +810,8 @@ impl Tree {
         let on = was != Check::On;
         self.set_checked(i, on);
         if was == Check::Mixed {
-            for c in self.arena[i].children.iter().map(|&c| &self.arena[c]) {
-                if c.checkable() {
-                    *c.checked.borrow_mut() = true;
-                }
+            for &c in &self.arena[i].children {
+                *self.arena[c].checked.borrow_mut() = true;
             }
         }
         // A track ticked under an unticked title would show as selected while its title,
@@ -832,10 +830,8 @@ impl Tree {
     /// Tick a row and, of its streams, those the language preferences keep; or untick them all.
     pub fn set_checked(&self, i: usize, on: bool) {
         *self.arena[i].checked.borrow_mut() = on;
-        for c in self.arena[i].children.iter().map(|&c| &self.arena[c]) {
-            if c.checkable() {
-                *c.checked.borrow_mut() = on && c.kept;
-            }
+        for &c in &self.arena[i].children {
+            *self.arena[c].checked.borrow_mut() = on && self.arena[c].kept;
         }
     }
 
@@ -847,12 +843,18 @@ impl Tree {
         }
     }
 
-    /// Swap the ticked and the unticked titles, each with its tracks.
+    /// Swap the ticked and the unticked titles, each with its tracks; in a file, which has no
+    /// titles, the tracks.
     pub fn invert(&self) {
-        for (i, n) in self.arena.iter().enumerate() {
-            if n.checkable() && n.type_s == "Title" {
-                let on = !*n.checked.borrow();
-                self.set_checked(i, on);
+        let titles = self.title_count() > 0;
+        let is_choice = |n: &&Node| n.checkable() && (n.type_s == "Title" || !titles);
+        for n in self.arena.iter().filter(is_choice) {
+            let on = !*n.checked.borrow();
+            *n.checked.borrow_mut() = on;
+            for c in n.children.iter().map(|&c| &self.arena[c]) {
+                if c.checkable() {
+                    *c.checked.borrow_mut() = on && c.kept;
+                }
             }
         }
     }

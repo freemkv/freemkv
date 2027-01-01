@@ -2036,9 +2036,10 @@ fn a_redraw_shares_the_rows_until_a_tick_moves() {
     let app = picking(pick_disc());
     let rows = app.view().title_rows;
     assert!(Arc::ptr_eq(&rows, &app.view().title_rows));
-    app.tree.toggle(0);
+    let title = rows.iter().position(|r| r.type_s == "Title").unwrap();
+    app.tree.toggle(title);
     let now = app.view().title_rows;
-    assert_ne!(rows[0].check, now[0].check);
+    assert_ne!(rows[title].check, now[title].check);
     assert_eq!(rows_sig(&rows), rows_sig(&now));
 }
 
