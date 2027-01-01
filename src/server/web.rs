@@ -3085,36 +3085,46 @@ fn handle_scan(cfg: &Arc<RwLock<Config>>, device: &str) -> Answer {
         ripper::try_claim_active_checked(device, false).ok_or_else(|| fail(409, "busy"))?;
 
     ripper::release_stopped_disc(device);
-    let dev = device.to_string();
-    let dev_path = device_path(device);
-    let cfg = Arc::clone(cfg);
     ripper::update_state(
-        &dev,
+        device,
         ripper::RipState {
-            device: dev.clone(),
+            device: device.to_string(),
             status: "scanning".to_string(),
             disc_present: true,
             ..Default::default()
         },
     );
-    // Stop finds the scan through this, as it does a rip: without it, it could only wait.
+    let cfg = Arc::clone(cfg);
+    start_worker(device, "scan", claim_gen, move |dev, dev_path| {
+        ripper::scan_disc(&cfg, dev, dev_path);
+    })
+}
+
+// Run `work(device, device path)` in the device's worker thread, as the owner of its claim.
+fn start_worker(
+    device: &str,
+    role: &'static str,
+    claim_gen: u64,
+    work: impl FnOnce(&str, &str) + Send + 'static,
+) -> Answer {
+    let dev = device.to_string();
+    // Stop finds a scan through this, as it does a rip: without it, it could only wait.
     ripper::register_halt(device, libfreemkv::Halt::new());
-    if let Err(e) = ripper::spawn_rip_thread(device, "scan", move || {
-        // Catch the panic, as the rip spawn site and poll loop do — without
-        // it a panic in `scan_disc` leaves the claim standing forever
-        // (`status="scanning"`, every route 409ing until restart).
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ripper::scan_disc(&cfg, &dev, &dev_path);
-        }))
-        .is_err()
-        {
-            crate::server::log::device_log(&dev, "Scan thread panicked");
+    if let Err(e) = ripper::spawn_rip_thread(device, role, move || {
+        // Catch the panic, as the poll loop does — without it a panic leaves
+        // the claim standing forever (`status="scanning"`, every route
+        // 409ing until restart).
+        let run = || work(&dev, &device_path(&dev));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+            let scan = role == "scan";
+            let worker = if scan { "Scan" } else { "Rip" };
+            crate::server::log::device_log(&dev, &format!("{worker} thread panicked"));
             ripper::update_state(
                 &dev,
                 ripper::RipState {
                     device: dev.clone(),
                     status: "error".to_string(),
-                    disc_present: true,
+                    disc_present: scan,
                     last_error: "Internal error (panic)".to_string(),
                     ..Default::default()
                 },
@@ -3122,17 +3132,13 @@ fn handle_scan(cfg: &Arc<RwLock<Config>>, device: &str) -> Answer {
         }
         ripper::unregister_halt(&dev);
     }) {
-        tracing::error!(device = %device, error = %e, "failed to spawn scan thread");
-        return Err(spawn_failed(device, claim_gen));
+        tracing::error!(device = %device, error = %e, "failed to spawn {role} thread");
+        // Roll the device state back to idle so a failed spawn doesn't wedge
+        // the busy-check forever. Shared helper so poll loop + handlers can't drift.
+        ripper::rollback_failed_spawn(device, claim_gen);
+        return Err(fail(500, "thread spawn failed"));
     }
     done()
-}
-
-// Roll the device state back to idle so a failed spawn doesn't wedge
-// the busy-check forever. Shared helper so poll loop + handlers can't drift.
-fn spawn_failed(device: &str, claim_gen: u64) -> Reply {
-    ripper::rollback_failed_spawn(device, claim_gen);
-    fail(500, "thread spawn failed")
 }
 
 // POST /api/rip/{device}[?resume=yes|no] — the ONLY path that starts disk
@@ -3148,34 +3154,10 @@ fn handle_rip(cfg: &Arc<RwLock<Config>>, device: &str, query: &str) -> Answer {
     let claim_gen = ripper::try_claim_active_checked(device, false)
         .ok_or_else(|| fail(409, "already ripping"))?;
     ripper::release_stopped_disc(device);
-    let dev = device.to_string();
-    let dev_path = device_path(device);
     let cfg = Arc::clone(cfg);
-
-    ripper::register_halt(device, libfreemkv::Halt::new());
-    if let Err(e) = ripper::spawn_rip_thread(device, "rip", move || {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ripper::handle_rip_request(&cfg, &dev, &dev_path, resume_mode);
-        }))
-        .is_err()
-        {
-            crate::server::log::device_log(&dev, "Rip thread panicked");
-            ripper::update_state(
-                &dev,
-                ripper::RipState {
-                    device: dev.clone(),
-                    status: "error".to_string(),
-                    last_error: "Internal error (panic)".to_string(),
-                    ..Default::default()
-                },
-            );
-        }
-        ripper::unregister_halt(&dev);
-    }) {
-        tracing::error!(device = %device, error = %e, "failed to spawn rip thread");
-        return Err(spawn_failed(device, claim_gen));
-    }
-    done()
+    start_worker(device, "rip", claim_gen, move |dev, dev_path| {
+        ripper::handle_rip_request(&cfg, dev, dev_path, resume_mode);
+    })
 }
 
 // Entry verdict for handle_accept_loss's ownership gates, factored out so
