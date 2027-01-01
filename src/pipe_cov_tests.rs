@@ -417,9 +417,9 @@ fn stream_info_shows_labels_purposes_and_secondary_audio() {
         LabelPurpose::Score,
         LabelPurpose::Ime,
     ] {
-        assert!(audio_purpose_key(p).is_some());
+        assert!(crate::strings::purpose_key(p).is_some());
     }
-    assert!(audio_purpose_key(LabelPurpose::Normal).is_none());
+    assert!(crate::strings::purpose_key(LabelPurpose::Normal).is_none());
     let title = libfreemkv::DiscTitle {
         streams: vec![
             Stream::Video(VideoStream {

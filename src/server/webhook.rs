@@ -1,4 +1,5 @@
 use crate::server::config::{Config, WebhookEntry};
+use crate::server::web::ConnGuard;
 
 /// Which pipeline stage a dispatch is for. Each configured [`WebhookEntry`]
 /// opts in to the rip-, mux-, and move-complete stages independently, so
@@ -122,18 +123,25 @@ pub(crate) fn webhook_url_origin(url: &str) -> String {
     "<redacted>".to_string()
 }
 
-// Return the non-blank webhook URLs that opted in to `event`, in order.
-pub(crate) fn active_urls(entries: &[WebhookEntry], event: WebhookEvent) -> Vec<String> {
-    entries
-        .iter()
-        .filter(|e| match event {
+// The hooks with a URL that opted in to `event`, in order.
+fn active_hooks(
+    entries: &[WebhookEntry],
+    event: WebhookEvent,
+) -> impl Iterator<Item = &WebhookEntry> {
+    entries.iter().filter(move |e| {
+        let wanted = match event {
             WebhookEvent::Rip => e.post_rip,
             WebhookEvent::Mux => e.post_mux,
             WebhookEvent::Move => e.post_move,
-        })
-        .map(|e| e.url.clone())
-        .filter(|u| !u.trim().is_empty())
-        .collect()
+        };
+        wanted && !e.url.trim().is_empty()
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn active_urls(entries: &[WebhookEntry], event: WebhookEvent) -> Vec<String> {
+    let hooks = active_hooks(entries, event);
+    hooks.map(|e| e.url.clone()).collect()
 }
 
 // Bound concurrent webhook-dispatch threads: unbounded spawning under a
@@ -146,9 +154,11 @@ pub(crate) static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 // Attempt to claim one slot of a bounded concurrency counter. Returns `true` and increments
 // `counter` if below `max`, else leaves it untouched and returns `false`.
 pub(crate) fn try_acquire_slot(counter: &AtomicUsize, max: usize) -> bool {
-    let mut n = counter.load(Ordering::Acquire);
+    // A CAS loop that only increments while under the cap, so the count can never
+    // exceed `max`.
+    let mut n = counter.load(Ordering::SeqCst);
     while n < max {
-        match counter.compare_exchange_weak(n, n + 1, Ordering::AcqRel, Ordering::Acquire) {
+        match counter.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => return true,
             Err(now) => n = now,
         }
@@ -157,49 +167,24 @@ pub(crate) fn try_acquire_slot(counter: &AtomicUsize, max: usize) -> bool {
 }
 
 /// Release one slot claimed by [`try_acquire_slot`]. The single decrement
-/// path used both by production's `InflightGuard::drop` and directly by
-/// tests, so there is exactly one copy of the release logic.
+/// path, used by `ConnGuard`'s drop and directly by tests.
 pub(crate) fn release_slot(counter: &AtomicUsize) {
-    counter.fetch_sub(1, Ordering::AcqRel);
-}
-
-// Decrement the in-flight counter however the dispatch thread exits.
-struct InflightGuard;
-impl Drop for InflightGuard {
-    fn drop(&mut self) {
-        release_slot(&INFLIGHT);
-    }
+    counter.fetch_sub(1, Ordering::SeqCst);
 }
 
 fn fire(cfg: &Config, payload: &serde_json::Value, event: WebhookEvent) {
-    let urls = active_urls(&cfg.webhook_urls, event);
-    let hooks: Vec<_> = cfg
-        .webhook_urls
-        .iter()
-        .filter(|h| {
-            urls.contains(&h.url)
-                && match event {
-                    WebhookEvent::Rip => h.post_rip,
-                    WebhookEvent::Mux => h.post_mux,
-                    WebhookEvent::Move => h.post_move,
-                }
-        })
-        .cloned()
-        .collect();
-    if urls.is_empty() {
+    let hooks: Vec<_> = active_hooks(&cfg.webhook_urls, event).cloned().collect();
+    if hooks.is_empty() {
         return;
     }
     let body = payload.to_string();
 
-    if !try_acquire_slot(&INFLIGHT, MAX_INFLIGHT) {
+    // Claimed HERE on the spawning thread and moved into the closure: if the
+    // spawn fails, dropping the closure frees the slot.
+    let Some(guard) = ConnGuard::try_acquire(&INFLIGHT, MAX_INFLIGHT) else {
         crate::server::log::syslog("Webhook dropped: too many concurrent deliveries in flight");
         return;
-    }
-
-    // Guard built HERE on the spawning thread, not inside the closure: if
-    // spawn fails, a guard built inside would leave the slot claimed
-    // forever. See `web.rs`'s `ConnGuard`, reshaped for the same reason.
-    let guard = InflightGuard;
+    };
     let spawned = std::thread::Builder::new()
         .name("webhook".into())
         .spawn(move || {
@@ -227,10 +212,9 @@ fn deliver(url: &str, body: &str) -> bool {
 }
 
 pub(crate) fn test(hook: &WebhookEntry) -> Result<u16, String> {
-    if !try_acquire_slot(&INFLIGHT, MAX_INFLIGHT) {
+    let Some(_guard) = ConnGuard::try_acquire(&INFLIGHT, MAX_INFLIGHT) else {
         return Err("Too many webhook requests; try again shortly".into());
-    }
-    let _guard = InflightGuard;
+    };
     let response = send(&hook.url, r#"{"event":"test"}"#, &hook.headers)
         .map_err(|e| crate::server::web::ureq_error_kind(&e))?;
     let status = response.status().as_u16();

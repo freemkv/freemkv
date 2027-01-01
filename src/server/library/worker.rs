@@ -133,9 +133,15 @@ pub(crate) enum Ending {
     Failed(std::io::Error),
 }
 
+impl From<std::io::Error> for Ending {
+    fn from(e: std::io::Error) -> Self {
+        Self::Failed(e)
+    }
+}
+
 fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job) {
     let mut job = job;
-    let debug = lib.queue.snapshot().debug_log;
+    let debug = lib.queue.read(|q| q.debug_log);
     let log = JobLog::create(&lib.log_path(&job.title));
     lib.stall_cancel.store(false, Ordering::SeqCst);
     lib.set_running(|r| {
@@ -282,13 +288,14 @@ fn maybe_attach_tv_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::
         if current {
             let row = episode.then(|| job.target.clone());
             let source_stamp = now.ok_or_else(source_review)?;
-            return attach_corrected_plan(
+            return attach_corrected_plan_with_scan(
                 lib,
                 cfg,
                 job,
                 (&saved.media, saved.title_pick.as_deref()),
                 row.as_deref(),
                 source_stamp,
+                scan_disc,
             );
         }
         // Confirmed for an earlier disc filed at this ISO path: not this disc's identity.
@@ -403,8 +410,7 @@ fn attach_from_lookup(
         m.media_type.is_tv() && crate::server::tmdb::is_confident_match(&label, &m.title, m.year)
     });
     let source_stamp = planning_source_stamp(&job.iso)?;
-    let source = freemkv_engine::ImageSource::from_path(&job.iso);
-    let (disc, _reader) = freemkv_engine::scan_image(&source).map_err(planning_scan_error)?;
+    let disc = scan_disc(&job.iso)?;
     // TV as the ripper decides it (`MediaMetadata::resolve`): a confident TMDB TV match, or
     // a disc label that names a season; season and disc come from the labels.
     let matched = tv_match
@@ -481,10 +487,10 @@ fn check_source_stamp(
     }
 }
 
-fn scan_titles(iso: &Path) -> std::io::Result<Vec<libfreemkv::DiscTitle>> {
-    let source = freemkv_engine::ImageSource::from_path(iso);
-    freemkv_engine::scan_image(&source)
-        .map(|(disc, _reader)| disc.titles)
+// The disc in `iso`.
+fn scan_disc(iso: &Path) -> std::io::Result<libfreemkv::Disc> {
+    freemkv_engine::scan_image(&freemkv_engine::ImageSource::from_path(iso))
+        .map(|(disc, _reader)| disc)
         .map_err(planning_scan_error)
 }
 
@@ -538,12 +544,7 @@ fn persist_plan(
             "job changed while freezing title selection",
         ));
     }
-    *job = lib
-        .queue
-        .snapshot()
-        .jobs
-        .into_iter()
-        .find(|j| j.id == job.id)
+    *job = (lib.queue.job(job.id))
         .ok_or_else(|| std::io::Error::other("job disappeared while freezing title selection"))?;
     Ok(())
 }
@@ -565,8 +566,7 @@ fn plan_not_saved(lib: &Library, e: &std::io::Error) -> std::io::Error {
 
 fn attach_automatic_movie_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::Result<()> {
     let source_stamp = planning_source_stamp(&job.iso)?;
-    let source = freemkv_engine::ImageSource::from_path(&job.iso);
-    let (disc, _reader) = freemkv_engine::scan_image(&source).map_err(planning_scan_error)?;
+    let disc = scan_disc(&job.iso)?;
     persist_movie_plan(lib, cfg, job, &disc.titles, source_stamp)
 }
 
@@ -602,11 +602,8 @@ pub(crate) fn source_titles(
         .unwrap_or_default();
     // Off the request thread, bounded: a hung share must not hold a connection forever.
     let image = source.to_path_buf();
-    let disc = match health::bounded(source, health::HANG_AFTER, move || {
-        freemkv_engine::scan_image(&freemkv_engine::ImageSource::from_path(&image))
-            .map(|(disc, _reader)| disc)
-    }) {
-        health::Bounded::Done(scan) => scan.map_err(planning_scan_error)?,
+    let disc = match health::bounded(source, health::HANG_AFTER, move || scan_disc(&image)) {
+        health::Bounded::Done(scan) => scan?,
         health::Bounded::TimedOut | health::Bounded::Busy => {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
@@ -661,29 +658,13 @@ fn labels<'a>(volume_id: &'a str, meta_title: Option<&'a str>, title: &'a str) -
     [volume_id, meta_title.unwrap_or_default(), title]
 }
 
-// `row`: the episode row a plain Remux was asked for; only its output is planned.
-fn attach_corrected_plan(
-    lib: &Library,
-    cfg: &Config,
-    job: &mut Job,
-    saved: SavedChoice,
-    row: Option<&Path>,
-    source_stamp: crate::server::util::Stamp,
-) -> std::io::Result<()> {
-    attach_corrected_plan_with_scan(lib, cfg, job, saved, row, source_stamp, |iso| {
-        let source = freemkv_engine::ImageSource::from_path(iso);
-        freemkv_engine::scan_image(&source)
-            .map(|(disc, _reader)| disc)
-            .map_err(planning_scan_error)
-    })
-}
-
 // A saved match: its metadata and the operator's titles, if any.
 type SavedChoice<'a> = (
     &'a crate::server::planner::MediaMetadata,
     Option<&'a [crate::title_identity::TitleIdentity]>,
 );
 
+// `row`: the episode row a plain Remux was asked for; only its output is planned.
 fn attach_corrected_plan_with_scan(
     lib: &Library,
     cfg: &Config,
@@ -764,12 +745,8 @@ fn corrected_request_plan(
         return Err(std::io::Error::other("saved match has no media type"));
     };
     let metadata = Some(crate::server::tmdb::TmdbResult {
-        title: media.title.clone(),
-        year: media.year,
-        tmdb_id: media.tmdb_id,
         media_type: kind,
-        poster_url: String::new(),
-        overview: String::new(),
+        ..tv_metadata(media)
     });
     // Named as the ripper names a single output; a later disc takes the mover's `_N`.
     let disc = u32::from(media.disc.unwrap_or(1));
@@ -911,7 +888,7 @@ fn remux(job: &Job, cfg: &Config, sink: &JobSink<'_>) -> Ending {
     }
     match resume_kept(kept, &job.target, sink) {
         Ok(writing_app) => Ending::Done { writing_app },
-        Err(e) => cancelled_ending(sink).unwrap_or(Ending::Failed(e)),
+        Err(e) => stopped_or_failed(sink, e),
     }
 }
 
@@ -977,6 +954,11 @@ fn cancelled_ending(sink: &JobSink<'_>) -> Option<Ending> {
     }
 }
 
+// A failure while the job was being stopped is the stop.
+fn stopped_or_failed(sink: &JobSink<'_>, e: std::io::Error) -> Ending {
+    cancelled_ending(sink).unwrap_or(Ending::Failed(e))
+}
+
 fn resume_kept(kept: &Path, target: &Path, sink: &JobSink<'_>) -> std::io::Result<Option<String>> {
     let info = deliver::read(kept)?;
     if info.target != target {
@@ -1005,10 +987,31 @@ fn remux_planned_with(
         usize,
     ) -> std::io::Result<Option<String>>,
 ) -> Ending {
-    remux_planned_with_scan(job, plan, cfg, sink, scan_titles, execute)
+    let scan = |iso: &Path| scan_disc(iso).map(|disc| disc.titles);
+    remux_planned_with_scan(job, plan, cfg, sink, scan, execute)
 }
 
 fn remux_planned_with_scan(
+    job: &Job,
+    plan: &crate::server::planner::RemuxPlan,
+    cfg: &Config,
+    sink: &JobSink<'_>,
+    scan: impl FnOnce(&Path) -> std::io::Result<Vec<libfreemkv::DiscTitle>>,
+    execute: impl FnMut(
+        &freemkv_engine::RemuxJob,
+        Option<&Path>,
+        usize,
+    ) -> std::io::Result<Option<String>>,
+) -> Ending {
+    match remux_outputs(job, plan, cfg, sink, scan, execute) {
+        Ok(writing_app) => Ending::Done { writing_app },
+        Err(ending) => ending,
+    }
+}
+
+// The writing app of the last file landed, or how the job ended before every output was in
+// place (or an old file it retires was kept).
+fn remux_outputs(
     job: &Job,
     plan: &crate::server::planner::RemuxPlan,
     cfg: &Config,
@@ -1019,7 +1022,10 @@ fn remux_planned_with_scan(
         Option<&Path>,
         usize,
     ) -> std::io::Result<Option<String>>,
-) -> Ending {
+) -> Result<Option<String>, Ending> {
+    use std::io::Error;
+    let queue = &sink.lib.queue;
+    let config_dir = sink.lib.config_dir.as_path();
     if plan.outputs.is_empty()
         || plan.outputs.iter().any(|o| {
             let p = Path::new(&o.filename);
@@ -1028,80 +1034,55 @@ fn remux_planned_with_scan(
                 || o.filename.contains('\\')
         })
     {
-        return Ending::Failed(std::io::Error::other("invalid remux output plan"));
+        return Err(Error::other("invalid remux output plan").into());
     }
     let targets = job.output_targets();
     if targets.len() != plan.outputs.len() {
-        return Ending::Failed(std::io::Error::other(
-            "remux output count does not match its plan",
-        ));
+        return Err(Error::other("remux output count does not match its plan").into());
     }
-    let tv = tv_destinations(cfg, plan);
-    if tv
-        .as_ref()
-        .is_some_and(|(_, expected)| expected != &targets)
-    {
-        return Ending::Failed(std::io::Error::other(
+    if tv_destinations(cfg, plan).is_some_and(|(_, expected)| expected != targets) {
+        return Err(Error::other(
             "TV destinations changed; preserve this plan and queue a new job with the current TV folder",
-        ));
+        )
+        .into());
     }
-    let validate = |target: &Path| planned_target_ok(cfg, plan, target);
-    let saved = sink.lib.queue.snapshot();
-    let Some(current) = saved.jobs.iter().find(|j| j.id == job.id) else {
-        return Ending::Failed(std::io::Error::other("remux job no longer exists"));
-    };
+    let current = (queue.job(job.id)).ok_or_else(|| Error::other("remux job no longer exists"))?;
     if current.outputs.len() != plan.outputs.len() {
-        return Ending::Failed(std::io::Error::other(
-            "remux output progress count does not match its plan",
-        ));
+        return Err(Error::other("remux output progress count does not match its plan").into());
     }
+    // Each planned output with its target and its one progress entry.
     let mut ids = std::collections::HashSet::new();
-    if plan.outputs.iter().zip(&targets).any(|(o, target)| {
-        !ids.insert(&o.id)
-            || !current
-                .outputs
-                .iter()
-                .any(|p| p.id == o.id && p.target == *target)
-    }) {
-        return Ending::Failed(std::io::Error::other(
-            "remux output progress does not match its plan",
-        ));
-    }
+    let outputs = (plan.outputs.iter().zip(&targets))
+        .map(|(output, target)| {
+            let progress = (current.outputs.iter())
+                .find(|p| p.id == output.id && p.target == *target)
+                .filter(|_| ids.insert(&output.id))?;
+            Some((output, target, progress))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| Error::other("remux output progress does not match its plan"))?;
     let mut seen = std::collections::HashSet::new();
     for target in &targets {
         if !seen.insert(target) {
-            return Ending::Failed(std::io::Error::other("duplicate remux output target"));
+            return Err(Error::other("duplicate remux output target").into());
         }
-        if let Err(why) = validate(target) {
-            return Ending::Failed(std::io::Error::other(why));
-        }
+        planned_target_ok(cfg, plan, target).map_err(Error::other)?;
     }
     // A plan frozen just now was never preflighted on its TV folder by the queue.
-    if let Some(tv) = tv_root_of(&super::dirs(cfg), current)
-        && let Err(p) = health::preflight(super::TV_ROLE, tv)
-    {
-        return Ending::Failed(problem_error(&p));
+    if let Some(tv) = tv_root_of(&super::dirs(cfg), &current) {
+        health::preflight(super::TV_ROLE, tv).map_err(|p| problem_error(&p))?;
     }
     // Validate every output requiring new media before any fresh write. Keep source
     // errors deferred so already verified artifacts in a mixed job can still deliver.
     let source = source_now(&job.iso, job.source_stamp);
     let source_current = matches!(source, SourceNow::Same);
-    let fresh = plan
-        .outputs
-        .iter()
-        .zip(&targets)
-        .filter(|(output, target)| {
-            let progress = current.outputs.iter().find(|p| p.id == output.id);
-            !progress.is_some_and(|p| {
-                p.state == OutputState::Done || p.staged.is_some() || landed_before(p, target)
-            })
+    let fresh = (outputs.iter())
+        .filter(|(_, target, p)| {
+            p.state != OutputState::Done && p.staged.is_none() && !landed_before(p, target)
         })
-        .map(|(output, _)| output.id.clone())
+        .map(|(output, ..)| output.id.clone())
         .collect::<std::collections::HashSet<_>>();
-    let validated = if current
-        .outputs
-        .iter()
-        .any(|o| fresh.contains(&o.id) && o.source_unproven)
+    let validated = if (outputs.iter()).any(|(_, _, p)| fresh.contains(&p.id) && p.source_unproven)
     {
         Err(source_review())
     } else if let SourceNow::Unreadable(e) = source
@@ -1120,156 +1101,97 @@ fn remux_planned_with_scan(
     };
     let owned = if !source_current || source_error.is_some() {
         Vec::new()
+    } else if let Some(owned) = &current.owned {
+        owned.clone()
     } else {
-        match current.owned.clone() {
-            Some(owned) => owned,
-            None => match capture_owned(job, cfg, &sink.lib.config_dir).and_then(|owned| {
-                sink.lib
-                    .queue
-                    .set_owned(job.id, owned.clone())
-                    .map(|()| owned)
-            }) {
-                Ok(owned) => owned,
-                Err(e) => return Ending::Failed(e),
-            },
-        }
+        let owned = capture_owned(job, cfg, config_dir)?;
+        queue.set_owned(job.id, owned.clone())?;
+        owned
     };
     // Every existing target must be ours before anything is written; a staged output
     // defers to its sidecar, which recorded the target as the remux found it.
-    for (output, target) in plan.outputs.iter().zip(&targets) {
-        let progress = current.outputs.iter().find(|p| p.id == output.id);
-        if source_error.is_some()
-            || progress.is_some_and(|p| p.state == OutputState::Done || p.staged.is_some())
-        {
-            continue;
-        }
-        if (source_current && landed_by_this_job(&sink.lib.config_dir, &job.iso, target))
-            || progress.is_some_and(|p| landed_before(p, target))
-        {
-            continue;
-        }
-        if let Err(e) = refuse_unowned(target, &owned) {
-            return Ending::Failed(e);
+    if source_error.is_none() {
+        for (_, target, progress) in &outputs {
+            if progress.state == OutputState::Done || progress.staged.is_some() {
+                continue;
+            }
+            if (source_current && landed_by_this_job(config_dir, &job.iso, target))
+                || landed_before(progress, target)
+            {
+                continue;
+            }
+            refuse_unowned(target, &owned)?;
         }
     }
     let mut writing_app = None;
-    for (ordinal, output) in plan.outputs.iter().enumerate() {
+    for (ordinal, &(output, target, progress)) in outputs.iter().enumerate() {
         if let Some(ending) = cancelled_ending(sink) {
-            return ending;
+            return Err(ending);
         }
-        let episode = output.episode.is_some();
-        let output_source = job.source_stamp.filter(|_| {
-            !current
-                .outputs
-                .iter()
-                .any(|p| p.id == output.id && p.source_unproven)
-        });
+        let output_source = job.source_stamp.filter(|_| !progress.source_unproven);
+        let finish = |state| queue.finish_output(job.id, &output.id, state);
+        // Link the file at `target` to its ISO: `landed` is its stamp, when this job landed it.
+        let link = |landed| {
+            super::links::record_frozen_output(
+                config_dir,
+                target,
+                &job.iso,
+                landed,
+                output.episode.is_some(),
+                output_source,
+            )
+            .map_err(|e| links_not_saved(target, &e))
+        };
         if fresh.contains(&output.id) && source_error.is_some() {
             continue;
         }
-        if !sink.lib.queue.begin_output(job.id, &output.id) {
+        if !queue.begin_output(job.id, &output.id) {
             // Done before; its link may not have been written. Never vouch for the file there now.
-            if !landed_by_this_job_for(
-                &sink.lib.config_dir,
-                &job.iso,
-                output_source,
-                &targets[ordinal],
-            ) && let Err(e) = super::links::record_frozen_output(
-                &sink.lib.config_dir,
-                &targets[ordinal],
-                &job.iso,
-                None,
-                episode,
-                output_source,
-            ) {
-                return Ending::Failed(links_not_saved(&targets[ordinal], &e));
+            if !landed_by_this_job_for(config_dir, &job.iso, output_source, target) {
+                link(None)?;
             }
             continue;
         }
-        let target = targets[ordinal].clone();
         // A restart after the rename and before Done: the file there is the one that landed.
-        if let Some(progress) = current.outputs.iter().find(|p| p.id == output.id)
-            && let Some(landed) = progress
-                .landing
-                .filter(|_| landed_before(progress, &target))
-        {
-            if let Err(e) = super::links::record_frozen_output(
-                &sink.lib.config_dir,
-                &target,
-                &job.iso,
-                Some(landed),
-                episode,
-                output_source,
-            ) {
-                return Ending::Failed(links_not_saved(&target, &e));
-            }
-            sink.lib
-                .queue
-                .finish_output(job.id, &output.id, OutputState::Done);
+        if let Some(landed) = (progress.landing).filter(|_| landed_before(progress, target)) {
+            link(Some(landed))?;
+            finish(OutputState::Done);
             continue;
         }
-        let unowned = !owned.iter().any(|o| o.path == target);
-        if unowned
+        if !owned.iter().any(|o| o.path == *target)
             && target.is_file()
             && source_current
-            && landed_by_this_job(&sink.lib.config_dir, &job.iso, &target)
+            && landed_by_this_job(config_dir, &job.iso, target)
         {
-            sink.lib
-                .queue
-                .finish_output(job.id, &output.id, OutputState::Done);
+            finish(OutputState::Done);
             continue;
         }
-        if let Err(why) = validate(&target) {
-            return Ending::Failed(std::io::Error::other(why));
-        }
-        let staged = current
-            .outputs
-            .iter()
-            .find(|p| p.id == output.id)
-            .and_then(|p| p.staged.as_deref());
+        planned_target_ok(cfg, plan, target).map_err(Error::other)?;
+        let staged = progress.staged.as_deref();
         // Kept while its ISO could not be read: it lands only as the same ISO's file.
-        if staged.is_some()
-            && (current.outputs.iter()).any(|p| p.id == output.id && p.source_unchecked)
-        {
+        if staged.is_some() && progress.source_unchecked {
             let refused = match source_now(&job.iso, job.source_stamp) {
                 SourceNow::Same => None,
                 SourceNow::Changed => Some(source_review()),
                 SourceNow::Unreadable(e) => {
-                    sink.lib
-                        .queue
-                        .finish_output(job.id, &output.id, OutputState::Failed);
-                    return Ending::Failed(e);
+                    finish(OutputState::Failed);
+                    return Err(e.into());
                 }
             };
-            let settled =
-                (sink.lib.queue).settle_output_source(job.id, &output.id, refused.is_none());
+            let settled = queue.settle_output_source(job.id, &output.id, refused.is_none());
             if let Some(e) = settled.err().or(refused) {
-                sink.lib
-                    .queue
-                    .finish_output(job.id, &output.id, OutputState::Failed);
-                return Ending::Failed(e);
+                finish(OutputState::Failed);
+                return Err(e.into());
             }
         }
-        let replace = match staged {
-            Some(_) => false,
-            None => match may_replace(&target, &owned) {
-                Ok(replace) => replace,
-                Err(e) => return Ending::Failed(e),
-            },
-        };
-        if let Some(parent) = target.parent()
-            && let Err(e) = std::fs::create_dir_all(parent)
-        {
-            return Ending::Failed(e);
+        let replace = staged.is_none() && may_replace(target, &owned)?;
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        let index = indices.get(&output.id).copied();
         let request = freemkv_engine::RemuxJob {
             iso: freemkv_engine::ImageSource::from_path(&job.iso),
-            title: Some(
-                indices
-                    .get(&output.id)
-                    .copied()
-                    .unwrap_or(output.title_index),
-            ),
+            title: Some(index.unwrap_or(output.title_index)),
             streams: freemkv_engine::StreamChoice::default(),
             target: target.clone(),
             replace,
@@ -1282,18 +1204,15 @@ fn remux_planned_with_scan(
         });
         let replaces = owned
             .iter()
-            .find(|o| replace && o.path == target)
+            .find(|o| replace && o.path == *target)
             .map(|o| o.stamp);
-        if staged.is_none()
-            && let Err(error) = check_source_stamp(&job.iso, job.source_stamp)
-        {
-            return Ending::Failed(error);
-        }
-        let source_proof = staged
-            .is_none()
-            .then(|| job.source_stamp.map(|stamp| (job.iso.clone(), stamp)))
-            .flatten();
-        sink.expect_landing(&target, &output.id, replaces, source_proof);
+        let source_proof = if staged.is_none() {
+            check_source_stamp(&job.iso, job.source_stamp)?;
+            job.source_stamp.map(|stamp| (job.iso.clone(), stamp))
+        } else {
+            None
+        };
+        sink.expect_landing(target, &output.id, replaces, source_proof);
         let result = execute(&request, staged, ordinal);
         // A fresh file kept after its landing failed is this ISO's only while the ISO is the same.
         let source = match &result {
@@ -1324,90 +1243,68 @@ fn remux_planned_with_scan(
                         Ok(())
                     }
                 };
-                sink.lib
-                    .queue
-                    .finish_output(job.id, &output.id, OutputState::Failed);
-                if let Err(error) = kept {
-                    return Ending::Failed(error);
-                }
+                finish(OutputState::Failed);
+                kept?;
                 let is_kept = deliver::kept_of(&e).is_some();
                 let e = match refusal {
-                    Some(Refusal::SourceChanged) => return Ending::Failed(source_review()),
-                    Some(Refusal::TargetChanged) => return Ending::Failed(changed_during(&target)),
+                    Some(Refusal::SourceChanged) => return Err(source_review().into()),
+                    Some(Refusal::TargetChanged) => return Err(changed_during(target).into()),
                     Some(Refusal::Unsaved(why)) => {
-                        return Ending::Failed(std::io::Error::other(crate::strings::fmt_or(
+                        return Err(Error::other(crate::strings::fmt_or(
                             "server.library.landing_not_recorded",
                             "The new file for {path} was not put in place because its landing could not be recorded ({error}). Retry once the config folder takes writes again.",
                             &[("path", &target.display().to_string()), ("error", &why)],
-                        )));
+                        ))
+                        .into());
                     }
                     // With nothing kept, `e` is only the stop this check caused.
                     Some(Refusal::SourceUnreadable(why) | Refusal::Lossy(why)) if !is_kept => {
-                        std::io::Error::other(why)
+                        Error::other(why)
                     }
-                    _ => unpublished(&target, e),
+                    _ => unpublished(target, e),
                 };
-                return cancelled_ending(sink).unwrap_or(Ending::Failed(e));
+                return Err(stopped_or_failed(sink, e));
             }
         };
         // The link carries the landing recorded before the rename, not a later look.
         let landed = sink.landed_stamp();
-        sink.lib.note_landed(&target, writing_app.clone());
-        sink.lib.queue.set_output_staged(job.id, &output.id, None);
-        sink.lib.queue.set_staged(job.id, None);
+        sink.lib.note_landed(target, writing_app.clone());
+        queue.set_output_staged(job.id, &output.id, None);
+        queue.set_staged(job.id, None);
         // Keep the queue's landing proof until its stamped link is durable.
-        if let Err(e) = super::links::record_frozen_output(
-            &sink.lib.config_dir,
-            &target,
-            &job.iso,
-            landed,
-            episode,
-            output_source,
-        ) {
-            return Ending::Failed(links_not_saved(&target, &e));
-        }
-        sink.lib
-            .queue
-            .finish_output(job.id, &output.id, OutputState::Done);
+        link(landed)?;
+        finish(OutputState::Done);
     }
     if let Some(error) = source_error {
-        return Ending::Failed(error);
+        return Err(error.into());
     }
     if job.retire {
-        if sink
-            .lib
-            .queue
-            .snapshot()
-            .jobs
-            .iter()
-            .find(|j| j.id == job.id)
-            .is_some_and(|j| j.outputs.iter().any(|o| o.source_unproven))
-        {
-            return Ending::Failed(source_review());
+        let unproven = |j: &Job| j.outputs.iter().any(|o| o.source_unproven);
+        if queue.read(|q| q.job(job.id).is_some_and(unproven)) {
+            return Err(source_review().into());
         }
-        if let Err(error) = check_source_stamp(&job.iso, job.source_stamp) {
-            return Ending::Failed(error);
-        }
-        if !outputs_all_done(&sink.lib.queue.snapshot(), job.id) {
-            return Ending::Failed(std::io::Error::other(
+        check_source_stamp(&job.iso, job.source_stamp)?;
+        if !queue.read(|q| outputs_all_done(q, job.id)) {
+            return Err(Error::other(
                 "not every new file is recorded as done; no old file was removed",
-            ));
+            )
+            .into());
         }
+        let kept_old = |message| Ending::Failed(Error::other(super::retire::KeptOld(message)));
         // A file with loss does not stand in for the whole old one: that one stays.
         if let Some(loss) = sink.unaccepted_loss()
             && owned.iter().any(|o| !targets.contains(&o.path))
         {
-            let message = crate::strings::fmt_or(
+            return Err(kept_old(crate::strings::fmt_or(
                 "server.library.lossy_kept_old",
                 "The new files are in place, but with loss, so the old files made from this ISO were kept. {loss}",
                 &[("loss", &loss)],
-            );
-            return Ending::Failed(std::io::Error::other(super::retire::KeptOld(message)));
+            )));
         }
         let roots = super::owned::roots(&super::dirs(cfg));
         let retire = super::retire::Retire {
             iso: &job.iso,
-            config_dir: &sink.lib.config_dir,
+            config_dir,
             roots: &roots,
             sink,
             stopping: &|| cancelled_ending(sink).is_some(),
@@ -1415,16 +1312,13 @@ fn remux_planned_with_scan(
         let retired = super::retire::run(&retire, &owned, &targets);
         // A scan that listed the removed files may commit after this; one more follows it.
         sink.lib.wake_indexer();
-        match retired {
-            Ok(kept) if kept.is_empty() => {}
-            Ok(kept) => {
-                let message = super::retire::kept_message(targets.len(), &kept);
-                return Ending::Failed(std::io::Error::other(super::retire::KeptOld(message)));
-            }
-            Err(e) => return cancelled_ending(sink).unwrap_or(Ending::Failed(e)),
+        let kept = retired.map_err(|e| stopped_or_failed(sink, e))?;
+        if !kept.is_empty() {
+            let message = super::retire::kept_message(targets.len(), &kept);
+            return Err(kept_old(message));
         }
     }
-    Ending::Done { writing_app }
+    Ok(writing_app)
 }
 
 // A share that can only publish by risking an overwrite: the engine kept the verified file
@@ -1544,9 +1438,7 @@ fn links_not_saved(target: &Path, e: &std::io::Error) -> std::io::Error {
 // True when the queue shows every output of job `id` as Done (and the job exists).
 fn outputs_all_done(queue: &super::queue::QueueFile, id: u64) -> bool {
     queue
-        .jobs
-        .iter()
-        .find(|j| j.id == id)
+        .job(id)
         .is_some_and(|j| j.outputs.iter().all(|o| o.state == OutputState::Done))
 }
 
@@ -1882,13 +1774,19 @@ pub(crate) fn finish(
     sink: &dyn LineSink,
 ) {
     let now = crate::server::util::epoch_secs();
-    let snapshot = lib.queue.snapshot();
-    let loss = (snapshot.jobs.iter().find(|j| j.id == job.id)).and_then(Job::all_loss);
-    let job = snapshot
-        .jobs
-        .iter()
-        .find(|j| j.id == job.id && j.plan.is_some())
-        .unwrap_or(job);
+    let saved = lib.queue.job(job.id);
+    let loss = saved.as_ref().and_then(Job::all_loss);
+    let job = saved.as_ref().filter(|j| j.plan.is_some()).unwrap_or(job);
+    let fail = |code, message: String| {
+        lib.queue.finish(
+            job.id,
+            JobResult::Failed {
+                code,
+                message,
+                finished_at: now,
+            },
+        )
+    };
     match ending {
         Ending::Done { writing_app } => {
             let size = if job.plan.is_some() {
@@ -1942,14 +1840,7 @@ pub(crate) fn finish(
             }
             lib.queue.set_staged(job.id, kept);
             lib.queue.note_running(job.id, note);
-            lib.queue.finish(
-                job.id,
-                JobResult::Failed {
-                    code: None,
-                    message: "stalled".into(),
-                    finished_at: now,
-                },
-            );
+            fail(None, "stalled".into());
             sink.line(
                 LineKind::Err,
                 format!("Stopped: no progress. {}", safe_text(job)),
@@ -1965,14 +1856,7 @@ pub(crate) fn finish(
                 "Stopped."
             };
             lib.queue.set_staged(job.id, kept);
-            lib.queue.finish(
-                job.id,
-                JobResult::Failed {
-                    code: None,
-                    message: message.into(),
-                    finished_at: now,
-                },
-            );
+            fail(None, message.into());
             sink.line(LineKind::Warn, format!("{message} {}", safe_text(job)));
         }
         Ending::Stopped(JobNote::Cancelled) => {
@@ -2055,14 +1939,7 @@ pub(crate) fn finish(
                 message.push_str(" The finished MKV kept on local staging could not be used and was removed; queue a fresh remux.");
             }
             lib.queue.set_staged(job.id, kept.clone());
-            lib.queue.finish(
-                job.id,
-                JobResult::Failed {
-                    code,
-                    message: message.clone(),
-                    finished_at: now,
-                },
-            );
+            fail(code, message);
             if !sink.error_shown() {
                 sink.line(LineKind::Err, format!("{}: {text}", error_word()));
             }
@@ -2529,23 +2406,24 @@ impl JobSink<'_> {
 
     // What this job's new files lost, unless the user chose Retry knowing it.
     fn unaccepted_loss(&self) -> Option<String> {
-        let queue = self.lib.queue.snapshot();
-        let job = queue.jobs.iter().find(|j| j.id == self.job_id)?;
-        job.all_loss().filter(|_| !job.accept_loss)
+        self.lib.queue.read(|q| {
+            let job = q.job(self.job_id)?;
+            job.all_loss().filter(|_| !job.accept_loss)
+        })
     }
 
     // Why the new file for `target` may not replace (`replaces`) the one there: it has loss.
     fn refused_loss(&self, target: &Path, replaces: bool) -> Option<String> {
-        let queue = self.lib.queue.snapshot();
-        let job = queue.jobs.iter().find(|j| j.id == self.job_id)?;
-        let loss = job.loss.get(&*target.to_string_lossy())?;
-        (replaces && !job.accept_loss).then(|| {
-            crate::strings::fmt_or(
-                "server.library.lossy_not_replaced",
-                "The new file has loss, so the MKV you have, {path}, was not replaced. {loss} Retry to replace it all the same.",
-                &[("path", &target.display().to_string()), ("loss", loss)],
-            )
-        })
+        let loss = self.lib.queue.read(|q| {
+            let job = q.job(self.job_id)?;
+            let loss = job.loss.get(&*target.to_string_lossy())?;
+            (replaces && !job.accept_loss).then(|| loss.clone())
+        })?;
+        Some(crate::strings::fmt_or(
+            "server.library.lossy_not_replaced",
+            "The new file has loss, so the MKV you have, {path}, was not replaced. {loss} Retry to replace it all the same.",
+            &[("path", &target.display().to_string()), ("loss", &loss)],
+        ))
     }
 
     // The engine or the delivery reached `phase` of putting the new file in place.
@@ -2912,9 +2790,11 @@ pub fn audit_loop(lib: &Arc<Library>, cfg: &Arc<RwLock<Config>>, arbiter: &Arbit
         }
         let library = super::dirs(&cfg.read().unwrap_or_else(|e| e.into_inner())).library;
         if !quick_turn(lib, &library, remux_or_rip_busy(lib, arbiter)) {
+            lib.audits.flush();
             crate::server::sleep_unless_shutdown(Duration::from_secs(2));
         }
     }
+    lib.audits.flush();
 }
 
 /// The deep lane: one full decode at a time while deep audit is on, after rips and remuxes.
@@ -2986,13 +2866,15 @@ pub(crate) fn quick_one(lib: &Library, path: &Path, library: &Path, deep_on: boo
         lib.audits.finish();
         return;
     }
-    let now = crate::server::util::epoch_secs;
     // On a storage failure (no report) the next refill queues the file again, a minute on.
     if let Some(report) = super::probe::audit_fast(path) {
-        lib.audits.record_fast(path, sig, report, now());
-        if deep_on && lib.audits.deep_due_for(path, sig, now()) {
-            lib.audits.enqueue_deep(path);
-        }
+        lib.audits.record_quick(
+            path,
+            sig,
+            report,
+            crate::server::util::epoch_secs(),
+            deep_on,
+        );
     }
     lib.audits.finish();
 }

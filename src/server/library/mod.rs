@@ -892,15 +892,18 @@ impl Library {
         for (i, m) in mkvs.files.iter().enumerate() {
             at.entry(m.path.clone()).or_insert(i);
         }
+        let delivered = || -> Vec<PathBuf> {
+            self.queue.read(|q| {
+                (q.jobs.iter().flat_map(|job| &job.outputs))
+                    .filter(|o| o.state == queue::OutputState::Done)
+                    .map(|o| o.target.clone())
+                    .collect()
+            })
+        };
         let candidates: Vec<PathBuf> = links
             .keys()
             .cloned()
-            .chain(self.queue.snapshot().jobs.into_iter().flat_map(|job| {
-                job.outputs
-                    .into_iter()
-                    .filter(|o| o.state == queue::OutputState::Done)
-                    .map(|o| o.target)
-            }))
+            .chain(delivered())
             .filter(|p| !at.contains_key(p))
             .collect::<HashSet<_>>()
             .into_iter()
@@ -913,36 +916,21 @@ impl Library {
                 at.insert(target.clone(), mkvs.files.len());
                 mkvs.files.push(index::MkvFile {
                     path: target.clone(),
-                    title: target
-                        .file_stem()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
+                    title: index::stem(target),
                 });
             }
         }
         // Delivered TV episodes may live in a separate configured TV root.
-        for job in self.queue.snapshot().jobs {
-            for output in job
-                .outputs
-                .iter()
-                .filter(|o| o.state == queue::OutputState::Done)
-            {
-                let title = output
-                    .target
-                    .file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned();
-                if let Some(&i) = at.get(&output.target) {
-                    mkvs.files[i].title = title;
-                } else if injectable(&output.target) {
-                    at.insert(output.target.clone(), mkvs.files.len());
-                    mkvs.files.push(index::MkvFile {
-                        path: output.target.clone(),
-                        title,
-                    });
-                }
+        for target in delivered() {
+            let title = index::stem(&target);
+            if let Some(&i) = at.get(&target) {
+                mkvs.files[i].title = title;
+            } else if injectable(&target) {
+                at.insert(target.clone(), mkvs.files.len());
+                mkvs.files.push(index::MkvFile {
+                    path: target,
+                    title,
+                });
             }
         }
         let mut isos = match &d.isos {
@@ -1427,7 +1415,7 @@ impl Library {
     /// Returns whether a job was running and how many queued ones went.
     pub fn stop_all(&self) -> (bool, usize) {
         // The running job first: one that a rip sends back to the queue meanwhile goes too.
-        let running = self.queue.snapshot().running().map(|j| j.id);
+        let running = self.queue.read(|q| q.running().map(|j| j.id));
         if let Some(id) = running {
             self.cancel_job.store(id, Ordering::SeqCst);
             self.touch_live();
@@ -1453,12 +1441,13 @@ impl Library {
     /// and season folders of the TV folder (the library when there is none), skipping one
     /// whose `<target>.lock` another writer holds. Returns how many went.
     pub fn sweep_partials(&self, d: &Dirs) -> usize {
-        let mut candidates: HashSet<PathBuf> = self
-            .queue
-            .snapshot()
-            .jobs
-            .iter()
-            .flat_map(|j| std::iter::once(j.target.clone()).chain(j.output_targets()))
+        let queued: Vec<PathBuf> = self.queue.read(|q| {
+            (q.jobs.iter())
+                .flat_map(|j| std::iter::once(j.target.clone()).chain(j.output_targets()))
+                .collect()
+        });
+        let mut candidates: HashSet<PathBuf> = queued
+            .into_iter()
             .chain(links::load(&self.config_dir).into_keys())
             .map(|p| queue::partial_path(&p))
             .collect();
@@ -1752,7 +1741,6 @@ fn fold_landed(next: &mut Snapshot, target: &Path, sig: FileSig) {
     }
 }
 
-// A file a scan did not list is gone only when a stat says NotFound.
 /// How long all recorded targets together may take to stat in one scan.
 const INJECT_STAT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -1834,6 +1822,7 @@ fn stat_unless_unverified(
     std::fs::metadata(p)
 }
 
+// A file a scan did not list is gone only when a stat says NotFound.
 fn gone(p: &Path) -> bool {
     matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }

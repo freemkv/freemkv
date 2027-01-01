@@ -339,13 +339,7 @@ pub(crate) fn capture(
     quiet: bool,
 ) -> Result<Capture, Vec<String>> {
     let cannot_write = |path: &Path, e: &dyn std::fmt::Display| {
-        vec![strings::fmt(
-            "error.cannot_write",
-            &[
-                ("path", &path.display().to_string()),
-                ("error", &e.to_string()),
-            ],
-        )]
+        vec![strings::path_io_error("error.cannot_write", path, e)]
     };
     if let Err(e) = std::fs::create_dir_all(profile_dir) {
         return Err(vec![strings::fmt_or(

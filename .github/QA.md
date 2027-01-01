@@ -9,9 +9,9 @@ run beside it, so a mistake surfaces on dev while it is still cheap to fix.
 
 `qa` is the release candidate: `promote.yml` moves it to a `dev` whose checks are
 green, so `ci.yml` does not run again there. A push to `qa` runs what `dev` did
-not: `hash-matrix.yml`, the Snap and Flatpak builds, and `qa.yml`, which is only
-the full-disc media sign-off. It reuses green evidence for the rip-affecting
-inputs, or stays pending (red) until the one sign-off per release,
+not: `hash-matrix.yml`, the Snap and Flatpak builds, and `qa.yml`, which is
+the full-disc media sign-off and one request to the key server. It reuses green
+evidence for the rip-affecting inputs, or stays pending (red) until the one sign-off per release,
 `gh workflow run qa.yml --ref qa -f sign_off=true`, rips the full discs. A green
 `qa` is the claim "this is production worth".
 
@@ -173,6 +173,16 @@ and it is also what the fixtures require:
 So each family also exercises a different key path, which one source alone
 would not. With a service configured the suite treats a skip as a FAILURE
 (`EXPECTED_SKIPS` is emptied), so a key gap can no longer hide as a skip.
+
+**The host certificate.** The last step of `plan-media` asks the real key server for a host
+certificate (`tests/live_host_cert.rs`), through the same sources a drive's scan asks, and
+runs the login's own checks on the answer: length, type, AACS LA signature, private key. It
+makes one request per `qa.yml` run, as each costs quota, and prints neither the certificate
+nor the URL or token. A failure names the check or the HTTP status, and no disc is read
+after one. No drive takes part, so a drive that refuses the certificate (a revoked one,
+say) is not covered. Every push to `qa` runs it.
+`gh workflow run qa.yml --ref dev` runs it earlier, without a disc, but `media-verdict` is
+red there and `promote.yml` then refuses that `dev` commit.
 
 **The sign-off is asked for.** Nothing touches real media until a person
 dispatches it, and promote only moves qa to dev shas whose `ci.yml` (lint, unit

@@ -352,26 +352,6 @@ pub struct ProbeCache {
 }
 
 impl ProbeCache {
-    /// The writing-app stamp of `path`, re-read whenever its size or mtime moved.
-    /// `None` when the file cannot be stat'd.
-    pub fn writing_app(&self, path: &Path) -> Option<Option<String>> {
-        let sig = FileSig::stat(path)?;
-        if let Some(s) = self.lock_stamps().get(path)
-            && s.sig == sig
-        {
-            return Some(s.writing_app.clone());
-        }
-        let app = read_stamp(path).ok()?;
-        self.lock_stamps().insert(
-            path.to_path_buf(),
-            Stamp {
-                sig,
-                writing_app: app.clone(),
-            },
-        );
-        Some(app)
-    }
-
     /// The cached stamp for `path` if it was read at `sig`. No filesystem I/O:
     /// `None` means "not read yet", `Some(None)` "read, and it has no stamp".
     pub fn cached_stamp(&self, path: &Path, sig: FileSig) -> Option<Option<String>> {
@@ -392,28 +372,12 @@ impl ProbeCache {
             // The storage failed, not the file: cache nothing, retry next pass.
             Err(_) => return false,
         };
-        self.lock_stamps().insert(
-            path.to_path_buf(),
-            Stamp {
-                sig,
-                writing_app: app,
-            },
-        );
+        self.record_at(path, sig, app);
         true
     }
 
     /// Record a known stamp for `path` at `sig` (a remux just wrote it).
     pub fn record_at(&self, path: &Path, sig: FileSig, writing_app: Option<String>) {
-        self.lock_stamps()
-            .insert(path.to_path_buf(), Stamp { sig, writing_app });
-    }
-
-    /// Record what a finished remux wrote, against the file as it is now.
-    pub fn record(&self, path: &Path, writing_app: Option<String>) {
-        let Some(sig) = FileSig::stat(path) else {
-            self.lock_stamps().remove(path);
-            return;
-        };
         self.lock_stamps()
             .insert(path.to_path_buf(), Stamp { sig, writing_app });
     }

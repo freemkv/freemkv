@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use winsafe::{self as w, co, gui, msg, prelude::*};
 
-use crate::ui::{App, Check, Cmd, Effect, LogKind, LogLine, Page, Row, View};
+use crate::ui::{App, Check, Cmd, Effect, LogKind, LogLine, MenuAction, Page, Row, View};
 
 // Window geometry: rects come from `win_layout` (DPI-aware, PerMonitorV2);
 // never position from a bare constant or it'll be wrong at non-100% scaling.
@@ -100,55 +100,40 @@ const IDM_SHOW_LOG_FILE: u16 = 2020;
 // returns the chosen id directly and posts no `WM_COMMAND`.
 const IDM_LANG_BASE: u16 = 3000;
 
-/// Every menu id that maps to a core command, in menu order — so the
-/// enable/disable pass and the test harness can walk them without a second,
-/// drifting list.
-const MENU_CMD_IDS: &[u16] = &[
-    IDM_OPEN,
-    IDM_OPEN_FOLDER,
-    IDM_OPEN_DISC,
-    IDM_CLOSE,
-    IDM_SET_OUTPUT,
-    IDM_START_RIP,
-    IDM_EJECT,
-    IDM_SETTINGS,
-    IDM_EXIT,
-    IDM_SELECT_ALL,
-    IDM_SELECT_NONE,
-    IDM_INVERT,
-    IDM_TOGGLE_LOG,
-    IDM_CLEAR_LOG,
-    IDM_DOCS,
-    IDM_SHOW_LOG_FILE,
-    IDM_CHECK_UPDATES,
-    IDM_ABOUT,
+/// Every menu id and what it stands for, in menu order. Cut and Paste are not on this bar.
+const MENU: &[(u16, MenuAction)] = &[
+    (IDM_OPEN, MenuAction::Cmd(Cmd::Open)),
+    (IDM_OPEN_FOLDER, MenuAction::Cmd(Cmd::OpenFolder)),
+    (IDM_OPEN_DISC, MenuAction::OpenDisc),
+    (IDM_CLOSE, MenuAction::Cmd(Cmd::Close)),
+    (IDM_SET_OUTPUT, MenuAction::Cmd(Cmd::SetOutput)),
+    (IDM_START_RIP, MenuAction::Cmd(Cmd::Run)),
+    (IDM_EJECT, MenuAction::Cmd(Cmd::Eject)),
+    (IDM_SETTINGS, MenuAction::Cmd(Cmd::Settings)),
+    (IDM_EXIT, MenuAction::Cmd(Cmd::Quit)),
+    (IDM_COPY, MenuAction::StandardCopy),
+    (IDM_SELECT_ALL_TEXT, MenuAction::StandardSelectAllText),
+    (IDM_SELECT_ALL, MenuAction::Cmd(Cmd::SelectAll)),
+    (IDM_SELECT_NONE, MenuAction::Cmd(Cmd::SelectNone)),
+    (IDM_INVERT, MenuAction::Cmd(Cmd::Invert)),
+    (IDM_TOGGLE_LOG, MenuAction::Cmd(Cmd::ToggleLog)),
+    (IDM_CLEAR_LOG, MenuAction::Cmd(Cmd::ClearLog)),
+    (IDM_DOCS, MenuAction::Cmd(Cmd::Docs)),
+    (IDM_SHOW_LOG_FILE, MenuAction::Cmd(Cmd::ShowLogFile)),
+    (IDM_CHECK_UPDATES, MenuAction::Cmd(Cmd::CheckUpdates)),
+    (IDM_ABOUT, MenuAction::Cmd(Cmd::About)),
 ];
 
-// Map a menu id to a core command. The RULE about what is available mid-rip
-// lives in the core (`ui::blocked_while_running`); this shell only says
-// which id means which command.
+/// The ids that stand for a core command; the text commands act on the focused control.
+fn menu_cmd_ids() -> impl Iterator<Item = u16> {
+    (MENU.iter().map(|(id, _)| *id)).filter(|id| cmd_for(*id).is_some())
+}
+
+// Map a menu id to the core command that says when it is available
+// (`ui::blocked_while_running`).
 fn cmd_for(id: u16) -> Option<Cmd> {
-    Some(match id {
-        // Opening a disc is an Open for menu-enable purposes (blocked mid-rip).
-        IDM_OPEN | IDM_OPEN_DISC => Cmd::Open,
-        IDM_OPEN_FOLDER => Cmd::OpenFolder,
-        IDM_CLOSE => Cmd::Close,
-        IDM_SET_OUTPUT => Cmd::SetOutput,
-        IDM_START_RIP => Cmd::Run,
-        IDM_EJECT => Cmd::Eject,
-        IDM_SETTINGS => Cmd::Settings,
-        IDM_EXIT => Cmd::Quit,
-        IDM_SELECT_ALL => Cmd::SelectAll,
-        IDM_SELECT_NONE => Cmd::SelectNone,
-        IDM_INVERT => Cmd::Invert,
-        IDM_TOGGLE_LOG => Cmd::ToggleLog,
-        IDM_CLEAR_LOG => Cmd::ClearLog,
-        IDM_DOCS => Cmd::Docs,
-        IDM_SHOW_LOG_FILE => Cmd::ShowLogFile,
-        IDM_CHECK_UPDATES => Cmd::CheckUpdates,
-        IDM_ABOUT => Cmd::About,
-        _ => return None,
-    })
+    let (_, action) = MENU.iter().find(|(i, _)| *i == id)?;
+    gating_cmd(action)
 }
 
 /// State-image indices in the tree's state image list. Index 0 means "no state
@@ -563,48 +548,12 @@ struct Memo {
     pick: Option<crate::ui::PickView>,
     /// The disc details row as last filled in.
     details: Option<crate::ui::DetailsView>,
-    /// The free-space line last shown.
-    free_line: Option<String>,
     /// The page the controls were last shown for.
     page: Option<Page>,
 }
 
 // One row signature: the core's, so every shell redraws on the same changes.
-use crate::ui::rows_sig;
-
-/// How the log pane must change to show `log`, given what it last showed.
-#[derive(Debug, PartialEq, Eq)]
-enum LogPlan {
-    Keep,
-    /// Append `log[n..]`; everything before it is already on screen.
-    Append(usize),
-    /// Cut the lines dropped from the front, which leaves `log[..n]`, then append `log[n..]`.
-    Trim(usize),
-    Rebuild,
-}
-
-/// What the log pane last showed: the sequence number of its first line
-/// (`View::log_first`, which moves on every clear or front trim) and how many
-/// lines it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LogShown {
-    first: u64,
-    len: usize,
-}
-
-// `None` means the pane's content is unknown (fresh view): rebuild.
-fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
-    let Some(s) = shown else {
-        return LogPlan::Rebuild;
-    };
-    // How many of the shown lines are still in the log.
-    match (s.first + s.len as u64).saturating_sub(first) as usize {
-        kept if s.first == first && kept == len => LogPlan::Keep,
-        kept if s.first == first && kept < len => LogPlan::Append(kept),
-        kept if s.first < first && 0 < kept && kept < len => LogPlan::Trim(kept),
-        _ => LogPlan::Rebuild,
-    }
-}
+use crate::ui::{LogPlan, LogShown, gating_cmd, log_plan, rows_sig};
 
 // A row's cells in the core's column order (`ui::tree_columns`): what the tree
 // paints into each column.
@@ -762,7 +711,7 @@ impl Shell {
 
     fn open_selected_home_drive(&self) {
         if let Some(index) = self.selected_home_drive() {
-            self.perform(self.app_mut(|a| a.open_home_drive(index)));
+            self.apply(|a| a.open_home_drive(index));
         }
     }
     fn new() -> Self {
@@ -799,54 +748,48 @@ impl Shell {
             ..Default::default()
         });
 
+        // `id` 0 lets winsafe number the button, as its default does.
+        let mk_button = |text: &str, wd: i32, ht: i32, style: co::BS, id: u16| {
+            gui::Button::new(
+                &wnd,
+                gui::ButtonOpts {
+                    text,
+                    width: s.px(wd),
+                    height: s.px(ht),
+                    control_style: style,
+                    ctrl_id: id,
+                    ..Default::default()
+                },
+            )
+        };
+        let mk_label = |text: &str, wd: i32, ht: i32, style: co::SS| {
+            gui::Label::new(
+                &wnd,
+                gui::LabelOpts {
+                    text,
+                    size: (s.px(wd), s.px(ht)),
+                    control_style: style,
+                    ..Default::default()
+                },
+            )
+        };
+        // winsafe's own defaults.
+        let push = co::BS::PUSHBUTTON;
+        let plain = co::SS::LEFT | co::SS::NOTIFY;
+        let full_w = lay::W - lay::PAD * 2;
+        let g = crate::strings::get;
+
         // ── empty page ──
-        let lbl_empty_head = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.page.empty_title"),
-                size: (s.px(lay::W - lay::PAD * 2), s.px(26)),
-                control_style: co::SS::CENTER,
-                ..Default::default()
-            },
-        );
-        let lbl_empty_sub = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.page.empty_subtitle"),
-                size: (s.px(lay::W - lay::PAD * 2), s.px(20)),
-                control_style: co::SS::CENTER,
-                ..Default::default()
-            },
-        );
-        let btn_open_disc = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.open_disc"),
-                width: s.px(180),
-                height: s.px(30),
-                ctrl_id: ID_OPEN_DISC_EMPTY,
-                ..Default::default()
-            },
-        );
-        let btn_open = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.open_file"),
-                width: s.px(180),
-                height: s.px(30),
-                ctrl_id: ID_OPEN_EMPTY,
-                ..Default::default()
-            },
-        );
-        let btn_open_folder = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get_or("gui.btn.open_folder", "Open folder…"),
-                width: s.px(180),
-                height: s.px(30),
-                ctrl_id: ID_OPEN_FOLDER_EMPTY,
-                ..Default::default()
-            },
+        let lbl_empty_head = mk_label(&g("gui.page.empty_title"), full_w, 26, co::SS::CENTER);
+        let lbl_empty_sub = mk_label(&g("gui.page.empty_subtitle"), full_w, 20, co::SS::CENTER);
+        let btn_open_disc = mk_button(&g("gui.btn.open_disc"), 180, 30, push, ID_OPEN_DISC_EMPTY);
+        let btn_open = mk_button(&g("gui.btn.open_file"), 180, 30, push, ID_OPEN_EMPTY);
+        let btn_open_folder = mk_button(
+            &crate::strings::get_or("gui.btn.open_folder", "Open folder…"),
+            180,
+            30,
+            push,
+            ID_OPEN_FOLDER_EMPTY,
         );
         let home_list = gui::ListBox::new(
             &wnd,
@@ -855,39 +798,26 @@ impl Shell {
                 ..Default::default()
             },
         );
-        let home_open = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get_or("gui.home.open", "Open"),
-                width: s.px(200),
-                height: s.px(30),
-                ..Default::default()
-            },
+        let home_open = mk_button(
+            &crate::strings::get_or("gui.home.open", "Open"),
+            200,
+            30,
+            push,
+            0,
         );
-        let home_prefer = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get_or("gui.home.use_startup", "Use at startup"),
-                width: s.px(200),
-                height: s.px(30),
-                ..Default::default()
-            },
+        let home_prefer = mk_button(
+            &crate::strings::get_or("gui.home.use_startup", "Use at startup"),
+            200,
+            30,
+            push,
+            0,
         );
 
         // ── titles page ──
         // The selection bar's labels; their texts are the core's.
         let lbl_pick: Vec<gui::Label> = crate::ui::pick_labels()
             .iter()
-            .map(|t| {
-                gui::Label::new(
-                    &wnd,
-                    gui::LabelOpts {
-                        text: &format!("{t}:"),
-                        size: (s.px(80), s.px(16)),
-                        ..Default::default()
-                    },
-                )
-            })
+            .map(|t| mk_label(&format!("{t}:"), 80, 16, plain))
             .collect();
         let cmb_pick_titles = gui::ComboBox::new(
             &wnd,
@@ -915,27 +845,11 @@ impl Shell {
         };
         let btn_pick_audio = mk_pick_btn(ID_PICK_AUDIO);
         let btn_pick_subs = mk_pick_btn(ID_PICK_SUBS);
-        let lbl_pick_banner = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                size: (s.px(300), s.px(16)),
-                ..Default::default()
-            },
-        );
+        let lbl_pick_banner = mk_label("", 300, 16, plain);
         // ── disc details row ──
         let lbl_details: Vec<gui::Label> = crate::ui::details_labels()
             .iter()
-            .map(|t| {
-                gui::Label::new(
-                    &wnd,
-                    gui::LabelOpts {
-                        text: &format!("{t}:"),
-                        size: (s.px(80), s.px(16)),
-                        ..Default::default()
-                    },
-                )
-            })
+            .map(|t| mk_label(&format!("{t}:"), 80, 16, plain))
             .collect();
         let edit_details: Vec<(crate::ui::DetailField, gui::Edit)> = [
             crate::ui::DetailField::Name,
@@ -1005,14 +919,7 @@ impl Shell {
                 ..Default::default()
             },
         );
-        let lbl_out = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.group.output"),
-                size: (s.px(300), s.px(16)),
-                ..Default::default()
-            },
-        );
+        let lbl_out = mk_label(&g("gui.group.output"), 300, 16, plain);
         let cmb_format = gui::ComboBox::new(
             &wnd,
             gui::ComboBoxOpts {
@@ -1031,46 +938,16 @@ impl Shell {
                 ..Default::default()
             },
         );
-        let btn_browse = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.browse"),
-                width: s.px(34),
-                height: s.px(25),
-                ctrl_id: ID_BROWSE,
-                ..Default::default()
-            },
+        let btn_browse = mk_button(&g("gui.btn.browse"), 34, 25, push, ID_BROWSE);
+        let btn_run = mk_button(
+            &g("gui.btn.run_now"),
+            lay::RUN_W,
+            28,
+            co::BS::DEFPUSHBUTTON,
+            ID_RUN,
         );
-        let btn_run = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.run_now"),
-                width: s.px(lay::RUN_W),
-                height: s.px(28),
-                control_style: co::BS::DEFPUSHBUTTON,
-                ctrl_id: ID_RUN,
-                ..Default::default()
-            },
-        );
-        let btn_eject = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.menu.eject"),
-                width: s.px(110),
-                height: s.px(26),
-                ctrl_id: ID_EJECT,
-                ..Default::default()
-            },
-        );
-        let lbl_free = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                size: (s.px(300), s.px(16)),
-                control_style: co::SS::LEFT | co::SS::ENDELLIPSIS,
-                ..Default::default()
-            },
-        );
+        let btn_eject = mk_button(&g("gui.menu.eject"), 110, 26, push, ID_EJECT);
+        let lbl_free = mk_label("", 300, 16, co::SS::LEFT | co::SS::ENDELLIPSIS);
 
         // ── progress page ──
         let grp_prog = gui::Button::new(
@@ -1090,41 +967,19 @@ impl Shell {
         let mut lbl_keys = Vec::with_capacity(7);
         let mut lbl_vals = Vec::with_capacity(7);
         for k in labels.iter() {
-            lbl_keys.push(gui::Label::new(
-                &wnd,
-                gui::LabelOpts {
-                    text: k,
-                    size: (s.px(110), s.px(16)),
-                    control_style: co::SS::RIGHT,
-                    ..Default::default()
-                },
-            ));
-            lbl_vals.push(gui::Label::new(
-                &wnd,
-                gui::LabelOpts {
-                    text: "",
-                    size: (s.px(lay::W - 200), s.px(16)),
-                    // A file name's `&` is shown, not taken for an accelerator.
-                    control_style: co::SS::LEFT | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
-                    ..Default::default()
-                },
+            lbl_keys.push(mk_label(k, 110, 16, co::SS::RIGHT));
+            // A file name's `&` is shown, not taken for an accelerator.
+            lbl_vals.push(mk_label(
+                "",
+                lay::W - 200,
+                16,
+                co::SS::LEFT | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
             ));
         }
-        let mk_label = |text: &str, wd: i32, style: co::SS| {
-            gui::Label::new(
-                &wnd,
-                gui::LabelOpts {
-                    text,
-                    size: (wd, s.px(16)),
-                    control_style: style,
-                    ..Default::default()
-                },
-            )
-        };
-        let lbl_saving_cur = mk_label("", s.px(320), co::SS::LEFT);
-        let lbl_cur = mk_label("", s.px(330), co::SS::RIGHT);
-        let lbl_saving_all = mk_label("", s.px(320), co::SS::LEFT);
-        let lbl_all = mk_label("", s.px(330), co::SS::RIGHT);
+        let lbl_saving_cur = mk_label("", 320, 16, co::SS::LEFT);
+        let lbl_cur = mk_label("", 330, 16, co::SS::RIGHT);
+        let lbl_saving_all = mk_label("", 320, 16, co::SS::LEFT);
+        let lbl_all = mk_label("", 330, 16, co::SS::RIGHT);
         let mk_bar = |id: u16| {
             gui::ProgressBar::new(
                 &wnd,
@@ -1138,57 +993,18 @@ impl Shell {
         };
         let bar_cur = mk_bar(ID_BAR_CUR);
         let bar_all = mk_bar(ID_BAR_ALL);
-        let btn_cancel = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.cancel"),
-                width: s.px(110),
-                height: s.px(30),
-                ctrl_id: ID_CANCEL,
-                ..Default::default()
-            },
-        );
+        let btn_cancel = mk_button(&g("gui.btn.cancel"), 110, 30, push, ID_CANCEL);
 
         // ── result page ──
-        let lbl_result_head = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.result.finished"),
-                size: (s.px(lay::W - lay::PAD * 2), s.px(26)),
-                control_style: co::SS::CENTER,
-                ..Default::default()
-            },
+        let lbl_result_head = mk_label(&g("gui.result.finished"), full_w, 26, co::SS::CENTER);
+        let lbl_result_line = mk_label(
+            "",
+            full_w,
+            20,
+            co::SS::CENTER | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
         );
-        let lbl_result_line = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                size: (s.px(lay::W - lay::PAD * 2), s.px(20)),
-                control_style: co::SS::CENTER | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
-                ..Default::default()
-            },
-        );
-        let btn_reveal = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.show_explorer"),
-                width: s.px(170),
-                height: s.px(32),
-                ctrl_id: ID_REVEAL,
-                ..Default::default()
-            },
-        );
-        let btn_done = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.done"),
-                width: s.px(170),
-                height: s.px(32),
-                control_style: co::BS::DEFPUSHBUTTON,
-                ctrl_id: ID_DONE,
-                ..Default::default()
-            },
-        );
+        let btn_reveal = mk_button(&g("gui.btn.show_explorer"), 170, 32, push, ID_REVEAL);
+        let btn_done = mk_button(&g("gui.btn.done"), 170, 32, co::BS::DEFPUSHBUTTON, ID_DONE);
 
         // ── the log ──
         let log = gui::Edit::new(
@@ -1289,31 +1105,7 @@ fn log_menu_text(label: &str) -> String {
 /// on the Windows menu bar" — Cut/Paste, and any [`MenuAction::Cmd`] variant
 /// the menu bar deliberately never surfaces (SetFormat, Cancel).
 fn idm_for_action(action: &crate::ui::MenuAction) -> Option<u16> {
-    use crate::ui::{Cmd, MenuAction};
-    Some(match action {
-        MenuAction::Cmd(Cmd::Open) => IDM_OPEN,
-        MenuAction::Cmd(Cmd::OpenFolder) => IDM_OPEN_FOLDER,
-        MenuAction::OpenDisc => IDM_OPEN_DISC,
-        MenuAction::Cmd(Cmd::Close) => IDM_CLOSE,
-        MenuAction::Cmd(Cmd::SetOutput) => IDM_SET_OUTPUT,
-        MenuAction::Cmd(Cmd::Run) => IDM_START_RIP,
-        MenuAction::Cmd(Cmd::Eject) => IDM_EJECT,
-        MenuAction::Cmd(Cmd::Settings) => IDM_SETTINGS,
-        MenuAction::Cmd(Cmd::Quit) => IDM_EXIT,
-        MenuAction::StandardCopy => IDM_COPY,
-        MenuAction::StandardSelectAllText => IDM_SELECT_ALL_TEXT,
-        MenuAction::Cmd(Cmd::SelectAll) => IDM_SELECT_ALL,
-        MenuAction::Cmd(Cmd::SelectNone) => IDM_SELECT_NONE,
-        MenuAction::Cmd(Cmd::Invert) => IDM_INVERT,
-        MenuAction::Cmd(Cmd::ToggleLog) => IDM_TOGGLE_LOG,
-        MenuAction::Cmd(Cmd::ClearLog) => IDM_CLEAR_LOG,
-        MenuAction::Cmd(Cmd::Docs) => IDM_DOCS,
-        MenuAction::Cmd(Cmd::ShowLogFile) => IDM_SHOW_LOG_FILE,
-        MenuAction::Cmd(Cmd::CheckUpdates) => IDM_CHECK_UPDATES,
-        MenuAction::Cmd(Cmd::About) => IDM_ABOUT,
-        MenuAction::StandardCut | MenuAction::StandardPaste => return None,
-        MenuAction::Cmd(_) => return None,
-    })
+    MENU.iter().find(|(_, a)| a == action).map(|(id, _)| *id)
 }
 
 /// The Windows menu plan for the current locale. Built once per call and fed
@@ -1411,6 +1203,11 @@ impl Shell {
     // `cw`/`ch` and the returned rects are physical pixels, as `WM_SIZE` reports.
     fn relayout(&self, cw: i32, ch: i32) {
         let v = self.app.borrow().view();
+        self.relayout_to(&v, cw, ch);
+    }
+
+    // `relayout` for a view already built: every render has one.
+    fn relayout_to(&self, v: &View, cw: i32, ch: i32) {
         let hidden = v.log_hidden;
         let dpi = window_dpi(self.wnd.hwnd());
         let label_w = |i: usize| {
@@ -1959,6 +1756,12 @@ impl Shell {
         r
     }
 
+    // Change the core model and carry out what it answers; `perform` repaints at its end.
+    fn apply(&self, f: impl FnOnce(&mut App) -> Vec<Effect>) {
+        let effects = f(&mut self.app.borrow_mut());
+        self.perform(effects);
+    }
+
     // Whether the app may close now; the core decides whether to ask. Shared by
     // the window's X and File > Exit — one question, one place.
     fn may_quit(&self) -> bool {
@@ -2009,8 +1812,7 @@ impl Shell {
         }
         // The form is refilled below: what was changed in it so far is kept first.
         self.prefs.commit(self, lay::FormCommit::FocusLost);
-        let effects = self.app_mut(|a| a.enable_debug_log());
-        self.perform(effects);
+        self.apply(|a| a.enable_debug_log());
         if in_settings {
             let form = self.app.borrow().settings_form().clone();
             self.prefs.populate(&form);
@@ -2020,8 +1822,7 @@ impl Shell {
     /// The shell's entire job: hand the command to the core, perform the
     /// platform effects it asks for, redraw. No decisions here.
     fn act(&self, cmd: Cmd) {
-        let effects = self.app_mut(|a| a.dispatch(cmd));
-        self.perform(effects);
+        self.apply(|a| a.dispatch(cmd));
     }
 
     /// Apply a fully-decided `View` to the widgets. The ONLY place the shell
@@ -2045,14 +1846,14 @@ impl Shell {
         }
         self.prefs.paint_keydb(v.keydb_line(), v.keydb_busy);
         self.about.paint_keydb(&v.keydb_status);
-        let _ = self
-            .lbl_empty_head
-            .hwnd()
-            .SetWindowText(&crate::ui::empty_heading(v.disc_present));
-        let _ = self
-            .lbl_empty_sub
-            .hwnd()
-            .SetWindowText(&crate::ui::empty_description(v.disc_present));
+        retext(
+            &self.lbl_empty_head,
+            &crate::ui::empty_heading(v.disc_present),
+        );
+        retext(
+            &self.lbl_empty_sub,
+            &crate::ui::empty_description(v.disc_present),
+        );
         let home = (
             v.home_drives.clone(),
             v.preferred_drive.clone(),
@@ -2206,35 +2007,36 @@ impl Shell {
             let _ = self.edit_out.set_text(&v.output_dir);
         }
         self.btn_run.hwnd().EnableWindow(v.can_run);
-        // Set only when the line changes; the core measures it off this thread.
-        if self.memo.borrow().free_line.as_deref() != Some(v.free_space_line.as_str()) {
-            let _ = self.lbl_free.hwnd().SetWindowText(&v.free_space_line);
-            self.memo.borrow_mut().free_line = Some(v.free_space_line.clone());
-        }
+        // The core measures it off this thread.
+        retext(&self.lbl_free, &v.free_space_line);
 
         // ── progress ──
         if let Some(info) = &v.info {
             for (i, val) in info.iter().enumerate() {
                 if let Some(l) = self.lbl_vals.get(i) {
-                    let _ = l.hwnd().SetWindowText(val);
+                    retext(l, val);
                 }
             }
         }
         self.bar_cur.set_position(v.bar_current.round() as u32);
         self.bar_all.set_position(v.bar_overall.round() as u32);
-        let _ = self.lbl_cur.hwnd().SetWindowText(&v.caption_current);
-        let _ = self.lbl_all.hwnd().SetWindowText(&v.caption_overall);
-        let _ = self.lbl_saving_cur.hwnd().SetWindowText(&v.saving_current);
-        let _ = self.lbl_saving_all.hwnd().SetWindowText(&v.saving_overall);
+        retext(&self.lbl_cur, &v.caption_current);
+        retext(&self.lbl_all, &v.caption_overall);
+        retext(&self.lbl_saving_cur, &v.saving_current);
+        retext(&self.lbl_saving_all, &v.saving_overall);
 
         // ── result ──
         // NEVER hardcode "Finished" — a cancelled run says otherwise.
-        let _ = self.lbl_result_head.hwnd().SetWindowText(&v.result_heading);
-        let _ = self.lbl_result_line.hwnd().SetWindowText(&v.result_summary);
+        retext(&self.lbl_result_head, &v.result_heading);
+        retext(&self.lbl_result_line, &v.result_summary);
 
         // ── log ──
         // Only new lines are appended, so selection survives an ordinary tick.
-        let plan = log_plan(self.memo.borrow().log, v.log_first, v.log.len());
+        let plan = match log_plan(self.memo.borrow().log, v.log_first, v.log.len()) {
+            // Nothing to append after the cut: that would leave the caret at the top.
+            LogPlan::Trim { from, .. } if from == v.log.len() => LogPlan::Rebuild,
+            plan => plan,
+        };
         // `(changed, scroll)`: a restored selection is not scrolled away from on every append.
         let (changed, scroll) = match plan {
             LogPlan::Keep => (false, false),
@@ -2246,7 +2048,7 @@ impl Shell {
                 self.log.set_selection(n, n);
                 (true, true)
             }
-            LogPlan::Append(from) | LogPlan::Trim(from) => {
+            LogPlan::Append(from) | LogPlan::Trim { from, .. } => {
                 // Appending moves the selection to the end, so text the user is selecting or
                 // copying is selected again after, as the macOS and GTK logs keep theirs.
                 let (mut start, mut end) = self.log_selection();
@@ -2260,7 +2062,7 @@ impl Shell {
                     };
                 };
                 let mut n = self.log.hwnd().GetWindowTextLength().unwrap_or(0);
-                if matches!(plan, LogPlan::Trim(_)) {
+                if matches!(plan, LogPlan::Trim { .. }) {
                     let kept = log_text(&v.log[..from]).encode_utf16().count() as i32;
                     let cut = (n - kept).max(0);
                     // An allocated empty string: `from_str("")` would pass a null pointer.
@@ -2291,7 +2093,9 @@ impl Shell {
         // a toggle that always says "Show log" is wrong half the time.
         self.sync_log_menu_title(&v.log_menu_label);
         self.sync_menu_enabled();
-        self.relayout_now();
+        if let Ok(rc) = self.wnd.hwnd().GetClientRect() {
+            self.relayout_to(&v, rc.right, rc.bottom);
+        }
     }
 
     // The characters selected in the log pane, `start..end`. Raw EM_GETSEL: `msg::EmGetSel`
@@ -2367,8 +2171,7 @@ impl Shell {
             .zip(at)
             .and_then(|(v, i)| v.title_choice(i as usize));
         if let Some(mode) = mode {
-            let fx = self.app_mut(|a| a.pick_titles(mode));
-            self.perform(fx);
+            self.apply(|a| a.pick_titles(mode));
         }
     }
 
@@ -2388,8 +2191,7 @@ impl Shell {
             .as_ref()
             .and_then(|v| v.audio_choice(tag));
         if let Some(code) = choice {
-            let fx = self.app_mut(|a| a.pick_audio(code.as_deref()));
-            self.perform(fx);
+            self.apply(|a| a.pick_audio(code.as_deref()));
         }
     }
 
@@ -2409,8 +2211,7 @@ impl Shell {
             .as_ref()
             .and_then(|v| v.subs_choice(tag));
         if let Some(choice) = choice {
-            let fx = self.app_mut(|a| a.pick_subtitles(choice));
-            self.perform(fx);
+            self.apply(|a| a.pick_subtitles(choice));
         }
     }
 
@@ -2428,7 +2229,7 @@ impl Shell {
             return;
         }
         self.memo.borrow_mut().menu_blocked = Some(state);
-        for &id in MENU_CMD_IDS {
+        for id in menu_cmd_ids() {
             let blocked = cmd_for(id).as_ref().is_some_and(|c| app.blocked(c));
             // EnableMenuItem searches submenus by command id.
             let _ = bar.EnableMenuItem(w::IdPos::Id(id), !blocked);
@@ -2689,8 +2490,7 @@ impl Shell {
                         false => "gui.panel.source_msg",
                     });
                     if let Some(p) = self.pick(self.wnd.hwnd(), folder, &title, !folder) {
-                        let fx = self.app_mut(|a| a.open_async(&p));
-                        self.perform(fx);
+                        self.apply(|a| a.open_async(&p));
                     }
                 }
                 Effect::PickOutputDir => {
@@ -2794,7 +2594,7 @@ impl Shell {
     fn events(&self) {
         // Every menu command routes through the core, so the shell decides
         // nothing about what a command means or when it is allowed.
-        for &id in MENU_CMD_IDS {
+        for id in menu_cmd_ids() {
             let me = self.clone();
             self.wnd.on().wm_command_acc_menu(id, move || {
                 match id {
@@ -2862,8 +2662,8 @@ impl Shell {
         self.wnd.on().wm_timer(TIMER_LAUNCH_PROBE, move || {
             let _ = me.wnd.hwnd().KillTimer(TIMER_LAUNCH_PROBE);
             match crate::app_entry::launch_source() {
-                Some(src) => me.perform(me.app_mut(|a| a.open_async(src))),
-                None => me.perform(me.app_mut(|a| a.discover_home())),
+                Some(src) => me.apply(|a| a.open_async(src)),
+                None => me.apply(|a| a.discover_home()),
             }
             Ok(())
         });
@@ -2932,7 +2732,7 @@ impl Shell {
                 .and_then(|mut names| names.next().transpose());
             match first {
                 // Whether it can be opened is the core's to find out: its share may be stalled.
-                Ok(Some(path)) => me.perform(me.app_mut(|a| a.open_dropped(&path))),
+                Ok(Some(path)) => me.apply(|a| a.open_dropped(&path)),
                 Ok(None) => {}
                 Err(e) => me.notice(
                     "gui.log.drop_unreadable",
@@ -2987,16 +2787,20 @@ impl Shell {
         });
 
         // ── controls ──
-        let me = self.clone();
-        self.btn_open.on().bn_clicked(move || {
-            me.act(Cmd::Open);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_open_folder.on().bn_clicked(move || {
-            me.act(Cmd::OpenFolder);
-            Ok(())
-        });
+        for (button, cmd) in [
+            (&self.btn_open, Cmd::Open),
+            (&self.btn_open_folder, Cmd::OpenFolder),
+            (&self.btn_browse, Cmd::SetOutput),
+            (&self.btn_run, Cmd::Run),
+            (&self.btn_cancel, Cmd::Cancel),
+            (&self.btn_eject, Cmd::Eject),
+        ] {
+            let me = self.clone();
+            button.on().bn_clicked(move || {
+                me.act(cmd.clone());
+                Ok(())
+            });
+        }
         // The empty page's "Open disc" — the SAME method File ▸ Open disc
         // runs, so the two entry points cannot behave differently.
         let me = self.clone();
@@ -3022,29 +2826,8 @@ impl Shell {
         let me = self.clone();
         self.home_prefer.on().bn_clicked(move || {
             if let Some(index) = me.selected_home_drive() {
-                let fx = me.app_mut(|a| a.prefer_home_drive(index));
-                me.perform(fx);
+                me.apply(|a| a.prefer_home_drive(index));
             }
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_browse.on().bn_clicked(move || {
-            me.act(Cmd::SetOutput);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_run.on().bn_clicked(move || {
-            me.act(Cmd::Run);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_cancel.on().bn_clicked(move || {
-            me.act(Cmd::Cancel);
-            Ok(())
-        });
-        let me = self.clone();
-        self.btn_eject.on().bn_clicked(move || {
-            me.act(Cmd::Eject);
             Ok(())
         });
         let me = self.clone();
@@ -3055,8 +2838,7 @@ impl Shell {
         });
         let me = self.clone();
         self.btn_done.on().bn_clicked(move || {
-            let fx = me.app_mut(|a| a.dismiss_result());
-            me.perform(fx);
+            me.apply(|a| a.dismiss_result());
             Ok(())
         });
 
@@ -3115,8 +2897,7 @@ impl Shell {
             edit.on().en_change(move || {
                 let t = edit2.text().unwrap_or_default();
                 if me.app.borrow().details.get(field) != t {
-                    let fx = me.app_mut(|a| a.set_detail(field, &t));
-                    me.perform(fx);
+                    me.apply(|a| a.set_detail(field, &t));
                 }
                 Ok(())
             });
@@ -3124,8 +2905,7 @@ impl Shell {
         let me = self.clone();
         self.cmb_details_kind.on().cbn_sel_change(move || {
             if let Some(at) = me.cmb_details_kind.items().selected_index() {
-                let fx = me.app_mut(|a| a.set_detail_kind(at as usize));
-                me.perform(fx);
+                me.apply(|a| a.set_detail_kind(at as usize));
             }
             Ok(())
         });
@@ -3285,8 +3065,7 @@ impl Shell {
 
     // Open the disc in the drive; which drive and what to log is the core's.
     fn open_disc(&self) {
-        let fx = self.app_mut(|a| a.open_disc());
-        self.perform(fx);
+        self.apply(|a| a.open_disc());
     }
 }
 
@@ -3294,14 +3073,23 @@ impl Shell {
 
 /// The widest of `labels` in a combo's own font, in pixels.
 fn combo_text_width(c: &gui::ComboBox, labels: &[String]) -> i32 {
-    let Ok(dc) = c.hwnd().GetDC() else {
+    widest_text(c.hwnd(), labels)
+}
+
+// How wide `text` draws in a control's own font, in pixels.
+fn text_width(hwnd: &w::HWND, text: &str) -> i32 {
+    widest_text(hwnd, &[text])
+}
+
+fn widest_text(hwnd: &w::HWND, texts: &[impl AsRef<str>]) -> i32 {
+    let Ok(dc) = hwnd.GetDC() else {
         return 0;
     };
-    let font = unsafe { c.hwnd().SendMessage(msg::WmGetFont {}) };
+    let font = unsafe { hwnd.SendMessage(msg::WmGetFont {}) };
     let _font = font.as_ref().and_then(|f| dc.SelectObject(f).ok());
-    labels
+    texts
         .iter()
-        .filter_map(|t| dc.GetTextExtentPoint32(t).ok())
+        .filter_map(|t| dc.GetTextExtentPoint32(t.as_ref()).ok())
         .map(|sz| sz.cx)
         .max()
         .unwrap_or(0)
@@ -3323,23 +3111,9 @@ fn set_dropped_width(c: &gui::ComboBox, width: i32) {
     };
 }
 
-// The option table for a settings dropdown: `(canonical, localized_label)`
-// pairs. Canonical value persists; label is shown. Empty = not an enum combo.
-fn enum_options(key: &str) -> Vec<(&'static str, String)> {
-    match key {
-        // Output container, localized. Windows-only: this combo is FLAT with no
-        // separator rows, so the format list maps 1:1 onto indices; macOS's popup
-        // interleaves separators and maps by title, so this stays out of `ui`.
-        "container" => crate::ui::output_formats(true, true)
-            .into_iter()
-            .flatten()
-            .map(|c| (c, crate::ui::format_label(c)))
-            .collect(),
-        // Every other dropdown is the shared table, owned by the core so the
-        // two shells cannot offer different option sets.
-        _ => crate::ui::enum_options(key),
-    }
-}
+// The option table for a settings dropdown, flat like the GTK one, so its index maps
+// back to the canonical value.
+use crate::linux_glue::settings_options as enum_options;
 
 // A multi-select language picker: a button showing the chosen languages plus a checkable popup
 // menu behind it (Win32 has no checked-list combo box).
@@ -3995,16 +3769,11 @@ impl Prefs {
             c.set_check(st.get_bool(k));
         }
         for (k, c) in &self.combos {
-            let opts = enum_options(k);
-            let want = st.get(k);
             // Map the stored canonical to its menu index. A stored value that
             // matched nothing would leave the combo blank, so fall back to the
             // first row — every combo always shows a value.
-            let idx = opts
-                .iter()
-                .position(|(canon, _)| *canon == want)
-                .unwrap_or(0);
-            c.items().select(Some(idx as u32));
+            let row = crate::linux_glue::option_index(&enum_options(k), &st.get(k));
+            c.items().select(Some(row));
         }
         // Re-titled from the stored string every time, which is also what makes
         // a language change re-render "Any" in the new interface language.
@@ -4584,57 +4353,40 @@ impl Shell {
                 let _ = old.DestroyMenu();
             }
         }
-        let _ = self
-            .lbl_empty_head
-            .hwnd()
-            .SetWindowText(&g("gui.page.empty_title"));
-        let _ = self
-            .lbl_empty_sub
-            .hwnd()
-            .SetWindowText(&g("gui.page.empty_subtitle"));
-        let _ = self
-            .btn_open_disc
-            .hwnd()
-            .SetWindowText(&g("gui.btn.open_disc"));
-        let _ = self.btn_open.hwnd().SetWindowText(&g("gui.btn.open_file"));
-        let _ = self
-            .btn_open_folder
-            .hwnd()
-            .SetWindowText(&crate::strings::get_or(
-                "gui.btn.open_folder",
-                "Open folder…",
-            ));
-        let _ = self
-            .home_open
-            .hwnd()
-            .SetWindowText(&crate::strings::get_or("gui.home.open", "Open"));
-        let _ = self
-            .home_prefer
-            .hwnd()
-            .SetWindowText(&crate::strings::get_or(
-                "gui.home.use_startup",
-                "Use at startup",
-            ));
-        let _ = self.lbl_out.hwnd().SetWindowText(&g("gui.group.output"));
+        for (control, text) in [
+            (self.lbl_empty_head.hwnd(), g("gui.page.empty_title")),
+            (self.lbl_empty_sub.hwnd(), g("gui.page.empty_subtitle")),
+            (self.btn_open_disc.hwnd(), g("gui.btn.open_disc")),
+            (self.btn_open.hwnd(), g("gui.btn.open_file")),
+            (
+                self.btn_open_folder.hwnd(),
+                crate::strings::get_or("gui.btn.open_folder", "Open folder…"),
+            ),
+            (
+                self.home_open.hwnd(),
+                crate::strings::get_or("gui.home.open", "Open"),
+            ),
+            (
+                self.home_prefer.hwnd(),
+                crate::strings::get_or("gui.home.use_startup", "Use at startup"),
+            ),
+            (self.lbl_out.hwnd(), g("gui.group.output")),
+            (self.grp_prog.hwnd(), g("gui.group.information")),
+            (self.btn_browse.hwnd(), g("gui.btn.browse")),
+            (self.btn_run.hwnd(), g("gui.btn.run_now")),
+            (self.btn_eject.hwnd(), g("gui.menu.eject")),
+            (self.btn_cancel.hwnd(), g("gui.btn.cancel")),
+            (self.btn_reveal.hwnd(), g("gui.btn.show_explorer")),
+            (self.btn_done.hwnd(), g("gui.btn.done")),
+        ] {
+            let _ = control.SetWindowText(&text);
+        }
         for (l, text) in self.lbl_pick.iter().zip(crate::ui::pick_labels()) {
             let _ = l.hwnd().SetWindowText(&format!("{text}:"));
         }
         for (l, text) in self.lbl_details.iter().zip(crate::ui::details_labels()) {
             let _ = l.hwnd().SetWindowText(&format!("{text}:"));
         }
-        let _ = self
-            .grp_prog
-            .hwnd()
-            .SetWindowText(&g("gui.group.information"));
-        let _ = self.btn_browse.hwnd().SetWindowText(&g("gui.btn.browse"));
-        let _ = self.btn_run.hwnd().SetWindowText(&g("gui.btn.run_now"));
-        let _ = self.btn_eject.hwnd().SetWindowText(&g("gui.menu.eject"));
-        let _ = self.btn_cancel.hwnd().SetWindowText(&g("gui.btn.cancel"));
-        let _ = self
-            .btn_reveal
-            .hwnd()
-            .SetWindowText(&g("gui.btn.show_explorer"));
-        let _ = self.btn_done.hwnd().SetWindowText(&g("gui.btn.done"));
         // The Information row labels are owned by the core, so they relocalize
         // from the same single source both shells use.
         for (l, text) in self.lbl_keys.iter().zip(crate::ui::InfoRows::labels()) {
@@ -4642,13 +4394,12 @@ impl Shell {
         }
         self.sync_tree_head();
         self.apply_tree_direction();
-        // Force the format dropdown, the tree, the selection bar and the free-space
-        // line to repaint in the new language.
+        // Force the format dropdown, the tree, the selection bar and the details row
+        // to repaint in the new language.
         self.memo.borrow_mut().formats.clear();
         self.memo.borrow_mut().rows = None;
         self.memo.borrow_mut().pick = None;
         self.memo.borrow_mut().details = None;
-        self.memo.borrow_mut().free_line = None;
         // The rebuilt menu bar starts all-enabled.
         self.memo.borrow_mut().menu_blocked = None;
         let form = self.app.borrow().settings_form().clone();
@@ -4827,10 +4578,8 @@ impl Shell {
         true
     }
 
-    // The state-image index the TREE CONTROL is actually showing for a row.
-    // Read back from the widget, not the model: the missing-checkbox bug on
-    // macOS lived exactly here — `View` was right, the cell was wrong.
-    fn widget_state(&self, row: usize) -> Option<u32> {
+    // The tree item showing core row `row`.
+    fn tree_item(&self, row: usize) -> Option<w::HTREEITEM> {
         fn find<'a>(
             it: impl Iterator<Item = w::gui::TreeViewItem<'a, usize>>,
             row: usize,
@@ -4845,7 +4594,14 @@ impl Shell {
             }
             None
         }
-        let h = find(self.tree.items().iter_root(), row)?;
+        find(self.tree.items().iter_root(), row)
+    }
+
+    // The state-image index the TREE CONTROL is actually showing for a row.
+    // Read back from the widget, not the model: the missing-checkbox bug on
+    // macOS lived exactly here — `View` was right, the cell was wrong.
+    fn widget_state(&self, row: usize) -> Option<u32> {
+        let h = self.tree_item(row)?;
         let st = unsafe {
             self.tree.hwnd().SendMessage(msg::TvmGetItemState {
                 hitem: &h,
@@ -4880,8 +4636,7 @@ impl Shell {
     }
 
     fn drive_open(&self, path: &str) {
-        let fx = self.app_mut(|a| a.open(path));
-        self.perform(fx);
+        self.apply(|a| a.open(path));
         pump(60);
     }
 
@@ -5073,17 +4828,15 @@ impl Shell {
             ),
         );
         let missing: Vec<u16> = match &bar {
-            Some(m) => MENU_CMD_IDS
-                .iter()
-                .copied()
+            Some(m) => menu_cmd_ids()
                 .filter(|id| m.GetMenuState(w::IdPos::Id(*id)).is_err())
                 .collect(),
-            None => MENU_CMD_IDS.to_vec(),
+            None => menu_cmd_ids().collect(),
         };
         check(
             "widget-every-command-id-is-on-the-menu",
             missing.is_empty(),
-            format!("ids present in MENU_CMD_IDS but absent from the bar: {missing:?}"),
+            format!("ids present in MENU but absent from the bar: {missing:?}"),
         );
 
         // ── Settings has every tab the shell builds ──
@@ -5401,8 +5154,7 @@ impl Shell {
         self.drive_set_output(shot_dir);
         let started = self.drive_click(&self.btn_run);
         std::thread::sleep(std::time::Duration::from_millis(400));
-        let fx = self.app_mut(|a| a.tick());
-        self.perform(fx);
+        self.apply(|a| a.tick());
         check(
             "click-run",
             started && view().page == Page::Progress,
@@ -5434,8 +5186,7 @@ impl Shell {
         let cancelled = self.drive_click(&self.btn_cancel);
         for _ in 0..25 {
             std::thread::sleep(std::time::Duration::from_millis(200));
-            let fx = self.app_mut(|a| a.tick());
-            self.perform(fx);
+            self.apply(|a| a.tick());
             if view().page == Page::Result {
                 break;
             }
@@ -5873,11 +5624,7 @@ impl Shell {
             );
         }
         for (k, c) in &self.prefs.combos {
-            let mut info = w::COMBOBOXINFO::default();
-            let _ = unsafe {
-                c.hwnd()
-                    .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
-            };
+            let info = combo_info(c);
             let shown = c.items().selected_text().ok().flatten().unwrap_or_default();
             let tw = text_width(c.hwnd(), &shown);
             let box_w = info.rcItem.right - info.rcItem.left;
@@ -5918,11 +5665,7 @@ impl Shell {
             };
             unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: true }) };
             pump(400);
-            let mut info = w::COMBOBOXINFO::default();
-            let _ = unsafe {
-                c.hwnd()
-                    .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
-            };
+            let info = combo_info(c);
             let shot = format!("{dir}/{name}-{}-open.bmp", key.replace('_', "-"));
             g.check(
                 "open-dropdown-has-ink",
@@ -5949,30 +5692,22 @@ impl Shell {
         self.review_tour(dir, &mut g);
         g
     }
-
-    // The tree item showing core row `row`.
-    fn tree_item(&self, row: usize) -> Option<w::HTREEITEM> {
-        fn find<'a>(
-            it: impl Iterator<Item = w::gui::TreeViewItem<'a, usize>>,
-            row: usize,
-        ) -> Option<w::HTREEITEM> {
-            for item in it {
-                if *item.data().borrow() == row {
-                    return Some(unsafe { item.htreeitem().raw_copy() });
-                }
-                if let Some(found) = find(item.iter_children(), row) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        find(self.tree.items().iter_root(), row)
-    }
 }
 
 // ── the review tour ─────────────────────────────────────────────────────────
 // After the gate's checks: every screen and state the `ui-screenshots` gallery shows that the
 // checks did not capture. A capture that fails is a `GATE NOTE`, never a gate failure.
+
+/// A combo's box and the window of its list.
+#[cfg(debug_assertions)]
+fn combo_info(c: &gui::ComboBox) -> w::COMBOBOXINFO {
+    let mut info = w::COMBOBOXINFO::default();
+    let _ = unsafe {
+        c.hwnd()
+            .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
+    };
+    info
+}
 
 /// The timer that captures a modal popup (a menu, a file dialog) from inside its own loop.
 #[cfg(debug_assertions)]
@@ -6173,11 +5908,7 @@ impl Shell {
     ) {
         unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: true }) };
         pump(400);
-        let mut info = w::COMBOBOXINFO::default();
-        let _ = unsafe {
-            c.hwnd()
-                .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
-        };
+        let info = combo_info(c);
         tour_shot(dir, name, &info.hwndList, g);
         unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: false }) };
         pump(200);
@@ -6336,16 +6067,6 @@ impl Shell {
             tour_shot(dir, name, &main, g);
         }
     }
-}
-
-// How wide `text` draws in a control's own font, in pixels.
-fn text_width(hwnd: &w::HWND, text: &str) -> i32 {
-    let Ok(dc) = hwnd.GetDC() else {
-        return 0;
-    };
-    let font = unsafe { hwnd.SendMessage(msg::WmGetFont {}) };
-    let _font = font.as_ref().and_then(|f| dc.SelectObject(f).ok());
-    dc.GetTextExtentPoint32(text).map_or(0, |sz| sz.cx)
 }
 
 // Tests, two tiers, both via `cargo test` on Windows: pure shell decisions (no

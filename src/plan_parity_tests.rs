@@ -76,7 +76,7 @@ fn a_decrypted_disc_copy_is_one_plan_everywhere() {
         dest,
         (false, false, false),
         CliKeys {
-            keydb: Some("/k/keydb.cfg".into()),
+            keydb_path: Some("/k/keydb.cfg".into()),
             ..Default::default()
         },
     );
@@ -98,7 +98,7 @@ fn a_multipass_online_copy_is_one_plan_everywhere() {
         dest,
         (false, true, false),
         CliKeys {
-            keydb: None,
+            keydb_path: None,
             key_url: Some("https://keys.example/keys".into()),
             key_auth: None,
         },
@@ -122,7 +122,7 @@ fn a_raw_image_copy_is_one_plan_from_the_cli_and_the_app() {
         dest,
         (true, false, false),
         CliKeys {
-            keydb: Some("/k/keydb.cfg".into()),
+            keydb_path: Some("/k/keydb.cfg".into()),
             ..Default::default()
         },
     );
@@ -155,7 +155,7 @@ fn parity_plan_image_copy() {
             &dest,
             (false, false, false),
             CliKeys {
-                keydb: Some("/k/keydb.cfg".into()),
+                keydb_path: Some("/k/keydb.cfg".into()),
                 ..Default::default()
             },
         );

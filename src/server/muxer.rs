@@ -8,6 +8,7 @@
 //! live-disc rips (`cfg.max_retries == 0`) stay inline; this worker no-ops.
 
 use crate::server::config::Config;
+use crate::server::util::locked;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -163,14 +164,10 @@ fn record_error_announced(path: &str, reason: &str, hint: &str, announce: bool) 
     // guard before the syslog write (syslog does blocking NFS I/O) so it
     // doesn't block other record_error/clear_error calls or the System page.
     let same_reason = {
-        let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = locked(&MUX_ERRORS);
         // Operator dismissed this path: honor it. Checked under MUX_ERRORS (the
         // clear_mux_error lock order) so a concurrent dismissal can't be lost.
-        if MUX_DISMISSED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(path)
-        {
+        if locked(&MUX_DISMISSED).contains(path) {
             return;
         }
         let same_reason = m.get(path).map(|e| e.reason == reason).unwrap_or(false);
@@ -191,10 +188,7 @@ fn record_error_announced(path: &str, reason: &str, hint: &str, announce: bool) 
 }
 
 pub(crate) fn clear_error(path: &str) {
-    MUX_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path);
+    locked(&MUX_ERRORS).remove(path);
 }
 
 /// Clear `path`'s card only if its reason starts with `prefix` (a condition
@@ -204,7 +198,7 @@ pub(crate) fn clear_error_with_prefix(path: &str, prefix: &str) {
 }
 
 fn clear_error_if(path: &str, resolved: impl Fn(&MuxerError) -> bool) {
-    let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = locked(&MUX_ERRORS);
     if m.get(path).is_some_and(resolved) {
         m.remove(path);
     }
@@ -218,20 +212,13 @@ fn clear_error_if(path: &str, resolved: impl Fn(&MuxerError) -> bool) {
 /// A stopped image has no error to dismiss: clearing its card starts it again. Whether it did.
 /// While another error's card stands in for that one, clearing it dismisses only the error.
 pub fn clear_mux_error(path: &str) -> bool {
-    let another_error = MUX_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .is_some_and(|e| !e.stopped);
+    let another_error = locked(&MUX_ERRORS).get(path).is_some_and(|e| !e.stopped);
     if !another_error && release_stop_hold(Path::new(path)) {
         return true;
     }
-    let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = locked(&MUX_ERRORS);
     if m.remove(path).is_some() {
-        MUX_DISMISSED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path.to_string());
+        locked(&MUX_DISMISSED).insert(path.to_string());
     }
     false
 }
@@ -239,9 +226,9 @@ pub fn clear_mux_error(path: &str) -> bool {
 /// Operator-initiated clear of ALL mux errors (the System-tab "Clear all").
 /// A stopped image keeps its card, which is the way to start it.
 pub fn clear_all_mux_errors() {
-    let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = locked(&MUX_ERRORS);
     {
-        let mut d = MUX_DISMISSED.lock().unwrap_or_else(|e| e.into_inner());
+        let mut d = locked(&MUX_DISMISSED);
         for k in m.iter().filter(|(_, e)| !e.stopped).map(|(k, _)| k) {
             d.insert(k.clone());
         }
@@ -252,10 +239,7 @@ pub fn clear_all_mux_errors() {
 /// Lift any dismissal for `path` — called when the dir is freshly dispatched so
 /// a NEW mux attempt's error (if any) can surface again.
 fn undismiss(path: &str) {
-    MUX_DISMISSED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path);
+    locked(&MUX_DISMISSED).remove(path);
 }
 
 /// Drop error cards (and dismissals) whose staging dir no longer exists — an
@@ -268,19 +252,8 @@ fn prune_stale_errors() {
 // prune_stale_errors with the absence probe injected. Neither lock is held while probing:
 // the probe is a stat, which blocks on a hung NFS mount and would stall every mux error reader.
 fn prune_stale_errors_with(absent: impl Fn(&str) -> bool) {
-    let mut candidates: Vec<String> = MUX_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .cloned()
-        .collect();
-    candidates.extend(
-        MUX_DISMISSED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned(),
-    );
+    let mut candidates: Vec<String> = locked(&MUX_ERRORS).keys().cloned().collect();
+    candidates.extend(locked(&MUX_DISMISSED).iter().cloned());
     candidates.sort();
     candidates.dedup();
     let stale: Vec<String> = candidates.into_iter().filter(|p| absent(p)).collect();
@@ -288,7 +261,7 @@ fn prune_stale_errors_with(absent: impl Fn(&str) -> bool) {
         return;
     }
     {
-        let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = locked(&MUX_ERRORS);
         for p in &stale {
             m.remove(p);
         }
@@ -297,7 +270,7 @@ fn prune_stale_errors_with(absent: impl Fn(&str) -> bool) {
     retry_holds().retain(|dir, _| !stale.iter().any(|p| Path::new(p) == dir));
     // Removal trusts the unlocked probe (re-probing here would be I/O under the lock). Worst
     // case, a dir recreated mid-prune loses its dismissal and its next error card shows once.
-    let mut d = MUX_DISMISSED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut d = locked(&MUX_DISMISSED);
     for p in &stale {
         d.remove(p);
     }
@@ -333,7 +306,7 @@ struct RetryHold {
 static RETRY_HOLDS: Mutex<BTreeMap<std::path::PathBuf, RetryHold>> = Mutex::new(BTreeMap::new());
 
 fn retry_holds() -> std::sync::MutexGuard<'static, BTreeMap<std::path::PathBuf, RetryHold>> {
-    RETRY_HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+    locked(&RETRY_HOLDS)
 }
 
 // Hold `dir` after a failed mux that `took` so long: ever longer, as each one stops the
@@ -400,7 +373,7 @@ static STOP_HOLDS: Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
     Mutex::new(std::collections::BTreeSet::new());
 
 fn stop_holds() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<std::path::PathBuf>> {
-    STOP_HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+    locked(&STOP_HOLDS)
 }
 
 fn hold_stopped(dir: &Path) {
@@ -455,7 +428,7 @@ static JOB_ENDED: Condvar = Condvar::new();
 const MUX_DEVICE: &str = "_mux";
 
 fn worker() -> std::sync::MutexGuard<'static, Worker> {
-    WORKER.lock().unwrap_or_else(|e| e.into_inner())
+    locked(&WORKER)
 }
 
 /// The staging dir of the image being muxed, its scan and key lookup included.
@@ -576,14 +549,7 @@ pub fn run(cfg: &Arc<RwLock<Config>>) {
         // spin forever (worker never muxes/exits, /api/state stays "healthy").
         // Recover from poison instead (see check_and_mux's `into_inner`).
         check_and_mux(cfg);
-        // SHUTDOWN-responsive sleep — same pattern as the mover so
-        // SIGTERM doesn't have to wait the full 10 s tick.
-        for _ in 0..100 {
-            if crate::server::SHUTDOWN.load(Ordering::Relaxed) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
+        crate::server::sleep_unless_shutdown(Duration::from_secs(10));
     }
     tracing::info!("mux loop stopping");
 }
@@ -920,9 +886,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             // fallback). Never reverts a real "done" tile or a reused device.
             let origin = &marker.origin_device;
             if !origin.is_empty() {
-                let origin_tile = crate::server::ripper::STATE
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                let origin_tile = locked(&crate::server::ripper::STATE)
                     .get(origin.as_str())
                     .map(|rs| (rs.status.clone(), rs.disc_name.clone()));
                 let origin_tile = origin_tile.as_ref().map(|(s, n)| (s.as_str(), n.as_str()));

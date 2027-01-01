@@ -107,7 +107,6 @@ footer.foot a { color: var(--muted); }
 .card .card-head h2 { margin: 0; }
 .grid { display: grid; gap: 1.25rem; }
 .grid-2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 30rem), 1fr)); }
-.grid-3 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
 .kv { display: grid; grid-template-columns: max-content 1fr; gap: 0.35rem 1.25rem; margin: 0; font-size: 0.9rem; }
 .kv dt { color: var(--muted); }
 .kv dd { margin: 0; overflow-wrap: anywhere; }
@@ -155,13 +154,9 @@ button.stat.on { border-color: var(--teal); background: var(--teal-tint); }
 .search svg { position: absolute; left: 0.7rem; top: 50%; width: 0.95rem; height: 0.95rem; transform: translateY(-50%); color: var(--muted); }
 table.list { width: 100%; border-collapse: collapse; font-size: 0.9rem; }
 table.list th { text-align: left; padding: 0.65rem 1rem; font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); background: var(--bg-soft); border-bottom: 1px solid var(--line); white-space: nowrap; user-select: none; }
-table.list th.sortable { cursor: pointer; }
-table.list th.sortable:hover { color: var(--ink); }
-table.list th .ar { display: inline-block; width: 0.9em; color: var(--teal); }
 table.list td { padding: 0.7rem 1rem; border-bottom: 1px solid var(--line); vertical-align: middle; }
 table.list tbody tr:last-child td { border-bottom: 0; }
 table.list tbody tr:hover td { background: color-mix(in srgb, var(--bg-soft) 70%, transparent); }
-table.list tr.clickable { cursor: pointer; }
 table.list td.title b { font-weight: 650; }
 table.list td.title .path { display: block; font-size: 0.76rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 26rem; }
 table.list td.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
@@ -183,7 +178,6 @@ table.list tr.grey td.title b { font-weight: 500; }
 .legend-btn { display: none; width: 2rem; height: 2rem; font: 700 0.85rem var(--font); }
 .legend span { display: inline-flex; align-items: center; gap: 0.4rem; }
 .chips { display: flex; flex-wrap: wrap; gap: 0.3rem; }
-.tag { display: inline-block; padding: 0 0.45rem; border: 1px solid var(--line); border-radius: 6px; font-size: 0.74rem; font-weight: 600; color: var(--slate); line-height: 1.5rem; white-space: nowrap; }
 
 /* ── Progress bars (updated in place; never re-rendered) ───────────────── */
 .bar { position: relative; height: 6px; border-radius: 99px; background: color-mix(in srgb, var(--muted) 18%, transparent); overflow: hidden; }

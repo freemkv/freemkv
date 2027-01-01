@@ -24,6 +24,11 @@ pub fn epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// `m`'s guard. A panic under an earlier guard does not take the value from later readers.
+pub(crate) fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Howard Hinnant's civil-from-days. Returns (year, month, day) UTC.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let z = days + 719468;

@@ -114,21 +114,20 @@ fn a_changed_file_is_re_read_without_anyone_asking() {
     let p = t.path().join("a.mkv");
     std::fs::write(&p, mkv("freemkv 1.6.11 (g1)", Some(60.0), Some(55), true)).unwrap();
     let cache = ProbeCache::default();
-    assert_eq!(
-        cache.writing_app(&p),
-        Some(Some("freemkv 1.6.11 (g1)".into()))
-    );
+    let read = |p: &Path| {
+        let sig = FileSig::stat(p)?;
+        cache.refresh_stamp(p, sig);
+        cache.cached_stamp(p, sig)
+    };
+    assert_eq!(read(&p), Some(Some("freemkv 1.6.11 (g1)".into())));
     // A longer stamp changes the size, so the cached entry no longer matches.
     std::fs::write(
         &p,
         mkv("freemkv 1.8.0 (gnewer)", Some(60.0), Some(55), true),
     )
     .unwrap();
-    assert_eq!(
-        cache.writing_app(&p),
-        Some(Some("freemkv 1.8.0 (gnewer)".into()))
-    );
-    assert_eq!(cache.writing_app(&t.path().join("gone.mkv")), None);
+    assert_eq!(read(&p), Some(Some("freemkv 1.8.0 (gnewer)".into())));
+    assert_eq!(read(&t.path().join("gone.mkv")), None);
 }
 
 #[test]

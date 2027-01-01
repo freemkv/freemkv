@@ -8,17 +8,12 @@ fn recovery_milestones_publish_pass_state_damage_and_actionable_logs() {
     let fx = crate::ku_fixture::bd_image();
     let device = format!("recovery-milestones-{}", std::process::id());
     let ctx = PassContext {
-        device: device.clone(),
-        display_name: "Synthetic capture".into(),
-        disc_format: "BD".into(),
-        tmdb_title: String::new(),
-        tmdb_year: 0,
-        tmdb_poster: String::new(),
-        tmdb_overview: String::new(),
-        tmdb_media_type: None,
-        duration: String::new(),
-        codecs: String::new(),
-        filename: String::new(),
+        card: state::Card {
+            device: device.clone(),
+            disc_name: "Synthetic capture".into(),
+            disc_format: "BD".into(),
+            ..Default::default()
+        },
         bytes_total_disc: fx.img.image.len() as u64,
         bytes_sweep: fx.img.image.len() as u64,
         batch: 32,

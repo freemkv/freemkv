@@ -335,20 +335,13 @@ fn relay_events(request: Request, origin: &str) {
     use std::sync::atomic::AtomicUsize;
     use std::time::Duration;
     static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
-    if !super::webhook::try_acquire_slot(&INFLIGHT, 16) {
+    let Some(_slot) = web::ConnGuard::try_acquire(&INFLIGHT, 16) else {
         return reply(
             request,
             503,
             serde_json::json!({"error":"Too many remote streams"}),
         );
-    }
-    struct Slot;
-    impl Drop for Slot {
-        fn drop(&mut self) {
-            super::webhook::release_slot(&INFLIGHT);
-        }
-    }
-    let _slot = Slot;
+    };
     let agent = ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .max_redirects(0)

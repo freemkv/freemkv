@@ -4,7 +4,7 @@
 //!   1. disc→ISO: Disc::copy() (not a stream)
 //!   2. Everything else: input → PES → output, one title at a time
 //!
-//! Batch (multiple titles) is just a for loop calling pipe() per title.
+//! Batch (multiple titles) is just a for loop muxing one title at a time.
 
 use crate::cli_entry::is_url_token;
 use crate::disc_info::sanitize;
@@ -13,6 +13,7 @@ use crate::output::{
     Output,
 };
 use crate::strings;
+use crate::strings::fmt_damage_time;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -418,7 +419,7 @@ fn parse_error_code(s: &str) -> Option<(&str, &str)> {
 // ── CLI entry point ─────────────────────────────────────────────────────────
 
 /// Flags parsed from the rip argument list.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ParsedFlags {
     presentation_language: Option<String>,
     default_audio_language: Option<String>,
@@ -428,9 +429,7 @@ struct ParsedFlags {
     multipass: bool,
     /// `--force`: overwrite into a non-empty `dir://` target.
     force: bool,
-    keydb_path: Option<String>,
-    key_url: Option<String>,
-    key_auth: Option<String>,
+    keys: KeyConfig,
     title_nums: Vec<usize>,
     /// `-t all`: rip every title. Without it (and without any `-t N`), the
     /// default is the MAIN TITLE only — obfuscated discs with 50+ similar-
@@ -443,47 +442,6 @@ struct ParsedFlags {
     /// `--source-names`: name each title's file after the title's own source
     /// (`<name>_00024.mkv` for `00024.mpls`) instead of `<name>_t<N>`.
     source_names: bool,
-}
-
-// Without the key service's URL and token; every field is named, so that a new one is not
-// forgotten here.
-impl std::fmt::Debug for ParsedFlags {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ParsedFlags {
-            presentation_language,
-            default_audio_language,
-            verbose,
-            quiet,
-            raw,
-            multipass,
-            force,
-            keydb_path,
-            key_url,
-            key_auth,
-            title_nums,
-            all_titles,
-            streams,
-            source_names,
-        } = self;
-        let key_url = crate::plan_core::redacted(key_url.as_deref());
-        let key_auth = crate::plan_core::redacted(key_auth.as_deref());
-        f.debug_struct("ParsedFlags")
-            .field("presentation_language", presentation_language)
-            .field("default_audio_language", default_audio_language)
-            .field("verbose", verbose)
-            .field("quiet", quiet)
-            .field("raw", raw)
-            .field("multipass", multipass)
-            .field("force", force)
-            .field("keydb_path", keydb_path)
-            .field("key_url", &key_url)
-            .field("key_auth", &key_auth)
-            .field("title_nums", title_nums)
-            .field("all_titles", all_titles)
-            .field("streams", streams)
-            .field("source_names", source_names)
-            .finish()
-    }
 }
 
 fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String> {
@@ -529,37 +487,37 @@ fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String>
     })
 }
 
-/// Where the CLI looks up AACS keys for a disc, assembled from the key flags.
+/// Where the CLI looks up AACS keys for a disc: its key flags.
 ///
 /// Every rip asks these sources once, up front, through the one resolve (KU §2.1). When
 /// both `--keydb` and `--key-url` are given, the keydb is consulted first (local-first),
 /// so an offline hit never makes a key-service round-trip. Passing `--key-url` alone
 /// bypasses the keydb entirely. See [`key_params`] for the full source-list policy. A drive's
 /// host certificates come from the same sources.
-#[derive(Default, Clone, PartialEq, Eq)]
-pub struct KeyConfig {
-    /// `--keydb PATH` — local `keydb.cfg` (else the standard location).
-    pub(crate) keydb_path: Option<String>,
-    /// `--key-url URL` — remote key-service base URL (enables the online source).
-    pub(crate) key_url: Option<String>,
-    /// `--key-auth TOKEN` — bearer token sent to the key service (optional).
-    pub(crate) key_auth: Option<String>,
+pub(crate) use crate::plan_core::CliKeys as KeyConfig;
+
+fn needs_value(flag: &str, example: &str) -> String {
+    strings::fmt(
+        "error.flag_needs_value",
+        &[("flag", flag), ("example", example)],
+    )
 }
 
-impl std::fmt::Debug for KeyConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyConfig")
-            .field("keydb_path", &self.keydb_path)
-            .field(
-                "key_url",
-                &crate::plan_core::redacted(self.key_url.as_deref()),
-            )
-            .field(
-                "key_auth",
-                &crate::plan_core::redacted(self.key_auth.as_deref()),
-            )
-            .finish()
-    }
+// The value after the flag at `args[*i]`, stepping `i` onto it. `None` when a positional URL or
+// another flag follows: `-a --raw` must not swallow the `--raw`. `is_flag_token` lets `-1`
+// through, so a negative number still reaches its flag's range check.
+fn optional_value<'a>(args: &'a [String], i: &mut usize) -> Option<&'a String> {
+    let value = args
+        .get(*i + 1)
+        .filter(|v| !is_url_token(v) && !crate::cli_entry::is_flag_token(v))?;
+    *i += 1;
+    Some(value)
+}
+
+// [`optional_value`] of a flag that has to have one; the error names the flag as it was typed.
+fn flag_value<'a>(args: &'a [String], i: &mut usize, example: &str) -> Result<&'a String, String> {
+    let flag = &args[*i];
+    optional_value(args, i).ok_or_else(|| needs_value(flag, example))
 }
 
 fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
@@ -567,44 +525,21 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            // `--log-level N` sets the tracing level; widens prose detail at
-            // level >= 2. VAL-1: reject a bad value with a clean localized
-            // error rather than silently leaving the user without a log file.
+            // `--log-level N` sets the tracing level; widens prose detail at level >= 2.
+            // VAL-1: reject a bad value with a clean localized error. A missing one is
+            // reported by logging init, in its own words.
             "--log-level" => {
-                match args.get(i + 1) {
-                    // `is_flag_token` lets `-1` through, so an out-of-range
-                    // negative still reaches the range error below rather than
-                    // being re-reported as a missing value.
-                    Some(s) if !is_url_token(s) && !crate::cli_entry::is_flag_token(s) => {
-                        i += 1;
-                        match s.parse::<u8>() {
-                            Ok(n) if n >= 1 => f.verbose = n >= 2,
-                            _ => {
-                                return Err(strings::fmt(
-                                    "error.invalid_log_level",
-                                    &[("value", s)],
-                                ));
-                            }
-                        }
+                if let Some(s) = optional_value(args, &mut i) {
+                    match s.parse::<u8>() {
+                        Ok(n) if n >= 1 => f.verbose = n >= 2,
+                        _ => return Err(strings::fmt("error.invalid_log_level", &[("value", s)])),
                     }
-                    // No value or a URL follows: logging init already handles
-                    // the bare --log-level case with its own plain-English
-                    // diagnostic; nothing to do here.
-                    _ => {}
                 }
             }
             // `--log-file PATH` is consumed by logging init; swallow its value
             // here so the path isn't mistaken for a positional / unknown flag.
             "--log-file" => {
-                // Not a positional URL, and not another flag. Guarding on
-                // `is_url_token` alone meant `--log-file --raw` consumed
-                // `--raw`, silently dropping it and writing a decrypted image.
-                if args
-                    .get(i + 1)
-                    .is_some_and(|p| !is_url_token(p) && !crate::cli_entry::is_flag_token(p))
-                {
-                    i += 1;
-                }
+                optional_value(args, &mut i);
             }
             "-q" | "--quiet" => f.quiet = true,
             "--raw" => f.raw = true,
@@ -612,173 +547,62 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
             "--force" => f.force = true,
             "--source-names" => f.source_names = true,
             "-t" | "--title" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // `-t all` — rip every title (the pre-1.6 default; now opt-in).
-                    Some(v) if v.eq_ignore_ascii_case("all") => {
-                        i += 1;
-                        f.all_titles = true;
-                    }
-                    // Not a positional URL, and not another flag: `-t --force`
-                    // used to swallow a flag. `is_flag_token` lets `-1` through
-                    // so a negative number still reaches the range check below.
-                    Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                        i += 1;
-                        match v.parse::<usize>() {
-                            Ok(n) if n >= 1 => f.title_nums.push(n),
-                            _ => {
-                                return Err(strings::fmt("error.invalid_title", &[("value", v)]));
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "-t 1")],
-                        ));
+                let v = flag_value(args, &mut i, "-t 1")?;
+                // `-t all` — rip every title (the pre-1.6 default; now opt-in).
+                if v.eq_ignore_ascii_case("all") {
+                    f.all_titles = true;
+                } else {
+                    match v.parse::<usize>() {
+                        Ok(n) if n >= 1 => f.title_nums.push(n),
+                        _ => return Err(strings::fmt("error.invalid_title", &[("value", v)])),
                     }
                 }
             }
-            "--presentation-language" => match args.get(i + 1) {
-                Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                    i += 1;
-                    // Selection keeps title 0 for a tag it cannot match, so refuse it here.
-                    if v.trim().is_empty() || !strings::is_presentation_language(v) {
-                        return Err(render_error(&strings::presentation_language_unknown(v)));
-                    }
-                    f.presentation_language = Some(v.clone());
+            "--presentation-language" => {
+                let v = flag_value(args, &mut i, "--presentation-language de")?;
+                // Selection keeps title 0 for a tag it cannot match, so refuse it here.
+                if v.trim().is_empty() || !strings::is_presentation_language(v) {
+                    return Err(render_error(&strings::presentation_language_unknown(v)));
                 }
-                _ => {
-                    return Err(strings::fmt(
-                        "error.flag_needs_value",
-                        &[
-                            ("flag", "--presentation-language"),
-                            ("example", "--presentation-language de"),
-                        ],
-                    ));
+                f.presentation_language = Some(v.clone());
+            }
+            "--default-audio-language" => {
+                let v = flag_value(args, &mut i, "--default-audio-language de")?;
+                if v.trim().is_empty() || !strings::is_presentation_language(v) {
+                    return Err(render_error(&strings::option_language_unknown(
+                        "--default-audio-language",
+                        v,
+                    )));
                 }
-            },
-            "--default-audio-language" => match args.get(i + 1) {
-                Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                    i += 1;
-                    if v.trim().is_empty() || !strings::is_presentation_language(v) {
-                        return Err(render_error(&strings::option_language_unknown(
-                            "--default-audio-language",
-                            v,
-                        )));
-                    }
-                    f.default_audio_language = Some(
-                        freemkv_engine::canonical_language_code(v).unwrap_or_else(|| v.to_string()),
-                    );
-                }
-                _ => {
-                    return Err(strings::fmt(
-                        "error.flag_needs_value",
-                        &[
-                            ("flag", "--default-audio-language"),
-                            ("example", "--default-audio-language de"),
-                        ],
-                    ));
-                }
-            },
+                f.default_audio_language =
+                    Some(freemkv_engine::canonical_language_code(v).unwrap_or_else(|| v.clone()));
+            }
             "-a" | "--audio" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // Not a positional URL, and not another flag: `-a --raw`
-                    // used to set the audio spec to "--raw" and swallow the
-                    // `--raw`. See `cli_entry::is_flag_token`.
-                    Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                        i += 1;
-                        f.streams.audio = parse_stream_spec(v)?;
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "-a eng,spa")],
-                        ));
-                    }
-                }
+                f.streams.audio = parse_stream_spec(flag_value(args, &mut i, "-a eng,spa")?)?;
             }
             "-s" | "--subtitles" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // Not a positional URL, and not another flag: `-s --raw`
-                    // used to set the subtitle spec to "--raw" and swallow the
-                    // `--raw`. See `cli_entry::is_flag_token`.
-                    Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                        i += 1;
-                        f.streams.subtitles = parse_stream_spec(v)?.into();
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "-s eng")],
-                        ));
-                    }
-                }
+                f.streams.subtitles =
+                    parse_stream_spec(flag_value(args, &mut i, "-s eng")?)?.into();
             }
             "--keydb" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // Not a positional URL, and not another flag: `--keydb
-                    // --raw` used to set the path to "--raw" and swallow the
-                    // `--raw`. See `cli_entry::is_flag_token`.
-                    Some(p) if !is_url_token(p) && !crate::cli_entry::is_flag_token(p) => {
-                        i += 1;
-                        f.keydb_path = Some(p.clone());
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "--keydb keydb.cfg")],
-                        ));
-                    }
-                }
+                f.keys.keydb_path = Some(flag_value(args, &mut i, "--keydb keydb.cfg")?.clone());
             }
             // `--key-url URL`: a key-service URL IS `https://…`, which
             // `is_url_token` also matches, so require http(s) directly instead
             // of excluding URL tokens. VAL-2: non-http(s) gets its own error.
-            "--key-url" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    Some(u) if is_keyserver_url(u) => {
-                        i += 1;
-                        f.key_url = Some(u.clone());
-                    }
-                    Some(u) if u.contains("://") && !is_keyserver_url(u) => {
-                        // Has a scheme but not http(s) (`ftp://…`, `disc://…`):
-                        // give the clear bad-scheme error instead of the
-                        // misleading "requires a value" (the old `A && !A` guard).
-                        return Err(strings::fmt("error.key_url_bad_scheme", &[("value", u)]));
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[
-                                ("flag", flag),
-                                ("example", "--key-url https://keys.example/keys"),
-                            ],
-                        ));
-                    }
+            "--key-url" => match args.get(i + 1) {
+                Some(u) if is_keyserver_url(u) => {
+                    i += 1;
+                    f.keys.key_url = Some(u.clone());
                 }
-            }
-            // `--key-auth TOKEN` — bearer token for the key service, an opaque
-            // string (not a URL). Reject a missing value: a following stream-URL
-            // or FLAG (`--key-auth --raw`) means it was omitted; don't swallow it.
+                Some(u) if u.contains("://") => {
+                    return Err(strings::fmt("error.key_url_bad_scheme", &[("value", u)]));
+                }
+                _ => return Err(needs_value(&args[i], "--key-url https://keys.example/keys")),
+            },
+            // `--key-auth TOKEN` — bearer token for the key service, an opaque string.
             "--key-auth" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    Some(t) if !is_url_token(t) && !crate::cli_entry::is_flag_token(t) => {
-                        i += 1;
-                        f.key_auth = Some(t.clone());
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "--key-auth TOKEN")],
-                        ));
-                    }
-                }
+                f.keys.key_auth = Some(flag_value(args, &mut i, "--key-auth TOKEN")?.clone());
             }
             // An unrecognized dash-prefixed token is a typo (`--titel`,
             // `--qiet`), not something to silently ignore. Bare `-` and
@@ -833,9 +657,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
         raw,
         multipass,
         force,
-        keydb_path,
-        key_url,
-        key_auth,
+        keys,
         mut title_nums,
         all_titles,
         streams,
@@ -859,12 +681,6 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     // Pre-1.6 the empty case meant all-titles, which on an obfuscated disc
     // (50+ near-equal playlists) turned a 40 GB disc into ~200 GB of duplicates.
     normalize_title_nums(&mut title_nums, all_titles);
-
-    let keys = KeyConfig {
-        keydb_path,
-        key_url,
-        key_auth,
-    };
 
     let out = output(verbose, quiet);
 
@@ -921,28 +737,24 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     // `preflight_validate`. A disc source skips the upfront `scan_iso` but
     // still honors multiple `-t` flags, building jobs from `title_nums`.
     let iso_disc = if is_disc { None } else { scan_iso(source) };
-    let scanned_titles = disc_scan
+    let scanned = disc_scan
         .as_ref()
         .map(|(disc, _, _)| &disc.titles)
         .or_else(|| iso_disc.as_ref().map(|(disc, _)| &disc.titles));
-    if let Some(msg) = scanned_titles.and_then(|t| no_titles_error(t)) {
+    if let Some(msg) = scanned.and_then(|t| no_titles_error(t)) {
         out.raw(Always, &msg);
         return 1;
     }
     if automatic_title {
-        let scanned = disc_scan
-            .as_ref()
-            .map(|(disc, _, _)| disc)
-            .or_else(|| iso_disc.as_ref().map(|(disc, _)| disc));
         // An unscanned source has one title, so the presentation language changes nothing.
-        if let Some(index) = scanned.and_then(|disc| main_pick.title(&disc.titles)) {
+        if let Some(index) = scanned.and_then(|titles| main_pick.title(titles)) {
             title_nums = vec![index + 1];
         }
     }
     let titles = iso_disc.as_ref().map(|(d, _)| d.titles.clone());
     let is_dir_dest = dest_is_directory(dest, &parsed_dest);
 
-    // A drive's titles are numbered by this scan: `-t all` counts them, and `pipe_disc` checks
+    // A drive's titles are numbered by this scan: `-t all` counts them, and `drive_title` checks
     // its own re-scan against the identity each number has here.
     let disc_identities: Vec<TitleIdentity> = disc_scan
         .iter()
@@ -953,7 +765,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     }
     // `--source-names`: each scanned title's source (`00024.mpls`), by 0-based title index,
     // the order `-t N` counts in.
-    let sources: Option<Vec<String>> = scanned_titles
+    let sources: Option<Vec<String>> = scanned
         .filter(|_| source_names)
         .map(|titles| titles.iter().map(|t| t.playlist.clone()).collect());
     let layout = JobLayout {
@@ -973,7 +785,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
         None => return 1,
     };
     // Validate every selected title before any output opens, including drive jobs.
-    if let Some(scanned) = scanned_titles {
+    if let Some(scanned) = scanned {
         for (idx, _) in &jobs {
             if let Some(idx) = idx
                 && let Some(title) = scanned.get(*idx)
@@ -1023,49 +835,46 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
 
     // KU §2.1 invariant 1: every key this rip reads with, from ONE resolve over its titles,
     // before its first output byte. A stream source (no AACS) has none.
-    let rip_titles: Vec<usize> = jobs.iter().map(|(t, _)| t.unwrap_or(0)).collect();
+    let indices: Vec<usize> = jobs.iter().map(|(t, _)| t.unwrap_or(0)).collect();
+    let scope = |found: usize| {
+        let known = indices.iter().copied().filter(|&t| t < found).collect();
+        libfreemkv::keys::KeyScope::Titles(known)
+    };
     let set = if let Some((disc, mut reader, _)) = disc_scan {
-        let known: Vec<usize> = rip_titles
-            .iter()
-            .copied()
-            .filter(|&t| t < disc.titles.len())
-            .collect();
-        let scope = libfreemkv::keys::KeyScope::Titles(known);
-        let set = disc_rip_keys(&disc, reader.as_mut(), scope, &keys, &out);
-        drop(reader);
-        match set {
-            Some(set) => Some(set),
-            None => return 1,
-        }
-    } else if iso_disc.is_some() {
-        let n = titles.as_ref().map_or(0, Vec::len);
-        let known = rip_titles.iter().copied().filter(|&t| t < n).collect();
-        let scope = libfreemkv::keys::KeyScope::Titles(known);
-        match image_rip_keys(source, scope, &keys, &out) {
-            Some(opened) => Some(opened.keys),
-            None => return 1,
-        }
+        let scope = scope(disc.titles.len());
+        // The reader is dropped here: each title opens the drive again.
+        disc_rip_keys(&disc, reader.as_mut(), scope, &keys, &out).map(Some)
+    } else if let Some(titles) = &titles {
+        image_rip_keys(source, scope(titles.len()), &keys, &out).map(Some)
     } else if let (false, libfreemkv::StreamUrl::M2ts { path }) =
         (raw, libfreemkv::parse_url(source))
     {
         // A loose clip's keys come only from its disc folder, walked up to (1.8.0).
-        match loose_clip_keys(&path, &keys, &out) {
-            Ok(set) => set,
-            Err(()) => return 1,
-        }
+        loose_clip_keys(&path, &keys, &out).ok()
     } else {
-        None
+        Some(None)
     };
-    let set = set.unwrap_or_else(libfreemkv::keys::KeyRing::none);
+    let Some(set) = set else {
+        return 1;
+    };
 
     // A multi-title rip with no specific title named must skip an uncrackable
     // incidental title (menu stub) rather than abort. `-t all` isn't the same
     // as naming titles, so `!all_titles` keeps a stub from aborting it.
     let (multi_title, explicit_selection) = title_policy(jobs.len(), &title_nums, all_titles);
 
+    let rip = TitleRip {
+        source,
+        keys: &keys,
+        set: set.unwrap_or_else(libfreemkv::keys::KeyRing::none),
+        raw,
+        streams: &streams,
+        default_audio_language: default_audio_language.as_deref(),
+        multi_title,
+        out: &out,
+    };
     // The engine owns the per-title loop and its skip / stop policy; the CLI muxes one
     // title and renders what the loop decides.
-    let indices: Vec<usize> = jobs.iter().map(|(t, _)| t.unwrap_or(0)).collect();
     let loop_sink = CliTitleLoopSink { out: &out };
     let outcome =
         freemkv_engine::run_titles_with(&indices, explicit_selection, &loop_sink, |idx| {
@@ -1074,83 +883,33 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
                 return Ok(());
             };
             let r = (|| -> Result<(), PipeFail> {
-                if let (Some(idx), Some(t)) = (title_idx, &titles) {
-                    if !title_in_range(*idx, t.len()) {
-                        return Err(PipeFail::fatal(strings::fmt(
-                            "rip.warning_title_range",
-                            &[
-                                ("num", &(idx + 1).to_string()),
-                                ("count", &t.len().to_string()),
-                            ],
-                        )));
-                    }
-                    let title = &t[*idx];
-                    out.raw(
-                        Normal,
-                        &strings::fmt(
-                            "rip.title_info",
-                            &[
-                                ("num", &(idx + 1).to_string()),
-                                ("duration", &title.duration_display()),
-                                ("size", &format!("{:.1}", title.size_gb())),
-                            ],
-                        ),
-                    );
-                }
                 if is_disc {
-                    // Disc source: use open_drive() directly — one session, no double init.
-                    return pipe_disc(
-                        source,
-                        dest_url,
-                        title_idx.unwrap_or(0),
-                        job_identity(&disc_identities, *title_idx),
-                        &keys,
-                        &set,
-                        raw,
-                        &streams,
-                        default_audio_language.as_deref(),
-                        multi_title,
-                        &out,
-                    );
+                    let expected = job_identity(&disc_identities, *title_idx);
+                    return rip.drive_title(dest_url, idx, expected);
                 }
-                // Non-disc (ISO): translate the -a/-s language policy into PIDs against THIS
-                // scanned title. A typo'd language tag fails the whole rip.
-                let selection = match (&titles, title_idx) {
-                    (Some(t), Some(idx)) if stream_sel_active => match streams.resolve(&t[*idx]) {
-                        Ok(sel) => {
-                            check_selection_coverage(
-                                &streams,
-                                &t[*idx],
-                                idx + 1,
-                                multi_title,
-                                &out,
-                            )
-                            .map_err(PipeFail::fatal)?;
-                            sel
-                        }
-                        Err(e) => {
-                            return Err(PipeFail::fatal(render_stream_sel_error(&e, &t[*idx])));
-                        }
-                    },
-                    _ => libfreemkv::StreamSelection::default(),
+                let (Some(idx), Some(titles)) = (*title_idx, &titles) else {
+                    return rip.url_title(dest_url, idx, libfreemkv::StreamSelection::default());
                 };
-                // Every title reads through the rip's one set: no lookup after it (KU §2.1).
-                #[allow(clippy::needless_update)]
-                let opts = libfreemkv::InputOptions {
-                    title_index: *title_idx,
-                    raw,
-                    selection,
-                    keys: Some(set.clone()),
-                    ..Default::default()
-                };
-                pipe(
-                    source,
-                    dest_url,
-                    &opts,
-                    &keys,
-                    default_audio_language.as_deref(),
-                    &out,
-                )
+                let num = (idx + 1).to_string();
+                if !title_in_range(idx, titles.len()) {
+                    return Err(PipeFail::fatal(strings::fmt(
+                        "rip.warning_title_range",
+                        &[("num", &num), ("count", &titles.len().to_string())],
+                    )));
+                }
+                let title = &titles[idx];
+                out.raw(
+                    Normal,
+                    &strings::fmt(
+                        "rip.title_info",
+                        &[
+                            ("num", &num),
+                            ("duration", &title.duration_display()),
+                            ("size", &format!("{:.1}", title.size_gb())),
+                        ],
+                    ),
+                );
+                rip.url_title(dest_url, idx, rip.selection(title, idx)?)
             })();
             // A failed title's blank follows its notice, which `CliTitleLoopSink` prints.
             if r.is_ok() {
@@ -1269,10 +1028,7 @@ fn preflight_validate(
             // An explicitly named device must exist. (Auto-detect — device None —
             // is left to `find_drive`, which has its own "no drive" message.)
             if !p.exists() {
-                return Err(strings::fmt(
-                    "error.device_not_found",
-                    &[("path", &p.display().to_string())],
-                ));
+                return Err(strings::path_text("error.device_not_found", p));
             }
         }
         libfreemkv::StreamUrl::Iso { path } => {
@@ -1300,13 +1056,7 @@ fn preflight_validate(
     if let Some(path) = parsed_dest.path()
         && let Err(e) = freemkv::platform::check_dest(path)
     {
-        return Err(strings::fmt(
-            "error.dest_not_writable",
-            &[
-                ("path", &path.display().to_string()),
-                ("error", &e.to_string()),
-            ],
-        ));
+        return Err(strings::path_io_error("error.dest_not_writable", path, &e));
     }
 
     // 5. Destination writability for a single-file output. Directory dests
@@ -1344,10 +1094,7 @@ fn validate_dir_dest(path: &std::path::Path, dest: &str, force: bool) -> Result<
         return Err(strings::fmt("error.dir_dest_invalid", &[("dest", dest)]));
     }
     if path.is_file() {
-        return Err(strings::fmt(
-            "error.dir_dest_is_file",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dir_dest_is_file", path));
     }
     // Side-effect-free preflight: don't create the directory here. `dir_jobs`
     // does `create_dir_all` at write time, so creating it here only risks a
@@ -1358,105 +1105,55 @@ fn validate_dir_dest(path: &std::path::Path, dest: &str, force: bool) -> Result<
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             // An unreadable directory can't be shown empty: the guard would pass blind.
             Err(e) => {
-                return Err(strings::fmt(
-                    "error.dest_not_writable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ));
+                return Err(strings::path_io_error("error.dest_not_writable", path, &e));
             }
         };
         if non_empty {
-            return Err(strings::fmt(
-                "error.dir_dest_not_empty",
-                &[("path", &path.display().to_string())],
-            ));
+            return Err(strings::path_text("error.dir_dest_not_empty", path));
         }
     }
     Ok(())
 }
 
+// The metadata of a source that has to be there, or `not_found` / `not_readable` about it.
+fn input_metadata(
+    path: &std::path::Path,
+    not_found: &str,
+    not_readable: &str,
+) -> Result<std::fs::Metadata, String> {
+    std::fs::metadata(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => strings::path_text(not_found, path),
+        _ => strings::path_io_error(not_readable, path, &e),
+    })
+}
+
 fn validate_dir_input(path: &std::path::Path) -> Result<(), String> {
-    let md = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(strings::fmt(
-                "error.dir_not_found",
-                &[("path", &path.display().to_string())],
-            ));
-        }
-        Err(e) => {
-            return Err(strings::fmt(
-                "error.dir_not_readable",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("error", &e.to_string()),
-                ],
-            ));
-        }
-    };
+    let md = input_metadata(path, "error.dir_not_found", "error.dir_not_readable")?;
     if !md.is_dir() {
-        return Err(strings::fmt(
-            "error.dir_is_file",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dir_is_file", path));
     }
     Ok(())
 }
 
 fn validate_iso_input(path: &std::path::Path) -> Result<(), String> {
-    let md = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(strings::fmt(
-                "error.iso_not_found",
-                &[("path", &path.display().to_string())],
-            ));
-        }
-        Err(e) => {
-            return Err(strings::fmt(
-                "error.iso_not_readable",
-                &[
-                    ("path", &path.display().to_string()),
-                    ("error", &e.to_string()),
-                ],
-            ));
-        }
-    };
+    let md = input_metadata(path, "error.iso_not_found", "error.iso_not_readable")?;
     if md.is_dir() {
-        return Err(strings::fmt(
-            "error.iso_is_dir",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.iso_is_dir", path));
     }
     if md.len() == 0 {
-        return Err(strings::fmt(
-            "error.iso_empty",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.iso_empty", path));
     }
     // Readability: opening for read is cheap and catches permission errors that
     // `metadata` (which only needs directory-traverse) would miss.
-    if let Err(e) = std::fs::File::open(path) {
-        return Err(strings::fmt(
-            "error.iso_not_readable",
-            &[
-                ("path", &path.display().to_string()),
-                ("error", &e.to_string()),
-            ],
-        ));
-    }
-    Ok(())
+    std::fs::File::open(path)
+        .map(drop)
+        .map_err(|e| strings::path_io_error("error.iso_not_readable", path, &e))
 }
 
 fn validate_file_dest(path: &std::path::Path) -> Result<(), String> {
     // An existing directory at the file path can't receive a single-file write.
     if path.is_dir() {
-        return Err(strings::fmt(
-            "error.dest_is_dir_as_file",
-            &[("path", &path.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dest_is_dir_as_file", path));
     }
     // The parent directory must exist. `parent()` is None for a bare filename
     // (e.g. `out.mkv`) → parent is the current dir, which exists; treat empty
@@ -1466,50 +1163,23 @@ fn validate_file_dest(path: &std::path::Path) -> Result<(), String> {
         _ => std::path::Path::new("."),
     };
     if !parent.exists() {
-        return Err(strings::fmt(
-            "error.dest_parent_missing",
-            &[("path", &parent.display().to_string())],
-        ));
+        return Err(strings::path_text("error.dest_parent_missing", parent));
     }
     // Writability probe: try to create (then remove) the target — the honest
     // test for permissions/read-only filesystems. Only probe when the target
     // doesn't exist yet, so we never truncate real prior output during a dry check.
-    if path.exists() {
-        match std::fs::OpenOptions::new().append(true).open(path) {
-            Ok(_) => {}
-            Err(e) => {
-                return Err(strings::fmt(
-                    "error.dest_not_writable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ));
-            }
-        }
+    let mut open = std::fs::OpenOptions::new();
+    let probe = if path.exists() {
+        open.append(true).open(path)
     } else {
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(_) => {
-                // Remove the just-created probe file so the real mux creates it
-                // fresh (with its size hint / fallocate). Best-effort cleanup.
-                let _ = std::fs::remove_file(path);
-            }
-            Err(e) => {
-                return Err(strings::fmt(
-                    "error.dest_not_writable",
-                    &[
-                        ("path", &path.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ));
-            }
-        }
-    }
-    Ok(())
+        // Remove the just-created probe file so the real mux creates it
+        // fresh (with its size hint / fallocate). Best-effort cleanup.
+        let created = open.write(true).create_new(true).open(path);
+        created.inspect(|_| drop(std::fs::remove_file(path)))
+    };
+    probe
+        .map(drop)
+        .map_err(|e| strings::path_io_error("error.dest_not_writable", path, &e))
 }
 
 pub(crate) fn disc_title_nums(all_titles: bool, requested: &[usize], found: usize) -> Vec<usize> {
@@ -1607,13 +1277,7 @@ fn build_jobs<'a>(
         if let Err(e) = std::fs::create_dir_all(dest_dir) {
             out.raw(
                 Always,
-                &strings::fmt(
-                    "error.cannot_create_dir",
-                    &[
-                        ("path", &dest_dir.display().to_string()),
-                        ("error", &e.to_string()),
-                    ],
-                ),
+                &strings::path_io_error("error.cannot_create_dir", dest_dir, &e),
             );
             return None;
         }
@@ -1638,103 +1302,57 @@ fn build_jobs<'a>(
         title_files(indices, parent, &stem, &ext)
     };
 
-    // A scheme-only sink (null://, stdio://) has no filesystem path, so it
-    // can never get per-title naming; all titles route to the SAME sink URL.
-    // Without this, `dir_jobs` derives an invalid path and `null://` wrongly fails.
-    let sink_jobs = |indices: &[usize]| -> Option<Vec<(Option<usize>, String)>> {
-        Some(
-            indices
-                .iter()
-                .map(|&idx| (Some(idx), dest.to_string()))
-                .collect(),
-        )
-    };
-
-    // `demux://` is a directory-target sink that fans each title's tracks out
-    // to ES files inside it. A single title writes straight into
-    // `demux://<dir>/`; multiple get their own `demux://<dir>/t<NN>/` subdir.
-    let demux_jobs = |indices: &[usize], base_dir: &str| -> Vec<(Option<usize>, String)> {
-        if indices.len() == 1 {
-            return vec![(Some(indices[0]), dest.to_string())];
-        }
-        let trimmed = base_dir.trim_end_matches('/');
-        // Re-prefix the ORIGINAL scheme (`demux`/`video`/`audio`/`sub`):
-        // `base_dir` has the scheme stripped, so hardcoding `demux://` would
-        // drop the kind filter and dump every track for a `video/audio/sub` rip.
+    // `demux://` is a directory-target sink that fans each title's tracks out to ES files
+    // inside it: several titles get their own `demux://<dir>/t<NN>/` subdir.
+    let demux_jobs = |indices: &[usize]| -> Vec<(Option<usize>, String)> {
+        let trimmed = parsed_dest.path_str().trim_end_matches('/');
+        // Re-prefix the ORIGINAL scheme (`demux`/`video`/`audio`/`sub`): the path has it
+        // stripped, so hardcoding `demux://` would drop the kind filter and dump every track
+        // for a `video/audio/sub` rip.
         let scheme = parsed_dest.scheme();
         indices
             .iter()
             .map(|&idx| (Some(idx), format!("{scheme}://{trimmed}/t{:02}/", idx + 1)))
             .collect()
     };
-    let demux_dir = parsed_dest.path_str().to_string();
 
-    match titles {
+    let requested = || -> Vec<usize> { title_nums.iter().map(|n| n.saturating_sub(1)).collect() };
+    let (indices, disc_name) = match titles {
+        // Scanned source: the titles `-t` names, without it every one.
         Some(t) if !t.is_empty() => {
-            // Scanned source — select which titles.
-            let indices: Vec<usize> = if title_nums.is_empty() {
-                // ALL-TITLES rip (no `-t`): one job per scanned title.
+            let indices = if title_nums.is_empty() {
                 (0..t.len()).collect()
             } else {
-                title_nums.iter().map(|n| n.saturating_sub(1)).collect()
+                requested()
             };
-            if is_scheme_only_sink(parsed_dest) {
-                // null:// / stdio:// — every title to the single sink, no naming.
-                sink_jobs(&indices)
-            } else if parsed_dest.info().is_track_output() {
-                // demux:// — directory sink with its own per-track naming.
-                Some(demux_jobs(&indices, &demux_dir))
-            } else if indices.len() == 1 && !is_dir_dest {
-                Some(vec![(Some(indices[0]), dest.to_string())])
-            } else if !is_dir_dest {
-                Some(sibling_jobs(&indices))
-            } else {
-                let disc_name = t
-                    .first()
-                    .and_then(|ti| {
-                        if ti.playlist.is_empty() {
-                            None
-                        } else {
-                            Some(sanitize_name(&ti.playlist))
-                        }
-                    })
-                    .unwrap_or_else(|| "disc".to_string());
-                dir_jobs(&indices, &disc_name)
-            }
+            let name = match t[0].playlist.as_str() {
+                "" => "disc".to_string(),
+                playlist => sanitize_name(playlist),
+            };
+            (indices, name)
         }
-        _ if is_disc && title_nums.len() > 1 => {
-            // Disc source, multiple titles requested. pipe_disc scans per title;
-            // one job per requested title.
-            let indices: Vec<usize> = title_nums.iter().map(|n| n.saturating_sub(1)).collect();
-            if is_scheme_only_sink(parsed_dest) {
-                // null:// / stdio:// — every requested title to the single sink.
-                return sink_jobs(&indices);
-            }
-            if parsed_dest.info().is_track_output() {
-                // demux:// — directory sink with its own per-track naming.
-                return Some(demux_jobs(&indices, &demux_dir));
-            }
-            if !is_dir_dest {
-                return Some(sibling_jobs(&indices));
-            }
-            dir_jobs(&indices, "disc")
-        }
-        _ if is_disc
-            && is_dir_dest
-            && title_nums.len() == 1
-            && !is_scheme_only_sink(parsed_dest)
-            && !parsed_dest.info().is_track_output() =>
-        {
-            // One title into a directory is still named per title, as for a scanned source.
-            dir_jobs(&[title_nums[0].saturating_sub(1)], "disc")
-        }
+        // A drive's titles: `drive_title` scans per title, one job per requested title.
+        _ if is_disc && !title_nums.is_empty() => (requested(), "disc".to_string()),
+        // No title list, single pass (a streaming source).
         _ => {
-            // No title list, single pass (disc all-titles, single -t, or a
-            // streaming source). `-t 0` was rejected during flag parsing, but
-            // saturating_sub guards a stray 0 from underflowing to usize::MAX.
             let idx = title_nums.first().map(|n| n.saturating_sub(1));
-            Some(vec![(idx, dest.to_string())])
+            return Some(vec![(idx, dest.to_string())]);
         }
+    };
+    let track_output = parsed_dest.info().is_track_output();
+    // A scheme-only sink (null://, stdio://) has no filesystem path, so it can never get
+    // per-title naming: every title goes to the SAME sink URL. A single title also takes the
+    // destination as written, except a directory, where its file is still named per title.
+    let as_written = indices.len() == 1 && (track_output || !is_dir_dest);
+    if is_scheme_only_sink(parsed_dest) || as_written {
+        let job = |idx| (Some(idx), dest.to_string());
+        Some(indices.into_iter().map(job).collect())
+    } else if track_output {
+        Some(demux_jobs(&indices))
+    } else if !is_dir_dest {
+        Some(sibling_jobs(&indices))
+    } else {
+        dir_jobs(&indices, &disc_name)
     }
 }
 
@@ -1840,19 +1458,14 @@ fn key_params(keys: &KeyConfig) -> freemkv_engine::KeyParams {
 /// asks only the key service; otherwise the keydb (the explicit one, or the default
 /// path) and then the service.
 pub(crate) fn key_settings(keys: &KeyConfig) -> crate::plan_core::KeySettings {
-    let (flags, default) = cli_keys(keys);
-    crate::plan_core::cli_key_settings(&flags, &default)
+    crate::plan_core::cli_key_settings(keys, &default_keydb(keys))
 }
 
-// The key flags as `plan_core` takes them, and the keydb path they default to.
-fn cli_keys(keys: &KeyConfig) -> (crate::plan_core::CliKeys, String) {
-    let flags = crate::plan_core::CliKeys {
-        keydb: keys.keydb_path.clone(),
-        key_url: keys.key_url.clone(),
-        key_auth: keys.key_auth.clone(),
-    };
-    let default = resolved_keydb_path(&keys.keydb_path);
-    (flags, default.to_string_lossy().into_owned())
+// The keydb a rip without `--keydb` asks.
+fn default_keydb(keys: &KeyConfig) -> String {
+    resolved_keydb_path(&keys.keydb_path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Print why `--key-url` is left out, by the check that leaves it out: the static one. A host
@@ -2046,69 +1659,75 @@ pub(crate) fn info_clip_keys(
     }
 }
 
-/// Open an image rip's source and resolve its keys once (KU §3.2); `halt` stops the
-/// resolve. `None` once the refusal is shown.
-fn open_rip_image(
-    source: &str,
-    scope: libfreemkv::keys::KeyScope,
-    keys: &KeyConfig,
-    halt: &libfreemkv::Halt,
-    out: &Output,
-) -> Option<freemkv_engine::OpenedImage> {
-    let src = freemkv_engine::ImageSource::from_url(source)?;
-    let o = crate::rip_keys::ImageOpen {
-        scope,
-        seed: None,
-        drive_disc: None,
-        halt: Some(halt.clone()),
-    };
-    let (opened, trace) = crate::rip_keys::open_image(&src, key_source_factory(keys, out), o);
-    emit_resolution_trace(out, &trace);
-    let opened = match opened {
-        Ok(o) => o,
-        Err(e) => {
-            report_keys(Err(e), out);
-            return None;
-        }
-    };
-    report_keys(Ok(opened.keys.clone()), out)?;
-    Some(opened)
-}
-
-/// [`open_rip_image`] under the process Ctrl-C token.
+/// Open an image rip's source and resolve its keys once (KU §3.2); Ctrl-C stops it. `None`
+/// once the refusal is shown.
 fn image_rip_keys(
     source: &str,
     scope: libfreemkv::keys::KeyScope,
     keys: &KeyConfig,
     out: &Output,
-) -> Option<freemkv_engine::OpenedImage> {
-    open_rip_image(source, scope, keys, crate::cli_stop::token(), out)
+) -> Option<libfreemkv::keys::KeyRing> {
+    let src = freemkv_engine::ImageSource::from_url(source)?;
+    let o = crate::rip_keys::ImageOpen {
+        scope,
+        seed: None,
+        drive_disc: None,
+        halt: Some(crate::cli_stop::token().clone()),
+    };
+    let (opened, trace) = crate::rip_keys::open_image(&src, key_source_factory(keys, out), o);
+    emit_resolution_trace(out, &trace);
+    report_keys(opened.map(|opened| opened.keys), out)
 }
 
-#[allow(clippy::too_many_arguments)] // cohesive single-title disc rip
-fn pipe_disc(
-    source: &str,
-    dest: &str,
-    title_idx: usize,
-    expected: Option<&TitleIdentity>,
-    keys: &KeyConfig,
-    set: &libfreemkv::keys::KeyRing,
+/// What every title of a rip is muxed with.
+struct TitleRip<'a> {
+    source: &'a str,
+    keys: &'a KeyConfig,
+    /// The rip's one key set: no title looks a key up after it (KU §2.1).
+    set: libfreemkv::keys::KeyRing,
     raw: bool,
-    streams: &freemkv_engine::StreamChoice,
-    default_audio_language: Option<&str>,
+    streams: &'a freemkv_engine::StreamChoice,
+    default_audio_language: Option<&'a str>,
     multi_title: bool,
-    out: &Output,
-) -> Result<(), PipeFail> {
-    out.raw_inline(Normal, &strings::fmt("rip.opening", &[("device", source)]));
-    // KU §3.3: each title reopens the drive with `open_scan` (no key call) and reads
-    // through the rip's one set, after `is_for`. Tray unlock is guaranteed by `Drive::drop`.
-    let mut session =
-        open_drive_scan(device_target(source), keys, false).map_err(|e| reopen_failure(&e))?;
-    // ── Pre-flight validation (borrows the scanned disc; no drive I/O) ──
-    let batch = libfreemkv::disc::detect_max_batch_sectors(session.device_path());
-    // Resolved -a/-s PID selection for this title (default = keep all).
-    let mut selection = libfreemkv::StreamSelection::default();
-    {
+    out: &'a Output,
+}
+
+impl TitleRip<'_> {
+    // The -a/-s language policy as PIDs of this scanned title. A bad tag is a hard error (typo),
+    // and so is a requested language the one title lacks; several titles warn and keep the
+    // video. Never silently ship a track-less file. Default All/All is a no-op.
+    fn selection(
+        &self,
+        title: &libfreemkv::DiscTitle,
+        title_idx: usize,
+    ) -> Result<libfreemkv::StreamSelection, PipeFail> {
+        if self.streams.is_all() {
+            return Ok(libfreemkv::StreamSelection::default());
+        }
+        let selection = self
+            .streams
+            .resolve(title)
+            .map_err(|e| PipeFail::fatal(render_stream_sel_error(&e, title)))?;
+        let num = title_idx + 1;
+        check_selection_coverage(self.streams, title, num, self.multi_title, self.out)
+            .map_err(PipeFail::fatal)?;
+        Ok(selection)
+    }
+
+    // One title of a drive, which is opened and scanned again for it.
+    fn drive_title(
+        &self,
+        dest: &str,
+        title_idx: usize,
+        expected: Option<&TitleIdentity>,
+    ) -> Result<(), PipeFail> {
+        let opening = strings::fmt("rip.opening", &[("device", self.source)]);
+        self.out.raw_inline(Normal, &opening);
+        // KU §3.3: each title reopens the drive with `open_scan` (no key call) and reads
+        // through the rip's one set, after `is_for`. Tray unlock is guaranteed by `Drive::drop`.
+        let mut session = open_drive_scan(device_target(self.source), self.keys, false)
+            .map_err(|e| reopen_failure(&e))?;
+        // ── Pre-flight validation (borrows the scanned disc; no drive I/O) ──
         let disc = session
             .disc()
             .ok_or_else(|| PipeFail::from_typed(libfreemkv::Error::NoStreams))?;
@@ -2116,76 +1735,74 @@ fn pipe_disc(
         // prevents a panic on `disc.titles[title_idx]`, identity catches a diverging re-scan.
         let title =
             resolve_scanned_title(&disc.titles, title_idx, expected).map_err(PipeFail::fatal)?;
-        crate::rip_keys::check_reopened(set, disc).map_err(PipeFail::from_typed)?;
-
-        // Translate the -a/-s language policy into PIDs against this scanned
-        // title. A bad tag is a hard error (typo). Default All/All is a no-op.
-        if !streams.is_all() {
-            selection = streams
-                .resolve(title)
-                .map_err(|e| PipeFail::fatal(render_stream_sel_error(&e, title)))?;
-            // A requested language absent from this title: error (single) or
-            // warn+keep-video (batch) — never silently ship a track-less file.
-            check_selection_coverage(streams, title, title_idx + 1, multi_title, out)
-                .map_err(PipeFail::fatal)?;
-        }
-
+        crate::rip_keys::check_reopened(&self.set, disc).map_err(PipeFail::from_typed)?;
+        let selection = self.selection(title, title_idx)?;
         // KU §3.5: the one decrypt gate, from the set (AACS) or the disc (CSS).
         let scope = libfreemkv::keys::KeyScope::Titles(vec![title_idx]);
-        crate::rip_keys::gate(disc, raw, Some(set), &scope).map_err(PipeFail::from_typed)?;
+        crate::rip_keys::gate(disc, self.raw, Some(&self.set), &scope)
+            .map_err(PipeFail::from_typed)?;
+        // The live drive is opened and the source is ready — complete the source
+        // "opening…" line started above.
+        self.out.raw(Normal, &strings::get("rip.ok"));
+        let held = freemkv_engine::Held::Session(&mut session);
+        self.mux(dest, title_idx, selection, Some(held))
     }
 
-    // The live drive is opened and the source is ready — complete the source
-    // "opening…" line started above.
-    out.raw(Normal, &strings::get("rip.ok"));
-
-    // The engine muxes the title off the held drive through the rip's set: it stages the
-    // drive, builds the stream, pumps headers, opens the sink and pumps frames.
-    let metadata_sink = is_metadata_sink(dest);
-    let events = Arc::new(CliMuxEvents::new(*out, dest.to_string(), metadata_sink));
-    let plan = title_plan(source, dest, title_idx, raw, keys, streams);
-    let with = freemkv_engine::RunWith {
-        keys: Some(set.clone()),
-        held: Some(freemkv_engine::Held::Session(&mut session)),
-        title: freemkv_engine::TitleOptions {
-            selection: Some(selection),
-            skip_errors: false,
-            batch_sectors: batch,
-            default_audio_language: default_audio_language.map(str::to_string),
-        },
-        ..cli_title_run(events.clone())
-    };
-    finalize_mux(run_title(&plan, with, out), out, &events)
-}
-
-// A CLI title run's context: the process Ctrl-C token as its halt and the CLI's renderer
-// as its event listener.
-fn cli_title_run(events: Arc<CliMuxEvents>) -> freemkv_engine::RunWith<'static> {
-    freemkv_engine::RunWith {
-        halt: Some(crate::cli_stop::token().clone()),
-        events: Some(events),
-        ..freemkv_engine::RunWith::default()
+    // One title of an image, folder or file, which the engine opens.
+    fn url_title(
+        &self,
+        dest: &str,
+        title_idx: usize,
+        selection: libfreemkv::StreamSelection,
+    ) -> Result<(), PipeFail> {
+        let opening = strings::fmt("rip.opening", &[("device", self.source)]);
+        self.out.raw_inline(Normal, &opening);
+        self.out.raw(Normal, &strings::get("rip.ok"));
+        self.mux(dest, title_idx, selection, None)
     }
-}
 
-// The engine plan for one title of `source` into `dest`.
-fn title_plan(
-    source: &str,
-    dest: &str,
-    title_idx: usize,
-    raw: bool,
-    keys: &KeyConfig,
-    streams: &freemkv_engine::StreamChoice,
-) -> freemkv_engine::Plan {
-    freemkv_engine::Plan {
-        source: source.to_string(),
-        dest: dest.to_string(),
-        titles: freemkv_engine::Selection::Titles(vec![title_idx]),
-        streams: streams.clone(),
-        raw,
-        multipass: false,
-        keys: crate::plan_core::key_params(&key_settings(keys)),
-        force: false,
+    // The engine's title run: it opens the source (or stages the held drive), builds the stream,
+    // pumps headers, opens the sink and pumps frames. The CLI keeps only presentation, via
+    // `CliMuxEvents` (stream-info, progress bar), and its Ctrl-C token.
+    fn mux(
+        &self,
+        dest: &str,
+        title_idx: usize,
+        selection: libfreemkv::StreamSelection,
+        held: Option<freemkv_engine::Held<'_>>,
+    ) -> Result<(), PipeFail> {
+        let metadata_sink = is_metadata_sink(dest);
+        let events = Arc::new(CliMuxEvents::new(
+            *self.out,
+            dest.to_string(),
+            metadata_sink,
+        ));
+        let plan = freemkv_engine::Plan {
+            source: self.source.to_string(),
+            dest: dest.to_string(),
+            titles: freemkv_engine::Selection::Titles(vec![title_idx]),
+            // `selection` below is what these resolved to.
+            streams: freemkv_engine::StreamChoice::default(),
+            raw: self.raw,
+            multipass: false,
+            keys: crate::plan_core::key_params(&key_settings(self.keys)),
+            force: false,
+        };
+        let with = freemkv_engine::RunWith {
+            keys: Some(self.set.clone()),
+            held,
+            title: freemkv_engine::TitleOptions {
+                selection: Some(selection),
+                skip_errors: false,
+                // The drive's detected maximum; an image's own reader batches by itself.
+                batch_sectors: 0,
+                default_audio_language: self.default_audio_language.map(str::to_string),
+            },
+            halt: Some(crate::cli_stop::token().clone()),
+            events: Some(events.clone()),
+            ..freemkv_engine::RunWith::default()
+        };
+        finalize_mux(run_title(&plan, with, self.out), self.out, &events)
     }
 }
 
@@ -2271,45 +1888,6 @@ fn interrupted_error(out: &Output) -> String {
     strings::get("rip.interrupted")
 }
 
-fn pipe(
-    source: &str,
-    dest: &str,
-    opts: &libfreemkv::InputOptions,
-    keys: &KeyConfig,
-    default_audio_language: Option<&str>,
-    out: &Output,
-) -> Result<(), PipeFail> {
-    // Source open, header pump/gate, sink open, metadata short-circuit, frame pump and
-    // NoStreams guard all live in the engine's title run. The CLI keeps only presentation,
-    // via `CliMuxEvents` (stream-info, progress bar).
-    out.raw_inline(Normal, &strings::fmt("rip.opening", &[("device", source)]));
-    out.raw(Normal, &strings::get("rip.ok"));
-
-    let metadata_sink = is_metadata_sink(dest);
-    let events = Arc::new(CliMuxEvents::new(*out, dest.to_string(), metadata_sink));
-    let streams = freemkv_engine::StreamChoice::default();
-    let plan = title_plan(
-        source,
-        dest,
-        opts.title_index.unwrap_or(0),
-        opts.raw,
-        keys,
-        &streams,
-    );
-    let with = freemkv_engine::RunWith {
-        keys: opts.keys.clone(),
-        title: freemkv_engine::TitleOptions {
-            selection: Some(opts.selection.clone()),
-            skip_errors: false,
-            // Unused by a URL source (its image highway owns batching).
-            batch_sectors: 0,
-            default_audio_language: default_audio_language.map(str::to_string),
-        },
-        ..cli_title_run(events.clone())
-    };
-    finalize_mux(run_title(&plan, with, out), out, &events)
-}
-
 // ── Disc → ISO (raw sector copy, not a stream) ────────────────────────────
 
 fn url_path_of(url: &libfreemkv::StreamUrl) -> Option<std::path::PathBuf> {
@@ -2370,8 +1948,7 @@ pub(crate) fn cli_plan(
     keys: &KeyConfig,
     flags: (bool, bool, bool),
 ) -> freemkv_engine::Plan {
-    let (cli_keys, default_keydb) = cli_keys(keys);
-    crate::plan_core::cli_plan(source, dest, &cli_keys, &default_keydb, flags)
+    crate::plan_core::cli_plan(source, dest, keys, &default_keydb(keys), flags)
 }
 
 // The CLI's rendering of the plan it runs (`--log-level 2`). Exhaustive on purpose (anti-drift
@@ -2453,10 +2030,8 @@ impl freemkv_engine::Sink for WholeDiscSink<'_> {
             E::Phase { name: "copy" } => self.copy_header(),
             E::Phase { name: "extract" } => {
                 if let freemkv_engine::Output::Tree { path } = &self.output {
-                    self.out.raw(
-                        Normal,
-                        &strings::fmt("dir.extracting", &[("path", &path.display().to_string())]),
-                    );
+                    self.out
+                        .raw(Normal, &strings::path_text("dir.extracting", path));
                     self.out.blank(Normal);
                 }
             }
@@ -2504,10 +2079,8 @@ impl WholeDiscSink<'_> {
             );
         }
         if let freemkv_engine::Output::Image { path, null: false } = &self.output {
-            self.out.raw(
-                Normal,
-                &strings::fmt("rip.output", &[("path", &path.display().to_string())]),
-            );
+            self.out
+                .raw(Normal, &strings::path_text("rip.output", path));
         }
         self.out.blank(Normal);
     }
@@ -2871,20 +2444,6 @@ fn fmt_eta(secs: f64) -> String {
     }
 }
 
-fn fmt_damage_time(secs: f64) -> String {
-    if secs >= 3600.0 {
-        format!("{:.1}h", secs / 3600.0)
-    } else if secs >= 60.0 {
-        format!("{:.0}m", secs / 60.0)
-    } else if secs >= 1.0 {
-        format!("{:.0}s", secs)
-    } else if secs >= 0.01 {
-        format!("{:.2}s", secs)
-    } else {
-        format!("{:.0}ms", secs * 1000.0)
-    }
-}
-
 fn fmt_disc_damage(p: &libfreemkv::progress::PassProgress) -> String {
     let bytes_disc = p.bytes_total_disc;
     if bytes_disc == 0 {
@@ -3057,72 +2616,14 @@ fn print_stream_info(out: &Output, meta: &libfreemkv::DiscTitle) {
         Normal,
         &format!("  {}: {}", strings::get("disc.streams"), meta.streams.len()),
     );
-    let (mut audio_index, mut subtitle_index) = (0, 0);
-    for s in &meta.streams {
-        match s {
-            libfreemkv::Stream::Video(v) => {
-                let label = if v.label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", sanitize(&v.label))
-                };
-                out.raw(
-                    Normal,
-                    &format!("    {} {}{}", v.codec, v.resolution, label),
-                );
-            }
-            libfreemkv::Stream::Audio(a) => {
-                audio_index += 1;
-                let mut tags: Vec<String> = Vec::new();
-                if let Some(key) = audio_purpose_key(a.purpose) {
-                    tags.push(strings::get(key));
-                }
-                if a.secondary {
-                    tags.push(strings::get("stream.secondary"));
-                }
-                if !a.label.is_empty() {
-                    tags.push(sanitize(&a.label));
-                }
-                let label = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", tags.join(", "))
-                };
-                out.raw(
-                    Normal,
-                    &format!(
-                        "    {audio_index}. {} {} {}{}",
-                        a.codec,
-                        a.channels,
-                        sanitize(&a.language),
-                        label
-                    ),
-                );
-            }
-            libfreemkv::Stream::Subtitle(s) => {
-                subtitle_index += 1;
-                out.raw(
-                    Normal,
-                    &format!(
-                        "    {subtitle_index}. {} {}",
-                        s.codec,
-                        sanitize(&s.language)
-                    ),
-                );
-            }
-        }
+    for line in strings::stream_info_lines(&meta.streams, "    ") {
+        out.raw(Normal, &line);
     }
     if meta.duration_secs > 0.0 {
-        let d = meta.duration_secs;
+        let duration = strings::fmt_dur(meta.duration_secs);
         out.raw(
             Normal,
-            &format!(
-                "  {}: {}:{:02}:{:02}",
-                strings::get("disc.duration"),
-                d as u64 / 3600,
-                (d as u64 % 3600) / 60,
-                d as u64 % 60
-            ),
+            &format!("  {}: {duration}", strings::get("disc.duration")),
         );
     }
 }
@@ -3256,17 +2757,6 @@ fn sanitize_name(name: &str) -> String {
         .trim()
         .replace(' ', "_");
     if s.is_empty() { "disc".to_string() } else { s }
-}
-
-/// Map `LabelPurpose` to its locale string key. `Normal` → no tag.
-fn audio_purpose_key(p: libfreemkv::LabelPurpose) -> Option<&'static str> {
-    match p {
-        libfreemkv::LabelPurpose::Commentary => Some("stream.purpose.commentary"),
-        libfreemkv::LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
-        libfreemkv::LabelPurpose::Score => Some("stream.purpose.score"),
-        libfreemkv::LabelPurpose::Ime => Some("stream.purpose.ime"),
-        libfreemkv::LabelPurpose::Normal => None,
-    }
 }
 
 #[cfg(test)]

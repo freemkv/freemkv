@@ -30,7 +30,7 @@ impl Default for Activity {
 
 impl Activity {
     pub fn set(&self, operation: &'static str) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = operation;
+        *super::lock(&self.0) = operation;
     }
     pub fn beat(&self) {
         self.1.fetch_add(1, Ordering::Relaxed);
@@ -39,7 +39,7 @@ impl Activity {
         self.1.load(Ordering::Relaxed)
     }
     fn operation(&self) -> &'static str {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        *super::lock(&self.0)
     }
 }
 
@@ -150,28 +150,17 @@ impl Monitor<'_> {
             "Cancellation requested; an already-entered publication may still finish. Cannot retry while the filesystem call is active; restore/remount the filesystem and wait for the worker to return. Sources and ownership are retained.",
             |_| {},
         );
-        if let Some(error) = super::MOVE_ERRORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(key.as_ref())
-        {
+        if let Some(error) = super::lock(&super::MOVE_ERRORS).get_mut(key.as_ref()) {
             error.worker_active = true;
             error.copy_stalled = true;
-            error.retry_held = true;
-            error.retry_after = None;
+            error.retry_at(None);
         }
-        for state in super::MOVE_STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter_mut()
-        {
+        for state in super::lock(&super::MOVE_STATE).iter_mut() {
             if matches!(
                 state.phase,
                 super::MovePhase::Copying | super::MovePhase::Finalizing
             ) {
-                state.phase = super::MovePhase::Blocked;
-                state.speed_mbs = 0.0;
-                state.eta.clear();
+                state.stop(super::MovePhase::Blocked);
             }
         }
         // Shown first: the journal write below may sit on the same slow share.
@@ -179,10 +168,8 @@ impl Monitor<'_> {
     }
 
     fn worker_returned(&self) {
-        if let Some(error) = super::MOVE_ERRORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(self.job.to_string_lossy().as_ref())
+        if let Some(error) =
+            super::lock(&super::MOVE_ERRORS).get_mut(self.job.to_string_lossy().as_ref())
             && error.copy_stalled
         {
             error.worker_active = false;

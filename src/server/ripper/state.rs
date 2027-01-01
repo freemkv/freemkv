@@ -606,6 +606,13 @@ pub fn device_known(device: &str) -> bool {
 // A display name can't identify a disc (boxset discs share one title): staging
 // lookups go through the scan's job, `staging_job_for_device`.
 
+/// What `read` takes from `device`'s row; `None` without one. Recovers a poisoned lock: the
+/// row writers do too, and a blank answer here would wipe what the card shows.
+pub(super) fn read_row<T>(device: &str, read: impl FnOnce(&RipState) -> T) -> Option<T> {
+    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    s.get(device).map(read)
+}
+
 pub fn is_busy(device: &str) -> bool {
     // Recover a poisoned guard instead of treating poison as "not busy":
     // this is the double-rip guard, and swallowing the error would let a
@@ -788,21 +795,57 @@ pub fn try_claim_active_checked(device: &str, known: bool) -> Option<u64> {
     Some(entry.claim_gen)
 }
 
+/// What a job's tile shows unchanged through a step of its rip: the disc, its title and
+/// the file being made. Every row the rip pushes is this card plus that row's figures.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Card {
+    pub(crate) device: String,
+    pub(crate) disc_name: String,
+    pub(crate) disc_format: String,
+    pub(crate) tmdb_title: String,
+    pub(crate) tmdb_year: u16,
+    pub(crate) tmdb_poster: String,
+    pub(crate) tmdb_overview: String,
+    /// `None` leaves a live row's kind as it is.
+    pub(crate) tmdb_media_type: Option<crate::server::planner::MediaKind>,
+    pub(crate) duration: String,
+    pub(crate) codecs: String,
+    pub(crate) output_file: String,
+}
+
+impl Card {
+    /// A fresh row of `status` with this card, every other field at its default.
+    pub(crate) fn row(&self, status: &str) -> RipState {
+        let mut row = RipState {
+            status: status.to_string(),
+            ..Default::default()
+        };
+        self.show(&mut row);
+        row
+    }
+
+    /// Show this card on `row`, leaving the fields it does not carry.
+    pub(crate) fn show(&self, row: &mut RipState) {
+        row.device.clone_from(&self.device);
+        row.disc_present = true;
+        row.disc_name.clone_from(&self.disc_name);
+        row.disc_format.clone_from(&self.disc_format);
+        row.tmdb_title.clone_from(&self.tmdb_title);
+        row.tmdb_year = self.tmdb_year;
+        row.tmdb_poster.clone_from(&self.tmdb_poster);
+        row.tmdb_overview.clone_from(&self.tmdb_overview);
+        row.tmdb_media_type = self.tmdb_media_type.or(row.tmdb_media_type);
+        row.duration.clone_from(&self.duration);
+        row.codecs.clone_from(&self.codecs);
+        row.output_file.clone_from(&self.output_file);
+    }
+}
+
 /// Shared context for the progress callbacks of a multi-pass rip. Built once
 /// before pass 1 and borrowed by every pass's progress sink, so the callbacks
 /// share the same immutable values without reallocating.
 pub(super) struct PassContext {
-    pub(super) device: String,
-    pub(super) display_name: String,
-    pub(super) disc_format: String,
-    pub(super) tmdb_title: String,
-    pub(super) tmdb_year: u16,
-    pub(super) tmdb_poster: String,
-    pub(super) tmdb_overview: String,
-    pub(super) tmdb_media_type: Option<crate::server::planner::MediaKind>,
-    pub(super) duration: String,
-    pub(super) codecs: String,
-    pub(super) filename: String,
+    pub(super) card: Card,
     /// The disc's capacity: the scale of the UI's disc map (bad ranges at their real LBA).
     pub(super) bytes_total_disc: u64,
     /// The bytes the sweep reads: an MKV rip's staged scope, else the whole disc. Sizes the
@@ -1090,13 +1133,8 @@ pub(super) fn push_pass_state(
     let eta = pass_eta_str.clone();
 
     update_state(
-        &ctx.device,
+        &ctx.card.device,
         RipState {
-            device: ctx.device.clone(),
-            status: "ripping".to_string(),
-            disc_present: true,
-            disc_name: ctx.display_name.clone(),
-            disc_format: ctx.disc_format.clone(),
             progress_pct: pct,
             progress_gb: last_pos as f64 / BYTES_PER_GIB,
             // Populate last_sector during sweep too, not just mux: previously
@@ -1106,14 +1144,6 @@ pub(super) fn push_pass_state(
             eta,
             errors,
             lost_video_secs: total_lost_ms / MILLIS_PER_SEC,
-            output_file: ctx.filename.clone(),
-            tmdb_title: ctx.tmdb_title.clone(),
-            tmdb_year: ctx.tmdb_year,
-            tmdb_poster: ctx.tmdb_poster.clone(),
-            tmdb_overview: ctx.tmdb_overview.clone(),
-            tmdb_media_type: ctx.tmdb_media_type,
-            duration: ctx.duration.clone(),
-            codecs: ctx.codecs.clone(),
             pass,
             total_passes,
             bytes_good,
@@ -1147,7 +1177,7 @@ pub(super) fn push_pass_state(
             pass_eta: pass_eta_str,
             total_progress_pct: total_pct,
             total_eta: total_eta_str,
-            ..Default::default()
+            ..ctx.card.row("ripping")
         },
     );
 
@@ -1176,7 +1206,7 @@ pub(super) fn push_pass_state(
                 String::new()
             };
             crate::server::log::device_log(
-                &ctx.device,
+                &ctx.card.device,
                 &format!(
                     "Pass {pass}/{total_passes}: swept {:.1} GB / {:.1} GB ({}%), good {:.1} GB, {}{}",
                     pos_gb, total_gb, pct, good_gb, speed_str, bad_str
@@ -1217,21 +1247,11 @@ pub(super) fn set_pass_progress(
     // update_state_with (not a full RipState) so cumulative fields survive
     // the pass boundary instead of zeroing. Per-pass fields ARE reset below:
     // carrying pass 1's 99% made pass 2 read "pass 1/7 · 99%" through settle.
-    update_state_with(&ctx.device, |s| {
+    update_state_with(&ctx.card.device, |s| {
         s.status = "ripping".to_string();
-        s.disc_present = true;
-        s.disc_name = ctx.display_name.clone();
-        s.disc_format = ctx.disc_format.clone();
+        ctx.card.show(s);
         s.progress_pct = pct;
         s.progress_gb = bytes_good as f64 / BYTES_PER_GIB;
-        s.output_file = ctx.filename.clone();
-        s.tmdb_title = ctx.tmdb_title.clone();
-        s.tmdb_year = ctx.tmdb_year;
-        s.tmdb_poster = ctx.tmdb_poster.clone();
-        s.tmdb_overview = ctx.tmdb_overview.clone();
-        s.tmdb_media_type = ctx.tmdb_media_type;
-        s.duration = ctx.duration.clone();
-        s.codecs = ctx.codecs.clone();
         s.pass = pass;
         s.total_passes = total_passes;
         s.bytes_good = bytes_good;

@@ -1,7 +1,7 @@
 use crate::server::config::{self, Config, WebhookEntry};
 use crate::server::planner::MediaKind;
 use crate::server::ripper;
-use once_cell::sync::Lazy;
+use crate::server::util::locked;
 use std::io::Read as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,124 +9,56 @@ use std::sync::{Arc, RwLock};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 /// Runtime debug flag - toggled via /api/debug POST.
-pub static DEBUG_ENABLED: Lazy<Arc<RwLock<bool>>> = Lazy::new(|| Arc::new(RwLock::new(false)));
+pub static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Check if debug logging is enabled.
-///
-/// Poison-tolerant: this runs on the mux hot path, so a panic elsewhere
-/// while the write guard is held must not turn every later call into a
-/// panic (which would kill the mux thread). Recover the inner value
-/// instead of unwrapping.
+/// Check if debug logging is enabled. This runs on the mux hot path, so it takes no lock.
 pub fn debug_enabled() -> bool {
-    *DEBUG_ENABLED
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    DEBUG_ENABLED.load(Ordering::Relaxed)
 }
 
 // The web UI: real files under web/assets/, embedded at build time (no build
 // step). Plain ES modules; `app.js` routes between the page modules.
 const INDEX_HTML: &str = include_str!("web/assets/index.html");
+const CSS: &str = "text/css; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+const SVG: &str = "image/svg+xml";
 const ASSETS: &[(&str, &str, &[u8])] = &[
-    (
-        "app.css",
-        "text/css; charset=utf-8",
-        include_bytes!("web/assets/app.css"),
-    ),
-    (
-        "app.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/app.js"),
-    ),
+    ("app.css", CSS, include_bytes!("web/assets/app.css")),
+    ("app.js", JS, include_bytes!("web/assets/app.js")),
     (
         "connection.js",
-        "text/javascript; charset=utf-8",
+        JS,
         include_bytes!("web/assets/connection.js"),
     ),
-    (
-        "bus.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/bus.js"),
-    ),
-    (
-        "ui.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/ui.js"),
-    ),
-    (
-        "chips.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/chips.js"),
-    ),
+    ("bus.js", JS, include_bytes!("web/assets/bus.js")),
+    ("ui.js", JS, include_bytes!("web/assets/ui.js")),
+    ("chips.js", JS, include_bytes!("web/assets/chips.js")),
     (
         "medialist.js",
-        "text/javascript; charset=utf-8",
+        JS,
         include_bytes!("web/assets/medialist.js"),
     ),
-    (
-        "libdata.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/libdata.js"),
-    ),
-    (
-        "details.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/details.js"),
-    ),
+    ("libdata.js", JS, include_bytes!("web/assets/libdata.js")),
+    ("details.js", JS, include_bytes!("web/assets/details.js")),
     (
         "auditview.js",
-        "text/javascript; charset=utf-8",
+        JS,
         include_bytes!("web/assets/auditview.js"),
     ),
-    (
-        "folders.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/folders.js"),
-    ),
-    (
-        "console.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/console.js"),
-    ),
-    (
-        "library.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/library.js"),
-    ),
-    (
-        "remux.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/remux.js"),
-    ),
-    (
-        "ripper.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/ripper.js"),
-    ),
-    (
-        "titles.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/titles.js"),
-    ),
-    (
-        "settings.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/settings.js"),
-    ),
-    (
-        "system.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/system.js"),
-    ),
+    ("folders.js", JS, include_bytes!("web/assets/folders.js")),
+    ("console.js", JS, include_bytes!("web/assets/console.js")),
+    ("library.js", JS, include_bytes!("web/assets/library.js")),
+    ("remux.js", JS, include_bytes!("web/assets/remux.js")),
+    ("ripper.js", JS, include_bytes!("web/assets/ripper.js")),
+    ("titles.js", JS, include_bytes!("web/assets/titles.js")),
+    ("settings.js", JS, include_bytes!("web/assets/settings.js")),
+    ("system.js", JS, include_bytes!("web/assets/system.js")),
     (
         "freemkv-icon.svg",
-        "image/svg+xml",
+        SVG,
         include_bytes!("web/assets/freemkv-icon.svg"),
     ),
-    (
-        "favicon.svg",
-        "image/svg+xml",
-        include_bytes!("web/assets/favicon.svg"),
-    ),
+    ("favicon.svg", SVG, include_bytes!("web/assets/favicon.svg")),
 ];
 
 // This process image's id for the UI: a restart (exec keeps the pid) gets a new one.
@@ -336,7 +268,7 @@ fn is_cross_origin(origin: Option<&str>, host: Option<&str>) -> bool {
     origin_norm != host_norm
 }
 
-fn handle_request(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
+fn handle_request(mut request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
     let url = request.url().to_string();
     let is_get = *request.method() == Method::Get;
     let is_post = *request.method() == Method::Post;
@@ -345,13 +277,12 @@ fn handle_request(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
     // Origin/Referer host disagrees with our Host header. Absent header is
     // allowed so curl/monitoring scripts keep working (see helper doc).
     if is_post && is_cross_origin_post(&request) {
-        return json_response(
-            request,
-            403,
-            r#"{"ok":false,"error":"cross-origin request rejected"}"#,
-        );
+        let (status, body) = fail(403, "cross-origin request rejected");
+        return json_response(request, status, &body);
     }
 
+    // What answers the request itself: pages, text, files, streams, and the two parts with
+    // routes of their own. Every other route answers with JSON.
     let path = url.split('?').next().unwrap_or("");
     if path == "/api/peers" || path.starts_with("/api/peers/") {
         crate::server::peers::handle(request, cfg);
@@ -361,184 +292,169 @@ fn handle_request(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
         serve_asset(request, "favicon.svg");
     } else if is_get && path.starts_with("/assets/") {
         serve_asset(request, &path["/assets/".len()..]);
-    } else if is_get && url == "/api/state" {
-        let staging_dir = cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .staging_dir
-            .clone();
-        json_response(request, 200, &get_state_json(&staging_dir));
-    } else if is_get && url == "/api/version" {
-        let body = serde_json::json!({
-            "version": crate::server::VERSION_LABEL,
-            "boot": BOOT_ID.as_str(),
-        });
-        json_response(request, 200, &body.to_string());
-    } else if is_get && url == "/api/settings" {
-        // Snapshot and drop the guard: rendering stats the keydb path, and
-        // filesystem I/O (NFS) must not stall config writers.
-        let c = match cfg.read() {
-            Ok(c) => c.clone(),
-            Err(_) => {
-                return json_response(
-                    request,
-                    500,
-                    r#"{"ok":false,"error":"config lock poisoned"}"#,
-                );
-            }
-        };
-        let json = settings_json_redacted(&c);
-        json_response(request, 200, &json);
-    } else if is_get && url == "/api/settings/schema" {
-        json_response(
-            request,
-            200,
-            &crate::server::settings_schema::schema_json().to_string(),
-        );
-    } else if is_post && url == "/api/settings" {
-        handle_settings_post(request, cfg);
-    } else if is_post && url == "/api/webhook/test" {
-        handle_webhook_test(request, cfg);
-    } else if is_get && url == "/api/system" {
-        handle_system_info(request, cfg);
-    } else if is_post && url == "/api/system/reboot" {
-        handle_reboot(request);
-    } else if is_post && url == "/api/move-errors/clear-all" {
-        crate::server::mover::clear_all_move_errors();
-        json_response(request, 200, r#"{"ok":true}"#);
-    } else if is_post && url.starts_with("/api/move-errors/clear?") {
-        // Clear ONE move error by path. The path carries slashes/spaces, so it
-        // arrives percent-encoded in the `path=` query param.
-        let query = url.split_once('?').map(|x| x.1).unwrap_or("");
-        let target = query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("path="))
-            .map(percent_decode)
-            .unwrap_or_default();
-        if target.is_empty() {
-            return json_response(request, 400, r#"{"ok":false,"error":"missing path"}"#);
-        }
-        let scheduled = crate::server::mover::clear_move_error(&target);
-        let body = serde_json::json!({ "ok": true, "scheduled": scheduled });
-        json_response(request, 200, &body.to_string());
-    } else if is_post && url == "/api/mux-errors/clear-all" {
-        crate::server::muxer::clear_all_mux_errors();
-        json_response(request, 200, r#"{"ok":true}"#);
-    } else if is_post && url.starts_with("/api/mux-errors/clear?") {
-        // Clear ONE mux error by path (percent-encoded `path=` query param).
-        let query = url.split_once('?').map(|x| x.1).unwrap_or("");
-        let target = query
-            .split('&')
-            .find_map(|kv| kv.strip_prefix("path="))
-            .map(percent_decode)
-            .unwrap_or_default();
-        if target.is_empty() {
-            return json_response(request, 400, r#"{"ok":false,"error":"missing path"}"#);
-        }
-        let started = crate::server::muxer::clear_mux_error(&target);
-        let body = serde_json::json!({ "ok": true, "started": started });
-        json_response(request, 200, &body.to_string());
     } else if is_get && url == "/api/logs/download" {
         handle_logs_download(request, cfg);
-    } else if is_post && url == "/api/system/keyserver-test" {
-        handle_keyserver_test(request, cfg);
     } else if is_get && url.starts_with("/api/logs/") {
-        let rest = url.trim_start_matches("/api/logs/");
-        let device = percent_decode(rest.split('?').next().unwrap_or(""));
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
+        match device_in(path, "/api/logs/") {
+            Ok(device) => handle_device_log(request, &device),
+            Err((status, body)) => json_response(request, status, &body),
         }
-        handle_device_log(request, &device);
-    } else if is_post && url == "/api/debug" {
-        handle_debug_toggle(request);
     } else if is_get && (url == "/api/debug" || url.starts_with("/api/debug?")) {
         handle_debug_log(request, &url);
     } else if is_get && url == "/events" {
         handle_sse(request, cfg);
-    } else if is_post && url.starts_with("/api/scan/") {
-        let device = url.trim_start_matches("/api/scan/");
-        let device = percent_decode(device);
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        handle_scan(request, cfg, &device);
-    } else if is_post && url.starts_with("/api/rip/") {
-        let path = url.trim_start_matches("/api/rip/");
-        // Split off the query string. URL form: /api/rip/<device>[?resume=yes|no]
-        let (device_raw, query) = match path.split_once('?') {
-            Some((d, q)) => (d, q),
-            None => (path, ""),
-        };
-        let device = percent_decode(device_raw);
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        handle_rip(request, cfg, &device, query);
-    } else if is_post && url.starts_with("/api/accept-loss/") {
-        let device = percent_decode(url.trim_start_matches("/api/accept-loss/"));
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        handle_accept_loss(request, cfg, &device);
-    } else if is_post && url == "/api/update-keydb" {
-        handle_update_keydb(request, cfg);
-    } else if is_post && url.starts_with("/api/eject/") {
-        let device = url.trim_start_matches("/api/eject/");
-        let device = percent_decode(device);
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        handle_eject(request, &device);
-    } else if is_post && path == "/api/stop/_mux" {
-        // The mux worker is no drive, and Stop is the one action it takes.
-        handle_stop_mux(request, cfg, &url);
-    } else if is_post && url.starts_with("/api/stop/") {
-        let device = url.trim_start_matches("/api/stop/");
-        let device = percent_decode(device);
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        handle_stop(request, &device);
-    } else if is_get && url == "/api/review" {
-        let staging = cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .staging_dir
-            .clone();
-        let items = crate::server::review::list_held(&staging);
-        json_response(
-            request,
-            200,
-            &serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string()),
-        );
-    } else if is_post && url == "/api/review/resolve" {
-        handle_review_resolve(request, cfg);
-    } else if is_get && path == "/api/review/titles" {
-        handle_review_titles(request, cfg, &url);
-    } else if url.starts_with("/api/titles/") && (is_get || is_post) {
-        let device = percent_decode(path.trim_start_matches("/api/titles/"));
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        if is_get {
-            handle_titles_list(request, cfg, &device);
-        } else {
-            handle_titles_pick(request, cfg, &device);
-        }
-    } else if is_get && url.starts_with("/api/tmdb/search") {
-        handle_tmdb_search(request, cfg, &url);
-    } else if is_post && url.starts_with("/api/title/") {
-        let device = percent_decode(url.trim_start_matches("/api/title/"));
-        if !is_valid_device_name(&device) {
-            return json_response(request, 400, r#"{"error":"invalid device name"}"#);
-        }
-        handle_title_override(request, cfg, &device);
     } else if url.starts_with("/api/library") {
         if let Some(request) = crate::server::library::api::handle(request, cfg) {
-            json_response(request, 404, r#"{"error":"not found"}"#);
+            json_response(request, 404, NOT_FOUND_BODY);
         }
     } else {
-        json_response(request, 404, r#"{"error":"not found"}"#);
+        let (status, body) = json_route(&mut request, cfg, &url).unwrap_or_else(|refused| refused);
+        json_response(request, status, &body);
+    }
+}
+
+const NOT_FOUND_BODY: &str = r#"{"error":"not found"}"#;
+
+// A JSON route's answer, status and body. `Err` is a refusal, so a handler can leave with `?`.
+type Reply = (u16, String);
+type Answer = Result<Reply, Reply>;
+
+fn done() -> Answer {
+    Ok((200, r#"{"ok":true}"#.into()))
+}
+
+fn answer(body: serde_json::Value) -> Answer {
+    Ok((200, body.to_string()))
+}
+
+// A refusal. The error goes through serde, so quotes and control characters in it (a filesystem
+// error, say) stay valid JSON.
+fn fail(status: u16, error: impl Into<String>) -> Reply {
+    let error = serde_json::Value::String(error.into());
+    (status, format!(r#"{{"ok":false,"error":{error}}}"#))
+}
+
+fn bad(error: impl Into<String>) -> Reply {
+    fail(400, error)
+}
+
+fn config_poisoned() -> Reply {
+    fail(500, "config lock poisoned")
+}
+
+// The running config, and the lock freed: nothing may hold it across I/O, which can hang on NFS.
+fn config_of(cfg: &RwLock<Config>) -> Config {
+    cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn staging_dir(cfg: &RwLock<Config>) -> String {
+    let c = cfg.read().unwrap_or_else(|e| e.into_inner());
+    c.staging_dir.clone()
+}
+
+// The device a route names after `prefix`.
+fn device_in(at: &str, prefix: &str) -> Result<String, Reply> {
+    let device = percent_decode(at.trim_start_matches(prefix));
+    if is_valid_device_name(&device) {
+        Ok(device)
+    } else {
+        Err((400, r#"{"error":"invalid device name"}"#.into()))
+    }
+}
+
+// The `path=` query value. It carries slashes and spaces, so it arrives percent-encoded.
+fn path_param(url: &str) -> Option<String> {
+    let (_, query) = url.split_once('?')?;
+    let value = query.split('&').find_map(|kv| kv.strip_prefix("path="))?;
+    Some(percent_decode(value))
+}
+
+fn json_route(request: &mut tiny_http::Request, cfg: &Arc<RwLock<Config>>, url: &str) -> Answer {
+    use crate::server::{mover, muxer};
+    let path = url.split('?').next().unwrap_or("");
+    // The one move or mux error a clear names.
+    let error_path = || {
+        let target = path_param(url).filter(|target| !target.is_empty());
+        target.ok_or_else(|| bad("missing path"))
+    };
+    let method = request.method().clone();
+    match (&method, url) {
+        (Method::Get, "/api/state") => Ok((200, get_state_json(&staging_dir(cfg)))),
+        (Method::Get, "/api/version") => answer(serde_json::json!({
+            "version": crate::server::VERSION_LABEL,
+            "boot": BOOT_ID.as_str(),
+        })),
+        (Method::Get, "/api/settings") => {
+            // Snapshot and drop the guard: rendering stats the keydb path, and
+            // filesystem I/O (NFS) must not stall config writers.
+            let c = cfg.read().map_err(|_| config_poisoned())?.clone();
+            Ok((200, settings_json_redacted(&c)))
+        }
+        (Method::Get, "/api/settings/schema") => {
+            answer(crate::server::settings_schema::schema_json())
+        }
+        (Method::Post, "/api/settings") => handle_settings_post(request, cfg),
+        (Method::Post, "/api/webhook/test") => handle_webhook_test(request, cfg),
+        (Method::Get, "/api/system") => handle_system_info(cfg),
+        (Method::Post, "/api/system/reboot") => handle_reboot(),
+        (Method::Post, "/api/system/keyserver-test") => handle_keyserver_test(cfg),
+        (Method::Post, "/api/move-errors/clear-all") => {
+            mover::clear_all_move_errors();
+            done()
+        }
+        (Method::Post, _) if url.starts_with("/api/move-errors/clear?") => {
+            let scheduled = mover::clear_move_error(&error_path()?);
+            answer(serde_json::json!({ "ok": true, "scheduled": scheduled }))
+        }
+        (Method::Post, "/api/mux-errors/clear-all") => {
+            muxer::clear_all_mux_errors();
+            done()
+        }
+        (Method::Post, _) if url.starts_with("/api/mux-errors/clear?") => {
+            let started = muxer::clear_mux_error(&error_path()?);
+            answer(serde_json::json!({ "ok": true, "started": started }))
+        }
+        (Method::Post, "/api/debug") => handle_debug_toggle(request),
+        (Method::Post, "/api/update-keydb") => handle_update_keydb(cfg),
+        (Method::Post, _) if url.starts_with("/api/scan/") => {
+            handle_scan(cfg, &device_in(url, "/api/scan/")?)
+        }
+        // /api/rip/<device>[?resume=yes|no]
+        (Method::Post, _) if url.starts_with("/api/rip/") => {
+            let query = url.split_once('?').map_or("", |(_, query)| query);
+            handle_rip(cfg, &device_in(path, "/api/rip/")?, query)
+        }
+        (Method::Post, _) if url.starts_with("/api/accept-loss/") => {
+            handle_accept_loss(cfg, &device_in(url, "/api/accept-loss/")?)
+        }
+        (Method::Post, _) if url.starts_with("/api/eject/") => {
+            handle_eject(&device_in(url, "/api/eject/")?)
+        }
+        // The mux worker is no drive, and Stop is the one action it takes.
+        (Method::Post, _) if path == "/api/stop/_mux" => handle_stop_mux(cfg, url),
+        (Method::Post, _) if url.starts_with("/api/stop/") => {
+            handle_stop(&device_in(url, "/api/stop/")?)
+        }
+        (Method::Get, "/api/review") => {
+            let items = crate::server::review::list_held(&staging_dir(cfg));
+            Ok((
+                200,
+                serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string()),
+            ))
+        }
+        (Method::Post, "/api/review/resolve") => handle_review_resolve(request, cfg),
+        (Method::Get, _) if path == "/api/review/titles" => handle_review_titles(cfg, url),
+        (Method::Get, _) if url.starts_with("/api/titles/") => {
+            handle_titles_list(cfg, &device_in(path, "/api/titles/")?)
+        }
+        (Method::Post, _) if url.starts_with("/api/titles/") => {
+            handle_titles_pick(request, cfg, &device_in(path, "/api/titles/")?)
+        }
+        (Method::Get, _) if url.starts_with("/api/tmdb/search") => handle_tmdb_search(cfg, url),
+        (Method::Post, _) if url.starts_with("/api/title/") => {
+            handle_title_override(request, cfg, &device_in(url, "/api/title/")?)
+        }
+        _ => Err((404, NOT_FOUND_BODY.into())),
     }
 }
 
@@ -553,60 +469,71 @@ fn is_valid_poster_url(url: &str) -> bool {
         .any(|c| c.is_control() || c == '"' || c == '\'' || c == '<' || c == '>')
 }
 
-// 404 body for per-device routes naming a device with no STATE entry: never enumerated, or a
+// The refusal of per-device routes naming a device with no STATE entry: never enumerated, or a
 // hot-plugged drive still in the poll loop's 60s first-seen settle window.
-const UNKNOWN_DEVICE_BODY: &str = r#"{"ok":false,"error":"unknown or not yet initialized device"}"#;
+fn unknown_device() -> Reply {
+    fail(404, "unknown or not yet initialized device")
+}
+
+fn known(device: &str) -> Result<(), Reply> {
+    if ripper::device_known(device) {
+        Ok(())
+    } else {
+        Err(unknown_device())
+    }
+}
+
+// The operator's free text, clamped on char boundaries before it is persisted and re-broadcast
+// to every dashboard client (mirrors the 200-char `q` cap).
+fn operator_title(v: &serde_json::Value) -> Result<String, Reply> {
+    let title = clamp_chars(v["title"].as_str().unwrap_or("").trim(), 300);
+    if title.is_empty() {
+        return Err(bad("title required"));
+    }
+    Ok(title)
+}
+
+fn operator_poster(v: &serde_json::Value) -> Result<String, Reply> {
+    let poster = v["poster_url"].as_str().unwrap_or("");
+    if !poster.is_empty() && !is_valid_poster_url(poster) {
+        return Err(bad("invalid poster_url"));
+    }
+    Ok(clamp_chars(poster, 1000))
+}
+
+fn operator_overview(v: &serde_json::Value) -> String {
+    clamp_chars(v["overview"].as_str().unwrap_or(""), 2000)
+}
+
+fn operator_year(v: &serde_json::Value) -> u16 {
+    let year = v["year"].as_u64().and_then(|y| u16::try_from(y).ok());
+    year.unwrap_or(0)
+}
 
 // POST /api/title/<device>: operator's TMDB pick for the active disc.
 // Body includes job_id and TMDB metadata. Persist before updating the live card.
-fn handle_title_override(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
+fn handle_title_override(
+    request: &mut tiny_http::Request,
+    cfg: &Arc<RwLock<Config>>,
+    device: &str,
+) -> Answer {
     // An override for an untracked drive has nothing to attach to and
     // would persist orphaned; reject before reading the body, matching
     // how other per-device routes validate (404 unknown).
-    if !ripper::device_known(device) {
-        return json_response(request, 404, UNKNOWN_DEVICE_BODY);
-    }
-    let (request, body) = match read_json_body(request) {
-        Ok(rb) => rb,
-        Err(()) => return,
-    };
-    let v: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(_) => return json_response(request, 400, r#"{"ok":false,"error":"invalid json"}"#),
-    };
-    // Clamp operator-supplied free text on char boundaries before it's
-    // persisted and re-broadcast to every dashboard client (mirrors the
-    // 200-char `q` cap). Caps: title ~300, overview ~2000, poster_url ~1000.
-    let title = clamp_chars(v["title"].as_str().unwrap_or("").trim(), 300);
-    if title.is_empty() {
-        return json_response(request, 400, r#"{"ok":false,"error":"title required"}"#);
-    }
-    let mut year = v["year"]
-        .as_u64()
-        .and_then(|y| u16::try_from(y).ok())
-        .unwrap_or(0);
-    let poster_raw = v["poster_url"].as_str().unwrap_or("");
-    if !poster_raw.is_empty() && !is_valid_poster_url(poster_raw) {
-        return json_response(request, 400, r#"{"ok":false,"error":"invalid poster_url"}"#);
-    }
-    let mut poster = clamp_chars(poster_raw, 1000);
-    let mut overview = clamp_chars(v["overview"].as_str().unwrap_or(""), 2000);
+    known(device)?;
+    let v = json_body(request)?;
+    let title = operator_title(&v)?;
+    let mut year = operator_year(&v);
+    let mut poster_url = operator_poster(&v)?;
+    let mut overview = operator_overview(&v);
     // Preserve the disc's RESOLVED kind when the caller omits one: defaulting to "movie"
     // (or to TMDB's kind, which misses a disc that is TV by its label) would flip a TV disc
     // and collapse all its episodes into one file. The picker always sends one.
     let media_type = match v["media_type"].as_str().filter(|s| !s.is_empty()) {
         Some(mt) => MediaKind::parse(mt),
-        None => {
-            // Recover a poisoned lock (`into_inner`) like every other STATE
-            // consumer here — abandoning would fall through to the "movie"
-            // default this arm exists to avoid.
-            ripper::STATE
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(device)
-                .and_then(|rs| rs.plan.media_kind.or(rs.tmdb_media_type))
-                .unwrap_or_default()
-        }
+        None => live_row(device)
+            .and_then(|rs| rs.plan.media_kind.or(rs.tmdb_media_type))
+            .unwrap_or_default(),
     };
     // The picker posts back the chosen result's TMDB id (0 if the operator
     // typed a free-form title with no pick); carry it so the override matches
@@ -619,82 +546,40 @@ fn handle_title_override(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>,
     {
         tmdb_id = hit.tmdb_id;
         year = hit.year;
-        if poster.is_empty() && is_valid_poster_url(&hit.poster_url) {
-            poster = clamp_chars(&hit.poster_url, 1000);
+        if poster_url.is_empty() && is_valid_poster_url(&hit.poster_url) {
+            poster_url = clamp_chars(&hit.poster_url, 1000);
         }
         if overview.is_empty() {
             overview = clamp_chars(&hit.overview, 2000);
         }
     }
-    let numbers = capture_episode_start(&v["episode_start"], media_type).and_then(|start| {
-        Ok((
-            start,
-            capture_tv_number(&v["season"], media_type, TvNumber::Season)?,
-            capture_tv_number(&v["disc"], media_type, TvNumber::Disc)?,
-        ))
-    });
-    let (episode_start, season, disc) = match numbers {
-        Ok(numbers) => numbers,
-        Err(error) => {
-            return json_response(
-                request,
-                400,
-                &serde_json::json!({"ok": false, "error": error}).to_string(),
-            );
-        }
-    };
+    let [episode_start, season, disc] =
+        capture_tv_numbers([&v["episode_start"], &v["season"], &v["disc"]], media_type)?;
     let expected_job = v["job_id"].as_str().unwrap_or("");
-    let revision = match ripper::retitle_staging_for_device(
-        cfg,
-        device,
-        expected_job,
-        ripper::staging::UserMetadata {
-            title: title.clone(),
-            year,
-            media_type,
-            episode_start,
-            season,
-            disc,
-            tmdb_id,
-            poster_url: poster.clone(),
-            overview: overview.clone(),
-        },
-    ) {
-        Ok(revision) => revision,
-        Err(e) => {
-            return json_response(
-                request,
-                metadata_error_status(&e),
-                &serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-            );
-        }
+    let metadata = ripper::staging::UserMetadata {
+        title: title.clone(),
+        year,
+        media_type,
+        episode_start,
+        season,
+        disc,
+        tmdb_id,
+        poster_url,
+        overview,
     };
+    let revision = ripper::retitle_staging_for_device(cfg, device, expected_job, metadata.clone())
+        .map_err(refused)?;
     // Reflect on the live card right away, exactly as the engine will use the
     // override: the previous match's poster/overview/type do not carry over.
     ripper::update_state_with(device, |s| {
-        s.publish_user_metadata(
-            expected_job,
-            revision,
-            ripper::staging::UserMetadata {
-                title: title.clone(),
-                year,
-                poster_url: poster.clone(),
-                overview: overview.clone(),
-                media_type,
-                episode_start,
-                season,
-                disc,
-                tmdb_id,
-            },
-        );
+        s.publish_user_metadata(expected_job, revision, metadata);
     });
-    let snapshot = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
     ripper::card_plan::replan(
-        snapshot,
+        config_of(cfg),
         expected_job,
         revision,
         crate::server::planner::MediaMetadata {
-            title: title.clone(),
+            title,
             year,
             tmdb_id,
             season,
@@ -703,21 +588,17 @@ fn handle_title_override(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>,
             kind: Some(media_type),
         },
     );
-    json_response(request, 200, r#"{"ok":true}"#);
+    done()
 }
 
 // The one TMDB title a typed name names (`tmdb::exact_match`), or none without a key.
 fn exact_name_match(
-    cfg: &Arc<RwLock<Config>>,
+    cfg: &RwLock<Config>,
     name: &str,
     kind: MediaKind,
     year: u16,
 ) -> Option<crate::server::tmdb::TmdbResult> {
-    let key = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .tmdb_api_key
-        .clone();
+    let key = config_of(cfg).tmdb_api_key;
     let results = crate::server::tmdb::search(name, &key, 8).unwrap_or_default();
     crate::server::tmdb::exact_match(&results, name, kind, year).cloned()
 }
@@ -744,12 +625,24 @@ fn metadata_error_status(e: &std::io::Error) -> u16 {
     }
 }
 
-// The operator's First episode: TV only. One sent with Movie is refused, never dropped.
-fn capture_episode_start(
-    value: &serde_json::Value,
+fn refused(e: std::io::Error) -> Reply {
+    fail(metadata_error_status(&e), e.to_string())
+}
+
+// The operator's First episode, season and disc, checked in that order: TV only. One sent with
+// Movie is refused, never dropped.
+fn capture_tv_numbers(
+    [episode_start, season, disc]: [&serde_json::Value; 3],
     media_type: MediaKind,
-) -> Result<Option<u16>, String> {
-    capture_tv_number(value, media_type, TvNumber::FirstEpisode)
+) -> Result<[Option<u16>; 3], Reply> {
+    let number = |value: &serde_json::Value, which: TvNumber| {
+        capture_tv_number(value, media_type, which).map_err(bad)
+    };
+    Ok([
+        number(episode_start, TvNumber::FirstEpisode)?,
+        number(season, TvNumber::Season)?,
+        number(disc, TvNumber::Disc)?,
+    ])
 }
 
 #[derive(Clone, Copy)]
@@ -817,14 +710,12 @@ fn tv_number_range_error(which: TvNumber) -> String {
 
 /// `GET /api/titles/<dev>`: every title of the drive's scanned disc, for the Titles and
 /// Confirm episodes dialogs, with the job and revision a pick must name.
-fn handle_titles_list(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
-    let Some(row) = live_row(device) else {
-        return json_response(request, 404, UNKNOWN_DEVICE_BODY);
-    };
-    let Some(scan) = ripper::scanned_titles(&row.job_id).filter(|_| !row.job_id.is_empty()) else {
-        return titles_unscanned(request);
-    };
-    let c = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+fn handle_titles_list(cfg: &RwLock<Config>, device: &str) -> Answer {
+    let row = live_row(device).ok_or_else(unknown_device)?;
+    let scan = ripper::scanned_titles(&row.job_id)
+        .filter(|_| !row.job_id.is_empty())
+        .ok_or_else(titles_unscanned)?;
+    let c = config_of(cfg);
     let request_plan = crate::server::planner::TitleRequest {
         media: ripper::card_media(&row),
         pick: row.plan.title_pick.clone(),
@@ -836,7 +727,7 @@ fn handle_titles_list(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, de
         &request_plan,
         crate::server::planner::ScopeMode::capture(&c),
     );
-    let body = serde_json::json!({
+    answer(serde_json::json!({
         "job_id": row.job_id,
         "revision": row.metadata_revision,
         "show": if row.tmdb_title.is_empty() { &row.disc_name } else { &row.tmdb_title },
@@ -848,80 +739,45 @@ fn handle_titles_list(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, de
         "confirm": row.plan.confirm.clone().or(list.confirm),
         "automatic": list.automatic,
         "titles": list.titles,
-    });
-    json_response(request, 200, &body.to_string())
+    }))
 }
 
 /// `POST /api/titles/<dev>`: save the operator's titles for the drive's disc. Body:
 /// `{"job_id":"…","revision":N,"titles":[<id>, …]}` with ids as the list gave them, in order;
 /// `[]` goes back to automatic. A Movie takes exactly one; TV one or more (one needs its
 /// First episode). `revision` (optional) refuses a dialog opened before another correction.
-fn handle_titles_pick(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
-    if !ripper::device_known(device) {
-        return json_response(request, 404, UNKNOWN_DEVICE_BODY);
-    }
-    let (request, body) = match read_json_body(request) {
-        Ok(rb) => rb,
-        Err(()) => return,
-    };
-    let v: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(_) => return json_response(request, 400, r#"{"ok":false,"error":"invalid json"}"#),
-    };
-    let bad = |request, error: String| {
-        json_response(
-            request,
-            400,
-            &serde_json::json!({"ok": false, "error": error}).to_string(),
-        )
-    };
-    let pick = match crate::server::titles::parse_pick(&v["titles"]) {
-        Ok(pick) => pick,
-        Err(error) => return bad(request, error),
-    };
+fn handle_titles_pick(
+    request: &mut tiny_http::Request,
+    cfg: &Arc<RwLock<Config>>,
+    device: &str,
+) -> Answer {
+    use crate::server::titles;
+    known(device)?;
+    let v = json_body(request)?;
+    let pick = titles::parse_pick(&v["titles"]).map_err(bad)?;
     let expected_job = v["job_id"].as_str().unwrap_or("");
-    let revision = v["revision"].as_u64();
-    let Some(row) =
-        live_row(device).filter(|row| !row.job_id.is_empty() && row.job_id == expected_job)
-    else {
-        return json_response(
-            request,
-            409,
-            r#"{"ok":false,"error":"the disc changed or is not identified yet; refresh and try again"}"#,
-        );
-    };
-    let Some(scan) = ripper::scanned_titles(expected_job) else {
-        return titles_unscanned(request);
-    };
+    let row = live_row(device)
+        .filter(|row| !row.job_id.is_empty() && row.job_id == expected_job)
+        .ok_or_else(|| {
+            fail(
+                409,
+                "the disc changed or is not identified yet; refresh and try again",
+            )
+        })?;
+    let scan = ripper::scanned_titles(expected_job).ok_or_else(titles_unscanned)?;
     let pick = match pick {
         None => None,
         Some(pick) => {
-            let checked = crate::server::titles::remap(&scan.titles, &pick).and_then(|indices| {
-                crate::server::titles::check_pick(
-                    row.plan.media_kind.unwrap_or_default(),
-                    indices.len(),
-                    row.episode_start,
-                )
-                .map(|()| indices)
-            });
-            match checked {
-                Ok(indices) => Some((pick, indices)),
-                Err(error) => return bad(request, error),
-            }
+            let indices = titles::remap(&scan.titles, &pick).map_err(bad)?;
+            let kind = row.plan.media_kind.unwrap_or_default();
+            titles::check_pick(kind, indices.len(), row.episode_start).map_err(bad)?;
+            Some((pick, indices))
         }
     };
-    match ripper::pick_titles_for_device(cfg, device, expected_job, revision, pick) {
-        Ok(revision) => json_response(
-            request,
-            200,
-            &serde_json::json!({"ok": true, "revision": revision}).to_string(),
-        ),
-        Err(e) => json_response(
-            request,
-            metadata_error_status(&e),
-            &serde_json::json!({"ok": false, "error": e.to_string()}).to_string(),
-        ),
-    }
+    let revision = v["revision"].as_u64();
+    let revision = ripper::pick_titles_for_device(cfg, device, expected_job, revision, pick)
+        .map_err(refused)?;
+    answer(serde_json::json!({"ok": true, "revision": revision}))
 }
 
 fn live_row(device: &str) -> Option<ripper::RipState> {
@@ -932,15 +788,13 @@ fn live_row(device: &str) -> Option<ripper::RipState> {
         .cloned()
 }
 
-fn titles_unscanned(request: tiny_http::Request) {
-    let error = crate::strings::get_or(
-        "error.titles.unscanned",
-        "This disc's titles are not known yet; scan the disc, then try again.",
-    );
-    json_response(
-        request,
+fn titles_unscanned() -> Reply {
+    fail(
         409,
-        &serde_json::json!({"ok": false, "error": error}).to_string(),
+        crate::strings::get_or(
+            "error.titles.unscanned",
+            "This disc's titles are not known yet; scan the disc, then try again.",
+        ),
     )
 }
 
@@ -968,36 +822,22 @@ type HeldCapture = (
     Vec<bool>,
 );
 
-// The held capture `dir` names, or the status and error that say why not.
-fn held_capture(cfg: &Arc<RwLock<Config>>, dir: &str) -> Result<HeldCapture, (u16, String)> {
-    let staging = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .staging_dir
-        .clone();
-    let path = review_dir(&staging, dir).ok_or((400, "invalid dir".to_string()))?;
+// The held capture `dir` names, or the refusal that says why not.
+fn held_capture(cfg: &RwLock<Config>, dir: &str) -> Result<HeldCapture, Reply> {
+    let path = review_dir(&staging_dir(cfg), dir).ok_or_else(|| bad("invalid dir"))?;
     let st = ripper::staging::read_state(&path)
         .filter(|st| st.state == ripper::staging::StagingState::Review)
-        .ok_or((409, "not a held rip".to_string()))?;
-    let (titles, swept) = ripper::resume::held_titles(&path, &st).map_err(|e| (409, e))?;
+        .ok_or_else(|| fail(409, "not a held rip"))?;
+    let (titles, swept) = ripper::resume::held_titles(&path, &st).map_err(|e| fail(409, e))?;
     Ok((path, st, titles, swept))
 }
 
 /// `GET /api/review/titles?dir=<staging subdir>`: a held capture's titles, as
 /// `/api/titles/<dev>` lists a drive's, each with `swept` (only those can be chosen).
-fn handle_review_titles(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, url: &str) {
+fn handle_review_titles(cfg: &RwLock<Config>, url: &str) -> Answer {
     let dir = parse_query(url).remove("dir").unwrap_or_default();
-    let (_, st, titles, swept) = match held_capture(cfg, &dir) {
-        Ok(held) => held,
-        Err((status, error)) => {
-            return json_response(
-                request,
-                status,
-                &serde_json::json!({"ok": false, "error": error}).to_string(),
-            );
-        }
-    };
-    let c = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+    let (_, st, titles, swept) = held_capture(cfg, &dir)?;
+    let c = config_of(cfg);
     let plan = st.title_request(&titles);
     let mut list =
         crate::server::titles::list(&c, &titles, &plan, crate::server::planner::ScopeMode::Mux);
@@ -1006,7 +846,7 @@ fn handle_review_titles(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, 
     }
     let confirm = (st.episode_confirm.clone().or(list.confirm))
         .map(|c| c.within(|index| swept.get(index).copied().unwrap_or(false)));
-    let body = serde_json::json!({
+    answer(serde_json::json!({
         "dir": dir,
         "revision": st.metadata_revision,
         "show": st.title,
@@ -1018,103 +858,61 @@ fn handle_review_titles(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, 
         "confirm": confirm,
         "automatic": list.automatic,
         "titles": list.titles,
-    });
-    json_response(request, 200, &body.to_string())
+    }))
 }
 
 // `action: "episodes"` on a held capture: save the operator's titles, all within what its
 // sweep read, and requeue its replan. Anything outside that scope needs the disc.
-fn resolve_review_episodes(
-    request: tiny_http::Request,
-    cfg: &Arc<RwLock<Config>>,
-    v: &serde_json::Value,
-    dir: &str,
-) {
+fn resolve_review_episodes(cfg: &RwLock<Config>, v: &serde_json::Value, dir: &str) -> Answer {
+    use crate::server::titles::{check_pick, parse_pick, remap};
     use crate::strings::get_or;
-    let respond = |request, status: u16, error: String| {
-        json_response(
-            request,
-            status,
-            &serde_json::json!({"ok": false, "error": error}).to_string(),
-        )
-    };
-    let pick = match crate::server::titles::parse_pick(&v["titles"]) {
-        Ok(Some(pick)) => pick,
-        Ok(None) => {
-            return respond(
-                request,
-                400,
-                get_or("error.titles.tv_none", "Choose at least one episode."),
-            );
-        }
-        Err(error) => return respond(request, 400, error),
-    };
-    let (path, st, titles, swept) = match held_capture(cfg, dir) {
-        Ok(held) => held,
-        Err((status, error)) => return respond(request, status, error),
-    };
-    let media = st.resolved_media();
-    let checked = crate::server::titles::remap(&titles, &pick).and_then(|indices| {
-        if indices.iter().any(|&i| !swept.get(i).copied().unwrap_or(false)) {
-            return Err(get_or(
-                "error.titles.not_swept",
-                "Only titles this capture read can be chosen here; to rip the others, insert the disc and choose them on its drive.",
-            ));
-        }
-        crate::server::titles::check_pick(
-            media.kind.unwrap_or_default(),
-            indices.len(),
-            media.episode_start,
-        )
-    });
-    if let Err(error) = checked {
-        return respond(request, 400, error);
+    let pick = parse_pick(&v["titles"]).map_err(bad)?.ok_or_else(|| {
+        bad(get_or(
+            "error.titles.tv_none",
+            "Choose at least one episode.",
+        ))
+    })?;
+    let (path, st, titles, swept) = held_capture(cfg, dir)?;
+    let indices = remap(&titles, &pick).map_err(bad)?;
+    if indices
+        .iter()
+        .any(|&i| !swept.get(i).copied().unwrap_or(false))
+    {
+        return Err(bad(get_or(
+            "error.titles.not_swept",
+            "Only titles this capture read can be chosen here; to rip the others, insert the disc and choose them on its drive.",
+        )));
     }
-    match ripper::staging::save_title_pick(
+    let media = st.resolved_media();
+    let kind = media.kind.unwrap_or_default();
+    check_pick(kind, indices.len(), media.episode_start).map_err(bad)?;
+    let revision = ripper::staging::save_title_pick(
         &path,
         Some(pick),
         ripper::staging::PickOrigin::Review,
         v["revision"].as_u64(),
         |_| Ok(()),
-    ) {
-        Ok(revision) => json_response(
-            request,
-            200,
-            &serde_json::json!({"ok": true, "revision": revision}).to_string(),
-        ),
-        Err(e) => respond(request, metadata_error_status(&e), e.to_string()),
-    }
+    )
+    .map_err(refused)?;
+    answer(serde_json::json!({"ok": true, "revision": revision}))
 }
 
 /// `POST /api/review/resolve` — resolve a held rip. Body:
 /// `{"dir":"<staging subdir>","action":"proceed|retitle|cancel|episodes","title":"…","year":2024}`;
 /// `episodes` takes `"titles":[<id>, …]` (and an optional `revision`) as the titles list gave.
-fn handle_review_resolve(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
-    let (request, body) = match read_json_body(request) {
-        Ok(rb) => rb,
-        Err(()) => return,
-    };
-    let v: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(_) => return json_response(request, 400, r#"{"ok":false,"error":"invalid json"}"#),
-    };
+fn handle_review_resolve(request: &mut tiny_http::Request, cfg: &RwLock<Config>) -> Answer {
+    let v = json_body(request)?;
     // Cap operator-supplied strings before they reach a filesystem marker,
     // mirroring handle_title_override (clamp_chars by char count, not bytes).
     let dir = clamp_chars(v["dir"].as_str().unwrap_or("").trim(), 300);
-    let staging = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .staging_dir
-        .clone();
+    let staging = staging_dir(cfg);
     if v["action"] == "episodes" {
-        return resolve_review_episodes(request, cfg, &v, &dir);
+        return resolve_review_episodes(cfg, &v, &dir);
     }
     // Unified held captures can replan their saved ISO without the drive. Use
     // the same atomic correction transaction as the live title picker.
     if matches!(v["action"].as_str(), Some("retitle" | "proceed")) {
-        let Some(path) = review_dir(&staging, &dir) else {
-            return json_response(request, 400, r#"{"ok":false,"error":"invalid dir"}"#);
-        };
+        let path = review_dir(&staging, &dir).ok_or_else(|| bad("invalid dir"))?;
         if let Some(saved) = ripper::staging::read_state(&path) {
             let media_type = v["media_type"]
                 .as_str()
@@ -1129,70 +927,36 @@ fn handle_review_resolve(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>)
                     .cloned()
                     .unwrap_or_else(|| serde_json::json!(saved.filter(|_| tv)))
             };
-            let numbers =
-                capture_episode_start(&number("episode_start", saved.episode_start), media_type)
-                    .and_then(|start| {
-                        Ok((
-                            start,
-                            capture_tv_number(
-                                &number("season", saved_operator.and_then(|m| m.season)),
-                                media_type,
-                                TvNumber::Season,
-                            )?,
-                            capture_tv_number(
-                                &number("disc", saved_operator.and_then(|m| m.disc)),
-                                media_type,
-                                TvNumber::Disc,
-                            )?,
-                        ))
-                    });
-            let (episode_start, season, disc) = match numbers {
-                Ok(numbers) => numbers,
-                Err(error) => {
-                    return json_response(
-                        request,
-                        400,
-                        &serde_json::json!({"ok":false,"error":error}).to_string(),
-                    );
-                }
-            };
-            let retitle = v["action"] == "retitle";
+            let [episode_start, season, disc] = capture_tv_numbers(
+                [
+                    &number("episode_start", saved.episode_start),
+                    &number("season", saved_operator.and_then(|m| m.season)),
+                    &number("disc", saved_operator.and_then(|m| m.disc)),
+                ],
+                media_type,
+            )?;
             // A retitle is a new match: its poster/overview replace the old ones, as
             // the live title override does; proceed keeps the saved match whole.
-            let (poster_url, overview) = if retitle {
-                let poster = v["poster_url"].as_str().unwrap_or("");
-                if !poster.is_empty() && !is_valid_poster_url(poster) {
-                    return json_response(
-                        request,
-                        400,
-                        r#"{"ok":false,"error":"invalid poster_url"}"#,
-                    );
-                }
+            let (poster_url, overview, title, year) = if v["action"] == "retitle" {
                 (
-                    clamp_chars(poster, 1000),
-                    clamp_chars(v["overview"].as_str().unwrap_or(""), 2000),
+                    operator_poster(&v)?,
+                    operator_overview(&v),
+                    operator_title(&v)?,
+                    operator_year(&v),
                 )
+            } else if saved.title.is_empty() {
+                return Err(bad("title required"));
             } else {
-                (saved.tmdb_poster, saved.tmdb_overview)
+                (
+                    saved.tmdb_poster,
+                    saved.tmdb_overview,
+                    saved.title,
+                    saved.year,
+                )
             };
-            let title = if retitle {
-                clamp_chars(v["title"].as_str().unwrap_or("").trim(), 300)
-            } else {
-                saved.title
-            };
-            if title.is_empty() {
-                return json_response(request, 400, r#"{"ok":false,"error":"title required"}"#);
-            }
             let metadata = ripper::staging::UserMetadata {
                 title,
-                year: if retitle {
-                    v["year"]
-                        .as_u64()
-                        .and_then(|n| u16::try_from(n).ok())
-                        .unwrap_or(0)
-                } else {
-                    saved.year
-                },
+                year,
                 media_type,
                 episode_start,
                 season,
@@ -1208,46 +972,25 @@ fn handle_review_resolve(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>)
                 poster_url,
                 overview,
             };
-            return match ripper::staging::save_review_metadata(&path, metadata) {
-                Ok(_) => json_response(request, 200, r#"{"ok":true}"#),
-                Err(e) => json_response(
-                    request,
-                    metadata_error_status(&e),
-                    &serde_json::json!({"ok":false,"error":e.to_string()}).to_string(),
-                ),
-            };
+            ripper::staging::save_review_metadata(&path, metadata).map_err(refused)?;
+            return done();
         }
     }
     let action = match v["action"].as_str().unwrap_or("") {
         "proceed" => crate::server::review::Resolve::Proceed,
         "cancel" => crate::server::review::Resolve::Cancel,
-        "retitle" => {
-            let title = clamp_chars(v["title"].as_str().unwrap_or("").trim(), 300);
-            if title.is_empty() {
-                return json_response(request, 400, r#"{"ok":false,"error":"title required"}"#);
-            }
-            let year = v["year"]
-                .as_u64()
-                .and_then(|y| u16::try_from(y).ok())
-                .unwrap_or(0);
-            crate::server::review::Resolve::Retitle { title, year }
-        }
-        _ => return json_response(request, 400, r#"{"ok":false,"error":"bad action"}"#),
+        "retitle" => crate::server::review::Resolve::Retitle {
+            title: operator_title(&v)?,
+            year: operator_year(&v),
+        },
+        _ => return Err(bad("bad action")),
     };
-    match crate::server::review::resolve(&staging, &dir, action) {
-        Ok(()) => json_response(request, 200, r#"{"ok":true}"#),
-        Err(e) => {
-            // Build the error payload with serde so backslashes, newlines,
-            // and control chars in a filesystem error string are escaped
-            // properly — manual quote-replacement produced malformed JSON.
-            let body = serde_json::json!({ "ok": false, "error": e }).to_string();
-            json_response(request, 400, &body)
-        }
-    }
+    crate::server::review::resolve(&staging, &dir, action).map_err(bad)?;
+    done()
 }
 
 /// `GET /api/tmdb/search?q=<query>` — candidate matches for the review picker.
-fn handle_tmdb_search(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, url: &str) {
+fn handle_tmdb_search(cfg: &RwLock<Config>, url: &str) -> Answer {
     // Parse via parse_query so `q` is found regardless of parameter order
     // (split_once("?q=") only matched q as the first query parameter, so
     // e.g. /api/tmdb/search?version=2&q=movie yielded an empty query).
@@ -1256,21 +999,14 @@ fn handle_tmdb_search(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, ur
     // Reject empty queries and cap length so we never forward an abusive
     // request to TMDB.
     if q.is_empty() || q.len() > 200 {
-        return json_response(request, 400, r#"{"error":"invalid query"}"#);
+        return Err((400, r#"{"error":"invalid query"}"#.into()));
     }
     // Without a key every search is empty; say so rather than answering as if
     // TMDB had no matches.
-    let key = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .tmdb_api_key
-        .clone();
+    let key = config_of(cfg).tmdb_api_key;
     if key.is_empty() {
-        return json_response(
-            request,
-            400,
-            r#"{"error":"no TMDB API key set; add one in Settings"}"#,
-        );
+        let body = r#"{"error":"no TMDB API key set; add one in Settings"}"#;
+        return Err((400, body.into()));
     }
     // Global cooldown: an unauthenticated LAN client could otherwise flood
     // TMDB through this proxy. Gate on the time since the last forwarded
@@ -1280,17 +1016,16 @@ fn handle_tmdb_search(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, ur
         use std::time::{Duration, Instant};
         static LAST_TMDB_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
         const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(500);
-        let mut last = LAST_TMDB_SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = locked(&LAST_TMDB_SEARCH);
         let now = Instant::now();
         if let Some(prev) = *last
             && now.duration_since(prev) < TMDB_MIN_INTERVAL
         {
-            return json_response(request, 429, r#"{"error":"rate limited"}"#);
+            return Err((429, r#"{"error":"rate limited"}"#.into()));
         }
         *last = Some(now);
     }
-    let (status, body) = tmdb_answer(crate::server::tmdb::search(q, &key, 8));
-    json_response(request, status, &body);
+    Ok(tmdb_answer(crate::server::tmdb::search(q, &key, 8)))
 }
 
 // A search that failed is an error, not "no matches".
@@ -1373,32 +1108,12 @@ use crate::server::settings_schema::SECRET_SENTINEL;
 // but replace the path/query — where the secret token lives — with the
 // sentinel; a value containing the sentinel round-trips as "unchanged".
 pub(crate) fn mask_webhook_url(url: &str) -> String {
-    // Origin = everything up to the first '/', '?', or '#' after `scheme://`.
-    // Treating '?' and '#' as terminators prevents a token carried in a query
-    // string (`https://host?token=SECRET`) from slipping through unredacted.
-    if let Some(scheme_end) = url.find("://") {
-        let after = scheme_end + 3;
-        let origin_end = url[after..]
-            .find(['/', '?', '#'])
-            .map(|i| after + i)
-            .unwrap_or(url.len());
-        // If the authority carries HTTP basic-auth userinfo (`user:pass@host`),
-        // the masked value would otherwise LEAK the credentials to the client.
-        // Drop up to and including the last '@' so only `host[:port]` survives.
-        let authority = &url[after..origin_end];
-        let host_start = match authority.rfind('@') {
-            Some(at) => after + at + 1,
-            None => after,
-        };
-        return format!(
-            "{}{}/{}",
-            &url[..after],
-            &url[host_start..origin_end],
-            SECRET_SENTINEL
-        );
+    if !url.contains("://") {
+        // No scheme — nothing identifiable to preserve; fully mask.
+        return SECRET_SENTINEL.to_string();
     }
-    // No scheme — nothing identifiable to preserve; fully mask.
-    SECRET_SENTINEL.to_string()
+    let origin = crate::server::webhook::webhook_url_origin(url);
+    format!("{origin}/{SECRET_SENTINEL}")
 }
 
 // Mask a webhook URL, appending a stable `#<idx>` (its index in
@@ -1527,55 +1242,35 @@ fn settings_json_redacted(c: &Config) -> String {
 // client could stream a multi-GB body and OOM the container (DoS).
 const MAX_REQUEST_BODY: u64 = 1024 * 1024;
 
-/// Outcome of [`read_body_capped`].
-enum BodyRead {
-    /// Body read successfully, within the cap.
-    Ok(String),
-    /// The reader errored before EOF (truncated/disconnected client).
-    Err,
-    /// The body exceeded `MAX_REQUEST_BODY` before EOF.
-    TooLarge,
-}
-
-// Read a body into a String, capped at MAX_REQUEST_BODY + 1 bytes: the
+// Read a POST body, capped at MAX_REQUEST_BODY + 1 bytes: the
 // extra byte lets an exactly-at-limit body pass while detecting oversize.
 // Content-Length is never trusted; `take` bounds actual bytes read.
-fn read_body_capped(request: &mut tiny_http::Request) -> BodyRead {
+fn read_body_capped(request: &mut tiny_http::Request) -> Result<String, Reply> {
     let mut body = String::new();
-    match request
+    request
         .as_reader()
         .take(MAX_REQUEST_BODY + 1)
         .read_to_string(&mut body)
-    {
-        Ok(_) => {
-            if body.len() as u64 > MAX_REQUEST_BODY {
-                BodyRead::TooLarge
-            } else {
-                BodyRead::Ok(body)
-            }
-        }
-        Err(_) => BodyRead::Err,
+        .map_err(|_| bad("bad body"))?;
+    if body.len() as u64 > MAX_REQUEST_BODY {
+        return Err(fail(413, "request body too large"));
     }
+    Ok(body)
 }
 
-/// Read a JSON POST body with the shared size cap, replying with the
-/// appropriate error status (400 bad body / 413 too large) on failure.
-/// Returns `Err` once a response has been sent.
+fn json_body(request: &mut tiny_http::Request) -> Result<serde_json::Value, Reply> {
+    serde_json::from_str(&read_body_capped(request)?).map_err(|_| bad("invalid json"))
+}
+
+/// [`read_body_capped`] for a handler that answers the request itself: `Err` once a refusal (400 bad
+/// body / 413 too large) has been sent.
 pub(crate) fn read_json_body(
     mut request: tiny_http::Request,
 ) -> Result<(tiny_http::Request, String), ()> {
     match read_body_capped(&mut request) {
-        BodyRead::Ok(body) => Ok((request, body)),
-        BodyRead::Err => {
-            json_response(request, 400, r#"{"ok":false,"error":"bad body"}"#);
-            Err(())
-        }
-        BodyRead::TooLarge => {
-            json_response(
-                request,
-                413,
-                r#"{"ok":false,"error":"request body too large"}"#,
-            );
+        Ok(body) => Ok((request, body)),
+        Err((status, refusal)) => {
+            json_response(request, status, &refusal);
             Err(())
         }
     }
@@ -1688,57 +1383,54 @@ pub(crate) fn validate_fetch_url(url: &str) -> Result<Vec<SocketAddr>, String> {
     }
     // Minimal scheme + authority parse — no URL crate dep, mirroring the
     // hand-rolled parsers already in this module.
-    let rest = if let Some(r) = url.strip_prefix("https://") {
+    let (authority, default_port) = if let Some(r) = url.strip_prefix("https://") {
         (r, 443u16)
     } else if let Some(r) = url.strip_prefix("http://") {
         (r, 80u16)
     } else {
         return Err("URL must start with http:// or https://".to_string());
     };
-    let (authority, default_port) = rest;
     // Strip path/query/fragment — keep only the authority (host[:port]).
     let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
     // Strip userinfo if present (user:pass@host).
     let authority = authority.rsplit('@').next().unwrap_or(authority);
-    if authority.is_empty() {
-        return Err("URL has no host".to_string());
-    }
-    // Split host:port, handling bracketed IPv6 literals [::1]:8080.
-    let (host, port): (String, u16) = if let Some(stripped) = authority.strip_prefix('[') {
-        match stripped.split_once(']') {
-            Some((h, after)) => {
-                let p = after
-                    .strip_prefix(':')
-                    .map(|s| s.parse::<u16>().map_err(|_| "invalid port".to_string()))
-                    .transpose()?
-                    .unwrap_or(default_port);
-                (h.to_string(), p)
-            }
-            None => return Err("malformed IPv6 host".to_string()),
-        }
-    } else if let Some((h, p)) = authority.rsplit_once(':') {
-        // Only treat the trailing ':' as a port separator if the right
-        // side is numeric (avoids mis-splitting a bare IPv6 literal,
+    let (host, port) = split_port(authority)?;
+    let (host, port) = match port.map(str::parse::<u16>) {
+        None => (host, default_port),
+        Some(Ok(port)) => (host, port),
+        Some(Err(_)) if authority.starts_with('[') => return Err("invalid port".to_string()),
+        // Only a numeric right side is a port (avoids mis-splitting a bare IPv6 literal,
         // though those should be bracketed).
-        match p.parse::<u16>() {
-            Ok(p) => (h.to_string(), p),
-            Err(_) => (authority.to_string(), default_port),
-        }
-    } else {
-        (authority.to_string(), default_port)
+        Some(Err(_)) => (authority, default_port),
     };
     if host.is_empty() {
         return Err("URL has no host".to_string());
     }
+    resolve_reachable(host, port, "connect")
+}
 
-    // Resolve once, with a bounded deadline (see resolve_with_timeout).
-    let addrs: Vec<SocketAddr> = resolve_with_timeout(&host, port)?;
+// Split host:port, handling bracketed IPv6 literals ([::1]:8080). No port: none is there.
+fn split_port(authority: &str) -> Result<(&str, Option<&str>), String> {
+    if let Some(bracketed) = authority.strip_prefix('[') {
+        let (host, after) = bracketed.split_once(']').ok_or("malformed IPv6 host")?;
+        return Ok((host, after.strip_prefix(':')));
+    }
+    Ok(match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    })
+}
+
+// Resolve once, with a bounded deadline (see resolve_with_timeout), and refuse addresses that
+// can never be a peer.
+fn resolve_reachable(host: &str, port: u16, verb: &str) -> Result<Vec<SocketAddr>, String> {
+    let addrs = resolve_with_timeout(host, port)?;
     if addrs.is_empty() {
         return Err(RESOLVE_NO_ADDRS_MSG.to_string());
     }
     for a in &addrs {
         if libfreemkv::mux::is_blocked_ip(a.ip()) {
-            return Err(format!("refusing to connect to invalid address {}", a.ip()));
+            return Err(format!("refusing to {verb} to invalid address {}", a.ip()));
         }
     }
     Ok(addrs)
@@ -1752,42 +1444,15 @@ pub(crate) fn validate_network_target(target: &str) -> Result<(), String> {
     if target.is_empty() {
         return Err("network target is empty".to_string());
     }
-    // Split host:port, handling bracketed IPv6 literals [::1]:9000.
-    let (host, port): (String, u16) = if let Some(stripped) = target.strip_prefix('[') {
-        match stripped.split_once(']') {
-            Some((h, after)) => {
-                let p = after
-                    .strip_prefix(':')
-                    .ok_or_else(|| "network target needs a port (host:port)".to_string())?
-                    .parse::<u16>()
-                    .map_err(|_| "invalid port".to_string())?;
-                (h.to_string(), p)
-            }
-            None => return Err("malformed IPv6 host".to_string()),
-        }
-    } else {
-        let (h, p) = target
-            .rsplit_once(':')
-            .ok_or_else(|| "network target needs a port (host:port)".to_string())?;
-        let p = p.parse::<u16>().map_err(|_| "invalid port".to_string())?;
-        (h.to_string(), p)
-    };
+    let (host, port) = split_port(target)?;
+    let port = port
+        .ok_or("network target needs a port (host:port)")?
+        .parse::<u16>()
+        .map_err(|_| "invalid port")?;
     if host.is_empty() {
         return Err("network target has no host".to_string());
     }
-
-    // Bounded DNS — same shared helper validate_fetch_url uses, so an
-    // unauthenticated settings POST can't freeze the handler on a slow resolver.
-    let addrs: Vec<SocketAddr> = resolve_with_timeout(&host, port)?;
-    if addrs.is_empty() {
-        return Err(RESOLVE_NO_ADDRS_MSG.to_string());
-    }
-    for a in &addrs {
-        if libfreemkv::mux::is_blocked_ip(a.ip()) {
-            return Err(format!("refusing to stream to invalid address {}", a.ip()));
-        }
-    }
-    Ok(())
+    resolve_reachable(host, port, "stream").map(|_| ())
 }
 
 // Cap on pinned addresses: ureq's fixed 16-slot ResolvedSocketAddrs panics (out-of-bounds) on a
@@ -2032,7 +1697,7 @@ const SSE_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600
 fn sse_admit() -> (u64, Arc<AtomicBool>) {
     let id = SSE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
-    let mut open = SSE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut open = locked(&SSE_STREAMS);
     while open.len() >= MAX_SSE_CLIENTS {
         if let Some((old, flag)) = open.pop_front() {
             flag.store(true, Ordering::SeqCst);
@@ -2044,35 +1709,23 @@ fn sse_admit() -> (u64, Arc<AtomicBool>) {
 }
 
 fn sse_leave(id: u64) {
-    SSE_STREAMS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(i, _)| *i != id);
+    locked(&SSE_STREAMS).retain(|(i, _)| *i != id);
 }
 
 // RAII admission token for a counted connection slot: decrements its counter
 // on drop so the slot frees on any exit path (return, panic-unwind).
 // try_acquire returns None when the cap is already reached.
-struct ConnGuard(&'static AtomicUsize);
+pub(crate) struct ConnGuard(&'static AtomicUsize);
 
 impl ConnGuard {
-    fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<ConnGuard> {
-        // A CAS loop that only increments while under the cap, so the count can never
-        // exceed `max`.
-        let mut n = counter.load(Ordering::SeqCst);
-        while n < max {
-            match counter.compare_exchange_weak(n, n + 1, Ordering::SeqCst, Ordering::SeqCst) {
-                Ok(_) => return Some(ConnGuard(counter)),
-                Err(now) => n = now,
-            }
-        }
-        None
+    pub(crate) fn try_acquire(counter: &'static AtomicUsize, max: usize) -> Option<ConnGuard> {
+        crate::server::webhook::try_acquire_slot(counter, max).then(|| ConnGuard(counter))
     }
 }
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        crate::server::webhook::release_slot(self.0);
     }
 }
 
@@ -2128,6 +1781,7 @@ struct QueueViews {
     move_full: usize,
 }
 
+#[cfg(test)]
 impl QueueViews {
     fn lists(self) -> (Vec<String>, Vec<String>, usize, usize) {
         (
@@ -2139,15 +1793,14 @@ impl QueueViews {
     }
 }
 
+#[derive(Default)]
 struct QueueViewCache {
     // None only between a key's first scan starting and finishing — nothing to serve yet.
     snapshot: Option<QueueViewSnapshot>,
-    // Single-flight marker: a timestamp (not a bool, which only the setter could clear) for
-    // when the owning scan started; trusted for QUEUE_VIEW_REFRESH_DEADLINE.
-    refresh_started: Option<std::time::Instant>,
-    // Threads inside scan_queue_views for this key now; maintained by
-    // RefreshGuard and capped at QUEUE_VIEW_MAX_REFRESHERS.
-    refreshers: usize,
+    // When each scan running for this key started, oldest first. The newest is the single-flight
+    // marker, trusted for the refresh deadline; their number is capped at
+    // QUEUE_VIEW_MAX_REFRESHERS. RefreshGuard takes a scan's own entry out.
+    scans: Vec<std::time::Instant>,
 }
 
 // RAII owner of a key's single-flight marker: Drop (not the happy path)
@@ -2161,15 +1814,9 @@ struct RefreshGuard {
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
         {
-            let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = locked(&QUEUE_VIEW_CACHE);
             if let Some(entry) = map.get_mut(&self.key) {
-                entry.refreshers = entry.refreshers.saturating_sub(1);
-                // Only clear the marker if it is still OURS. A refresher that
-                // was presumed dead and taken over must not clear the marker
-                // of the live refresher that replaced it.
-                if entry.refresh_started == Some(self.claimed_at) {
-                    entry.refresh_started = None;
-                }
+                entry.scans.retain(|started| *started != self.claimed_at);
             }
         }
         QUEUE_VIEW_REFRESHED.notify_all();
@@ -2178,12 +1825,12 @@ impl Drop for RefreshGuard {
 
 // Keyed by staging_dir rather than a single slot, since the path can change at runtime and two
 // different staging dirs must not evict each other's cached scan.
-static QUEUE_VIEW_CACHE: Lazy<std::sync::Mutex<std::collections::HashMap<String, QueueViewCache>>> =
-    Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static QUEUE_VIEW_CACHE: std::sync::Mutex<std::collections::BTreeMap<String, QueueViewCache>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // Signalled when an in-flight scan completes; only the cold-start case (no
 // snapshot at all) waits on it — any stale snapshot is served immediately.
-static QUEUE_VIEW_REFRESHED: Lazy<std::sync::Condvar> = Lazy::new(std::sync::Condvar::new);
+static QUEUE_VIEW_REFRESHED: std::sync::Condvar = std::sync::Condvar::new();
 
 // Safety valve for the cold-start wait: gives up after this long rather than parking forever.
 // Deliberately does NOT scan for itself (that abandons single-flight).
@@ -2193,7 +1840,7 @@ const QUEUE_VIEW_COLD_WAIT: std::time::Duration = std::time::Duration::from_secs
 // (panicked/wedged) and the next caller may take it over.
 const QUEUE_VIEW_REFRESH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-// Hard ceiling on threads inside scan_queue_views for ONE key: the original
+// Hard ceiling on threads inside queue_views for ONE key: the original
 // plus one retry, so a takeover that also wedges cannot pile up unboundedly.
 const QUEUE_VIEW_MAX_REFRESHERS: usize = 2;
 
@@ -2211,41 +1858,26 @@ const QUEUE_VIEW_CACHE_RETAIN: std::time::Duration = std::time::Duration::from_s
 #[path = "web_queue_scan_probe_tests.rs"]
 pub(crate) mod queue_scan_probe;
 
-/// How long an in-flight refresh marker for `dir` is trusted.
+/// How long `dir`'s newest scan is trusted to be alive, and how long a cold caller parks for it.
 #[cfg(not(test))]
-fn queue_view_refresh_deadline(_dir: &str) -> std::time::Duration {
-    QUEUE_VIEW_REFRESH_DEADLINE
+fn queue_view_limits(_dir: &str) -> (std::time::Duration, std::time::Duration) {
+    (QUEUE_VIEW_REFRESH_DEADLINE, QUEUE_VIEW_COLD_WAIT)
 }
 
 #[cfg(test)]
-fn queue_view_refresh_deadline(dir: &str) -> std::time::Duration {
-    match queue_scan_probe::overrides(dir).0 {
-        0 => QUEUE_VIEW_REFRESH_DEADLINE,
+fn queue_view_limits(dir: &str) -> (std::time::Duration, std::time::Duration) {
+    let or = |ms, production| match ms {
+        0 => production,
         ms => std::time::Duration::from_millis(ms),
-    }
-}
-
-/// How long a cold caller parks for someone else's first scan of `dir`.
-#[cfg(not(test))]
-fn queue_view_cold_wait(_dir: &str) -> std::time::Duration {
-    QUEUE_VIEW_COLD_WAIT
+    };
+    let (deadline, cold_wait) = queue_scan_probe::overrides(dir);
+    (
+        or(deadline, QUEUE_VIEW_REFRESH_DEADLINE),
+        or(cold_wait, QUEUE_VIEW_COLD_WAIT),
+    )
 }
 
 #[cfg(test)]
-fn queue_view_cold_wait(dir: &str) -> std::time::Duration {
-    match queue_scan_probe::overrides(dir).1 {
-        0 => QUEUE_VIEW_COLD_WAIT,
-        ms => std::time::Duration::from_millis(ms),
-    }
-}
-
-/// The scan a cache miss performs, behind a test-only instrumentation seam.
-fn scan_queue_views(staging_dir: &str) -> QueueViews {
-    #[cfg(test)]
-    queue_scan_probe::enter(staging_dir);
-    queue_views(staging_dir)
-}
-
 fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usize) {
     queue_views_cached(staging_dir).lists()
 }
@@ -2255,95 +1887,49 @@ fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usi
 // probe).
 fn queue_views_cached(staging_dir: &str) -> QueueViews {
     // Phase 1 — decide, under the lock, whether THIS caller scans. The lock
-    // is never held across `scan_queue_views`: a slow-to-enumerate staging
+    // is never held across the scan: a slow-to-enumerate staging
     // dir must not park `/api/state`, which `--healthcheck` probes.
-    enum Decision {
-        /// Serve this (possibly stale) snapshot; do not touch the disk.
-        Serve(QueueViews),
-        /// This caller owns the refresh.
-        Scan,
-        /// Cold key with a scan already in flight — wait for its result.
-        Wait,
-    }
-
-    let deadline = queue_view_refresh_deadline(staging_dir);
-    let cold_wait = queue_view_cold_wait(staging_dir);
-    let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let (deadline, cold_wait) = queue_view_limits(staging_dir);
+    let mut map = locked(&QUEUE_VIEW_CACHE);
     let waited_from = std::time::Instant::now();
     let claimed_at = loop {
-        let decision = match map.get_mut(staging_dir) {
-            // Never seen: claim the slot and scan.
-            None => Decision::Scan,
-            Some(entry) => {
-                // "A refresh is in flight" is a marker YOUNGER than the
-                // deadline. Past it the owner is presumed dead (panicked or
-                // wedged in `read_dir`), so its claim no longer justifies waiting.
-                let live_refresh = entry
-                    .refresh_started
-                    .is_some_and(|t| t.elapsed() < deadline);
-                // Serve a snapshot if fresh, OR stale with a live refresh in
-                // flight — queueing behind someone else's I/O is the stall we're
-                // avoiding, and a sub-second-stale view is invisible to a poller.
-                let serve = entry
-                    .snapshot
-                    .as_ref()
-                    .filter(|s| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_TTL || live_refresh)
-                    .map(|s| s.views.clone());
-                // The takeover a dead marker permits is itself capped: past
-                // the max threads already inside `read_dir` for this key,
-                // adding another only burns another HTTP worker.
-                let may_scan = !live_refresh && entry.refreshers < QUEUE_VIEW_MAX_REFRESHERS;
-                match serve {
-                    Some(views) => Decision::Serve(views),
-                    // Stale (or cold) with no live refresher: take the key
-                    // over, unless we are already at the refresher cap.
-                    None if may_scan => Decision::Scan,
-                    // Capped out but we have SOMETHING: never block a warm
-                    // caller — hand back the stale view.
-                    None => match entry.snapshot.as_ref().map(|s| s.views.clone()) {
-                        Some(views) => Decision::Serve(views),
-                        None => Decision::Wait,
-                    },
-                }
-            }
-        };
-        match decision {
-            Decision::Serve(views) => return views,
-            Decision::Scan => {
-                let claimed_at = std::time::Instant::now();
-                let entry = map
-                    .entry(staging_dir.to_string())
-                    .or_insert_with(|| QueueViewCache {
-                        snapshot: None,
-                        refresh_started: None,
-                        refreshers: 0,
-                    });
-                entry.refresh_started = Some(claimed_at);
-                entry.refreshers += 1;
-                break claimed_at;
-            }
-            // Cold key, live scan in flight: wait for its result instead of
-            // launching a duplicate one. The wait RELEASES the map lock, so
-            // every other staging dir and warm reader keeps running.
-            Decision::Wait => {
-                if waited_from.elapsed() >= cold_wait {
-                    // Give up on THIS call rather than start a competing scan:
-                    // scanning anyway consumes an HTTP worker every `cold_wait`
-                    // while wedged, which is how HEALTHCHECK restarts the daemon.
-                    tracing::warn!(
-                        staging_dir = %staging_dir,
-                        waited_ms = waited_from.elapsed().as_millis() as u64,
-                        "queue view still cold after waiting for an in-flight staging scan; \
-                         serving an empty queue view for this request"
-                    );
-                    return QueueViews::default();
-                }
-                let (m, _) = QUEUE_VIEW_REFRESHED
-                    .wait_timeout(map, std::time::Duration::from_millis(50))
-                    .unwrap_or_else(|e| e.into_inner());
-                map = m;
-            }
+        let entry = map.entry(staging_dir.to_string()).or_default();
+        // Past the deadline the newest scan is presumed dead (panicked or wedged in `read_dir`)
+        // and may be taken over, unless that many threads are already inside `read_dir` for this
+        // key: one more only burns another HTTP worker.
+        let live_refresh = entry.scans.last().is_some_and(|t| t.elapsed() < deadline);
+        let may_scan = !live_refresh && entry.scans.len() < QUEUE_VIEW_MAX_REFRESHERS;
+        // Serve a fresh snapshot, and a stale one to whoever may not scan: queueing behind
+        // someone else's I/O is the stall we're avoiding, and a sub-second-stale view is
+        // invisible to a poller.
+        if let Some(s) = &entry.snapshot
+            && (!may_scan || s.computed_at.elapsed() < QUEUE_VIEW_CACHE_TTL)
+        {
+            return s.views.clone();
         }
+        if may_scan {
+            let claimed_at = std::time::Instant::now();
+            entry.scans.push(claimed_at);
+            break claimed_at;
+        }
+        // Cold key with a scan in flight: wait for its result instead of
+        // launching a duplicate one. The wait RELEASES the map lock, so
+        // every other staging dir and warm reader keeps running.
+        if waited_from.elapsed() >= cold_wait {
+            // Give up on THIS call rather than start a competing scan:
+            // scanning anyway consumes an HTTP worker every `cold_wait`
+            // while wedged, which is how HEALTHCHECK restarts the daemon.
+            tracing::warn!(
+                staging_dir = %staging_dir,
+                waited_ms = waited_from.elapsed().as_millis() as u64,
+                "queue view still cold after waiting for an in-flight staging scan; \
+                 serving an empty queue view for this request"
+            );
+            return QueueViews::default();
+        }
+        (map, _) = QUEUE_VIEW_REFRESHED
+            .wait_timeout(map, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
     };
     drop(map);
     // Marker released on EVERY exit from here on, panic included.
@@ -2353,28 +1939,21 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
     };
 
     // Phase 2 — scan with NO lock held.
-    let views = scan_queue_views(staging_dir);
+    #[cfg(test)]
+    queue_scan_probe::enter(staging_dir);
+    let views = queue_views(staging_dir);
 
     // Phase 3 — publish. The single-flight marker is released by
     // `_refresh_guard` as this function returns.
-    let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = locked(&QUEUE_VIEW_CACHE);
     // Opportunistic prune so ever-changing staging paths (or a test suite's
-    // distinct tempdirs) can't grow this map forever. Keep this key, anything
-    // scanning, and any snapshot within RETAIN (not the serve TTL — see const).
-    map.retain(|k, v| {
-        k == staging_dir
-            || v.refreshers > 0
-            || v.snapshot
-                .as_ref()
-                .is_some_and(|s| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_RETAIN)
+    // distinct tempdirs) can't grow this map forever. Keep anything scanning (this key too),
+    // and any snapshot within RETAIN (not the serve TTL — see const).
+    map.retain(|_, v| {
+        let kept = |s: &QueueViewSnapshot| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_RETAIN;
+        !v.scans.is_empty() || v.snapshot.as_ref().is_some_and(kept)
     });
-    let entry = map
-        .entry(staging_dir.to_string())
-        .or_insert_with(|| QueueViewCache {
-            snapshot: None,
-            refresh_started: None,
-            refreshers: 0,
-        });
+    let entry = map.entry(staging_dir.to_string()).or_default();
     // A presumed-dead refresher that comes back to life must not overwrite the
     // fresher snapshot its replacement already published. Anything computed
     // after we started is at least as current as what we hold.
@@ -2388,8 +1967,6 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
             views: views.clone(),
         });
     }
-    drop(map);
-    QUEUE_VIEW_REFRESHED.notify_all();
     views
 }
 
@@ -2410,10 +1987,7 @@ fn get_state_json_with_cards(
     // Snapshot card/job associations under the progress lock; clone per-artifact
     // move bars and serialize after releasing the lock. Recover on poison as
     // MOVE_STATE does—dropping live bars would hide active moves.
-    let move_state = crate::server::mover::MOVE_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let move_state = locked(&crate::server::mover::MOVE_STATE).clone();
     // Mux progress rides on the synthetic `_mux` device key in STATE (a
     // RipState seeded by the mux worker), serialized as part of `state`.
     // There is no separate live MuxState struct.
@@ -2455,10 +2029,7 @@ fn build_queue_views(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usi
 // handle_system_info so both derive from one place. Mutual exclusion comes from state.json
 // itself.
 fn queue_views(staging_dir: &str) -> QueueViews {
-    let active_move_dir = crate::server::mover::ACTIVE_MOVE_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let active_move_dir = locked(&crate::server::mover::ACTIVE_MOVE_DIR).clone();
     // Move queue: staging dirs handed off to the mover (`state == Done`),
     // minus the one actively being moved (shown as live bars, not a queue row).
     let staging_entries = std::fs::read_dir(staging_dir)
@@ -2519,50 +2090,35 @@ fn last_lines(text: &str, n: usize) -> String {
     lines.join("\n")
 }
 
-fn handle_system_info(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
+fn handle_system_info(cfg: &RwLock<Config>) -> Answer {
     // Degrade gracefully on a poisoned lock like every other handler; copy
-    // the two paths out and DROP the read guard before the I/O below, or a
+    // the config out and DROP the read guard before the I/O below, or a
     // held RwLock would block a concurrent cfg.write() (Settings-save).
-    let (staging_dir, syslog_path) = match cfg.read() {
-        Ok(c) => (
-            c.staging_dir.clone(),
-            format!("{}/device_system.log", c.log_dir()),
-        ),
-        Err(_) => {
-            return json_response(
-                request,
-                500,
-                r#"{"ok":false,"error":"config lock poisoned"}"#,
-            );
-        }
-    };
+    let c = cfg.read().map_err(|_| config_poisoned())?.clone();
 
     // Move + Mux queue lists come from the SAME shared builder the live
     // /api/state SSE payload uses, so the System page and live dashboard
     // can never disagree, and the "+N more" math shares one scan snapshot.
-    let (mux_queue, move_queue, mux_full_count, move_full_count) =
-        build_queue_views_cached(&staging_dir);
+    let queues = queue_views_cached(&c.staging_dir);
+    let truncation_count = queues.move_full.saturating_sub(QUEUE_DISPLAY_CAP)
+        + queues.mux_full.saturating_sub(QUEUE_DISPLAY_CAP);
 
     // Mover errors: stuck staging dirs the user needs to act on.
-    let move_errors: Vec<crate::server::mover::MoverError> = crate::server::mover::MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-
-    let truncation_count = move_full_count.saturating_sub(QUEUE_DISPLAY_CAP)
-        + mux_full_count.saturating_sub(QUEUE_DISPLAY_CAP);
-    let mux_errors: Vec<crate::server::muxer::MuxerError> = crate::server::muxer::MUX_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
+    let move_errors: Vec<crate::server::mover::MoverError> =
+        locked(&crate::server::mover::MOVE_ERRORS)
+            .values()
+            .cloned()
+            .collect();
+    let mux_errors: Vec<crate::server::muxer::MuxerError> =
+        locked(&crate::server::muxer::MUX_ERRORS)
+            .values()
+            .cloned()
+            .collect();
 
     // System log: last 50 lines, in file order. Tail from the end with a
     // bounded read rather than slurping the whole file — device_system.log is
     // never rotated and the System page polls this endpoint every few seconds.
+    let syslog_path = format!("{}/device_system.log", c.log_dir());
     let syslog = match tail_file(&syslog_path, SYSLOG_TAIL_BYTES) {
         Ok(text) => last_lines(&text, 50),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -2572,17 +2128,16 @@ fn handle_system_info(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
         }
     };
 
-    let c = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
-    let body = serde_json::json!({
+    answer(serde_json::json!({
         "version_label": crate::server::VERSION_LABEL,
         "libfreemkv": libfreemkv::VERSION_LABEL,
         "mounts": crate::server::health::mounts(),
         "keys": key_status(&c),
         "drives": drive_summary(),
         "log_dir": c.log_dir(),
-        "move_queue": move_queue,
+        "move_queue": queues.move_queue,
         "move_errors": move_errors,
-        "mux_queue": mux_queue,
+        "mux_queue": queues.mux_queue,
         "mux_errors": mux_errors,
         "truncation_count": truncation_count,
         "syslog": syslog,
@@ -2590,9 +2145,7 @@ fn handle_system_info(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
         // reflects reality on load (POST /api/debug flips it).
         "debug_enabled": debug_enabled(),
         "staged_kept": staged_kept_json(),
-    });
-
-    json_response(request, 200, &body.to_string());
+    }))
 }
 
 // The finished remuxes kept on local staging, waiting for the output folder.
@@ -2663,23 +2216,15 @@ fn natural_key(name: &str) -> (&str, u64, &str) {
 }
 
 // POST /api/system/keyserver-test: ask the keyserver whether it answers.
-fn handle_keyserver_test(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
-    let c = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+fn handle_keyserver_test(cfg: &RwLock<Config>) -> Answer {
+    let c = config_of(cfg);
     if c.keyserver_url.trim().is_empty() {
-        return json_response(
-            request,
-            400,
-            r#"{"ok":false,"error":"no keyserver URL is set"}"#,
-        );
+        return Err(bad("no keyserver URL is set"));
     }
     let r = crate::server::keysource::probe_online_reachability(&c);
     let reachable = matches!(r, crate::server::keysource::ServiceReachability::Answered);
     // The test ran either way: `reachable` is its answer, not a request error.
-    json_response(
-        request,
-        200,
-        &serde_json::json!({"reachable": reachable, "result": format!("{r:?}")}).to_string(),
-    );
+    answer(serde_json::json!({"reachable": reachable, "result": format!("{r:?}")}))
 }
 
 // Cap per file in the log bundle, so a runaway log cannot exhaust memory.
@@ -2969,104 +2514,36 @@ mod parse_query_tests;
 // forever. On timeout we 503; write-then-rename keeps the old file intact.
 const SETTINGS_SAVE_DEADLINE_SECS: u64 = 15;
 
-fn handle_webhook_test(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
-    let Ok((request, body)) = read_json_body(request) else {
-        return;
-    };
+fn handle_webhook_test(request: &mut tiny_http::Request, cfg: &RwLock<Config>) -> Answer {
+    let refuse = |error: &str| (400, serde_json::json!({ "error": error }).to_string());
+    let body = read_body_capped(request)?;
     let hook = serde_json::from_str::<serde_json::Value>(&body)
         .ok()
-        .and_then(|v| WebhookEntry::parse(0, &v).ok());
-    let Some(hook) = hook else {
-        return json_response(
-            request,
-            400,
-            r#"{"error":"Invalid webhook URL or API key"}"#,
-        );
-    };
-    let existing = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .webhook_urls
-        .clone();
-    let hooks = resolve_webhook_entries(&[hook], &existing);
-    let Ok(hooks) = hooks else {
-        return json_response(
-            request,
-            400,
-            r#"{"error":"Re-enter the webhook URL and API key"}"#,
-        );
-    };
-    let Some(hook) = hooks.first() else {
-        return json_response(request, 400, r#"{"error":"Enter a webhook URL"}"#);
-    };
-    match crate::server::webhook::test(hook) {
-        Ok(status) => json_response(
-            request,
-            200,
-            &serde_json::json!({"ok":true,"status":status}).to_string(),
-        ),
-        Err(error) => json_response(
-            request,
-            400,
-            &serde_json::json!({"error":error}).to_string(),
-        ),
-    }
+        .and_then(|v| WebhookEntry::parse(0, &v).ok())
+        .ok_or_else(|| refuse("Invalid webhook URL or API key"))?;
+    let hooks = resolve_webhook_entries(&[hook], &config_of(cfg).webhook_urls)
+        .map_err(|_| refuse("Re-enter the webhook URL and API key"))?;
+    let hook = hooks.first().ok_or_else(|| refuse("Enter a webhook URL"))?;
+    let status = crate::server::webhook::test(hook).map_err(|error| refuse(&error))?;
+    answer(serde_json::json!({"ok": true, "status": status}))
 }
 
-fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
-    let (request, body) = match read_json_body(request) {
-        Ok(rb) => rb,
-        Err(()) => return,
-    };
-    let patch: serde_json::Value = match serde_json::from_str(&body) {
-        Ok(v) => v,
-        Err(_) => {
-            json_response(request, 400, r#"{"ok":false,"error":"invalid json"}"#);
-            return;
-        }
-    };
+fn handle_settings_post(request: &mut tiny_http::Request, cfg: &Arc<RwLock<Config>>) -> Answer {
+    let patch = json_body(request)?;
 
     // Validate the whole patch against the schema BEFORE taking the write
     // guard: URL checks resolve DNS, and a refused field must leave nothing
     // half-applied.
-    let current = match cfg.read() {
-        Ok(c) => c.clone(),
-        Err(_) => {
-            return json_response(
-                request,
-                500,
-                r#"{"ok":false,"error":"config lock poisoned"}"#,
-            );
-        }
-    };
-    let parsed = match crate::server::settings_schema::parse_patch(&patch, &current) {
-        Ok(p) => p,
-        Err(e) => {
-            return json_response(
-                request,
-                400,
-                &serde_json::json!({"ok": false, "error": e}).to_string(),
-            );
-        }
-    };
+    let current = cfg.read().map_err(|_| config_poisoned())?.clone();
+    let parsed = crate::server::settings_schema::parse_patch(&patch, &current).map_err(bad)?;
 
-    // Mutate inside the write guard, then snapshot+drop it BEFORE the save
-    // (fs I/O can hang on NFS). `save_gen` is taken under the guard so save
-    // order follows mutation order.
-    // `current` is what a failed save puts back, so it is taken under the guard too.
+    // Mutate inside the write guard, then snapshot+drop it BEFORE the save (fs I/O can hang on
+    // NFS). `save_gen` is taken under the guard so save order follows mutation order, and so is
+    // `current`, which a failed save puts back.
     let save_gen: u64;
     let current: Config;
     let snapshot: Config = {
-        let mut c = match cfg.write() {
-            Ok(c) => c,
-            Err(_) => {
-                return json_response(
-                    request,
-                    500,
-                    r#"{"ok":false,"error":"config lock poisoned"}"#,
-                );
-            }
-        };
+        let mut c = cfg.write().map_err(|_| config_poisoned())?;
         current = c.clone();
         crate::server::settings_schema::apply(&mut c, &parsed);
         save_gen = config::next_save_generation();
@@ -3094,24 +2571,17 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
 
     // Queue on the coalescing writer and await it with a deadline: a hung
     // write (NFS) parks only that writer, and later saves supersede it.
-    let rx = match config::save_coalesced(snapshot, save_gen) {
-        Ok(rx) => rx,
-        Err(e) => {
-            tracing::error!(
-                target: "web",
-                error = %e,
-                "failed to spawn settings-save thread; on-disk settings.json unchanged"
-            );
-            roll_back();
-            return json_response(
-                request,
-                500,
-                r#"{"ok":false,"error":"settings save failed: could not spawn save thread"}"#,
-            );
-        }
-    };
+    let rx = config::save_coalesced(snapshot, save_gen).map_err(|e| {
+        tracing::error!(
+            target: "web",
+            error = %e,
+            "failed to spawn settings-save thread; on-disk settings.json unchanged"
+        );
+        roll_back();
+        fail(500, "settings save failed: could not spawn save thread")
+    })?;
     match rx.recv_timeout(std::time::Duration::from_secs(SETTINGS_SAVE_DEADLINE_SECS)) {
-        Ok(Ok(())) => json_response(request, 200, r#"{"ok":true}"#),
+        Ok(Ok(())) => done(),
         Ok(Err(e)) => {
             tracing::error!(
                 target: "web",
@@ -3119,15 +2589,10 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
                 "settings save failed; on-disk settings.json unchanged"
             );
             roll_back();
-            json_response(
-                request,
+            Err(fail(
                 500,
-                &serde_json::json!({
-                    "ok": false,
-                    "error": format!("settings.json could not be written ({e}); nothing was changed")
-                })
-                .to_string(),
-            )
+                format!("settings.json could not be written ({e}); nothing was changed"),
+            ))
         }
         Err(_) => {
             tracing::error!(
@@ -3136,11 +2601,10 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
                  in-memory config updated, on-disk result unknown (written only \
                  if storage recovers before autorip restarts)"
             );
-            json_response(
-                request,
+            Err(fail(
                 503,
-                r#"{"ok":false,"error":"settings save timed out; on-disk result unknown, it is written only if storage recovers before autorip restarts"}"#,
-            )
+                "settings save timed out; on-disk result unknown, it is written only if storage recovers before autorip restarts",
+            ))
         }
     }
 }
@@ -3162,26 +2626,29 @@ fn roll_back_settings(
 
 // POST /api/system/reboot: drain, then relaunch (see daemon::run). Refused (409) where
 // nothing would start the daemon again after it exits, and (429) too soon after the last.
-fn handle_reboot(request: tiny_http::Request) {
+fn handle_reboot() -> Answer {
+    use crate::strings::get_or;
     if !relaunch_supported() {
-        let error = crate::strings::get_or(
-            "server.reboot.no_supervisor",
-            "Reboot is unavailable: no service manager will start this server again after it stops. Restart it yourself instead.",
-        );
-        let body = serde_json::json!({ "ok": false, "error": error });
-        return json_response(request, 409, &body.to_string());
+        return Err(fail(
+            409,
+            get_or(
+                "server.reboot.no_supervisor",
+                "Reboot is unavailable: no service manager will start this server again after it stops. Restart it yourself instead.",
+            ),
+        ));
     }
     if !claim_reboot(std::time::Instant::now()) {
-        let error = crate::strings::get_or(
-            "server.reboot.too_soon",
-            "Reboot is unavailable for a minute after the server starts or after the last reboot request. Try again shortly.",
-        );
-        let body = serde_json::json!({ "ok": false, "error": error });
-        return json_response(request, 429, &body.to_string());
+        return Err(fail(
+            429,
+            get_or(
+                "server.reboot.too_soon",
+                "Reboot is unavailable for a minute after the server starts or after the last reboot request. Try again shortly.",
+            ),
+        ));
     }
     crate::server::REBOOT.store(true, Ordering::Release);
     crate::server::SHUTDOWN.store(true, Ordering::Release);
-    let message = crate::strings::get_or(
+    let message = get_or(
         "server.reboot.restarting",
         "Restarting: running work stops at its next safe point, then the server restarts.",
     );
@@ -3191,7 +2658,7 @@ fn handle_reboot(request: tiny_http::Request) {
         "boot": BOOT_ID.as_str(),
         "message": message,
     });
-    json_response(request, 202, &body.to_string());
+    Ok((202, body.to_string()))
 }
 
 /// The least time between reboots, and after a start: the routes have no authentication
@@ -3205,7 +2672,7 @@ static LAST_REBOOT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mu
 
 // Take the reboot slot at `now`, unless a start or the last request is too recent.
 fn claim_reboot(now: std::time::Instant) -> bool {
-    let mut last = LAST_REBOOT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = locked(&LAST_REBOOT);
     if !reboot_allowed(now, STARTED.get().copied(), *last) {
         return false;
     }
@@ -3599,50 +3066,55 @@ fn sse_session<W: std::io::Write>(
 #[path = "web_lifecycle_tests.rs"]
 mod lifecycle_tests;
 
-fn handle_scan(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
-    if !ripper::device_known(device) {
-        return json_response(request, 404, UNKNOWN_DEVICE_BODY);
-    }
+fn handle_scan(cfg: &Arc<RwLock<Config>>, device: &str) -> Answer {
+    known(device)?;
     // Check-and-claim: `try_claim_active_checked` reads thread liveness
     // FIRST outside the STATE lock, then folds status-check+set into a
     // single STATE lock, closing the TOCTOU of two concurrent scan POSTs.
-    let Some(claim_gen) = ripper::try_claim_active_checked(device, false) else {
-        json_response(request, 409, r#"{"ok":false,"error":"busy"}"#);
-        return;
-    };
+    let claim_gen =
+        ripper::try_claim_active_checked(device, false).ok_or_else(|| fail(409, "busy"))?;
 
     ripper::release_stopped_disc(device);
-    let dev = device.to_string();
-    let dev_path = device_path(device);
-    let cfg = Arc::clone(cfg);
     ripper::update_state(
-        &dev,
+        device,
         ripper::RipState {
-            device: dev.clone(),
+            device: device.to_string(),
             status: "scanning".to_string(),
             disc_present: true,
             ..Default::default()
         },
     );
-    let dev_for_register = dev.clone();
-    // Stop finds the scan through this, as it does a rip: without it, it could only wait.
-    ripper::register_halt(&dev_for_register, libfreemkv::Halt::new());
-    if let Err(e) = ripper::spawn_rip_thread(&dev_for_register, "scan", move || {
-        // Catch the panic, as the rip spawn site and poll loop do — without
-        // it a panic in `scan_disc` leaves the claim standing forever
-        // (`status="scanning"`, every route 409ing until restart).
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ripper::scan_disc(&cfg, &dev, &dev_path);
-        }))
-        .is_err()
-        {
-            crate::server::log::device_log(&dev, "Scan thread panicked");
+    let cfg = Arc::clone(cfg);
+    start_worker(device, "scan", claim_gen, move |dev, dev_path| {
+        ripper::scan_disc(&cfg, dev, dev_path);
+    })
+}
+
+// Run `work(device, device path)` in the device's worker thread, as the owner of its claim.
+fn start_worker(
+    device: &str,
+    role: &'static str,
+    claim_gen: u64,
+    work: impl FnOnce(&str, &str) + Send + 'static,
+) -> Answer {
+    let dev = device.to_string();
+    // Stop finds a scan through this, as it does a rip: without it, it could only wait.
+    ripper::register_halt(device, libfreemkv::Halt::new());
+    if let Err(e) = ripper::spawn_rip_thread(device, role, move || {
+        // Catch the panic, as the poll loop does — without it a panic leaves
+        // the claim standing forever (`status="scanning"`, every route
+        // 409ing until restart).
+        let run = || work(&dev, &device_path(&dev));
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+            let scan = role == "scan";
+            let worker = if scan { "Scan" } else { "Rip" };
+            crate::server::log::device_log(&dev, &format!("{worker} thread panicked"));
             ripper::update_state(
                 &dev,
                 ripper::RipState {
                     device: dev.clone(),
                     status: "error".to_string(),
-                    disc_present: true,
+                    disc_present: scan,
                     last_error: "Internal error (panic)".to_string(),
                     ..Default::default()
                 },
@@ -3650,75 +3122,32 @@ fn handle_scan(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &
         }
         ripper::unregister_halt(&dev);
     }) {
-        tracing::error!(device = %dev_for_register, error = %e, "failed to spawn scan thread");
+        tracing::error!(device = %device, error = %e, "failed to spawn {role} thread");
         // Roll the device state back to idle so a failed spawn doesn't wedge
         // the busy-check forever. Shared helper so poll loop + handlers can't drift.
-        ripper::rollback_failed_spawn(&dev_for_register, claim_gen);
-        json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"thread spawn failed"}"#,
-        );
-        return;
+        ripper::rollback_failed_spawn(device, claim_gen);
+        return Err(fail(500, "thread spawn failed"));
     }
-    json_response(request, 200, r#"{"ok":true}"#);
+    done()
 }
 
 // POST /api/rip/{device}[?resume=yes|no] — the ONLY path that starts disk
 // work. resume=yes re-muxes an existing staging ISO (404 if none); resume=no
 // wipes staging first; no param does a fresh sweep+mux, keeping any staging dir.
-fn handle_rip(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str, query: &str) {
-    if !ripper::device_known(device) {
-        return json_response(request, 404, UNKNOWN_DEVICE_BODY);
-    }
+fn handle_rip(cfg: &Arc<RwLock<Config>>, device: &str, query: &str) -> Answer {
+    known(device)?;
     let resume_mode = parse_resume_param(query);
 
     // Check-and-claim — see `handle_scan` for the ordering. Closes the TOCTOU
     // of two concurrent rip POSTs. Also marks the device "scanning": resume
     // is decided by the worker itself, keeping scan logic in one place.
-    let Some(claim_gen) = ripper::try_claim_active_checked(device, false) else {
-        json_response(request, 409, r#"{"ok":false,"error":"already ripping"}"#);
-        return;
-    };
+    let claim_gen = ripper::try_claim_active_checked(device, false)
+        .ok_or_else(|| fail(409, "already ripping"))?;
     ripper::release_stopped_disc(device);
-    let dev = device.to_string();
-    let dev_path = device_path(device);
     let cfg = Arc::clone(cfg);
-
-    let dev_for_register = dev.clone();
-    ripper::register_halt(&dev_for_register, libfreemkv::Halt::new());
-    if let Err(e) = ripper::spawn_rip_thread(&dev_for_register, "rip", move || {
-        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            ripper::handle_rip_request(&cfg, &dev, &dev_path, resume_mode);
-        }))
-        .is_err()
-        {
-            crate::server::log::device_log(&dev, "Rip thread panicked");
-            ripper::update_state(
-                &dev,
-                ripper::RipState {
-                    device: dev.clone(),
-                    status: "error".to_string(),
-                    last_error: "Internal error (panic)".to_string(),
-                    ..Default::default()
-                },
-            );
-        }
-        ripper::unregister_halt(&dev);
-    }) {
-        tracing::error!(device = %dev_for_register, error = %e, "failed to spawn rip thread");
-        // Roll the device state back to idle so a failed spawn doesn't wedge
-        // the busy-check forever. Shared helper so poll loop + handlers can't drift.
-        ripper::rollback_failed_spawn(&dev_for_register, claim_gen);
-        json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"thread spawn failed"}"#,
-        );
-        return;
-    }
-
-    json_response(request, 200, r#"{"ok":true}"#);
+    start_worker(device, "rip", claim_gen, move |dev, dev_path| {
+        ripper::handle_rip_request(&cfg, dev, dev_path, resume_mode);
+    })
 }
 
 // Entry verdict for handle_accept_loss's ownership gates, factored out so
@@ -3767,54 +3196,22 @@ fn accept_loss_entry_verdict(dir_exists: bool, is_muxing: bool) -> AcceptLossEnt
 // POST /api/accept-loss/{device}: accept a recorded over-threshold loss and
 // deliver the existing rip. `staging::accept_loss` hands it to the mux worker or the mover;
 // nothing is read from the drive, so its tile is free again at once.
-fn handle_accept_loss(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
+fn handle_accept_loss(cfg: &RwLock<Config>, device: &str) -> Answer {
     // The scan's staging job, never the title: a boxset sibling shares it.
-    let staging = {
-        let c = match cfg.read() {
-            Ok(c) => c,
-            Err(e) => e.into_inner(),
-        };
-        match ripper::staging_job_for_device(device) {
-            Some(job) => c.staging_device_dir(&job),
-            None => {
-                drop(c);
-                json_response(
-                    request,
-                    404,
-                    r#"{"ok":false,"error":"no disc state for device"}"#,
-                );
-                return;
-            }
-        }
-    };
+    let job = ripper::staging_job_for_device(device)
+        .ok_or_else(|| fail(404, "no disc state for device"))?;
+    let staging = config_of(cfg).staging_device_dir(&job);
     let dir = std::path::Path::new(&staging);
     // Ownership gates factored into pure accept_loss_entry_verdict above;
     // refusing on .muxing avoids clobbering a just-written quarantine, since
     // this handler isn't otherwise serialized against the mux worker's RMWs.
     match accept_loss_entry_for(dir) {
         AcceptLossEntry::StagingUnreadable => {
-            json_response(
-                request,
-                503,
-                r#"{"ok":false,"error":"staging dir unreadable; retry"}"#,
-            );
-            return;
+            return Err(fail(503, "staging dir unreadable; retry"));
         }
-        AcceptLossEntry::NoStagingDir => {
-            json_response(
-                request,
-                404,
-                r#"{"ok":false,"error":"no staging dir to accept"}"#,
-            );
-            return;
-        }
+        AcceptLossEntry::NoStagingDir => return Err(fail(404, "no staging dir to accept")),
         AcceptLossEntry::MuxInProgress => {
-            json_response(
-                request,
-                409,
-                r#"{"ok":false,"error":"mux in progress; retry after it finishes"}"#,
-            );
-            return;
+            return Err(fail(409, "mux in progress; retry after it finishes"));
         }
         AcceptLossEntry::Proceed => {}
     }
@@ -3822,20 +3219,18 @@ fn handle_accept_loss(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, de
     // must leave the staging dir untouched, or the next legitimate rip
     // would silently mux a loss that was never actually accepted.
     if ripper::try_claim_active_checked(device, false).is_none() {
-        json_response(request, 409, r#"{"ok":false,"error":"already ripping"}"#);
-        return;
+        return Err(fail(409, "already ripping"));
     }
     let accepted = ripper::staging::accept_loss(dir);
     ripper::stand_down_idle(device, accepted.is_err());
     match accepted {
         Ok(()) => {
             crate::server::log::device_log(device, "Loss accepted — delivering the staged rip.");
-            json_response(request, 200, r#"{"ok":true}"#);
+            done()
         }
         Err(e) => {
             crate::server::log::device_log(device, &format!("Accept-damage failed: {e}."));
-            let body = serde_json::json!({ "ok": false, "error": e.to_string() });
-            json_response(request, 500, &body.to_string());
+            Err(fail(500, e.to_string()))
         }
     }
 }
@@ -3939,118 +3334,65 @@ fn keydb_too_large_body() -> String {
     )
 }
 
-fn handle_update_keydb(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
+fn handle_update_keydb(cfg: &RwLock<Config>) -> Answer {
     // Serialize: only one keydb download may be in flight at a time. Each one
     // buffers the whole file into memory, so concurrent unauthenticated calls
     // could allocate many large buffers at once. A second caller gets 429.
-    static KEYDB_UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-    if KEYDB_UPDATE_IN_FLIGHT
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return json_response(
-            request,
-            429,
-            r#"{"ok":false,"error":"A KEYDB update is already in progress."}"#,
-        );
-    }
-    // Release the in-flight flag on every exit path.
-    struct InFlightGuard;
-    impl Drop for InFlightGuard {
-        fn drop(&mut self) {
-            KEYDB_UPDATE_IN_FLIGHT.store(false, Ordering::Release);
-        }
-    }
-    let _in_flight = InFlightGuard;
+    static KEYDB_UPDATES: AtomicUsize = AtomicUsize::new(0);
+    let _in_flight = ConnGuard::try_acquire(&KEYDB_UPDATES, 1)
+        .ok_or_else(|| fail(429, "A KEYDB update is already in progress."))?;
 
-    let keydb_url = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .keydb_url
-        .clone();
+    let keydb_url = config_of(cfg).keydb_url;
     if keydb_url.is_empty() {
-        json_response(
-            request,
-            400,
-            r#"{"ok":false,"error":"No KEYDB URL configured. Set it in Settings."}"#,
-        );
-        return;
+        return Err(bad("No KEYDB URL configured. Set it in Settings."));
     }
 
     use crate::server::keysource::KeydbError;
     match crate::server::keysource::refresh_keydb(cfg, &keydb_url, KEYDB_FETCH_TIMEOUT) {
-        Ok(result) => {
-            let body = serde_json::json!({
-                "ok": true,
-                "entries": result.entries,
-                "bytes": result.bytes,
-            });
-            json_response(request, 200, &body.to_string());
-        }
-        Err(KeydbError::UrlRejected(e)) => {
-            let msg = serde_json::json!({
-                "ok": false,
-                "error": format!("KEYDB URL rejected: {e}")
-            })
-            .to_string();
-            json_response(request, 400, &msg);
-        }
-        Err(KeydbError::Status(code)) => {
-            let msg = format!(
-                r#"{{"ok":false,"error":"Server returned HTTP {}. Check the URL in Settings."}}"#,
-                code
-            );
-            json_response(request, 502, &msg);
-        }
-        // The configured origin is never echoed to the client; the log has the detail.
-        Err(KeydbError::Connect(_)) => json_response(
-            request,
-            502,
-            r#"{"ok":false,"error":"Could not connect to the configured KEYDB server. Check the URL in Settings."}"#,
-        ),
-        Err(KeydbError::Read) => json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"Failed to read response body."}"#,
-        ),
-        Err(KeydbError::TooLarge) => json_response(request, 413, &keydb_too_large_body()),
-        // A write failure is an environment problem (disk full, permissions on the keys dir),
-        // not invalid content; say which so the operator fixes the right thing.
-        Err(e) if e.is_write_failure() => json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"Failed to save KEYDB to disk (check space/permissions)"}"#,
-        ),
-        Err(_) => json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"Downloaded file is not a valid KEYDB. Check the URL."}"#,
-        ),
+        Ok(result) => answer(serde_json::json!({
+            "ok": true,
+            "entries": result.entries,
+            "bytes": result.bytes,
+        })),
+        Err(e) => Err(match e {
+            KeydbError::UrlRejected(e) => bad(format!("KEYDB URL rejected: {e}")),
+            KeydbError::Status(code) => fail(
+                502,
+                format!("Server returned HTTP {code}. Check the URL in Settings."),
+            ),
+            // The configured origin is never echoed to the client; the log has the detail.
+            KeydbError::Connect(_) => fail(
+                502,
+                "Could not connect to the configured KEYDB server. Check the URL in Settings.",
+            ),
+            KeydbError::Read => fail(500, "Failed to read response body."),
+            KeydbError::TooLarge => (413, keydb_too_large_body()),
+            // A write failure is an environment problem (disk full, permissions on the keys dir),
+            // not invalid content; say which so the operator fixes the right thing.
+            e if e.is_write_failure() => fail(
+                500,
+                "Failed to save KEYDB to disk (check space/permissions)",
+            ),
+            _ => fail(500, "Downloaded file is not a valid KEYDB. Check the URL."),
+        }),
     }
 }
 
-fn handle_eject(request: tiny_http::Request, device: &str) {
-    if !ripper::device_known(device) {
-        return json_response(request, 404, UNKNOWN_DEVICE_BODY);
-    }
+fn handle_eject(device: &str) -> Answer {
+    known(device)?;
     // Gate on rip status (BU40N is slot-loading; eject mid-rip is
     // irreversible), enforced server-side since POST is unauthenticated.
     // Claim first, closing the busy-check/eject TOCTOU via one STATE lock.
     if ripper::try_claim_active_checked(device, false).is_none() {
-        return json_response(
-            request,
-            409,
-            r#"{"ok":false,"error":"drive busy; stop the rip before ejecting"}"#,
-        );
+        return Err(fail(409, "drive busy; stop the rip before ejecting"));
     }
-    let device_path = device_path(device);
-    let (status, body) = eject_outcome(device, ripper::operator_eject(&device_path));
-    json_response(request, status, &body);
+    let ejected = ripper::operator_eject(&device_path(device));
+    Ok(eject_outcome(device, ejected))
 }
 
 // Record the Eject and answer for it. The claim is released either way; a drive that did
 // not take the eject still holds its disc, and the answer carries the error's own code.
-fn eject_outcome(device: &str, result: Result<(), libfreemkv::Error>) -> (u16, String) {
+fn eject_outcome(device: &str, result: Result<(), libfreemkv::Error>) -> Reply {
     ripper::update_state(
         device,
         ripper::RipState {
@@ -4062,10 +3404,7 @@ fn eject_outcome(device: &str, result: Result<(), libfreemkv::Error>) -> (u16, S
     );
     match result {
         Ok(()) => (200, r#"{"ok":true}"#.to_string()),
-        Err(e) => (
-            409,
-            serde_json::json!({ "ok": false, "error": ripper::catalog_message(&e) }).to_string(),
-        ),
+        Err(e) => fail(409, ripper::catalog_message(&e)),
     }
 }
 
@@ -4085,42 +3424,29 @@ fn prepare_stop(device: &str) -> Option<u64> {
 // Stop the mux worker's image, or the one `path=` names, running or queued. Nothing here has a
 // drive: there is no rip thread to join, no cooldown and no row to reset (the worker removes its
 // own).
-fn handle_stop_mux(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, url: &str) {
+fn handle_stop_mux(cfg: &RwLock<Config>, url: &str) -> Answer {
     use crate::server::muxer::MuxStop;
-    let query = url.split_once('?').map(|x| x.1).unwrap_or("");
-    let image = query
-        .split('&')
-        .find_map(|kv| kv.strip_prefix("path="))
-        .map(|dir| std::path::PathBuf::from(percent_decode(dir)));
-    let staging_dir = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .staging_dir
-        .clone();
+    let image = path_param(url).map(std::path::PathBuf::from);
     let stop = crate::server::muxer::stop_mux(
-        std::path::Path::new(&staging_dir),
+        std::path::Path::new(&staging_dir(cfg)),
         image.as_deref(),
         std::time::Duration::from_secs(60),
     );
-    let (status, body) = match stop {
-        MuxStop::Stopped => (200, r#"{"ok":true,"stopped":true}"#),
-        MuxStop::Ended => (200, r#"{"ok":true,"stopped":false}"#),
-        MuxStop::NothingToStop => (
-            409,
-            r#"{"ok":false,"error":"no such mux is running or waiting"}"#,
-        ),
+    match stop {
+        MuxStop::Stopped => Ok((200, r#"{"ok":true,"stopped":true}"#.into())),
+        MuxStop::Ended => Ok((200, r#"{"ok":true,"stopped":false}"#.into())),
+        MuxStop::NothingToStop => Err(fail(409, "no such mux is running or waiting")),
         MuxStop::StillRunning => {
             tracing::error!("the mux worker did not stop within 60s; it ends when it can");
-            (
+            Err(fail(
                 200,
-                r#"{"ok":false,"error":"stop timed out: the mux is still running and stops when it can"}"#,
-            )
+                "stop timed out: the mux is still running and stops when it can",
+            ))
         }
-    };
-    json_response(request, status, body);
+    }
 }
 
-fn handle_stop(request: tiny_http::Request, device: &str) {
+fn handle_stop(device: &str) -> Answer {
     // Stop drains the rip thread and preserves partial staging. Work claimed
     // after `entry_gen` is new work and remains untouched. Arm cooldown before
     // the up-to-60s drain to prevent poll-loop redispatch, then refresh it.
@@ -4147,15 +3473,14 @@ fn handle_stop(request: tiny_http::Request, device: &str) {
 
     let report = stop_report(drained);
     if !apply_stop_to_state(device, entry_gen, &report) {
-        json_response(request, 404, r#"{"ok":false,"error":"drive not found"}"#);
-        return;
+        return Err(fail(404, "drive not found"));
     }
     // An undrained worker still owns the drive; release only what Stop actually ended.
     if drained {
         ripper::release_stopped_drive(device, entry_gen);
     }
     ripper::set_stop_cooldown(device);
-    json_response(request, 200, report.body);
+    Ok((200, report.body.to_string()))
 }
 
 // Publish a Stop's outcome on the device's row. Returns whether the device
@@ -4247,23 +3572,15 @@ pub(crate) fn percent_decode(s: &str) -> String {
 }
 
 /// Toggle debug logging on/off at runtime. POST body can be empty or contain {"enabled":true/false}.
-fn handle_debug_toggle(request: tiny_http::Request) {
-    let (request, body) = match read_json_body(request) {
-        Ok(rb) => rb,
-        Err(()) => return,
-    };
-
+fn handle_debug_toggle(request: &mut tiny_http::Request) -> Answer {
     // `{"enabled": <bool>}` sets the level; any other body (missing,
     // non-bool, or invalid JSON) defaults to OFF — a malformed/empty POST
     // must not silently turn on verbose debug logging.
-    let enabled = match serde_json::from_str::<serde_json::Value>(&body) {
-        Ok(v) => v.get("enabled").and_then(|b| b.as_bool()).unwrap_or(false),
-        Err(_) => false,
-    };
+    let body: serde_json::Value =
+        serde_json::from_str(&read_body_capped(request)?).unwrap_or_default();
+    let enabled = body["enabled"].as_bool().unwrap_or(false);
 
-    *DEBUG_ENABLED
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+    DEBUG_ENABLED.store(enabled, Ordering::Relaxed);
 
     // Swap the EnvFilter so libfreemkv's `tracing::debug!` events actually
     // surface in docker logs while debug is on — without this the toggle only
@@ -4271,14 +3588,9 @@ fn handle_debug_toggle(request: tiny_http::Request) {
     let filter_swapped = crate::server::observe::set_debug(enabled);
 
     tracing::info!(enabled, filter_swapped, "debug logging toggled");
-    json_response(
-        request,
-        200,
-        &serde_json::json!({
-            "ok": true,
-            "enabled": enabled,
-            "filter_swapped": filter_swapped,
-        })
-        .to_string(),
-    );
+    answer(serde_json::json!({
+        "ok": true,
+        "enabled": enabled,
+        "filter_swapped": filter_swapped,
+    }))
 }

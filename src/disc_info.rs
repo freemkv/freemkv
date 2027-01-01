@@ -6,8 +6,8 @@ use crate::strings;
 use crate::unlocker::matched_unlocker;
 use libfreemkv::disc::{BdRegion, DiscRegion};
 use libfreemkv::{
-    AudioStream, Codec, ColorSpace, Disc, HdrFormat, LabelPurpose, LabelQualifier, ScanOptions,
-    Stream, SubtitleStream, VideoStream,
+    AudioStream, Codec, ColorSpace, Disc, HdrFormat, LabelQualifier, ScanOptions, Stream,
+    SubtitleStream, VideoStream,
 };
 
 // Strip control/escape chars from untrusted on-disc metadata (title, volume
@@ -118,14 +118,21 @@ pub(crate) fn reject_unknown_option(opt: &str) -> ! {
     crate::cli_entry::exit(1);
 }
 
-pub(crate) fn run(device: Option<&str>, args: &[String]) {
-    let flags = match parse_info_flags(args) {
-        InfoParse::Ok(f) => f,
+/// The flags of an `info` command; `None` once `--help` has been answered. An unknown one exits.
+pub(crate) fn info_flags(args: &[String]) -> Option<Box<InfoFlags>> {
+    match parse_info_flags(args) {
+        InfoParse::Ok(f) => Some(f),
         InfoParse::Help => {
             println!("{}", strings::get("disc.usage"));
-            return;
+            None
         }
         InfoParse::Unknown(opt) => reject_unknown_option(&opt),
+    }
+}
+
+pub(crate) fn run(device: Option<&str>, args: &[String]) {
+    let Some(flags) = info_flags(args) else {
+        return;
     };
     let InfoFlags {
         quiet,
@@ -412,80 +419,33 @@ fn title_lines(disc: &Disc, full: bool, verbose: bool, basic: bool) -> Vec<Strin
             continue;
         }
 
-        // Video
-        let videos: Vec<&VideoStream> = title
-            .streams
-            .iter()
-            .filter_map(|s| {
-                if let Stream::Video(v) = s {
-                    Some(v)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !videos.is_empty() {
-            lines.push(String::new());
-            let label = strings::get("disc.video");
-            for (vi, v) in videos.iter().enumerate() {
-                let line = format_video(v, verbose);
-                if vi == 0 {
-                    lines.push(format!("{}{}", label_prefix(&label, indent), line));
-                } else {
-                    lines.push(format!("{:indent$}{}", "", line, indent = indent));
-                }
-            }
-        }
-
-        // Audio
-        let audios: Vec<&AudioStream> = title
-            .streams
-            .iter()
-            .filter_map(|s| {
-                if let Stream::Audio(a) = s {
-                    Some(a)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !audios.is_empty() {
-            lines.push(String::new());
-            let label = strings::get("disc.audio");
-            for (ai, a) in audios.iter().enumerate() {
-                let line = format!("{}. {}", ai + 1, format_audio(a, verbose));
-                if ai == 0 {
-                    lines.push(format!("{}{}", label_prefix(&label, indent), line));
-                } else {
-                    lines.push(format!("{:indent$}{}", "", line, indent = indent));
-                }
-            }
-        }
-
-        // Subtitles
-        let subs: Vec<&SubtitleStream> = title
-            .streams
-            .iter()
-            .filter_map(|s| {
-                if let Stream::Subtitle(sub) = s {
-                    Some(sub)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if !subs.is_empty() {
-            lines.push(String::new());
-            let label = strings::get("disc.subtitle");
-            for (si, s) in subs.iter().enumerate() {
-                let line = format!("{}. {}", si + 1, format_subtitle(s, verbose));
-                if si == 0 {
-                    lines.push(format!("{}{}", label_prefix(&label, indent), line));
-                } else {
-                    lines.push(format!("{:indent$}{}", "", line, indent = indent));
-                }
-            }
-        }
+        let streams = title.streams.iter();
+        let videos = streams.clone().filter_map(|s| match s {
+            Stream::Video(v) => Some(format_video(v, verbose)),
+            _ => None,
+        });
+        let audios = streams.clone().filter_map(|s| match s {
+            Stream::Audio(a) => Some(format_audio(a, verbose)),
+            _ => None,
+        });
+        let subtitles = streams.filter_map(|s| match s {
+            Stream::Subtitle(s) => Some(format_subtitle(s, verbose)),
+            _ => None,
+        });
+        let numbered = |(i, row): (usize, String)| format!("{}. {row}", i + 1);
+        push_group(&mut lines, "disc.video", indent, videos);
+        push_group(
+            &mut lines,
+            "disc.audio",
+            indent,
+            audios.enumerate().map(numbered),
+        );
+        push_group(
+            &mut lines,
+            "disc.subtitle",
+            indent,
+            subtitles.enumerate().map(numbered),
+        );
 
         lines.push(String::new());
     }
@@ -499,6 +459,26 @@ fn title_lines(disc: &Disc, full: bool, verbose: bool, basic: bool) -> Vec<Strin
     }
 
     lines
+}
+
+// The rows of one kind of stream under its label, after a blank line; nothing without any.
+fn push_group(
+    lines: &mut Vec<String>,
+    label: &str,
+    indent: usize,
+    rows: impl Iterator<Item = String>,
+) {
+    for (i, row) in rows.enumerate() {
+        if i == 0 {
+            lines.push(String::new());
+            lines.push(format!(
+                "{}{row}",
+                label_prefix(&strings::get(label), indent)
+            ));
+        } else {
+            lines.push(format!("{:indent$}{row}", ""));
+        }
+    }
 }
 
 // Column where a stream's value starts: 6-space lead + label + colon + gap.
@@ -524,7 +504,7 @@ fn format_video(v: &VideoStream, verbose: bool) -> String {
         parts.push(format!("{}fps", v.frame_rate));
     }
     if v.hdr != HdrFormat::Sdr {
-        parts.push(hdr_name(v.hdr).to_string());
+        parts.push(v.hdr.name().to_string());
     }
     if v.color_space == ColorSpace::Bt2020 {
         parts.push("BT.2020".into());
@@ -550,18 +530,7 @@ fn format_audio(a: &AudioStream, verbose: bool) -> String {
         s.push_str(&format!(" {} [PID 0x{:04X}]", a.sample_rate, a.pid));
     }
 
-    // Combine label (codec/variant info from the library) with locale-rendered
-    // purpose / secondary tags. Library guarantees no English in `label`.
-    let mut tags: Vec<String> = Vec::new();
-    if let Some(key) = purpose_key(a.purpose) {
-        tags.push(strings::get(key));
-    }
-    if a.secondary {
-        tags.push(strings::get("stream.secondary"));
-    }
-    if !a.label.is_empty() {
-        tags.push(sanitize(&a.label));
-    }
+    let tags = strings::audio_tags(a);
     if !tags.is_empty() {
         s.push_str(&format!(" ({})", tags.join(", ")));
     }
@@ -632,30 +601,22 @@ fn encryption_label(disc: &Disc) -> Option<EncLabel> {
 fn region_name(region: &DiscRegion) -> String {
     match region {
         DiscRegion::Free => "Region-free".to_string(),
-        DiscRegion::BluRay(rs) => {
-            if rs.is_empty() {
-                "Region-free".to_string()
-            } else {
-                rs.iter()
-                    .map(|r| match r {
-                        BdRegion::A => "A",
-                        BdRegion::B => "B",
-                        BdRegion::C => "C",
-                    })
-                    .collect::<Vec<_>>()
-                    .join("/")
-            }
-        }
-        DiscRegion::Dvd(rs) => {
-            if rs.is_empty() {
-                "None".to_string()
-            } else {
-                rs.iter()
-                    .map(|r| r.to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            }
-        }
+        DiscRegion::BluRay(rs) if rs.is_empty() => "Region-free".to_string(),
+        DiscRegion::Dvd(rs) if rs.is_empty() => "None".to_string(),
+        DiscRegion::BluRay(rs) => rs
+            .iter()
+            .map(|r| match r {
+                BdRegion::A => "A",
+                BdRegion::B => "B",
+                BdRegion::C => "C",
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+        DiscRegion::Dvd(rs) => rs
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(", "),
         DiscRegion::Unknown => "Unknown".to_string(),
     }
 }
@@ -698,17 +659,6 @@ fn hex_bytes(bytes: &[u8]) -> String {
     })
 }
 
-/// Map `LabelPurpose` to its locale string key. `Normal` returns None — no tag.
-fn purpose_key(p: LabelPurpose) -> Option<&'static str> {
-    match p {
-        LabelPurpose::Commentary => Some("stream.purpose.commentary"),
-        LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
-        LabelPurpose::Score => Some("stream.purpose.score"),
-        LabelPurpose::Ime => Some("stream.purpose.ime"),
-        LabelPurpose::Normal => None,
-    }
-}
-
 /// Map `LabelQualifier` to its locale string key. `Forced` is rendered via
 /// `disc.forced` from the existing forced flag, so we skip it here.
 fn qualifier_key(q: LabelQualifier) -> Option<&'static str> {
@@ -727,10 +677,6 @@ fn codec_name(c: Codec) -> String {
         Codec::Unknown(ct) => format!("0x{:02x}", ct),
         other => other.name().into(),
     }
-}
-
-fn hdr_name(h: HdrFormat) -> &'static str {
-    h.name()
 }
 
 fn lang_name(code: &str) -> String {

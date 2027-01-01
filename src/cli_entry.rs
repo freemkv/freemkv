@@ -2,6 +2,8 @@
 // Usage: freemkv <source> <dest> [flags] | freemkv info <url> [flags]
 // (module decls + global allocator live in main.rs; this is the CLI shell entry point.)
 
+use crate::strings::{get, get_or};
+
 /// Worker guard for the optional non-blocking file log layer. Held for the
 /// life of the process; [`exit`] drops it so buffered records are flushed before
 /// the process ends. `None` when no diagnostic log is installed.
@@ -506,67 +508,6 @@ fn collect_urls(args: &[String]) -> Vec<String> {
     urls
 }
 
-// Format the per-stream summary lines for `info mkv://` / `info m2ts://`.
-// v.label/a.label/a.language/s.language are disc-derived strings, so each is sanitized before
-// printing.
-fn stream_info_lines(streams: &[libfreemkv::Stream]) -> Vec<String> {
-    let mut lines = Vec::with_capacity(streams.len());
-    let (mut audio_index, mut subtitle_index) = (0, 0);
-    for s in streams {
-        match s {
-            libfreemkv::Stream::Video(v) => {
-                let label = if v.label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", crate::disc_info::sanitize(&v.label))
-                };
-                lines.push(format!("  {} {}{}", v.codec, v.resolution, label));
-            }
-            libfreemkv::Stream::Audio(a) => {
-                audio_index += 1;
-                let mut tags: Vec<String> = Vec::new();
-                let purpose_key = match a.purpose {
-                    libfreemkv::LabelPurpose::Commentary => Some("stream.purpose.commentary"),
-                    libfreemkv::LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
-                    libfreemkv::LabelPurpose::Score => Some("stream.purpose.score"),
-                    libfreemkv::LabelPurpose::Ime => Some("stream.purpose.ime"),
-                    libfreemkv::LabelPurpose::Normal => None,
-                };
-                if let Some(k) = purpose_key {
-                    tags.push(crate::strings::get(k));
-                }
-                if a.secondary {
-                    tags.push(crate::strings::get("stream.secondary"));
-                }
-                if !a.label.is_empty() {
-                    tags.push(crate::disc_info::sanitize(&a.label));
-                }
-                let label = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", tags.join(", "))
-                };
-                lines.push(format!(
-                    "  {audio_index}. {} {} {}{}",
-                    a.codec,
-                    a.channels,
-                    crate::disc_info::sanitize(&a.language),
-                    label
-                ));
-            }
-            libfreemkv::Stream::Subtitle(s) => {
-                subtitle_index += 1;
-                lines.push(format!(
-                    "  {subtitle_index}. {} {}",
-                    s.codec,
-                    crate::disc_info::sanitize(&s.language)
-                ));
-            }
-        }
-    }
-    lines
-}
-
 /// Whether `info` reads `url` as a stream container and lists its streams (G10): every
 /// stream container, mp4:// and mpg:// included.
 fn info_lists_streams(url: &libfreemkv::StreamUrl) -> bool {
@@ -606,10 +547,13 @@ fn info_cmd(args: &[String]) {
             // A folder needs scan_dir (which additionally decides the
             // encryption verdict from CONTENT rather than from whether an
             // AACS/ directory survived the copy); an image needs scan_iso.
-            let scan = if matches!(parsed, libfreemkv::StreamUrl::Dir { .. }) {
-                libfreemkv::scan_dir
-            } else {
-                libfreemkv::scan_iso
+            let scan = || {
+                let scan = match parsed {
+                    libfreemkv::StreamUrl::Dir { .. } => libfreemkv::scan_dir,
+                    _ => libfreemkv::scan_iso,
+                };
+                scan(path, libfreemkv::ScanOptions::default())
+                    .unwrap_or_else(|e| fatal("error.op_info", &info_failure_cause(&e)))
             };
 
             if share {
@@ -621,17 +565,8 @@ fn info_cmd(args: &[String]) {
                         crate::disc_info::reject_unknown_option(&opt)
                     }
                 };
-                let (disc, mut reader) = match scan(
-                    std::path::Path::new(path),
-                    libfreemkv::ScanOptions::default(),
-                ) {
-                    Ok(pair) => pair,
-                    Err(e) => fatal("error.op_info", &info_failure_cause(&e)),
-                };
-                let label = std::path::Path::new(path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("disc");
+                let (disc, mut reader) = scan();
+                let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("disc");
                 crate::disc_capture::run(&disc, reader.as_mut(), label, flags.quiet);
                 return;
             }
@@ -639,40 +574,19 @@ fn info_cmd(args: &[String]) {
             // Listing titles needs NO AACS key — scan keylessly and reuse disc_info's
             // full title list; the key-gated `input()` would hit E7022 on an encrypted
             // disc. Flags use the SAME parser as `disc://`, so an unknown one exits 1.
-            let flags = match crate::disc_info::parse_info_flags(&args[1..]) {
-                crate::disc_info::InfoParse::Ok(f) => f,
-                crate::disc_info::InfoParse::Help => {
-                    println!("{}", crate::strings::get("disc.usage"));
-                    return;
-                }
-                crate::disc_info::InfoParse::Unknown(opt) => {
-                    crate::disc_info::reject_unknown_option(&opt)
-                }
+            let Some(flags) = crate::disc_info::info_flags(&args[1..]) else {
+                return;
             };
-            let (disc, _reader) = match scan(
-                std::path::Path::new(path),
-                libfreemkv::ScanOptions::default(),
-            ) {
-                Ok(pair) => pair,
-                Err(e) => fatal("error.op_info", &info_failure_cause(&e)),
-            };
+            let (disc, _reader) = scan();
             if !flags.quiet {
-                println!("freemkv {}", env!("CARGO_PKG_VERSION"));
-                println!();
+                version_header();
             }
             crate::disc_info::print_disc_titles(&disc, &flags);
         }
         u if info_lists_streams(u) => {
             // Same parser as the iso/dir/disc arms: the key flags count, an unknown flag exits 1.
-            let flags = match crate::disc_info::parse_info_flags(&args[1..]) {
-                crate::disc_info::InfoParse::Ok(f) => f,
-                crate::disc_info::InfoParse::Help => {
-                    println!("{}", crate::strings::get("disc.usage"));
-                    return;
-                }
-                crate::disc_info::InfoParse::Unknown(opt) => {
-                    crate::disc_info::reject_unknown_option(&opt)
-                }
+            let Some(flags) = crate::disc_info::info_flags(&args[1..]) else {
+                return;
             };
             let Ok(keys) = crate::pipe::info_clip_keys(url, &flags.keys) else {
                 exit(1);
@@ -688,13 +602,10 @@ fn info_cmd(args: &[String]) {
                         parsed.path_str()
                     );
                     if meta.duration_secs > 0.0 {
-                        let d = meta.duration_secs;
                         println!(
-                            "{}: {}:{:02}:{:02}",
+                            "{}: {}",
                             crate::strings::get("disc.duration"),
-                            d as u64 / 3600,
-                            (d as u64 % 3600) / 60,
-                            d as u64 % 60
+                            crate::strings::fmt_dur(meta.duration_secs)
                         );
                     }
                     println!(
@@ -702,7 +613,7 @@ fn info_cmd(args: &[String]) {
                         crate::strings::get("disc.streams"),
                         meta.streams.len()
                     );
-                    for line in stream_info_lines(&meta.streams) {
+                    for line in crate::strings::stream_info_lines(&meta.streams, "  ") {
                         println!("{line}");
                     }
                 }
@@ -780,161 +691,136 @@ fn hold_own_console() {
     let _ = std::io::stdin().read_line(&mut String::new());
 }
 
-fn usage() {
+fn version_header() {
     println!("freemkv {}", env!("CARGO_PKG_VERSION"));
     println!();
-    println!("{}", crate::strings::get("usage.synopsis_1"));
-    println!("{}", crate::strings::get("usage.synopsis_2"));
-    println!("{}", crate::strings::get("usage.synopsis_4"));
-    println!();
-    println!("{}", crate::strings::get("usage.subcommands_header"));
-    println!("{}", crate::strings::get("usage.subcmd.info"));
-    println!("{}", crate::strings::get("usage.subcmd.update_keys"));
-    println!("{}", crate::strings::get("usage.subcmd.version"));
-    println!("{}", crate::strings::get("usage.subcmd.help"));
-    println!();
-    println!("{}", crate::strings::get("usage.subcommands_note"));
-    println!();
-    // EVERY scheme the URL pipeline accepts, not the seven it used to list — over
-    // half the working schemes were previously README-only. Split in two: the
-    // second group has no `input()` arm (write-only), so it's dest-only below.
-    println!("{}", crate::strings::get("usage.urls_header"));
-    println!("{}", crate::strings::get("usage.url.disc_auto"));
-    println!("{}", crate::strings::get("usage.url.disc_linux"));
-    println!("{}", crate::strings::get("usage.url.disc_windows"));
-    println!("{}", crate::strings::get("usage.url.mkv"));
-    println!("{}", crate::strings::get("usage.url.m2ts"));
-    println!(
-        "{}",
-        crate::strings::get_or("usage.url.mp4", "  mp4://path.mp4           MP4 file")
-    );
-    println!("{}", crate::strings::get("usage.url.mpg"));
-    println!("{}", crate::strings::get("usage.url.iso"));
-    println!(
-        "{}",
-        crate::strings::get_or(
+}
+
+fn print_lines(lines: &[String]) {
+    for line in lines {
+        println!("{line}");
+    }
+}
+
+fn usage() {
+    version_header();
+    print_lines(&[
+        get("usage.synopsis_1"),
+        get("usage.synopsis_2"),
+        get("usage.synopsis_4"),
+        String::new(),
+        get("usage.subcommands_header"),
+        get("usage.subcmd.info"),
+        get("usage.subcmd.update_keys"),
+        get("usage.subcmd.version"),
+        get("usage.subcmd.help"),
+        String::new(),
+        get("usage.subcommands_note"),
+        String::new(),
+        // EVERY scheme the URL pipeline accepts, not the seven it used to list — over
+        // half the working schemes were previously README-only. Split in two: the
+        // second group has no `input()` arm (write-only), so it's dest-only below.
+        get("usage.urls_header"),
+        get("usage.url.disc_auto"),
+        get("usage.url.disc_linux"),
+        get("usage.url.disc_windows"),
+        get("usage.url.mkv"),
+        get("usage.url.m2ts"),
+        get_or("usage.url.mp4", "  mp4://path.mp4           MP4 file"),
+        get("usage.url.mpg"),
+        get("usage.url.iso"),
+        get_or(
             "usage.url.dir",
             "  dir://folder/            Decrypted file tree in a folder",
-        )
-    );
-    println!("{}", crate::strings::get("usage.url.network"));
-    println!("{}", crate::strings::get("usage.url.stdio"));
-    println!("{}", crate::strings::get("usage.url.null"));
-    println!();
-    println!(
-        "{}",
-        crate::strings::get_or("usage.tracks_header", "Track outputs (destination only):")
-    );
+        ),
+        get("usage.url.network"),
+        get("usage.url.stdio"),
+        get("usage.url.null"),
+        String::new(),
+        get_or("usage.tracks_header", "Track outputs (destination only):"),
+    ]);
     for (key, english) in TRACK_SINK_URL_LINES {
-        println!("{}", crate::strings::get_or(key, english));
+        println!("{}", get_or(key, english));
     }
-    println!();
-    println!("{}", crate::strings::get("usage.url.scheme_note"));
-    println!("{}", crate::strings::get("usage.url.path_note"));
-    println!();
-    println!("{}", crate::strings::get("usage.examples_header"));
-    println!("{}", crate::strings::get("usage.ex.rip_mkv"));
-    println!("{}", crate::strings::get("usage.ex.rip_m2ts"));
-    println!("{}", crate::strings::get("usage.ex.rip_drive"));
-    println!("{}", crate::strings::get("usage.ex.rip_title"));
-    println!("{}", crate::strings::get("usage.ex.rip_titles"));
-    println!("{}", crate::strings::get("usage.ex.rip_iso"));
-    println!("{}", crate::strings::get("usage.ex.rip_iso_raw"));
-    println!("{}", crate::strings::get("usage.ex.rip_iso_mp"));
-    println!("{}", crate::strings::get("usage.ex.iso_to_mkv"));
-    println!("{}", crate::strings::get("usage.ex.network"));
-    println!("{}", crate::strings::get("usage.ex.network_recv"));
-    println!("{}", crate::strings::get("usage.ex.stdio"));
-    println!("{}", crate::strings::get("usage.ex.benchmark"));
-    println!("{}", crate::strings::get("usage.ex.info"));
-    println!();
-    println!("{}", crate::strings::get("usage.flags_header"));
-    println!("{}", crate::strings::get("usage.flag.title"));
-    println!(
-        "{}",
-        crate::strings::get_or(
+    print_lines(&[
+        String::new(),
+        get("usage.url.scheme_note"),
+        get("usage.url.path_note"),
+        String::new(),
+        get("usage.examples_header"),
+        get("usage.ex.rip_mkv"),
+        get("usage.ex.rip_m2ts"),
+        get("usage.ex.rip_drive"),
+        get("usage.ex.rip_title"),
+        get("usage.ex.rip_titles"),
+        get("usage.ex.rip_iso"),
+        get("usage.ex.rip_iso_raw"),
+        get("usage.ex.rip_iso_mp"),
+        get("usage.ex.iso_to_mkv"),
+        get("usage.ex.network"),
+        get("usage.ex.network_recv"),
+        get("usage.ex.stdio"),
+        get("usage.ex.benchmark"),
+        get("usage.ex.info"),
+        String::new(),
+        get("usage.flags_header"),
+        get("usage.flag.title"),
+        get_or(
             "usage.flag.source_names",
             "      --source-names  With several titles, name each file after its title's source (00024.mpls gives <name>_00024.mkv) instead of <name>_t<N>.",
-        )
-    );
-    println!("{}", crate::strings::get("usage.flag.audio"));
-    println!(
-        "{}",
-        crate::strings::get("usage.flag.default_audio_language")
-    );
-    println!(
-        "{}",
-        crate::strings::get_or(
+        ),
+        get("usage.flag.audio"),
+        get("usage.flag.default_audio_language"),
+        get_or(
             "usage.flag.presentation_language",
             "      --presentation-language de  Prefer the version of the movie in this language (keeps the main title when none)",
-        )
-    );
-    println!("{}", crate::strings::get("usage.flag.subtitles"));
-    println!("{}", crate::strings::get("usage.flag.keydb"));
-    println!("{}", crate::strings::get("usage.flag.key_url_1"));
-    println!("{}", crate::strings::get("usage.flag.key_url_2"));
-    println!("{}", crate::strings::get("usage.flag.key_url_3"));
-    println!("{}", crate::strings::get("usage.flag.key_auth"));
-    println!("{}", crate::strings::get("usage.flag.log_level_1"));
-    println!("{}", crate::strings::get("usage.flag.log_level_2"));
-    println!("{}", crate::strings::get("usage.flag.log_level_3"));
-    println!("{}", crate::strings::get("usage.flag.log_file"));
-    println!("{}", crate::strings::get("usage.flag.quiet"));
-    // `--language`/`--lang` has worked since the i18n crate landed but was listed
-    // nowhere (not here, not the README) — the only way to override the locale.
-    println!(
-        "{}",
-        crate::strings::get_or(
+        ),
+        get("usage.flag.subtitles"),
+        get("usage.flag.keydb"),
+        get("usage.flag.key_url_1"),
+        get("usage.flag.key_url_2"),
+        get("usage.flag.key_url_3"),
+        get("usage.flag.key_auth"),
+        get("usage.flag.log_level_1"),
+        get("usage.flag.log_level_2"),
+        get("usage.flag.log_level_3"),
+        get("usage.flag.log_file"),
+        get("usage.flag.quiet"),
+        // `--language`/`--lang` has worked since the i18n crate landed but was listed
+        // nowhere (not here, not the README) — the only way to override the locale.
+        get_or(
             "usage.flag.language",
             "      --language CODE Interface language (also --lang): a code like de or pt-BR, or auto.",
-        )
-    );
-    println!("{}", crate::strings::get("usage.flag.raw"));
-    println!("{}", crate::strings::get("usage.flag.multipass"));
-    // The ONLY way to write into a non-empty `dir://` target, and the target's
-    // own rejection tells the user to pass it — so it has to be listed here
-    // too, not discoverable only from the error it clears.
-    println!("{}", crate::strings::get("usage.flag.force"));
-    println!("{}", crate::strings::get("usage.flag.share"));
-    println!("{}", crate::strings::get("usage.flag.mask"));
-    println!();
-    println!(
-        "{}",
-        crate::strings::get_or("usage.exit_codes_header", "Exit codes:")
-    );
-    println!(
-        "{}",
-        crate::strings::get_or("usage.exit_code.ok", "  0    Success.")
-    );
-    println!(
-        "{}",
-        crate::strings::get_or(
+        ),
+        get("usage.flag.raw"),
+        get("usage.flag.multipass"),
+        // The ONLY way to write into a non-empty `dir://` target, and the target's
+        // own rejection tells the user to pass it — so it has to be listed here
+        // too, not discoverable only from the error it clears.
+        get("usage.flag.force"),
+        get("usage.flag.share"),
+        get("usage.flag.mask"),
+        String::new(),
+        get_or("usage.exit_codes_header", "Exit codes:"),
+        get_or("usage.exit_code.ok", "  0    Success."),
+        get_or(
             "usage.exit_code.failed",
-            "  1    Failed: no usable output, or any other error."
-        )
-    );
-    println!(
-        "{}",
-        crate::strings::get_or(
+            "  1    Failed: no usable output, or any other error.",
+        ),
+        get_or(
             "usage.exit_code.usage",
-            "  2    Usage: bad command or flags (this text was also printed)."
-        )
-    );
-    println!(
-        "{}",
-        crate::strings::get_or(
+            "  2    Usage: bad command or flags (this text was also printed).",
+        ),
+        get_or(
             "usage.exit_code.damaged",
             "  3    Damaged (disc:// -> iso:// or disc:// -> null:// only): kept and \
              usable, but short some sectors — re-run (--multipass) to try for more.",
-        )
-    );
-    println!(
-        "{}",
-        crate::strings::get_or(
+        ),
+        get_or(
             "usage.exit_code.interrupted",
-            "  130  A second Ctrl-C forced an immediate exit."
-        )
-    );
+            "  130  A second Ctrl-C forced an immediate exit.",
+        ),
+    ]);
 }
 
 /// True if a command's argument list requests its help (`--help` / `-h`).
@@ -946,39 +832,38 @@ fn wants_help(args: &[String]) -> bool {
 
 /// `freemkv info --help` / `freemkv help info`.
 fn help_info() {
-    println!("freemkv {}", env!("CARGO_PKG_VERSION"));
-    println!();
-    println!("{}", crate::strings::get("help.info.usage"));
-    println!();
-    println!("{}", crate::strings::get("help.info.desc"));
-    println!();
-    println!("{}", crate::strings::get("help.info.examples_header"));
-    println!("{}", crate::strings::get("help.info.ex_disc"));
-    println!("{}", crate::strings::get("help.info.ex_iso"));
-    println!();
-    println!("{}", crate::strings::get("help.info.flags_header"));
-    println!("{}", crate::strings::get("help.info.flag_full"));
-    println!("{}", crate::strings::get("help.info.flag_basic"));
-    println!("{}", crate::strings::get("help.info.flag_verbose"));
-    println!("{}", crate::strings::get("help.info.flag_share"));
+    version_header();
+    print_lines(&[
+        get("help.info.usage"),
+        String::new(),
+        get("help.info.desc"),
+        String::new(),
+        get("help.info.examples_header"),
+        get("help.info.ex_disc"),
+        get("help.info.ex_iso"),
+        String::new(),
+        get("help.info.flags_header"),
+        get("help.info.flag_full"),
+        get("help.info.flag_basic"),
+        get("help.info.flag_verbose"),
+        get("help.info.flag_share"),
+    ]);
 }
 
 /// `freemkv update-keys --help` / `freemkv help update-keys`.
 fn help_update_keys() {
-    println!("freemkv {}", env!("CARGO_PKG_VERSION"));
-    println!();
-    println!("{}", crate::strings::get("help.update_keys.usage"));
-    println!();
-    println!("{}", crate::strings::get("help.update_keys.desc"));
-    println!();
-    println!(
-        "{}",
-        crate::strings::get("help.update_keys.examples_header")
-    );
-    println!("{}", crate::strings::get("help.update_keys.ex"));
-    println!();
-    println!("{}", crate::strings::get("help.update_keys.flags_header"));
-    println!("{}", crate::strings::get("help.update_keys.flag_url"));
+    version_header();
+    print_lines(&[
+        get("help.update_keys.usage"),
+        String::new(),
+        get("help.update_keys.desc"),
+        String::new(),
+        get("help.update_keys.examples_header"),
+        get("help.update_keys.ex"),
+        String::new(),
+        get("help.update_keys.flags_header"),
+        get("help.update_keys.flag_url"),
+    ]);
 }
 
 /// End on an argument that is not UTF-8, such as an old file name: no URL can hold it.
@@ -1038,13 +923,7 @@ fn update_keys(args: &[String]) {
                     ]
                 )
             );
-            println!(
-                "{}",
-                crate::strings::fmt(
-                    "keys.saved",
-                    &[("path", &result.path.display().to_string())]
-                )
-            );
+            println!("{}", crate::strings::path_text("keys.saved", &result.path));
         }
         Err(e) => fatal("error.op_update_keys", &crate::pipe::fmt_err(&e)),
     }

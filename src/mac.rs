@@ -73,53 +73,6 @@ const CANCEL_Y: f64 = 10.0;
 const RESULT_H: f64 = 200.0;
 const LOG_H_PROG: f64 = 470.0;
 
-/// Map an AppKit selector to a core command.
-fn cmd_for(a: Sel) -> Option<crate::ui::Cmd> {
-    use crate::ui::Cmd;
-    Some(if a == sel!(onOpenFiles:) {
-        Cmd::Open
-    } else if a == sel!(onOpenFolder:) {
-        Cmd::OpenFolder
-    } else if a == sel!(onOpenDisc:) {
-        // Opening a disc is an Open for menu-enable purposes (blocked mid-rip).
-        Cmd::Open
-    } else if a == sel!(onCloseDisc:) {
-        Cmd::Close
-    } else if a == sel!(onBrowseOutput:) {
-        Cmd::SetOutput
-    } else if a == sel!(onRip:) {
-        Cmd::Run
-    } else if a == sel!(onCancelRip:) {
-        Cmd::Cancel
-    } else if a == sel!(onEject:) {
-        Cmd::Eject
-    } else if a == sel!(onSelectAll:) {
-        Cmd::SelectAll
-    } else if a == sel!(onSelectNone:) {
-        Cmd::SelectNone
-    } else if a == sel!(onInvert:) {
-        Cmd::Invert
-    } else if a == sel!(onClearLog:) {
-        Cmd::ClearLog
-    } else if a == sel!(onToggleLog:) {
-        Cmd::ToggleLog
-    } else if a == sel!(onPrefs:) {
-        Cmd::Settings
-    } else if a == sel!(onAbout:) {
-        Cmd::About
-    } else if a == sel!(onDocs:) {
-        Cmd::Docs
-    } else if a == sel!(onShowLogFile:) {
-        Cmd::ShowLogFile
-    } else if a == sel!(onCheckUpdates:) {
-        Cmd::CheckUpdates
-    } else if a == sel!(onQuit:) {
-        Cmd::Quit
-    } else {
-        return None;
-    })
-}
-
 /// Development-only environment lookup. In a release build this always fails,
 /// so the shipped app has no environment switches at all.
 fn dev_env(key: &str) -> Result<String, std::env::VarError> {
@@ -148,51 +101,11 @@ fn r(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 // Row-list identity (excludes tick state) so render() can detect a real tree change vs. a
 // tick-only update. The core's, so every shell redraws on the same changes.
-use crate::ui::rows_sig;
+use crate::ui::{LogPlan, LogShown, gating_cmd, log_plan, rows_sig};
 
 /// True when `new` shows exactly the ticks `cur` already paints.
 fn ticks_match(cur: &[crate::ui::Row], new: &[crate::ui::Row]) -> bool {
     cur.len() == new.len() && cur.iter().zip(new).all(|(a, b)| a.check == b.check)
-}
-
-/// How the log pane must change to show `log`, given what it last showed.
-#[derive(Debug, PartialEq, Eq)]
-enum LogPlan {
-    Keep,
-    /// Append `log[n..]`; everything before it is already on screen.
-    Append(usize),
-    /// Delete the first `drop` shown lines, then append `log[from..]`.
-    Trim {
-        drop: usize,
-        from: usize,
-    },
-    Rebuild,
-}
-
-/// What the log pane last showed: the sequence number of its first line
-/// (`View::log_first`, which moves on every clear or front trim) and how many
-/// lines it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LogShown {
-    first: u64,
-    len: usize,
-}
-
-// `None` means the pane's content is unknown (fresh view): rebuild.
-fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
-    match shown {
-        Some(s) if s.first == first && s.len == len => LogPlan::Keep,
-        Some(s) if s.first == first && s.len < len => LogPlan::Append(s.len),
-        // A front trim: some shown lines survive and nothing else changed.
-        Some(s) if first > s.first => {
-            let drop = usize::try_from(first - s.first).unwrap_or(usize::MAX);
-            match s.len.checked_sub(drop) {
-                Some(kept) if kept > 0 && kept <= len => LogPlan::Trim { drop, from: kept },
-                _ => LogPlan::Rebuild,
-            }
-        }
-        _ => LogPlan::Rebuild,
-    }
 }
 
 /// Characters to delete for a front trim of `drop` lines, or `None` (rebuild)
@@ -529,9 +442,7 @@ impl TitlesSource {
         }
 
         let txt = row.cell(&ident);
-        let numeric = crate::ui::tree_columns()
-            .iter()
-            .any(|c| c.id == ident && c.numeric);
+        let numeric = crate::ui::numeric_column(&ident);
         // A label draws its text at its top, so it sits centred in a row-high box, level with
         // the row's checkbox and disclosure triangle.
         let boxv = { NSView::initWithFrame(NSView::alloc(mtm), r(0.0, 0.0, 200.0, ROW_H)) };
@@ -738,12 +649,6 @@ struct Ivars {
     run_btn: RefCell<Option<Retained<NSButton>>>,
     /// The progress page's Cancel, moved up over the hidden second bar.
     cancel_btn: RefCell<Option<Retained<NSButton>>>,
-    #[cfg(debug_assertions)]
-    demo_path: RefCell<String>,
-    #[cfg(debug_assertions)]
-    demo_timer: RefCell<Option<Retained<NSTimer>>>,
-    #[cfg(debug_assertions)]
-    demo_step: RefCell<usize>,
     two_bars: RefCell<bool>,
     bar2_row: RefCell<Vec<Retained<NSView>>>,
     pf_fields: RefCell<Vec<(String, Retained<NSTextField>)>>,
@@ -761,9 +666,6 @@ struct Ivars {
     /// set. Sharing the list would make `read_prefs_form` persist a single
     /// language name over the user's comma-separated codes.
     pf_langs: RefCell<Vec<(String, Retained<NSPopUpButton>)>>,
-    /// An Eject button, were one built. macOS has none (Eject is a menu command), so
-    /// this stays empty; `View::eject_visible` is still read through it.
-    eject_btn: RefCell<Option<Retained<NSButton>>>,
     fmt_popup: RefCell<Option<Retained<NSPopUpButton>>>,
     // The selection bar's three choosers, and the view they were last filled from.
     pick_titles: RefCell<Option<Retained<NSPopUpButton>>>,
@@ -1326,44 +1228,6 @@ define_class!(
             self.act(crate::ui::Cmd::Quit);
         }
 
-        #[cfg(debug_assertions)]
-        #[unsafe(method(onDemoStep:))]
-        fn on_demo_step(&self, _s: Option<&AnyObject>) {
-            let step = {
-                let mut n = self.ivars().demo_step.borrow_mut();
-                *n += 1;
-                *n
-            };
-            let path = self.ivars().demo_path.borrow().clone();
-            match step {
-                1 => {
-                    self.app_mut(|a| a.say(crate::ui::LogKind::Result, "▶ demo: opening the source …"));
-                    self.drive_open(&path);
-                }
-                2 => {
-                    self.app_mut(|a| a.say(crate::ui::LogKind::Result, "▶ demo: selecting title 1"));
-                    self.drive_tick_title(0, true);
-                }
-                3 => {
-                    self.app_mut(|a| a.say(crate::ui::LogKind::Result, "▶ demo: choosing output format"));
-                    self.drive_pick_format("Selected titles → MKV");
-                }
-                4 => {
-                    self.app_mut(|a| a.say(crate::ui::LogKind::Result, "▶ demo: setting output folder"));
-                    self.drive_set_output("/tmp/audit/demo");
-                }
-                5 => {
-                    self.app_mut(|a| a.say(crate::ui::LogKind::Result, "▶ demo: clicking Run Now"));
-                    self.drive_click_run();
-                }
-                _ => {
-                    if let Some(t) = self.ivars().demo_timer.borrow_mut().take() {
-                        t.invalidate();
-                    }
-                }
-            }
-        }
-
         /// AppKit asks before showing each menu item. Commands that would
         /// start a second job or change where the running one writes must be
         /// unavailable while a rip is in flight.
@@ -1743,14 +1607,10 @@ impl Controller {
         // pages
         let iv = self.ivars();
         if let Some(head) = iv.empty_head.borrow().as_ref() {
-            head.setStringValue(&NSString::from_str(&crate::ui::empty_heading(
-                v.disc_present,
-            )));
+            tmdb::set_text(head, &crate::ui::empty_heading(v.disc_present));
         }
         if let Some(sub) = iv.empty_sub.borrow().as_ref() {
-            sub.setStringValue(&NSString::from_str(&crate::ui::empty_description(
-                v.disc_present,
-            )));
+            tmdb::set_text(sub, &crate::ui::empty_description(v.disc_present));
         }
         if let Some(open) = iv.empty_open_disc.borrow().as_ref() {
             open.setHidden(!v.home_drives.is_empty());
@@ -1810,18 +1670,14 @@ impl Controller {
             }
             *iv.home_sig.borrow_mut() = Some(home);
         }
-        {
-            if let Some(x) = iv.page_empty.borrow().as_ref() {
-                x.setHidden(v.page != Page::Empty);
-            }
-            if let Some(x) = iv.page_main.borrow().as_ref() {
-                x.setHidden(v.page != Page::Titles);
-            }
-            if let Some(x) = iv.page_prog.borrow().as_ref() {
-                x.setHidden(v.page != Page::Progress);
-            }
-            if let Some(x) = iv.page_result.borrow().as_ref() {
-                x.setHidden(v.page != Page::Result);
+        for (page, view) in [
+            (Page::Empty, &iv.page_empty),
+            (Page::Titles, &iv.page_main),
+            (Page::Progress, &iv.page_prog),
+            (Page::Result, &iv.page_result),
+        ] {
+            if let Some(x) = view.borrow().as_ref() {
+                x.setHidden(v.page != page);
             }
         }
 
@@ -1874,9 +1730,6 @@ impl Controller {
             if let Some(b) = iv.run_btn.borrow().as_ref() {
                 b.setEnabled(v.can_run);
             }
-            if let Some(b) = iv.eject_btn.borrow().as_ref() {
-                b.setHidden(!v.eject_visible);
-            }
         }
 
         // progress
@@ -1885,7 +1738,7 @@ impl Controller {
                 let f = iv.fields.borrow();
                 for (i, val) in info.iter().enumerate() {
                     if let Some(l) = f.get(i) {
-                        l.setStringValue(&NSString::from_str(val));
+                        tmdb::set_text(l, val);
                     }
                 }
             }
@@ -1895,26 +1748,20 @@ impl Controller {
             if let Some(b) = iv.bar_all.borrow().as_ref() {
                 set_bar(b, v.bar_overall);
             }
-            if let Some(l) = iv.lbl_cur.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.caption_current));
-            }
-            if let Some(l) = iv.lbl_all.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.caption_overall));
-            }
-            if let Some(l) = iv.lbl_saving_cur.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.saving_current));
-            }
-            if let Some(l) = iv.lbl_saving_all.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.saving_overall));
-            }
             for x in iv.bar2_row.borrow().iter() {
                 x.setHidden(!v.show_overall_bar);
             }
-            if let Some(l) = iv.result_line.borrow().as_ref() {
-                l.setStringValue(&NSString::from_str(&v.result_summary));
-            }
-            if let Some(h) = iv.result_head.borrow().as_ref() {
-                h.setStringValue(&NSString::from_str(&v.result_heading));
+            for (label, text) in [
+                (&iv.lbl_cur, &v.caption_current),
+                (&iv.lbl_all, &v.caption_overall),
+                (&iv.lbl_saving_cur, &v.saving_current),
+                (&iv.lbl_saving_all, &v.saving_overall),
+                (&iv.result_line, &v.result_summary),
+                (&iv.result_head, &v.result_heading),
+            ] {
+                if let Some(l) = label.borrow().as_ref() {
+                    tmdb::set_text(l, text);
+                }
             }
         }
 
@@ -2277,7 +2124,7 @@ impl Controller {
         // finds them equal, skips `apply`, and the disc comes back empty.
         self.ivars().tree_sig.set(None);
         *self.ivars().home_sig.borrow_mut() = None;
-        // Same for the log: the new text view holds only the build-time line.
+        // Same for the log: the new text view is empty.
         *self.ivars().log_shown.borrow_mut() = None;
         self.ivars().log_lens.borrow_mut().clear();
 
@@ -2567,39 +2414,57 @@ fn group(mtm: MainThreadMarker, title: &str, fr: NSRect) -> Retained<NSBox> {
 
 // ── menus ─────────────────────────────────────────────────────────────────
 
-/// Map a shared [`crate::ui::MenuAction`] to the AppKit selector that already
-/// dispatches its [`crate::ui::Cmd`]. Standard responder-chain commands
-/// (Cut/Copy/…) return `None` for the target — the responder chain routes
-/// them to the focused view, so Copy in the log Just Works.
-fn selector_for_action(action: &crate::ui::MenuAction) -> Option<(Sel, bool)> {
+/// Each menu action's selector, and whether the controller takes it: the standard text commands
+/// go to the responder chain, which routes them to the focused view, so Copy in the log works.
+fn menu_selectors() -> [(crate::ui::MenuAction, Sel, bool); 22] {
     use crate::ui::{Cmd, MenuAction};
-    // (selector, target_controller). target=false means responder chain (nil).
-    Some(match action {
-        MenuAction::Cmd(Cmd::Open) => (sel!(onOpenFiles:), true),
-        MenuAction::Cmd(Cmd::OpenFolder) => (sel!(onOpenFolder:), true),
-        MenuAction::OpenDisc => (sel!(onOpenDisc:), true),
-        MenuAction::Cmd(Cmd::Close) => (sel!(onCloseDisc:), true),
-        MenuAction::Cmd(Cmd::SetOutput) => (sel!(onBrowseOutput:), true),
-        MenuAction::Cmd(Cmd::Run) => (sel!(onRip:), true),
-        MenuAction::Cmd(Cmd::Eject) => (sel!(onEject:), true),
-        MenuAction::Cmd(Cmd::SelectAll) => (sel!(onSelectAll:), true),
-        MenuAction::Cmd(Cmd::SelectNone) => (sel!(onSelectNone:), true),
-        MenuAction::Cmd(Cmd::Invert) => (sel!(onInvert:), true),
-        MenuAction::Cmd(Cmd::ToggleLog) => (sel!(onToggleLog:), true),
-        MenuAction::Cmd(Cmd::ClearLog) => (sel!(onClearLog:), true),
-        MenuAction::Cmd(Cmd::Settings) => (sel!(onPrefs:), true),
-        MenuAction::Cmd(Cmd::About) => (sel!(onAbout:), true),
-        MenuAction::Cmd(Cmd::Docs) => (sel!(onDocs:), true),
-        MenuAction::Cmd(Cmd::ShowLogFile) => (sel!(onShowLogFile:), true),
-        MenuAction::Cmd(Cmd::CheckUpdates) => (sel!(onCheckUpdates:), true),
-        MenuAction::Cmd(Cmd::Quit) => (sel!(onQuit:), true),
-        MenuAction::StandardCut => (sel!(cut:), false),
-        MenuAction::StandardCopy => (sel!(copy:), false),
-        MenuAction::StandardPaste => (sel!(paste:), false),
-        MenuAction::StandardSelectAllText => (sel!(selectAll:), false),
-        // SetFormat / Cancel — not menu-driven.
-        MenuAction::Cmd(_) => return None,
-    })
+    [
+        (MenuAction::Cmd(Cmd::Open), sel!(onOpenFiles:), true),
+        (MenuAction::Cmd(Cmd::OpenFolder), sel!(onOpenFolder:), true),
+        (MenuAction::OpenDisc, sel!(onOpenDisc:), true),
+        (MenuAction::Cmd(Cmd::Close), sel!(onCloseDisc:), true),
+        (MenuAction::Cmd(Cmd::SetOutput), sel!(onBrowseOutput:), true),
+        (MenuAction::Cmd(Cmd::Run), sel!(onRip:), true),
+        (MenuAction::Cmd(Cmd::Eject), sel!(onEject:), true),
+        (MenuAction::Cmd(Cmd::SelectAll), sel!(onSelectAll:), true),
+        (MenuAction::Cmd(Cmd::SelectNone), sel!(onSelectNone:), true),
+        (MenuAction::Cmd(Cmd::Invert), sel!(onInvert:), true),
+        (MenuAction::Cmd(Cmd::ToggleLog), sel!(onToggleLog:), true),
+        (MenuAction::Cmd(Cmd::ClearLog), sel!(onClearLog:), true),
+        (MenuAction::Cmd(Cmd::Settings), sel!(onPrefs:), true),
+        (MenuAction::Cmd(Cmd::About), sel!(onAbout:), true),
+        (MenuAction::Cmd(Cmd::Docs), sel!(onDocs:), true),
+        (
+            MenuAction::Cmd(Cmd::ShowLogFile),
+            sel!(onShowLogFile:),
+            true,
+        ),
+        (
+            MenuAction::Cmd(Cmd::CheckUpdates),
+            sel!(onCheckUpdates:),
+            true,
+        ),
+        (MenuAction::Cmd(Cmd::Quit), sel!(onQuit:), true),
+        (MenuAction::StandardCut, sel!(cut:), false),
+        (MenuAction::StandardCopy, sel!(copy:), false),
+        (MenuAction::StandardPaste, sel!(paste:), false),
+        (MenuAction::StandardSelectAllText, sel!(selectAll:), false),
+    ]
+}
+
+fn selector_for_action(action: &crate::ui::MenuAction) -> Option<(Sel, bool)> {
+    let row = menu_selectors().into_iter().find(|(a, ..)| a == action);
+    row.map(|(_, sel, to_controller)| (sel, to_controller))
+}
+
+/// The core command an AppKit selector stands for, whose availability greys its menu item.
+fn cmd_for(sel: Sel) -> Option<crate::ui::Cmd> {
+    // The progress page's button: no menu item has it.
+    if sel == sel!(onCancelRip:) {
+        return Some(crate::ui::Cmd::Cancel);
+    }
+    let row = menu_selectors().into_iter().find(|(_, s, _)| *s == sel);
+    row.and_then(|(action, ..)| gating_cmd(&action))
 }
 
 /// Translate a shared [`crate::ui::Accel`] to the AppKit key-equivalent
@@ -3302,112 +3167,63 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
         padd(&g);
 
         let bar_y = gy - 54.0;
-        let c1 = text(
-            mtm,
-            "Saving to MKV file",
-            r(PAD, bar_y + 20.0, 300.0, 14.0),
-            false,
-            false,
-        );
-        c1.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        padd(&c1);
-        let l1 = text(
-            mtm,
-            "Elapsed: 0:00:00 / Remaining : 0:00:00",
-            r(W - 330.0, bar_y + 20.0, 320.0, 15.0),
-            true,
-            false,
-        );
-        // Monospaced digits: the Elapsed/Remaining/% caption must not shift as
-        // its digits change width (a plain proportional font jumps every tick).
-        let cap_font =
-            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular) };
-        l1.setFont(Some(&cap_font));
-        mask(
-            &l1,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin,
-        );
-        padd(&l1);
-        let p1 = {
-            NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
-                r(PAD, bar_y, W - PAD * 2.0, 20.0),
-            )
+        // One bar with its two captions: what is being written, and the times.
+        let mk_bar = |caption: &str, caption_w: f64, y: f64| {
+            let saving = text(
+                mtm,
+                caption,
+                r(PAD, y + 20.0, caption_w, 14.0),
+                false,
+                false,
+            );
+            saving.setFont(Some(&NSFont::systemFontOfSize(11.0)));
+            padd(&saving);
+            let times = text(
+                mtm,
+                "Elapsed: 0:00:00 / Remaining : 0:00:00",
+                r(W - 330.0, y + 20.0, 320.0, 15.0),
+                true,
+                false,
+            );
+            // Monospaced digits: the Elapsed/Remaining/% caption must not shift as
+            // its digits change width (a plain proportional font jumps every tick).
+            let cap_font = unsafe {
+                NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular)
+            };
+            times.setFont(Some(&cap_font));
+            mask(
+                &times,
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin,
+            );
+            padd(&times);
+            let bar = {
+                NSProgressIndicator::initWithFrame(
+                    NSProgressIndicator::alloc(mtm),
+                    r(PAD, y, W - PAD * 2.0, 20.0),
+                )
+            };
+            unsafe {
+                bar.setStyle(objc2_app_kit::NSProgressIndicatorStyle::Bar);
+                bar.setIndeterminate(false);
+                bar.setControlSize(objc2_app_kit::NSControlSize::Regular);
+                bar.setMinValue(0.0);
+                bar.setMaxValue(100.0);
+                bar.setDoubleValue(0.0);
+                bar.setUsesThreadedAnimation(false);
+                bar.startAnimation(None);
+            }
+            mask(
+                &bar,
+                objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
+            );
+            padd(&bar);
+            (saving, times, bar)
         };
-        unsafe {
-            p1.setStyle(objc2_app_kit::NSProgressIndicatorStyle::Bar);
-            p1.setIndeterminate(false);
-            p1.setControlSize(objc2_app_kit::NSControlSize::Regular);
-            p1.setMinValue(0.0);
-            p1.setMaxValue(100.0);
-            p1.setDoubleValue(0.0);
-            p1.setUsesThreadedAnimation(false);
-            p1.startAnimation(None);
+        let (c1, l1, p1) = mk_bar("Saving to MKV file", 300.0, bar_y);
+        let (c2, l2, p2) = mk_bar("Saving all titles to MKV files", 320.0, bar_y - 46.0);
+        for v in [&*p2 as &NSView, &c2, &l2] {
+            c.ivars().bar2_row.borrow_mut().push(v.retain());
         }
-        mask(
-            &p1,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
-        );
-        padd(&p1);
-
-        let bar2_y = bar_y - 46.0;
-        let c2 = text(
-            mtm,
-            "Saving all titles to MKV files",
-            r(PAD, bar2_y + 20.0, 320.0, 14.0),
-            false,
-            false,
-        );
-        c2.setFont(Some(&NSFont::systemFontOfSize(11.0)));
-        padd(&c2);
-        let l2 = text(
-            mtm,
-            "Elapsed: 0:00:00 / Remaining : 0:00:00",
-            r(W - 330.0, bar2_y + 20.0, 320.0, 15.0),
-            true,
-            false,
-        );
-        let cap_font2 =
-            unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(11.0, NSFontWeightRegular) };
-        l2.setFont(Some(&cap_font2));
-        mask(
-            &l2,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewMinXMargin,
-        );
-        padd(&l2);
-        let p2 = {
-            NSProgressIndicator::initWithFrame(
-                NSProgressIndicator::alloc(mtm),
-                r(PAD, bar2_y, W - PAD * 2.0, 20.0),
-            )
-        };
-        unsafe {
-            p2.setStyle(objc2_app_kit::NSProgressIndicatorStyle::Bar);
-            p2.setIndeterminate(false);
-            p2.setControlSize(objc2_app_kit::NSControlSize::Regular);
-            p2.setMinValue(0.0);
-            p2.setMaxValue(100.0);
-            p2.setDoubleValue(0.0);
-            p2.setUsesThreadedAnimation(false);
-            p2.startAnimation(None);
-        }
-        mask(
-            &p2,
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable,
-        );
-        padd(&p2);
-        c.ivars()
-            .bar2_row
-            .borrow_mut()
-            .push(unsafe { Retained::cast_unchecked::<NSView>(p2.clone()) });
-        c.ivars()
-            .bar2_row
-            .borrow_mut()
-            .push(unsafe { Retained::cast_unchecked::<NSView>(c2.clone()) });
-        c.ivars()
-            .bar2_row
-            .borrow_mut()
-            .push(unsafe { Retained::cast_unchecked::<NSView>(l2.clone()) });
         let cancel = btn(
             mtm,
             &crate::strings::get("gui.btn.cancel"),
@@ -3440,8 +3256,6 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     };
     let tv =
         { NSTextView::initWithFrame(NSTextView::alloc(mtm), r(0.0, 0.0, W - PAD * 2.0, LOG_H)) };
-    let ready_line =
-        crate::strings::fmt("gui.log.ready", &[("version", env!("CARGO_PKG_VERSION"))]);
     {
         tv.setEditable(false);
         // Read-only but selectable: the log is the thing users paste into bug
@@ -3449,7 +3263,6 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
         tv.setSelectable(true);
         tv.setFont(Some(&NSFont::userFixedPitchFontOfSize(11.0).unwrap()));
     }
-    log_append(&tv, &ready_line, 2);
     {
         logscroll.setDocumentView(Some(&tv));
         logscroll.setHasVerticalScroller(true);
@@ -3567,41 +3380,10 @@ pub fn run() {
     }
     install_drop_view(mtm, &window, &c);
 
-    // FMKV_DEMO=<path> drives the real controls on a timer so a human can
-    // watch: open → tick → choose format → Run. Debug builds only.
-    #[cfg(debug_assertions)]
-    if let Ok(src) = dev_env("FMKV_DEMO") {
-        *c.ivars().demo_path.borrow_mut() = src;
-        let t = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                2.5,
-                &c,
-                sel!(onDemoStep:),
-                None,
-                true,
-            )
-        };
-        *c.ivars().demo_timer.borrow_mut() = Some(t);
-    }
-
     // Nothing is open at launch: show the empty state rather than a tree of
     // invented rows.
     c.render();
     c.relayout(W, H);
-    #[cfg(debug_assertions)]
-    if let Ok(spec) = dev_env("FMKV_SELFTEST") {
-        let mut it = spec.split('|');
-        let iso = it.next().unwrap_or("").to_string();
-        let mkv = it.next().unwrap_or("").to_string();
-        let dir = it.next().unwrap_or("/tmp").to_string();
-        let _ = std::fs::create_dir_all(&dir);
-        {
-            let rl = NSRunLoop::currentRunLoop();
-            rl.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.4));
-        }
-        let ok = c.self_test(&iso, &mkv, &dir);
-        std::process::exit(if ok { 0 } else { 1 });
-    }
 
     window.center();
     window.makeKeyAndOrderFront(None);
@@ -3756,7 +3538,7 @@ pub fn run() {
     // A disc in the drive went undetected at launch: nothing ran detection
     // until File ▸ Open disc was clicked. Fixed via a one-shot timer so the
     // window paints before the drives are listed.
-    if ["FMKV_OPEN", "FMKV_DEMO", "FMKV_PAGE"]
+    if ["FMKV_OPEN", "FMKV_PAGE"]
         .iter()
         .all(|k| dev_env(k).is_err())
     {
@@ -4756,788 +4538,8 @@ fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
     win
 }
 
-// ── UI driver (debug builds only) ─────────────────────────────────────────
-// Drives the REAL controls via `performClick:` / `selectItem`, so every
-// action goes through the same target/action path a mouse click takes.
-
-impl Controller {
-    /// Click the Run Now button exactly as a user would.
-    #[cfg(debug_assertions)]
-    pub fn drive_click_run(&self) -> bool {
-        if let Some(b) = self.ivars().run_btn.borrow().as_ref() {
-            unsafe { b.performClick(None) };
-            return true;
-        }
-        false
-    }
-
-    /// Click the actual checkbox in row `row` — builds the real cell and sends
-    /// it `performClick:`, so `setTag`/`setTarget`/`setAction` wiring is
-    /// exercised. A direct model mutation would not catch a mis-wired cell.
-    #[cfg(debug_assertions)]
-    pub fn drive_click_checkbox(&self, row: usize) -> bool {
-        let Some(src) = self.ivars().src.borrow().clone() else {
-            return false;
-        };
-        let Some(ov) = src.ivars().view.borrow().clone() else {
-            return false;
-        };
-        let col = { ov.tableColumns() }
-            .iter()
-            .find(|c| { c.identifier().to_string() } == "check");
-        let Some(col) = col else { return false };
-        let item: Retained<AnyObject> =
-            unsafe { Retained::cast_unchecked(NSNumber::new_usize(row)) };
-        let Some(v) = src.cell_for(Some(&col), Some(&item)) else {
-            return false;
-        };
-        let Ok(b) = v.downcast::<NSButton>() else {
-            return false;
-        };
-        // `performClick:` toggles a Switch button itself — pre-flipping the
-        // state here would cancel that out and the model would never change.
-        unsafe { b.performClick(None) };
-        true
-    }
-
-    /// Invoke a menu item by title, through its own target/action — the same
-    /// path a user picking it takes. Returns false if it is disabled.
-    #[cfg(debug_assertions)]
-    pub fn drive_menu(&self, menu_title: &str, item_title: &str) -> bool {
-        let mtm = MainThreadMarker::new().unwrap();
-        let app = NSApplication::sharedApplication(mtm);
-        let Some(main) = app.mainMenu() else {
-            return false;
-        };
-        for i in 0..main.numberOfItems() {
-            let Some(top) = main.itemAtIndex(i) else {
-                continue;
-            };
-            if { top.title() }.to_string() != menu_title {
-                continue;
-            }
-            let Some(sub) = ({ top.submenu() }) else {
-                return false;
-            };
-            for j in 0..sub.numberOfItems() {
-                let Some(mi) = sub.itemAtIndex(j) else {
-                    continue;
-                };
-                if { mi.title() }.to_string() != item_title {
-                    continue;
-                }
-                // Respect enablement exactly as AppKit would before invoking.
-                let enabled: objc2::runtime::Bool =
-                    unsafe { msg_send![self, validateMenuItem: &*mi] };
-                if !enabled.as_bool() {
-                    return false;
-                }
-                let Some(action) = ({ mi.action() }) else {
-                    return false;
-                };
-                let target = { mi.target() };
-                unsafe {
-                    // sendAction:to:from: returns BOOL.
-                    let _sent: bool = match target {
-                        Some(t) => msg_send![&*app, sendAction: action, to: &*t, from: &*mi],
-                        None => msg_send![
-                            &*app,
-                            sendAction: action,
-                            to: std::ptr::null::<AnyObject>(),
-                            from: &*mi
-                        ],
-                    };
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Click a button found by its title anywhere in the window.
-    #[cfg(debug_assertions)]
-    pub fn drive_click_button(&self, title: &str) -> bool {
-        fn walk(v: &NSView, title: &str) -> Option<Retained<NSButton>> {
-            for sub in { v.subviews() }.iter() {
-                if let Ok(b) = sub.clone().downcast::<NSButton>()
-                    && { b.title() }.to_string() == title
-                {
-                    return Some(b);
-                }
-                if let Some(found) = walk(&sub, title) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        let Some(v) = self.ivars().page_main.borrow().clone() else {
-            return false;
-        };
-        let Some(root) = (unsafe { v.superview() }) else {
-            return false;
-        };
-        match walk(&root, title) {
-            Some(b) => {
-                unsafe { b.performClick(None) };
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Tick the Nth title row — the same mutation the checkbox action makes.
-    #[cfg(debug_assertions)]
-    pub fn drive_tick_title(&self, n: usize, on: bool) -> bool {
-        let idx = self
-            .ivars()
-            .app
-            .borrow()
-            .tree
-            .arena
-            .iter()
-            .enumerate()
-            .filter(|(_, x)| x.type_s == "Title")
-            .nth(n)
-            .map(|(i, _)| i);
-        let Some(i) = idx else { return false };
-        self.app_mut(|a| a.tree.set_checked(i, on));
-        true
-    }
-
-    /// Choose an output format by its visible title.
-    #[cfg(debug_assertions)]
-    pub fn drive_pick_format(&self, title: &str) -> bool {
-        let p = match self.ivars().fmt_popup.borrow().as_ref() {
-            Some(p) => p.clone(),
-            None => return false,
-        };
-        p.selectItemWithTitle(&NSString::from_str(title));
-        if { p.indexOfSelectedItem() } < 0 {
-            return false;
-        }
-        // Selecting programmatically does NOT fire the action, so send it the
-        // way AppKit would — else this only proves the popup changed
-        // appearance, how the "picked MP4, got MKV" bug survived.
-        unsafe {
-            if let (Some(t), Some(a)) = (p.target(), p.action()) {
-                let _: bool = msg_send![&*NSApplication::sharedApplication(
-                    MainThreadMarker::new().unwrap()
-                ), sendAction: a, to: Some(&*t), from: Some(&*p)];
-            }
-        }
-        true
-    }
-
-    /// Set the output folder as typing into the field would.
-    #[cfg(debug_assertions)]
-    pub fn drive_set_output(&self, path: &str) {
-        if let Some(f) = self.ivars().out_field.borrow().as_ref() {
-            f.setStringValue(&NSString::from_str(path));
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn drive_log(&self) -> String {
-        self.ivars()
-            .log
-            .borrow()
-            .as_ref()
-            .map(|tv| { tv.string() }.to_string())
-            .unwrap_or_default()
-    }
-
-    #[cfg(debug_assertions)]
-    pub fn drive_open(&self, path: &str) {
-        self.step(|a| a.open(path));
-    }
-}
-
-/// Scripted end-user test. Drives the REAL controls — `performClick:` on the
-/// actual buttons, real menu actions — and asserts against the core's `View`,
-/// so it validates the shell and the model together. Debug builds only.
-#[cfg(debug_assertions)]
-impl Controller {
-    pub fn self_test(&self, iso: &str, mkv: &str, shot_dir: &str) -> bool {
-        use crate::ui::{Check, Cmd, Page};
-        let mut r: Vec<(bool, String)> = Vec::new();
-        let mut check = |name: &str, ok: bool, detail: &str| {
-            r.push((ok, format!("{name} — {detail}")));
-        };
-        // Let AppKit lay out and draw before capturing: view-based table cells
-        // are created lazily, so an immediate snapshot shows an empty tree and
-        // the screenshots become worthless as evidence.
-        let snap = |n: &str| {
-            {
-                let rl = NSRunLoop::currentRunLoop();
-                rl.runUntilDate(&NSDate::dateWithTimeIntervalSinceNow(0.35));
-            }
-            if let Some(v) = self.ivars().page_main.borrow().as_ref()
-                && let Some(sup) = unsafe { v.superview() }
-            {
-                {
-                    sup.setNeedsDisplay(true);
-                    sup.displayIfNeeded();
-                }
-                snapshot(&sup, &format!("{shot_dir}/{n}.png"));
-            }
-        };
-        let view = || self.ivars().app.borrow().view();
-
-        // 1 ── empty at launch
-        check(
-            "empty-at-launch",
-            view().page == Page::Empty,
-            "no source shows the empty page",
-        );
-        snap("01-empty");
-
-        // ── RENDER checks: what the shell actually produced, not what the
-        // model said. The missing-checkbox bug lived exactly here: the View
-        // was right and the cell was wrong.
-        let cell_kind = |row: usize, colname: &str| -> &'static str {
-            let Some(src) = self.ivars().src.borrow().clone() else {
-                return "none";
-            };
-            let Some(ov) = src.ivars().view.borrow().clone() else {
-                return "none";
-            };
-            let col = { ov.tableColumns() }
-                .iter()
-                .find(|c| { c.identifier().to_string() } == colname);
-            let Some(col) = col else { return "none" };
-            let item: Retained<AnyObject> =
-                unsafe { Retained::cast_unchecked(NSNumber::new_usize(row)) };
-            match src.cell_for(Some(&col), Some(&item)) {
-                None => "none",
-                Some(v) => {
-                    if v.downcast_ref::<NSButton>().is_some() {
-                        "checkbox"
-                    } else if v.downcast_ref::<NSTextField>().is_some() {
-                        "text"
-                    } else {
-                        "spacer"
-                    }
-                }
-            }
-        };
-        let cell_text = |row: usize, colname: &str| -> String {
-            let Some(src) = self.ivars().src.borrow().clone() else {
-                return String::new();
-            };
-            let Some(ov) = src.ivars().view.borrow().clone() else {
-                return String::new();
-            };
-            let col = { ov.tableColumns() }
-                .iter()
-                .find(|c| { c.identifier().to_string() } == colname);
-            let Some(col) = col else { return String::new() };
-            let item: Retained<AnyObject> =
-                unsafe { Retained::cast_unchecked(NSNumber::new_usize(row)) };
-            src.cell_for(Some(&col), Some(&item))
-                .and_then(|v| v.downcast::<NSTextField>().ok())
-                .map(|tf| { tf.stringValue() }.to_string())
-                .unwrap_or_default()
-        };
-
-        // 2 ── open a disc image
-        self.drive_open(iso);
-        let v = view();
-        let titles = v.title_rows.iter().filter(|x| x.type_s == "Title").count();
-        check("open-iso", titles > 0, &format!("{titles} titles"));
-        check(
-            "open-shows-tree",
-            v.page == Page::Titles,
-            "tree replaces the empty page",
-        );
-        // The log is the user's only window into what actually happened, and
-        // it is rendered by the SHELL — asserting on the model would not catch
-        // a log pane that never received the text.
-        {
-            let text = self.drive_log();
-            check(
-                "log-names-the-disc",
-                text.contains("opened") && text.contains("title"),
-                &format!("log first line: {:?}", text.lines().next().unwrap_or("")),
-            );
-            check(
-                "log-reports-key-state",
-                text.contains("keys:"),
-                "log carries the key-resolution result",
-            );
-            check(
-                "log-never-claims-an-unearned-key",
-                !text.contains("resolved-online"),
-                "no placeholder key origin reaches the user",
-            );
-            check(
-                "log-is-selectable",
-                self.ivars()
-                    .log
-                    .borrow()
-                    .as_ref()
-                    .map(|tv| tv.isSelectable())
-                    .unwrap_or(false),
-                "log text can be selected and copied",
-            );
-        }
-        check(
-            "titles-numbered",
-            crate::ui::titles_numbered(&v.title_rows),
-            "1-based, matches -t N",
-        );
-        check(
-            "root-not-checkable",
-            v.title_rows[0].check.is_none(),
-            "the disc root is not a choice",
-        );
-        check(
-            "video-not-checkable",
-            v.title_rows
-                .iter()
-                .filter(|x| x.type_s == "Video")
-                .all(|x| x.check.is_none()),
-            "video is implicit",
-        );
-        check("info-text", !v.detail.is_empty(), "detail pane populated");
-
-        // ── the rendered cells must match what the View decided
-        let title_row = v
-            .title_rows
-            .iter()
-            .position(|x| x.type_s == "Title")
-            .unwrap_or(1);
-        let video_row = v.title_rows.iter().position(|x| x.type_s == "Video");
-        let audio_row = v.title_rows.iter().position(|x| x.type_s == "Audio");
-        check(
-            "render-root-spacer",
-            cell_kind(0, "check") == "spacer",
-            "disc root check cell is blank, not text",
-        );
-        check(
-            "render-title-checkbox",
-            cell_kind(title_row, "check") == "checkbox",
-            &format!("title check cell is a {}", cell_kind(title_row, "check")),
-        );
-        if let Some(vr) = video_row {
-            check(
-                "render-video-spacer",
-                cell_kind(vr, "check") == "spacer",
-                &format!("video check cell is a {}", cell_kind(vr, "check")),
-            );
-        }
-        if let Some(ar) = audio_row {
-            check(
-                "render-audio-checkbox",
-                cell_kind(ar, "check") == "checkbox",
-                &format!("audio check cell is a {}", cell_kind(ar, "check")),
-            );
-        }
-        check(
-            "render-no-text-in-check",
-            (0..v.title_rows.len().min(12)).all(|i| cell_kind(i, "check") != "text"),
-            "the check column never renders a label",
-        );
-        check(
-            "render-type-column",
-            cell_text(title_row, "type") == "Title",
-            &format!("type cell reads '{}'", cell_text(title_row, "type")),
-        );
-        check(
-            "render-desc-column",
-            cell_text(title_row, "desc").starts_with("1."),
-            &format!("desc cell reads '{}'", cell_text(title_row, "desc")),
-        );
-        for col in ["length", "size"] {
-            let want = match col {
-                "length" => &v.title_rows[title_row].length,
-                _ => &v.title_rows[title_row].size,
-            };
-            check(
-                &format!("render-{col}-column"),
-                cell_text(title_row, col) == *want,
-                &format!("{col} cell reads '{}'", cell_text(title_row, col)),
-            );
-        }
-        snap("02-titles");
-
-        // ── REAL WIDGET DRIVING: click the actual checkbox, not the model
-        let audio_idx = v.title_rows.iter().position(|x| x.type_s == "Audio");
-        if let Some(ai) = audio_idx {
-            let before = *self.ivars().app.borrow().tree.arena[ai].checked.borrow();
-            let clicked = self.drive_click_checkbox(ai);
-            let after = *self.ivars().app.borrow().tree.arena[ai].checked.borrow();
-            check(
-                "click-checkbox",
-                clicked && after != before,
-                "clicking the real checkbox changed the model",
-            );
-            snap("03-checkbox-clicked");
-            self.drive_click_checkbox(ai);
-        }
-
-        // ── REAL MENU ITEMS: invoked through their own target/action
-        check(
-            "menu-select-all",
-            self.drive_menu("Edit", "Select All Titles")
-                && self.ivars().app.borrow().tree.ticked_titles().len() == titles,
-            "Edit ▸ Select All Titles ticked everything",
-        );
-        check(
-            "menu-select-none",
-            self.drive_menu("Edit", "Select No Titles")
-                && self.ivars().app.borrow().tree.ticked_titles().is_empty(),
-            "Edit ▸ Select No Titles cleared it",
-        );
-        check(
-            "menu-invert",
-            self.drive_menu("Edit", "Invert Title Selection")
-                && self.ivars().app.borrow().tree.ticked_titles().len() == titles,
-            "Edit ▸ Invert Title Selection flipped it",
-        );
-        check(
-            "menu-clear-log",
-            self.drive_menu("View", "Clear Log") && view().log.is_empty(),
-            "View ▸ Clear log emptied it",
-        );
-        // The item is a toggle and its title follows the state, so drive it by
-        // the title it CURRENTLY carries: "Hide log" while the log is on
-        // screen, "Show log" once it is not.
-        check(
-            "menu-hide-log",
-            self.drive_menu("View", &crate::ui::log_menu_label(false)) && view().log_hidden,
-            "View ▸ Hide log hid it",
-        );
-        check(
-            "menu-show-log",
-            self.drive_menu("View", &crate::ui::log_menu_label(true)) && !view().log_hidden,
-            "View ▸ Show log brought it back",
-        );
-        check(
-            "menu-close",
-            self.drive_menu("File", "Close") && view().page == Page::Empty,
-            "File ▸ Close returned to the empty page",
-        );
-        snap("04-after-close");
-        self.drive_open(iso);
-
-        // 3 ── selection, through the same commands the menu uses
-        self.act(Cmd::SelectAll);
-        check(
-            "select-all",
-            self.ivars().app.borrow().tree.ticked_titles().len() == titles,
-            "every title ticked",
-        );
-        self.act(Cmd::SelectNone);
-        check(
-            "select-none",
-            self.ivars().app.borrow().tree.ticked_titles().is_empty(),
-            "no title ticked",
-        );
-        self.act(Cmd::Invert);
-        check(
-            "invert",
-            self.ivars().app.borrow().tree.ticked_titles().len() == titles,
-            "none → all",
-        );
-        self.act(Cmd::SelectNone);
-
-        // 4 ── tri-state after a partial stream selection
-        let ti = self
-            .ivars()
-            .app
-            .borrow()
-            .tree
-            .arena
-            .iter()
-            .position(|n| n.type_s == "Title" && !n.children.is_empty());
-        if let Some(t) = ti {
-            self.app_mut(|a| a.tree.set_checked(t, true));
-            let all_on = self.ivars().app.borrow().tree.check_state(t) == Check::On;
-            let kid = self.ivars().app.borrow().tree.arena[t]
-                .children
-                .iter()
-                .copied()
-                .find(|&c| self.ivars().app.borrow().tree.arena[c].checkable());
-            if let Some(c) = kid {
-                self.app_mut(|a| *a.tree.arena[c].checked.borrow_mut() = false);
-                let st = self.ivars().app.borrow().tree.check_state(t);
-                check(
-                    "tri-state",
-                    all_on && st != Check::On,
-                    "partial reads as mixed/off",
-                );
-            }
-            self.app_mut(|a| a.tree.set_checked(t, true));
-        }
-
-        // 5 ── stream ticks resolve to PIDs
-        let (a_pids, s_pids, _) = self.ivars().app.borrow().tree.ticked_streams();
-        check(
-            "stream-pids",
-            true,
-            &format!("{} audio, {} subtitle", a_pids.len(), s_pids.len()),
-        );
-
-        // 6 ── output formats follow the source kind
-        let disc_fmts = view().formats.concat().join("|");
-        check(
-            "disc-formats",
-            disc_fmts.contains("Whole disc"),
-            "disc offers image sinks",
-        );
-        if !mkv.is_empty() {
-            // Widget-level titles, not the View: the popup used to be built
-            // once at launch and never rebuilt, so the model could be right
-            // while the control still offered "Whole disc → ISO image".
-            let popup_titles = || -> String {
-                self.ivars()
-                    .fmt_popup
-                    .borrow()
-                    .as_ref()
-                    .map(|p| {
-                        p.itemTitles()
-                            .iter()
-                            .map(|t| t.to_string())
-                            .collect::<Vec<_>>()
-                            .join("|")
-                    })
-                    .unwrap_or_default()
-            };
-            let disc_titles = popup_titles();
-            // Widget-level: picking in the REAL popup must reach the model
-            // and change what gets written. The popup had no action at all for
-            // a while, so "picked MP4" still produced an MKV.
-            for (t, want) in [
-                ("Selected titles → M2TS", "M2TS"),
-                ("Selected titles → MKV", "MKV"),
-            ] {
-                let picked = self.drive_pick_format(t);
-                check(
-                    &format!("pick-format-{want}"),
-                    picked && view().format == t,
-                    &format!("model now reads {:?}", view().format),
-                );
-            }
-            // The fixture is a DVD (MPEG-2), which MP4 cannot hold — so the
-            // option must be absent from the real popup, not merely refused.
-            check(
-                "mp4-absent-for-mpeg2",
-                !self.drive_pick_format("Selected titles → MP4"),
-                "MP4 is not offered for a source it cannot store",
-            );
-
-            check(
-                "disc-popup-offers-iso",
-                disc_titles.contains("Whole disc"),
-                "a disc source can be backed up whole",
-            );
-
-            self.drive_open(mkv);
-            let f = view().formats.concat().join("|");
-            check(
-                "container-formats",
-                !f.contains("Whole disc"),
-                "container hides them",
-            );
-            let cont_titles = popup_titles();
-            check(
-                "container-popup-drops-iso",
-                !cont_titles.contains("Whole disc") && cont_titles.contains("MKV"),
-                &format!("popup now offers: {cont_titles}"),
-            );
-            snap("03-container");
-
-            self.drive_open(iso);
-            check(
-                "popup-restores-for-a-disc",
-                popup_titles().contains("Whole disc"),
-                "reopening a disc brings the whole-disc sinks back",
-            );
-        }
-
-        // 7 ── the log commands
-        check("log-content", !view().log.is_empty(), "carries real events");
-        check(
-            "log-selectable",
-            self.ivars()
-                .log
-                .borrow()
-                .as_ref()
-                .map(|tv| tv.isSelectable())
-                .unwrap_or(false),
-            "text can be selected and copied",
-        );
-        self.act(Cmd::ClearLog);
-        check("log-clear", view().log.is_empty(), "Clear log empties it");
-        self.act(Cmd::ToggleLog);
-        let hid = view().log_hidden;
-        self.act(Cmd::ToggleLog);
-        check(
-            "log-toggle",
-            hid && !view().log_hidden,
-            "hides and restores",
-        );
-
-        // 8 ── run is refused with no source, and the guard rule holds
-        check(
-            "blocked-while-running",
-            crate::ui::blocked_while_running(&Cmd::Run)
-                && !crate::ui::blocked_while_running(&Cmd::Cancel),
-            "Cancel always reachable, Run is not",
-        );
-
-        // 9 ── settings persist
-        check(
-            "settings-load",
-            !self.ivars().app.borrow().settings.dest_dir.is_empty(),
-            "settings carry a destination folder",
-        );
-
-        // 10 ── windows build
-        let mtm = MainThreadMarker::new().unwrap();
-        let st = self.ivars().app.borrow().settings_form().clone();
-        let prefs = build_prefs(mtm, self, &st);
-        let tabs = self
-            .ivars()
-            .tabs
-            .borrow()
-            .as_ref()
-            .map(|t| t.numberOfTabViewItems());
-        check(
-            "preferences",
-            tabs.unwrap_or(0) == 5,
-            &format!("{} tabs", tabs.unwrap_or(0)),
-        );
-        prefs.close();
-        let about = build_about(mtm, self);
-        check("about", true, "about window built");
-        about.close();
-        let app = NSApplication::sharedApplication(mtm);
-        check(
-            "menu-bar",
-            app.mainMenu()
-                .map(|m| m.numberOfItems() == 5)
-                .unwrap_or(false),
-            "app/File/Edit/View/Help",
-        );
-
-        // 11 ── layout at the extremes
-        for (w, h) in [(1020.0, 620.0), (1700.0, 1050.0), (1180.0, 760.0)] {
-            self.relayout(w, h);
-        }
-        check("resize", true, "min, large and default");
-        snap("04-resized");
-
-        // ── REAL RUN: click Run Now, watch it start, click Cancel
-        {
-            self.act(Cmd::SelectNone);
-            self.drive_tick_title(0, true);
-            self.app_mut(|a| a.output_dir = shot_dir.to_string());
-            let started = self.drive_click_button("Run Now");
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            self.step(|a| a.tick());
-            check(
-                "click-run",
-                started && view().page == Page::Progress,
-                "clicking Run Now started a job and showed progress",
-            );
-            check(
-                "output-file-is-a-file",
-                view()
-                    .info
-                    .as_ref()
-                    .map(|i| i[4].ends_with(".mkv"))
-                    .unwrap_or(false),
-                &format!(
-                    "Output file row reads '{}'",
-                    view()
-                        .info
-                        .as_ref()
-                        .map(|i| i[4].clone())
-                        .unwrap_or_default()
-                ),
-            );
-            snap("07-running");
-            check(
-                "run-disabled-while-running",
-                !view().can_run,
-                "Run Now is disabled during a rip",
-            );
-            check(
-                "menu-blocked-while-running",
-                !self.drive_menu("File", "Start Rip"),
-                "File ▸ Start rip is refused mid-run",
-            );
-            let cancelled = self.drive_click_button("Cancel");
-            for _ in 0..25 {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-                self.step(|a| a.tick());
-                if view().page == Page::Result {
-                    break;
-                }
-            }
-            check(
-                "click-cancel",
-                cancelled && view().page == Page::Result,
-                "Cancel stopped the job and showed the result",
-            );
-            check(
-                "cancel-heading-honest",
-                view().result_heading != "Finished",
-                &format!("result heading reads '{}'", view().result_heading),
-            );
-            snap("08-cancelled");
-            let done = self.drive_click_button("Done");
-            check(
-                "click-done",
-                done && view().page != Page::Result,
-                "Done dismissed the result page",
-            );
-            snap("09-after-done");
-        }
-
-        // 12 ── progress and result pages render
-        self.app_mut(|a| a.page = Page::Progress);
-        check("progress-page", view().page == Page::Progress, "shown");
-        snap("05-progress");
-        self.app_mut(|a| {
-            a.result_summary = "2 titles written".into();
-            a.page = Page::Result;
-        });
-        check("result-page", view().page == Page::Result, "shown");
-        snap("06-result");
-        self.app_mut(|a| a.page = Page::Titles);
-
-        // 13 ── engine-facing guards
-        check(
-            "bad-source",
-            crate::engine::scan("/etc/hosts").is_err(),
-            "rejected, no panic",
-        );
-        check(
-            "preflight",
-            crate::engine::preflight(iso, "/tmp", &[]).is_ok(),
-            "answers without executing",
-        );
-        let ks = self.ivars().app.borrow().settings.keydb_status();
-        check(
-            "keydb-status",
-            ks.contains("keydb found") || ks.contains("no keydb"),
-            &ks,
-        );
-
-        let passed = r.iter().filter(|(ok, _)| *ok).count();
-        for (ok, msg) in &r {
-            println!("  {} {}", if *ok { "PASS" } else { "FAIL" }, msg);
-        }
-        println!("\n{passed}/{} checks passed", r.len());
-        passed == r.len()
-    }
-}
-
-// ── tests ── Only pure, widget-free decisions are tested here — AppKit
-// needs a main thread and window server `cargo test` lacks, so widget-driving
-// assertions stay in `FMKV_SELFTEST`; `App`/`Tree`/`View` lives in `gui_model.rs`.
+// Only pure, widget-free decisions are tested: AppKit needs a main thread and a window server
+// that `cargo test` lacks. `App`, `Tree` and `View` are tested in `gui_model.rs`.
 
 #[cfg(test)]
 #[path = "mac_tests.rs"]

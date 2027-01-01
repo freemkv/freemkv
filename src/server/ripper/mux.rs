@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::session::device_halt;
-use super::state::{RipState, update_state};
+use super::state::{Card, RipState, update_state};
 
 /// Hard watchdog escalation threshold. When the producer's "last frame /
 /// drive activity" timestamp hasn't moved in this many seconds, the rip
@@ -96,17 +96,8 @@ pub(crate) struct SweepDamageSnapshot {
     pub(crate) largest_gap_ms: f64,
 }
 
-pub(crate) struct MuxInputs<'a> {
-    pub(crate) device: &'a str,
-    pub(crate) display_name: String,
-    pub(crate) disc_format: String,
-    pub(crate) tmdb_title: String,
-    pub(crate) tmdb_year: u16,
-    pub(crate) tmdb_poster: String,
-    pub(crate) tmdb_overview: String,
-    pub(crate) duration: String,
-    pub(crate) codecs: String,
-    pub(crate) filename: String,
+pub(crate) struct MuxInputs {
+    pub(crate) card: Card,
     /// Total expected bytes for the mux phase (used for percent + ETA).
     /// Falls back to the input title's `size_bytes` if 0 is passed.
     pub(crate) total_bytes: u64,
@@ -201,67 +192,12 @@ pub(crate) struct MuxOutcome {
     pub(crate) notice: String,
 }
 
-/// Per-frame UI state that the consumer needs to fill in the
-/// `update_state` payload. Built once per mux and reused
-/// every frame — none of these fields change during mux.
-struct UiState {
-    device: String,
-    display_name: String,
-    disc_format: String,
-    tmdb_title: String,
-    tmdb_year: u16,
-    tmdb_poster: String,
-    tmdb_overview: String,
-    duration: String,
-    codecs: String,
-    filename: String,
-    batch: u16,
-    total_bytes: u64,
-    total_passes: u8,
-    /// Disc capacity, used by `total_pct_byte_weight` to size the
-    /// total-progress denominator.
-    bytes_total_disc: u64,
-    /// Configured max retry passes; multiplier on `bytes_unreadable_at_mux`
-    /// for the retry-phase contribution to total work.
-    max_retries: u8,
-    /// `bytes_unreadable` at mux start (after every retry pass finished).
-    bytes_unreadable_at_mux: u64,
-    /// Damage fields from the final sweep/patch pass. Kept constant across
-    /// all mux-phase `push_state` calls so the damage pill / bad-ranges list
-    /// stays visible rather than reverting to default-zero on the first tick.
-    sweep_damage: SweepDamageSnapshot,
-}
-
-// Cross-thread atomics the consumer reads on every per-frame `update_state`; producer writes
-// from the reader thread, consumer + watchdog read them.
-#[derive(Clone)]
-struct SharedAtomics {
-    /// Last byte position reported by the drive's BytesRead event.
-    /// Preferred over `output.bytes_written()` for the progress bar
-    /// because reads run ahead of writes when the channel is full.
-    latest_bytes_read: Arc<AtomicU64>,
-    rip_last_lba: Arc<AtomicU64>,
-    rip_current_batch: Arc<AtomicU16>,
-    /// Watchdog "last activity" timestamp. The drive + stream event
-    /// callbacks update it from the reader thread; the consumer also
-    /// updates it after each frame write. The watchdog reads it.
-    wd_last_frame: Arc<AtomicU64>,
-    /// Bytes written by the output sink. Consumer writes; watchdog
-    /// reads (used to render the "stalled at X GB" UI).
-    wd_bytes: Arc<AtomicU64>,
-    /// Snapshot of `input.errors` after the most recent `read()`. The
-    /// producer updates it after every frame; the consumer reads it
-    /// inside `apply` to surface the skip-event count. Atomic so we don't
-    /// need to put the input stream behind a mutex.
-    input_errors: Arc<AtomicU32>,
-}
-
 // Build + push the per-frame mux `update_state` payload; shared by the live `AutoripMuxEvents`
 // and the image-mux `EngineMuxSink` so both render an identical `RipState`.
 #[allow(clippy::too_many_arguments)]
 fn push_mux_state(
-    ui: &UiState,
-    atomics: &SharedAtomics,
+    ui: &MuxInputs,
+    atomics: &MuxAtomics,
     pct: u8,
     speed: f64,
     eta: String,
@@ -278,13 +214,8 @@ fn push_mux_state(
         );
     }
     update_state(
-        &ui.device,
+        &ui.card.device,
         RipState {
-            device: ui.device.clone(),
-            status: "ripping".to_string(),
-            disc_present: true,
-            disc_name: ui.display_name.clone(),
-            disc_format: ui.disc_format.clone(),
             progress_pct: pct,
             progress_gb: bytes_done as f64 / BYTES_PER_GIB,
             speed_mbs: speed,
@@ -305,13 +236,6 @@ fn push_mux_state(
             last_sector: atomics.rip_last_lba.load(Ordering::Relaxed),
             current_batch: atomics.rip_current_batch.load(Ordering::Relaxed),
             preferred_batch: ui.batch,
-            output_file: ui.filename.clone(),
-            tmdb_title: ui.tmdb_title.clone(),
-            tmdb_year: ui.tmdb_year,
-            tmdb_poster: ui.tmdb_poster.clone(),
-            tmdb_overview: ui.tmdb_overview.clone(),
-            duration: ui.duration.clone(),
-            codecs: ui.codecs.clone(),
             // Carry multipass identity per frame so the UI doesn't snap back to
             // "fresh rip" at mux start (pass == total_passes = "on mux pass").
             // Total progress uses sweep/patch's byte-weighted formula for a smooth handoff.
@@ -334,7 +258,7 @@ fn push_mux_state(
             num_bad_ranges: ui.sweep_damage.num_bad_ranges,
             bad_ranges_truncated: ui.sweep_damage.bad_ranges_truncated,
             largest_gap_ms: ui.sweep_damage.largest_gap_ms,
-            ..Default::default()
+            ..ui.card.row("ripping")
         },
     );
 }
@@ -387,7 +311,7 @@ impl Drop for WatchdogGuard {
 // Shared verbatim by `mux_live` and `mux_iso` for identical escalation
 // semantics; reads `wd_last_frame`/`wd_bytes`, which callers feed.
 fn spawn_mux_watchdog(
-    inputs: &MuxInputs<'_>,
+    inputs: &MuxInputs,
     wd_active: Arc<AtomicBool>,
     wd_last_frame: Arc<AtomicU64>,
     wd_bytes: Arc<AtomicU64>,
@@ -402,43 +326,32 @@ fn spawn_mux_watchdog(
 
 // `spawn_mux_watchdog` with the thread start passed in.
 fn spawn_mux_watchdog_with(
-    inputs: &MuxInputs<'_>,
+    inputs: &MuxInputs,
     wd_active: Arc<AtomicBool>,
     wd_last_frame: Arc<AtomicU64>,
     wd_bytes: Arc<AtomicU64>,
     spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
 ) {
-    let active = wd_active.clone();
-    let last_frame = wd_last_frame.clone();
-    let wbytes = wd_bytes.clone();
-    let wd_device = inputs.device.to_string();
-    let wd_display = inputs.display_name.clone();
-    let wd_format = inputs.disc_format.clone();
-    let wd_tmdb_title = inputs.tmdb_title.clone();
-    let wd_tmdb_poster = inputs.tmdb_poster.clone();
-    let wd_tmdb_overview = inputs.tmdb_overview.clone();
-    let wd_duration = inputs.duration.clone();
-    let wd_codecs = inputs.codecs.clone();
-    let wd_total = inputs.total_bytes;
-    let wd_tmdb_year = inputs.tmdb_year;
-    let wd_filename = inputs.filename.clone();
-    let wd_staging_disc_dir = inputs.staging_disc_dir.clone();
+    let card = inputs.card.clone();
+    let total_bytes = inputs.total_bytes;
+    let staging_disc_dir = inputs.staging_disc_dir.clone();
     let spawned = spawn(Box::new(move || {
         let mut was_stalled = false;
         let mut last_log_secs: u64 = 0;
         let mut clock = StallClock::new(
-            last_frame.load(Ordering::Relaxed),
-            wbytes.load(Ordering::Relaxed),
+            wd_last_frame.load(Ordering::Relaxed),
+            wd_bytes.load(Ordering::Relaxed),
             std::time::Instant::now(),
         );
-        while active.load(Ordering::Relaxed) {
+        while wd_active.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_secs(15));
-            if !active.load(Ordering::Relaxed) || crate::server::SHUTDOWN.load(Ordering::Acquire) {
+            if !wd_active.load(Ordering::Relaxed) || crate::server::SHUTDOWN.load(Ordering::Acquire)
+            {
                 break;
             }
             let stall_secs = clock.observe(
-                last_frame.load(Ordering::Relaxed),
-                wbytes.load(Ordering::Relaxed),
+                wd_last_frame.load(Ordering::Relaxed),
+                wd_bytes.load(Ordering::Relaxed),
                 std::time::Instant::now(),
             );
 
@@ -447,7 +360,7 @@ fn spawn_mux_watchdog_with(
             // impossible — `exit(1)` for Docker to recover. The startup scan
             // counts the restart, from the dir's own `muxing` / `Sweeping` state.
             if stall_secs >= HARD_WATCHDOG_STALL_SECS {
-                let bytes_good = wbytes.load(Ordering::Relaxed);
+                let bytes_good = wd_bytes.load(Ordering::Relaxed);
                 let msg = format!(
                     "hard watchdog escalating: stalled {}s at {:.2} GB; exiting process for container restart",
                     stall_secs,
@@ -456,17 +369,17 @@ fn spawn_mux_watchdog_with(
                 // CRITICAL: do NOT call `device_log` — the log lives on the
                 // same NFS `/config` we may be escalating because it's wedged.
                 // `eprintln!`/`tracing::error!` go to docker logs, so `exit(1)` isn't blocked.
-                eprintln!("[mux/{}] {}", wd_device, msg);
+                eprintln!("[mux/{}] {}", card.device, msg);
                 tracing::error!(
                     target: "mux",
-                    device = %wd_device,
+                    device = %card.device,
                     bytes_good,
                     stall_secs,
-                    staging = %wd_staging_disc_dir.display(),
+                    staging = %staging_disc_dir.display(),
                     "hard watchdog escalating; exiting process for container restart"
                 );
                 // A reboot or a mux that just finished supersedes the escalation.
-                if !active.load(Ordering::Acquire)
+                if !wd_active.load(Ordering::Acquire)
                     || crate::server::SHUTDOWN.load(Ordering::Acquire)
                 {
                     break;
@@ -481,9 +394,9 @@ fn spawn_mux_watchdog_with(
                 // Compute bytes/gb/pct/stall_str once and reuse for
                 // both the log line and the UI update — a single
                 // `wbytes` read so the two can't disagree.
-                let bytes = wbytes.load(Ordering::Relaxed);
+                let bytes = wd_bytes.load(Ordering::Relaxed);
                 let gb = bytes as f64 / BYTES_PER_GIB;
-                let pct = if let Some(p) = (bytes * 100).checked_div(wd_total) {
+                let pct = if let Some(p) = (bytes * 100).checked_div(total_bytes) {
                     p.min(100) as u8
                 } else {
                     0
@@ -501,48 +414,38 @@ fn spawn_mux_watchdog_with(
                 if should_log {
                     last_log_secs = stall_secs;
                     crate::server::log::device_log(
-                        &wd_device,
+                        &card.device,
                         &format!(
                             "Drive stalled at {:.1} GB ({}%) — waiting for read ({})",
                             gb, pct, stall_str
                         ),
                     );
                 }
-                super::state::update_state_with(&wd_device, |s| {
+                super::state::update_state_with(&card.device, |s| {
                     // The 15 s wake tick can fire after `handle_stop` or the rip's end.
                     if !watchdog_may_mark_stalled(&s.status) {
                         return;
                     }
-                    s.device = wd_device.clone();
+                    card.show(s);
                     s.status = "ripping".to_string();
-                    s.disc_present = true;
-                    s.disc_name = wd_display.clone();
-                    s.disc_format = wd_format.clone();
                     s.progress_pct = pct;
                     s.progress_gb = gb;
                     s.speed_mbs = 0.0;
                     s.eta = format!("stalled {}", stall_str);
-                    s.output_file = wd_filename.clone();
-                    s.tmdb_title = wd_tmdb_title.clone();
-                    s.tmdb_year = wd_tmdb_year;
-                    s.tmdb_poster = wd_tmdb_poster.clone();
-                    s.tmdb_overview = wd_tmdb_overview.clone();
-                    s.duration = wd_duration.clone();
-                    s.codecs = wd_codecs.clone();
                     // errors / lost_video_secs / last_sector / current_batch
                     // / preferred_batch / pass / total_passes / bytes_*
                     // / bad_ranges / largest_gap_ms intentionally untouched.
                 });
                 was_stalled = true;
             } else if was_stalled {
-                crate::server::log::device_log(&wd_device, "Drive recovered — reads resumed");
+                crate::server::log::device_log(&card.device, "Drive recovered — reads resumed");
                 was_stalled = false;
                 last_log_secs = 0;
             }
         }
     }));
     if let Err(e) = spawned {
-        report_watchdog_spawn_failure(inputs.device, &e);
+        report_watchdog_spawn_failure(&inputs.card.device, &e);
     }
 }
 
@@ -609,16 +512,114 @@ fn log_mux_tick(device: &str, last_log: &Mutex<Instant>, now: Instant, t: &MuxTi
     crate::server::log::device_log(device, &line);
 }
 
-// Shared atomic counters the mux drivers feed via their progress bridges and the
-// hard watchdog reads; the orchestrator builds these before calling a driver.
+// Shared counters the mux drivers feed via their progress bridges, and the hard watchdog and
+// the per-frame row read; the orchestrator builds these before calling a driver.
 #[derive(Clone)]
 pub(crate) struct MuxAtomics {
+    /// Last byte position the source read. Preferred over the bytes written for the
+    /// progress bar because reads run ahead of writes when the channel is full.
     pub(crate) latest_bytes_read: Arc<AtomicU64>,
     pub(crate) rip_last_lba: Arc<AtomicU64>,
     pub(crate) rip_current_batch: Arc<AtomicU16>,
+    /// Watchdog "last activity" timestamp, updated by every bridge callback.
     pub(crate) wd_last_frame: Arc<AtomicU64>,
+    /// Bytes written by the output sink (the watchdog's "stalled at X GB").
     pub(crate) wd_bytes: Arc<AtomicU64>,
+    /// Sectors the source skipped so far.
     pub(crate) input_errors: Arc<AtomicU32>,
+}
+
+impl MuxAtomics {
+    pub(crate) fn new(batch: u16) -> Self {
+        Self {
+            latest_bytes_read: Arc::default(),
+            rip_last_lba: Arc::default(),
+            rip_current_batch: Arc::new(AtomicU16::new(batch)),
+            wd_last_frame: Arc::new(AtomicU64::new(crate::server::util::epoch_secs())),
+            wd_bytes: Arc::default(),
+            input_errors: Arc::default(),
+        }
+    }
+}
+
+// What both mux bridges share: the tile they paint, the counters they feed, and the throttles
+// of the 1 s row push and the 60 s log line.
+struct MuxTile {
+    ui: MuxInputs,
+    atomics: MuxAtomics,
+    last_update: Mutex<Instant>,
+    last_log: Mutex<Instant>,
+    /// The output was opened. Feeds `output_opened` in the mapping.
+    opened: AtomicBool,
+}
+
+impl MuxTile {
+    fn new(ui: MuxInputs, atomics: MuxAtomics) -> Self {
+        let now = Instant::now();
+        Self {
+            ui,
+            atomics,
+            last_update: Mutex::new(now),
+            last_log: Mutex::new(now),
+            opened: AtomicBool::new(false),
+        }
+    }
+
+    fn device(&self) -> &str {
+        &self.ui.card.device
+    }
+
+    fn touch(&self) {
+        self.atomics
+            .wd_last_frame
+            .store(crate::server::util::epoch_secs(), Ordering::Relaxed);
+    }
+
+    // The output opened: the throttles restart, so the first row lands a second from here.
+    fn open(&self) {
+        self.opened.store(true, Ordering::Relaxed);
+        crate::server::log::device_log(self.device(), "Output opened — muxing");
+        let now = Instant::now();
+        *self.last_update.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        *self.last_log.lock().unwrap_or_else(|e| e.into_inner()) = now;
+    }
+
+    // Whether the 1 s row push is due at `now`, which it then counts from.
+    fn due(&self, now: Instant) -> bool {
+        let mut last = self.last_update.lock().unwrap_or_else(|e| e.into_inner());
+        if now.duration_since(*last).as_secs_f64() < 1.0 {
+            return false;
+        }
+        *last = now;
+        true
+    }
+
+    // Log the minute's line when due and push the row. The reader events carry no per-unit loss
+    // mid-run: the mux-time loss is `MuxOutcome.lost_bytes` at the end (`map_iso_mux_outcome`).
+    fn paint(&self, now: Instant, bytes_done: u64, total_bytes: u64, speed: f64, eta: String) {
+        let pct = (bytes_done * 100)
+            .checked_div(total_bytes)
+            .map_or(0, |p| p.min(100) as u8);
+        let tick = MuxTick {
+            bytes_done,
+            total_bytes,
+            pct,
+            speed,
+            eta: &eta,
+        };
+        log_mux_tick(self.device(), &self.last_log, now, &tick);
+        let errors = self.atomics.input_errors.load(Ordering::Relaxed);
+        push_mux_state(
+            &self.ui,
+            &self.atomics,
+            pct,
+            speed,
+            eta,
+            bytes_done,
+            0.0,
+            errors,
+        );
+    }
 }
 
 // ── ISO / multipass + resume mux through the engine ─────────────────────────
@@ -634,34 +635,18 @@ pub(crate) struct IsoMuxSource<'a> {
 // `RipState` the live bridge does, cancels on the device's halt, and keeps the title's
 // result (`Event::TitleDone`) for `map_iso_mux_outcome`.
 struct EngineMuxSink {
-    ui: UiState,
-    atomics: SharedAtomics,
+    tile: MuxTile,
     halt: libfreemkv::Halt,
-    last_update: Mutex<Instant>,
-    last_log: Mutex<Instant>,
-    /// A frame reached the output, so it was opened.
-    opened: AtomicBool,
     result: Mutex<Option<std::io::Result<libfreemkv::MuxOutcome>>>,
 }
 
 impl EngineMuxSink {
-    fn new(ui: UiState, atomics: SharedAtomics, halt: libfreemkv::Halt) -> Self {
-        let now = Instant::now();
+    fn new(ui: MuxInputs, atomics: MuxAtomics, halt: libfreemkv::Halt) -> Self {
         Self {
-            ui,
-            atomics,
+            tile: MuxTile::new(ui, atomics),
             halt,
-            last_update: Mutex::new(now),
-            last_log: Mutex::new(now),
-            opened: AtomicBool::new(false),
             result: Mutex::new(None),
         }
-    }
-
-    fn touch(&self) {
-        self.atomics
-            .wd_last_frame
-            .store(crate::server::util::epoch_secs(), Ordering::Relaxed);
     }
 
     // The title's result, else the loop's `outcome`: a refusal before any title (a key
@@ -680,68 +665,43 @@ impl EngineMuxSink {
 
 impl freemkv_engine::Sink for EngineMuxSink {
     fn log(&self, level: freemkv_engine::Level, msg: &str) {
-        self.touch();
+        self.tile.touch();
         match level {
             freemkv_engine::Level::Trace | freemkv_engine::Level::Debug => {
-                tracing::debug!(target: "mux", device = %self.ui.device, "{msg}");
+                tracing::debug!(target: "mux", device = %self.tile.device(), "{msg}");
             }
-            _ => crate::server::log::device_log(&self.ui.device, msg),
+            _ => crate::server::log::device_log(self.tile.device(), msg),
         }
     }
 
     fn progress(&self, p: &freemkv_engine::Progress) {
-        self.touch();
-        self.atomics.wd_bytes.store(p.bytes_done, Ordering::Relaxed);
-        self.atomics
+        self.tile.touch();
+        let atomics = &self.tile.atomics;
+        atomics.wd_bytes.store(p.bytes_done, Ordering::Relaxed);
+        atomics
             .latest_bytes_read
             .store(p.bytes_done, Ordering::Relaxed);
-        let now = Instant::now();
-        if !self.opened.swap(true, Ordering::Relaxed) {
-            crate::server::log::device_log(&self.ui.device, "Output opened — muxing");
-            *self.last_update.lock().unwrap_or_else(|e| e.into_inner()) = now;
-            *self.last_log.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        // A frame reached the output, so it was opened.
+        if !self.tile.opened.load(Ordering::Relaxed) {
+            self.tile.open();
             return;
         }
-        {
-            let mut last = self.last_update.lock().unwrap_or_else(|e| e.into_inner());
-            if now.duration_since(*last).as_secs_f64() < 1.0 {
-                return;
-            }
-            *last = now;
+        let now = Instant::now();
+        if !self.tile.due(now) {
+            return;
         }
         let total_bytes = if p.bytes_total > 0 {
             p.bytes_total
         } else {
-            self.ui.total_bytes
+            self.tile.ui.total_bytes
         };
-        let pct = (p.bytes_done * 100)
-            .checked_div(total_bytes)
-            .map_or(0, |v| v.min(100) as u8);
         let speed = p.speed_bps as f64 / BYTES_PER_MIB;
         let eta = p.eta_secs.map(fmt_eta).unwrap_or_default();
-        let tick = MuxTick {
-            bytes_done: p.bytes_done,
-            total_bytes,
-            pct,
-            speed,
-            eta: &eta,
-        };
-        log_mux_tick(&self.ui.device, &self.last_log, now, &tick);
-        let errors = self.atomics.input_errors.load(Ordering::Relaxed);
-        push_mux_state(
-            &self.ui,
-            &self.atomics,
-            pct,
-            speed,
-            eta,
-            p.bytes_done,
-            0.0,
-            errors,
-        );
+        self.tile.paint(now, p.bytes_done, total_bytes, speed, eta);
     }
 
     fn event(&self, e: &freemkv_engine::Event<'_>) {
-        self.touch();
+        self.tile.touch();
         if let freemkv_engine::Event::TitleDone { result, .. } = e {
             let owned = match result {
                 Ok(o) => Ok((*o).clone()),
@@ -759,21 +719,14 @@ impl freemkv_engine::Sink for EngineMuxSink {
 // autorip's `libfreemkv::Events` bridge for the live single-pass mux: updates the shared
 // atomics + per-frame UI push the watchdog and `/api/state` read.
 struct AutoripMuxEvents {
-    ui: UiState,
-    atomics: SharedAtomics,
+    tile: MuxTile,
     progress: Mutex<freemkv_engine::SpeedEstimator>,
-    /// 1 s `update_state` throttle.
-    last_update: Mutex<Instant>,
-    /// 60 s device-log throttle.
-    last_log: Mutex<Instant>,
-    /// True once `output()` opened. Feeds `output_opened` in the mapping.
-    opened: AtomicBool,
 }
 
 impl libfreemkv::Events for AutoripMuxEvents {
     fn event(&self, e: &libfreemkv::Event<'_>) {
         match *e {
-            libfreemkv::Event::OutputOpened { .. } => self.on_output_opened(),
+            libfreemkv::Event::OutputOpened { .. } => self.tile.open(),
             libfreemkv::Event::BytesRead { bytes, .. } => self.on_read_progress(bytes),
             libfreemkv::Event::BytesWritten { bytes, .. } => self.on_write_progress(bytes),
             libfreemkv::Event::SectorSkipped { lba } => self.on_sector_skipped(lba),
@@ -786,24 +739,13 @@ impl libfreemkv::Events for AutoripMuxEvents {
 }
 
 impl AutoripMuxEvents {
-    fn on_output_opened(&self) {
-        self.opened.store(true, Ordering::Relaxed);
-        crate::server::log::device_log(&self.ui.device, "Output opened — muxing");
-        // Reset the throttles so the first progress tick lands promptly after
-        // the sink opens (matches the pre-migration `start`-relative cadence).
-        let now = Instant::now();
-        *self.last_update.lock().unwrap_or_else(|e| e.into_inner()) = now;
-        *self.last_log.lock().unwrap_or_else(|e| e.into_inner()) = now;
-    }
-
     fn on_read_progress(&self, bytes_read: u64) {
         // Reader-side BytesRead: keeps the watchdog fresh during header reads
         // (no SCSI READ_TIMEOUT backstop on the ISO path) and feeds the
         // read-ahead position the UI prefers over write-lagged output.
-        self.atomics
-            .wd_last_frame
-            .store(crate::server::util::epoch_secs(), Ordering::Relaxed);
-        self.atomics
+        self.tile.touch();
+        self.tile
+            .atomics
             .latest_bytes_read
             .store(bytes_read, Ordering::Relaxed);
     }
@@ -812,94 +754,51 @@ impl AutoripMuxEvents {
         // Writer-side per-frame. Feed the watchdog's
         // activity timestamp AND its good-byte counter (both read by
         // `spawn_mux_watchdog`), then push throttled UI state.
-        self.atomics
-            .wd_last_frame
-            .store(crate::server::util::epoch_secs(), Ordering::Relaxed);
-        self.atomics
-            .wd_bytes
-            .store(bytes_written, Ordering::Relaxed);
-
-        // 1 s `update_state` cadence (same throttle as the pre-split loop).
+        self.tile.touch();
+        let atomics = &self.tile.atomics;
+        atomics.wd_bytes.store(bytes_written, Ordering::Relaxed);
         let now = Instant::now();
-        {
-            let mut last = match self.last_update.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            if now.duration_since(*last).as_secs_f64() < 1.0 {
-                return;
-            }
-            *last = now;
+        if !self.tile.due(now) {
+            return;
         }
 
         // Progress uses the ISO *read* position (read-ahead) when available,
         // falling back to the *write* position only until the first BytesRead
         // event fires.
-        let lbr = self.atomics.latest_bytes_read.load(Ordering::Relaxed);
+        let lbr = atomics.latest_bytes_read.load(Ordering::Relaxed);
         let bytes_done = if lbr > 0 { lbr } else { bytes_written };
-        let pct = if let Some(p) = (bytes_done * 100).checked_div(self.ui.total_bytes) {
-            p.min(100) as u8
-        } else {
-            0
-        };
         let (speed, speed_for_eta) = {
-            let mut progress = match self.progress.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
+            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
             let display_speed = progress.observe(now, bytes_done);
             let eta_speed = progress.eta_speed_mbs(now, display_speed);
             (display_speed, eta_speed)
         };
-        let eta = if speed_for_eta > 0.0 && self.ui.total_bytes > bytes_done {
-            fmt_eta(
-                ((self.ui.total_bytes - bytes_done) as f64 / BYTES_PER_MIB / speed_for_eta) as u64,
-            )
+        let total_bytes = self.tile.ui.total_bytes;
+        let eta = if speed_for_eta > 0.0 && total_bytes > bytes_done {
+            fmt_eta(((total_bytes - bytes_done) as f64 / BYTES_PER_MIB / speed_for_eta) as u64)
         } else {
             String::new()
         };
-        let tick = MuxTick {
-            bytes_done,
-            total_bytes: self.ui.total_bytes,
-            pct,
-            speed,
-            eta: &eta,
-        };
-        log_mux_tick(&self.ui.device, &self.last_log, now, &tick);
-
-        let skip_errors = self.atomics.input_errors.load(Ordering::Relaxed);
-        // The reader events carry no per-unit loss mid-run: the mux-time loss is
-        // `MuxOutcome.lost_bytes` at the end (`map_iso_mux_outcome`).
-        let lost_video_secs = 0.0;
-        push_mux_state(
-            &self.ui,
-            &self.atomics,
-            pct,
-            speed,
-            eta,
-            bytes_done,
-            lost_video_secs,
-            skip_errors,
-        );
+        self.tile.paint(now, bytes_done, total_bytes, speed, eta);
     }
 
     fn on_sector_skipped(&self, lba: u64) {
-        self.atomics
-            .wd_last_frame
-            .store(crate::server::util::epoch_secs(), Ordering::Relaxed);
+        self.tile.touch();
         // Store the skipped LBA into `rip_last_lba` (UI last_sector/playhead)
         // and log the per-skip line — fires on the LIVE inline single-pass path
         // from `DiscStream::fill_extents`; `input_errors` bump surfaces the skip count.
-        self.atomics.rip_last_lba.store(lba, Ordering::Relaxed);
-        self.atomics.input_errors.fetch_add(1, Ordering::Relaxed);
+        let atomics = &self.tile.atomics;
+        atomics.rip_last_lba.store(lba, Ordering::Relaxed);
+        atomics.input_errors.fetch_add(1, Ordering::Relaxed);
         crate::server::log::device_log(
-            &self.ui.device,
+            self.tile.device(),
             &format!("Sector {} skipped (zero-filled)", lba),
         );
     }
 
     fn on_batch_size_changed(&self, batch: u16, reason: libfreemkv::BatchSizeReason) {
-        self.atomics
+        self.tile
+            .atomics
             .rip_current_batch
             .store(batch, Ordering::Relaxed);
         // Log the batch-change line; fires on the live inline single-pass path
@@ -910,33 +809,9 @@ impl AutoripMuxEvents {
             libfreemkv::BatchSizeReason::Probed => "probed up",
         };
         crate::server::log::device_log(
-            &self.ui.device,
+            self.tile.device(),
             &format!("Batch size → {} ({})", batch, label),
         );
-    }
-}
-
-/// Build a [`UiState`] from the orchestrator's [`MuxInputs`]. Shared by both
-/// mux drivers ([`mux_iso`] / [`mux_live`]) for their progress bridges.
-fn ui_state_from_inputs(inputs: &MuxInputs<'_>, total_bytes: u64) -> UiState {
-    UiState {
-        device: inputs.device.to_string(),
-        display_name: inputs.display_name.clone(),
-        disc_format: inputs.disc_format.clone(),
-        tmdb_title: inputs.tmdb_title.clone(),
-        tmdb_year: inputs.tmdb_year,
-        tmdb_poster: inputs.tmdb_poster.clone(),
-        tmdb_overview: inputs.tmdb_overview.clone(),
-        duration: inputs.duration.clone(),
-        codecs: inputs.codecs.clone(),
-        filename: inputs.filename.clone(),
-        batch: inputs.batch,
-        total_bytes,
-        total_passes: inputs.total_passes,
-        bytes_total_disc: inputs.bytes_total_disc,
-        max_retries: inputs.max_retries,
-        bytes_unreadable_at_mux: inputs.bytes_unreadable_at_mux,
-        sweep_damage: inputs.sweep_damage.clone(),
     }
 }
 
@@ -1106,68 +981,86 @@ fn outcome_error(outcome: &freemkv_engine::RipOutcome) -> std::io::Error {
     }
 }
 
+// Traces the end of a mux, however it ends.
+struct MuxPhaseGuard(Instant);
+impl Drop for MuxPhaseGuard {
+    fn drop(&mut self) {
+        tracing::info!(
+            target: "autorip::mux",
+            phase = "mux",
+            elapsed_ms = self.0.elapsed().as_millis() as u64,
+            "end"
+        );
+    }
+}
+
+// What both mux drivers hold around their run: the stall watchdog, then (dropped last) the
+// phase trace.
+struct MuxRun {
+    _watchdog: WatchdogGuard,
+    _phase: MuxPhaseGuard,
+    /// The Halt the orchestrator threads through sweep/patch and `/api/stop` cancels; with
+    /// none registered, one that is never cancelled. Covers the live CSS key setup too.
+    halt: libfreemkv::Halt,
+    start: Instant,
+}
+
+impl MuxRun {
+    // `title_bytes` is the progress denominator when the caller gave none.
+    fn begin(inputs: &mut MuxInputs, atomics: &MuxAtomics, title_bytes: u64) -> Self {
+        tracing::info!(target: "autorip::mux", phase = "mux", "begin");
+        let phase = MuxPhaseGuard(Instant::now());
+        let active = Arc::new(AtomicBool::new(true));
+        let watchdog = WatchdogGuard(active.clone());
+        spawn_mux_watchdog(
+            inputs,
+            active,
+            atomics.wd_last_frame.clone(),
+            atomics.wd_bytes.clone(),
+        );
+        if inputs.total_bytes == 0 {
+            inputs.total_bytes = title_bytes;
+        }
+        let device = &inputs.card.device;
+        let run = MuxRun {
+            _watchdog: watchdog,
+            _phase: phase,
+            halt: device_halt(device).unwrap_or_default(),
+            start: Instant::now(),
+        };
+        crate::server::log::device_log(device, &format!("Opening output: {}", inputs.dest_url));
+        run
+    }
+
+    fn outcome(
+        &self,
+        result: std::io::Result<libfreemkv::MuxOutcome>,
+        tile: &MuxTile,
+    ) -> std::io::Result<MuxOutcome> {
+        map_iso_mux_outcome(
+            result,
+            tile.opened.load(Ordering::Relaxed),
+            tile.device(),
+            tile.ui.title_bytes_per_sec,
+            self.start,
+            tile.atomics.wd_bytes.load(Ordering::Relaxed),
+            tile.atomics.input_errors.load(Ordering::Relaxed),
+        )
+    }
+}
+
 // Run the ISO/multipass (and resume) mux through the engine's `mux_image_titles`; live
 // single-pass sibling is `mux_live`. `Err` only for what the call site classifies itself
 // (a halt, or a key refusal: E7034, FMTS deferral, keyless); the rest maps into `MuxOutcome`.
 pub(crate) fn mux_iso(
-    inputs: MuxInputs<'_>,
+    mut inputs: MuxInputs,
     src: IsoMuxSource<'_>,
-    atomics_in: MuxAtomics,
+    atomics: MuxAtomics,
 ) -> std::io::Result<MuxOutcome> {
-    tracing::info!(target: "autorip::mux", phase = "mux", "begin");
-    struct MuxPhaseGuard(std::time::Instant);
-    impl Drop for MuxPhaseGuard {
-        fn drop(&mut self) {
-            tracing::info!(
-                target: "autorip::mux",
-                phase = "mux",
-                elapsed_ms = self.0.elapsed().as_millis() as u64,
-                "end"
-            );
-        }
-    }
-    let _mux_phase_guard = MuxPhaseGuard(std::time::Instant::now());
-
-    // ── Watchdog (identical spawn to `mux_live`) ─────────────────────────────
-    let wd_active = Arc::new(AtomicBool::new(true));
-    let _wd_guard = WatchdogGuard(wd_active.clone());
-    let wd_bytes = atomics_in.wd_bytes.clone();
-    spawn_mux_watchdog(
-        &inputs,
-        wd_active.clone(),
-        atomics_in.wd_last_frame.clone(),
-        wd_bytes.clone(),
-    );
-
-    // Same per-device Halt the orchestrator threaded through sweep/patch and
-    // the `/api/stop` handler cancels. Absent-token fallback = never-cancelled.
-    let halt_token = device_halt(inputs.device).unwrap_or_default();
-
-    // Progress denominator: caller's `total_bytes`, else the title's size.
-    let total_bytes = if inputs.total_bytes > 0 {
-        inputs.total_bytes
-    } else {
-        src.image
-            .disc
-            .titles
-            .get(src.title_index)
-            .map_or(0, |t| t.size_bytes)
-    };
-
-    let shared = SharedAtomics {
-        latest_bytes_read: atomics_in.latest_bytes_read.clone(),
-        rip_last_lba: atomics_in.rip_last_lba.clone(),
-        rip_current_batch: atomics_in.rip_current_batch.clone(),
-        wd_last_frame: atomics_in.wd_last_frame.clone(),
-        wd_bytes: wd_bytes.clone(),
-        input_errors: atomics_in.input_errors.clone(),
-    };
-    let start = Instant::now();
-    let sink = EngineMuxSink::new(
-        ui_state_from_inputs(&inputs, total_bytes),
-        shared,
-        halt_token,
-    );
+    let title = src.image.disc.titles.get(src.title_index);
+    let run = MuxRun::begin(&mut inputs, &atomics, title.map_or(0, |t| t.size_bytes));
+    let sink = EngineMuxSink::new(inputs, atomics, run.halt.clone());
+    let inputs = &sink.tile.ui;
 
     // One title, every stream, decrypted; a stub is fatal, never skipped.
     let mut plan = freemkv_engine::MuxPlan::new(vec![src.title_index]);
@@ -1175,26 +1068,9 @@ pub(crate) fn mux_iso(
     plan.mux.batch_sectors = inputs.batch;
     plan.mux.default_audio_language = inputs.default_audio_language.clone();
 
-    crate::server::log::device_log(
-        inputs.device,
-        &format!("Opening output: {}", inputs.dest_url),
-    );
-    let dest = inputs.dest_url.clone();
-    let outcome = freemkv_engine::mux_image_titles(src.image, &plan, &|_| dest.clone(), &sink);
-
-    let result = sink.take_result(&outcome);
-    let opened = sink.opened.load(Ordering::Relaxed);
-    let partial_bytes = wd_bytes.load(Ordering::Relaxed);
-    let final_errors = atomics_in.input_errors.load(Ordering::Relaxed);
-    map_iso_mux_outcome(
-        result,
-        opened,
-        inputs.device,
-        inputs.title_bytes_per_sec,
-        start,
-        partial_bytes,
-        final_errors,
-    )
+    let outcome =
+        freemkv_engine::mux_image_titles(src.image, &plan, &|_| inputs.dest_url.clone(), &sink);
+    run.outcome(sink.take_result(&outcome), &sink.tile)
 }
 
 // ── LIVE single-pass mux via libfreemkv's `mux_stream` ───────────────────────
@@ -1219,74 +1095,23 @@ pub(crate) struct LiveMuxSource {
 // Run the LIVE single-pass mux via `libfreemkv::mux_stream` on the inline `DiscStream`, with
 // the same watchdog, UI push and outcome mapping as `mux_iso`.
 pub(crate) fn mux_live(
-    inputs: MuxInputs<'_>,
+    mut inputs: MuxInputs,
     src: LiveMuxSource,
-    atomics_in: MuxAtomics,
+    atomics: MuxAtomics,
 ) -> std::io::Result<MuxOutcome> {
-    tracing::info!(target: "autorip::mux", phase = "mux", "begin");
-    struct MuxPhaseGuard(std::time::Instant);
-    impl Drop for MuxPhaseGuard {
-        fn drop(&mut self) {
-            tracing::info!(
-                target: "autorip::mux",
-                phase = "mux",
-                elapsed_ms = self.0.elapsed().as_millis() as u64,
-                "end"
-            );
-        }
-    }
-    let _mux_phase_guard = MuxPhaseGuard(std::time::Instant::now());
-
-    // ── Watchdog (identical spawn to `mux_iso`) ──────────────────────────────
-    let wd_active = Arc::new(AtomicBool::new(true));
-    let _wd_guard = WatchdogGuard(wd_active.clone());
-    let wd_bytes = atomics_in.wd_bytes.clone();
-    spawn_mux_watchdog(
-        &inputs,
-        wd_active.clone(),
-        atomics_in.wd_last_frame.clone(),
-        wd_bytes.clone(),
-    );
-
-    // Same per-device Halt the orchestrator threads through sweep/patch and
-    // `/api/stop` cancels; absent-token fallback = never-cancelled. Covers the
-    // CSS key setup that runs at `DiscStream` construction.
-    let halt_token = device_halt(inputs.device).unwrap_or_default();
-
-    // Progress denominator: caller's `total_bytes` (the single-pass extent sum
-    // from `mux_progress_denominator`), else the title's size.
-    let total_bytes = if inputs.total_bytes > 0 {
-        inputs.total_bytes
-    } else {
-        src.title.title.size_bytes
-    };
-
-    // The events bridge shares the orchestrator's watchdog/UI atomics;
-    // `on_sector_skipped`/`on_batch_size_changed` fire here (from
-    // `DiscStream::fill_extents`) and route through as usual.
-    let shared = SharedAtomics {
-        latest_bytes_read: atomics_in.latest_bytes_read.clone(),
-        rip_last_lba: atomics_in.rip_last_lba.clone(),
-        rip_current_batch: atomics_in.rip_current_batch.clone(),
-        wd_last_frame: atomics_in.wd_last_frame.clone(),
-        wd_bytes: wd_bytes.clone(),
-        input_errors: atomics_in.input_errors.clone(),
-    };
-    let start = Instant::now();
+    let run = MuxRun::begin(&mut inputs, &atomics, src.title.title.size_bytes);
+    // `on_sector_skipped`/`on_batch_size_changed` fire here, from `DiscStream::fill_extents`.
     let events = Arc::new(AutoripMuxEvents {
-        ui: ui_state_from_inputs(&inputs, total_bytes),
-        atomics: shared,
+        tile: MuxTile::new(inputs, atomics),
         progress: Mutex::new(freemkv_engine::SpeedEstimator::new()),
-        last_update: Mutex::new(start),
-        last_log: Mutex::new(start),
-        opened: AtomicBool::new(false),
     });
+    let inputs = &events.tile.ui;
 
     // Single-pass never previews ciphertext (`raw = false`) — matches the
     // pre-migration `DiscStream::new(.., false, ..)`. The engine muxes the held drive's
     // title under the device's Halt, every library event reaching the UI bridge.
     let plan = freemkv_engine::Plan {
-        source: format!("disc://{}", inputs.device),
+        source: format!("disc://{}", inputs.card.device),
         dest: inputs.dest_url.clone(),
         titles: freemkv_engine::Selection::Titles(vec![0]),
         raw: false,
@@ -1304,15 +1129,10 @@ pub(crate) fn mux_live(
             batch_sectors: inputs.batch,
             default_audio_language: inputs.default_audio_language.clone(),
         },
-        halt: Some(halt_token.clone()),
+        halt: Some(run.halt.clone()),
         events: Some(events.clone()),
         ..freemkv_engine::RunWith::default()
     };
-
-    crate::server::log::device_log(
-        inputs.device,
-        &format!("Opening output: {}", inputs.dest_url),
-    );
     let result = match freemkv_engine::run_with(&plan, with, &freemkv_engine::NoopSink) {
         Ok(freemkv_engine::Report::Title { outcome }) => Ok(outcome),
         Ok(_) => Err(libfreemkv::Error::StreamUrlInvalid {
@@ -1321,19 +1141,7 @@ pub(crate) fn mux_live(
         .into()),
         Err(e) => Err(e.into()),
     };
-
-    let opened = events.opened.load(Ordering::Relaxed);
-    let partial_bytes = wd_bytes.load(Ordering::Relaxed);
-    let final_errors = atomics_in.input_errors.load(Ordering::Relaxed);
-    map_iso_mux_outcome(
-        result,
-        opened,
-        inputs.device,
-        inputs.title_bytes_per_sec,
-        start,
-        partial_bytes,
-        final_errors,
-    )
+    run.outcome(result, &events.tile)
 }
 
 #[cfg(test)]

@@ -1,6 +1,5 @@
 use super::*;
 use crate::engine::{Row as ScanRow, Scanned};
-use crate::ui::MenuAction;
 
 // ── fixtures ──────────────────────────────────────────────────────────
 
@@ -88,17 +87,13 @@ fn view_rows() -> Vec<Row> {
 
 #[test]
 fn every_menu_id_the_shell_enables_also_routes_to_a_command() {
-    // `sync_menu_enabled` walks MENU_CMD_IDS and asks `cmd_for` for the
+    // `sync_menu_enabled` walks menu_cmd_ids and asks `cmd_for` for the
     // rule; an id in the list that `cmd_for` does not know is a menu item
     // that is greyed on no rule at all.
-    let unrouted: Vec<u16> = MENU_CMD_IDS
-        .iter()
-        .copied()
-        .filter(|id| cmd_for(*id).is_none())
-        .collect();
+    let unrouted: Vec<u16> = menu_cmd_ids().filter(|id| cmd_for(*id).is_none()).collect();
     assert!(
         unrouted.is_empty(),
-        "MENU_CMD_IDS entries with no cmd_for mapping: {unrouted:?}"
+        "menu_cmd_ids entries with no cmd_for mapping: {unrouted:?}"
     );
 }
 
@@ -107,7 +102,7 @@ fn the_menu_reaches_every_command_the_core_defines() {
     // The real contract: a command the core knows how to dispatch but no
     // menu id produces is unreachable by keyboard or menu. `SetFormat` is
     // deliberately excluded — it comes from the format combo, not a menu.
-    let reachable: Vec<Cmd> = MENU_CMD_IDS.iter().filter_map(|id| cmd_for(*id)).collect();
+    let reachable: Vec<Cmd> = menu_cmd_ids().filter_map(cmd_for).collect();
     for want in [
         Cmd::Open,
         Cmd::OpenFolder,
@@ -260,7 +255,10 @@ fn a_clear_rebuilds_a_trim_cuts_and_a_fresh_pane_rebuilds() {
     );
     assert_eq!(
         log_plan(full, 1_000, 5_200),
-        LogPlan::Trim(4_000),
+        LogPlan::Trim {
+            drop: 1_000,
+            from: 4_000
+        },
         "front-trimmed at the cap yet longer than what was shown"
     );
 }

@@ -77,15 +77,7 @@ pub fn action_name_for(a: &MenuAction) -> Option<&'static str> {
     ACTIONS.iter().find(|(_, m)| m == a).map(|(n, _)| *n)
 }
 
-/// The `Cmd` whose `App::blocked` greys this action. Open disc is an Open
-/// for this purpose (the macOS and Windows shells map it the same way).
-pub fn gating_cmd(a: &MenuAction) -> Option<Cmd> {
-    match a {
-        MenuAction::Cmd(c) => Some(c.clone()),
-        MenuAction::OpenDisc => Some(Cmd::Open),
-        _ => None,
-    }
-}
+pub use crate::ui::gating_cmd;
 
 /// Spell a shared `Accel` the way `gtk_accelerator_parse` reads it:
 /// `<Primary>` (Ctrl on Linux), a lower-case letter even with Shift held, and

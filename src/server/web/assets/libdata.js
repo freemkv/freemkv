@@ -81,6 +81,3 @@ export function watch(f) {
   fetchNow();
   return () => subs.delete(f);
 }
-
-/** While the first scan runs, poll until it lands. */
-export function scanning() { return !data || data.scanning; }

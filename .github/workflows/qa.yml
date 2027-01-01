@@ -11,8 +11,9 @@ run-name: qa ${{ inputs.dispatch_id || github.sha }}
 # in place. One leg per disc, one after another, on our own Linux machine; media-verdict is
 # the one media answer: the legs' output hashes against the pinned release
 # manifests. trial=true runs the legs (or some of them) on qa or dev and records
-# nothing. Everything else (release-profile tests, the Windows build, CLI
-# integration, the GUI gate) runs in ci.yml on dev first.
+# nothing. plan-media also asks the real key server for one host certificate.
+# Everything else (release-profile tests, the Windows build, CLI integration, the
+# GUI gate) runs in ci.yml on dev first.
 
 on:
   push:
@@ -74,7 +75,7 @@ jobs:
   # reuse green evidence, or run the full-disc matrix.
   plan-media:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan-media,') && '["self-hosted","linux-arm","dispatch:ram=2G","dispatch:cpu=2"]' || '"ubuntu-24.04"') }}
+    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',plan-media,') && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -211,6 +212,23 @@ jobs:
         run: |
           echo "::error title=Key-service canary failed::${REASON//::/: :}"
           exit 1
+      # The same service must give a host certificate that passes every check the login makes
+      # (tests/live_host_cert.rs), on the pinned candidate. One request per run: each costs
+      # quota. The plan is uploaded by now, and no pull request starts this workflow.
+      - name: Build the host certificate test
+        if: steps.plan.outputs.status != 'superseded'
+        working-directory: freemkv
+        run: |
+          bash .github/scripts/install-linux-deps.sh build-essential
+          cargo test --locked --test live_host_cert --no-run
+      # Apart from the build, so that no build script sees the token.
+      - name: Ask the key server for a host certificate
+        if: steps.plan.outputs.status != 'superseded'
+        working-directory: freemkv
+        env:
+          FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
+          FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
+        run: cargo test --locked --test live_host_cert -- --include-ignored
 
   rc-tag:
     # Only a qa push is a candidate; a dispatch (e.g. a media run on dev) must

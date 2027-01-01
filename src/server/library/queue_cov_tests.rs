@@ -58,40 +58,6 @@ fn an_unsaved_plan_names_its_files_beside_the_target_or_the_target_itself() {
 }
 
 #[test]
-fn active_and_latest_jobs_are_found_by_target() {
-    let t = tempfile::tempdir().unwrap();
-    let q = Queue::open(t.path());
-    let job = new_job(t.path());
-    let target = job.target.clone();
-    assert_eq!(q.add(vec![job]), 1);
-    let snap = q.snapshot();
-    assert_eq!(
-        snap.active_for(&target).map(|j| j.id),
-        Some(snap.jobs[0].id)
-    );
-    assert_eq!(
-        snap.latest_for(&target).map(|j| j.id),
-        Some(snap.jobs[0].id)
-    );
-    assert!(snap.active_for(Path::new("/elsewhere.mkv")).is_none());
-    let id = q.claim_next().unwrap().id;
-    q.finish(
-        id,
-        JobResult::Failed {
-            code: None,
-            message: "x".into(),
-            finished_at: 0,
-        },
-    );
-    let snap = q.snapshot();
-    assert!(
-        snap.active_for(&target).is_none(),
-        "a failed job is not active"
-    );
-    assert_eq!(snap.latest_for(&target).map(|j| j.id), Some(id));
-}
-
-#[test]
 fn a_paused_queue_offers_and_hands_out_nothing() {
     let t = tempfile::tempdir().unwrap();
     let q = Queue::open(t.path());

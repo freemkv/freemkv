@@ -56,40 +56,33 @@ impl DriveIdentity {
     }
 }
 
+// End on a file the profile needs and could not have: `key` with the path and why.
+fn or_exit<E: std::fmt::Display>(result: Result<(), E>, key: &str, path: &Path) {
+    if let Err(e) = result {
+        eprintln!("{}", strings::path_io_error(key, path, &e));
+        crate::cli_entry::exit(1);
+    }
+}
+
+// One line of an identity block: the label, a colon, `gap` and the value.
+fn row(label: &str, gap: &str, value: &str) -> String {
+    format!("  {}:{gap}{value}", strings::get(label))
+}
+
 // The drive-identity block `freemkv info disc://` prints, as lines. Sanitises the raw `DriveId`
 // itself.
 fn drive_identity_lines(raw: &libfreemkv::DriveId, device: &str, mask: bool) -> Vec<String> {
     let id = DriveIdentity::from_drive(raw);
     vec![
-        format!(
-            "  {}:              {}",
-            strings::get("drive.device"),
-            device
-        ),
-        format!(
-            "  {}:        {}",
-            strings::get("drive.manufacturer"),
-            id.vendor
-        ),
-        format!(
-            "  {}:             {}",
-            strings::get("drive.product"),
-            id.product
-        ),
-        format!(
-            "  {}:            {}",
-            strings::get("drive.revision"),
-            id.revision
-        ),
-        format!(
-            "  {}:       {}",
-            strings::get("drive.serial"),
-            id.serial_display(mask)
-        ),
-        format!(
-            "  {}:       {}",
-            strings::get("drive.firmware_date"),
-            format_date(&id.firmware_date)
+        row("drive.device", "              ", device),
+        row("drive.manufacturer", "        ", &id.vendor),
+        row("drive.product", "             ", &id.product),
+        row("drive.revision", "            ", &id.revision),
+        row("drive.serial", "       ", &id.serial_display(mask)),
+        row(
+            "drive.firmware_date",
+            "       ",
+            &format_date(&id.firmware_date),
         ),
     ]
 }
@@ -184,12 +177,7 @@ const FEATURE_HEADER_LEN: usize = 4;
 const RB_F1_SERIAL_LEN: usize = 12;
 
 pub fn run(device: Option<&str>, args: &[String]) {
-    let DriveFlags {
-        share,
-        mask,
-        quiet,
-        verbose,
-    } = match parse_drive_flags(args) {
+    let flags = match parse_drive_flags(args) {
         DriveParse::Ok(f) => f,
         DriveParse::Help => return print_share_help(),
         DriveParse::Unknown(opt) => crate::disc_info::reject_unknown_option(&opt),
@@ -216,16 +204,7 @@ pub fn run(device: Option<&str>, args: &[String]) {
         })
     });
 
-    share_drive(
-        &mut session,
-        DriveFlags {
-            share,
-            mask,
-            quiet,
-            verbose,
-        },
-        Path::new(""),
-    );
+    share_drive(&mut session, flags, Path::new(""));
 }
 
 // Everything after the open: print the identity and, with --share, write the profile
@@ -259,25 +238,11 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
     }
     out.blank(Normal);
     out.print(Normal, "drive.platform_header");
+    out.raw(Normal, &row("drive.platform", "      ", &platform));
+    out.raw(Normal, &row("drive.firmware_version", "    ", &fw_version));
     out.raw(
         Normal,
-        &format!("  {}:      {}", strings::get("drive.platform"), platform),
-    );
-    out.raw(
-        Normal,
-        &format!(
-            "  {}:    {}",
-            strings::get("drive.firmware_version"),
-            fw_version
-        ),
-    );
-    out.raw(
-        Normal,
-        &format!(
-            "  {}:             {}",
-            strings::get("drive.profile"),
-            profile_status
-        ),
+        &row("drive.profile", "             ", &profile_status),
     );
     out.blank(Normal);
     if !share {
@@ -313,19 +278,11 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
     ));
 
     let profile_dir = base.join(&profile_name);
-    if let Err(e) = std::fs::create_dir_all(&profile_dir) {
-        eprintln!(
-            "{}",
-            strings::fmt(
-                "error.cannot_create_dir",
-                &[
-                    ("path", &profile_dir.display().to_string()),
-                    ("error", &e.to_string())
-                ]
-            )
-        );
-        crate::cli_entry::exit(1);
-    }
+    or_exit(
+        std::fs::create_dir_all(&profile_dir),
+        "error.cannot_create_dir",
+        &profile_dir,
+    );
 
     // Every file this run writes, in order. Only these are archived — see
     // `zip_files` for why walking the directory is not safe here.
@@ -367,56 +324,44 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
         }
     }
 
-    // Save READ_BUFFER 0xF1 (Pioneer)
-    if let Some(ref data) = capture.rb_f1 {
-        let mut data = data.clone();
+    // READ_BUFFER 0xF1 (Pioneer) opens with the drive's serial.
+    let rb_f1 = capture.rb_f1.clone().map(|mut data| {
         if mask && data.len() >= RB_F1_SERIAL_LEN {
             let masked = freemkv_engine::mask_bytes(&data[..RB_F1_SERIAL_LEN]);
             data[..RB_F1_SERIAL_LEN].copy_from_slice(&masked);
         }
-        save_bin(&profile_dir, "rb_f1.bin", &data, &mut written);
-    }
-
-    // Save READ_BUFFER mode 6 (MTK)
-    if let Some(ref data) = capture.rb_mode6 {
-        save_bin(&profile_dir, "rb_mode6.bin", data, &mut written);
-    }
-
-    // Renesas/Pioneer vendor buffers, before/knock/after: rb_b0_* are the two
-    // windows read pre-knock, wb_41 is the enable knock, *_postknock are those
-    // windows post-knock (rb_f4 = 0xF4 window). Diff to see what the knock frees.
-    if let Some(ref data) = capture.rb_b0_04 {
-        save_bin(&profile_dir, "rb_b0_04.bin", data, &mut written);
-    }
-    if let Some(ref data) = capture.rb_b0_500000 {
-        save_bin(&profile_dir, "rb_b0_500000.bin", data, &mut written);
-    }
-    if let Some(ref data) = capture.rb_f4 {
-        save_bin(&profile_dir, "rb_f4.bin", data, &mut written);
-    }
-    if let Some(ref data) = capture.wb_41 {
-        save_bin(&profile_dir, "wb_41.bin", data, &mut written);
-    }
-    if let Some(ref data) = capture.rb_b0_04_postknock {
-        save_bin(&profile_dir, "rb_b0_04_postknock.bin", data, &mut written);
-    }
-    if let Some(ref data) = capture.rb_b0_500000_postknock {
-        save_bin(
-            &profile_dir,
+        data
+    });
+    // Vendor buffers: key in `drive.toml`, file, data. mode6 is MTK. The rest are
+    // Renesas/Pioneer's, before/knock/after: 0xB0_* are the two windows read pre-knock, 0x41
+    // is the enable knock, *_postknock are those windows post-knock (0xF4 window). Diff to
+    // see what the knock frees.
+    let mut buffers = [
+        ("0xF1", "rb_f1.bin", &rb_f1),
+        ("mode6", "rb_mode6.bin", &capture.rb_mode6),
+        ("0xB0_04", "rb_b0_04.bin", &capture.rb_b0_04),
+        ("0xB0_500000", "rb_b0_500000.bin", &capture.rb_b0_500000),
+        ("0xF4", "rb_f4.bin", &capture.rb_f4),
+        ("0x41", "wb_41.bin", &capture.wb_41),
+        (
+            "0xB0_04_postknock",
+            "rb_b0_04_postknock.bin",
+            &capture.rb_b0_04_postknock,
+        ),
+        (
+            "0xB0_500000_postknock",
             "rb_b0_500000_postknock.bin",
-            data,
-            &mut written,
-        );
-    }
-
-    // Save RPC state
-    if let Some(ref data) = capture.rpc_state {
-        save_bin(&profile_dir, "rpc_state.bin", data, &mut written);
-    }
-
-    // Save MODE SENSE 2A
-    if let Some(ref data) = capture.mode_2a {
-        save_bin(&profile_dir, "mode_2a.bin", data, &mut written);
+            &capture.rb_b0_500000_postknock,
+        ),
+    ];
+    let state = [
+        ("", "rpc_state.bin", &capture.rpc_state),
+        ("", "mode_2a.bin", &capture.mode_2a),
+    ];
+    for (_, file, data) in buffers.iter().chain(&state) {
+        if let Some(data) = data {
+            save_bin(&profile_dir, file, data, &mut written);
+        }
     }
 
     // ── Generate drive.toml ────────────────────────────────────────────────
@@ -446,55 +391,20 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
         toml.push_str(line);
         toml.push('\n');
     }
-    if capture.rb_f1.is_some()
-        || capture.rb_mode6.is_some()
-        || capture.rb_b0_04.is_some()
-        || capture.rb_b0_500000.is_some()
-        || capture.wb_41.is_some()
-        || capture.rb_b0_04_postknock.is_some()
-        || capture.rb_b0_500000_postknock.is_some()
-        || capture.rb_f4.is_some()
-    {
+    if buffers.iter().any(|(_, _, data)| data.is_some()) {
         toml.push_str("\n[read_buffer]\n");
-        if capture.rb_f1.is_some() {
-            toml.push_str("0xF1 = \"rb_f1.bin\"\n");
-        }
-        if capture.rb_mode6.is_some() {
-            toml.push_str("mode6 = \"rb_mode6.bin\"\n");
-        }
-        if capture.rb_b0_04.is_some() {
-            toml.push_str("0xB0_04 = \"rb_b0_04.bin\"\n");
-        }
-        if capture.rb_b0_500000.is_some() {
-            toml.push_str("0xB0_500000 = \"rb_b0_500000.bin\"\n");
-        }
-        if capture.wb_41.is_some() {
-            toml.push_str("0x41 = \"wb_41.bin\"\n");
-        }
-        if capture.rb_b0_04_postknock.is_some() {
-            toml.push_str("0xB0_04_postknock = \"rb_b0_04_postknock.bin\"\n");
-        }
-        if capture.rb_b0_500000_postknock.is_some() {
-            toml.push_str("0xB0_500000_postknock = \"rb_b0_500000_postknock.bin\"\n");
-        }
-        if capture.rb_f4.is_some() {
-            toml.push_str("0xF4 = \"rb_f4.bin\"\n");
-        }
+    }
+    // `drive.toml` lists the 0xF4 window last.
+    buffers.sort_by_key(|(key, _, _)| *key == "0xF4");
+    for (key, file, _) in buffers.iter().filter(|(_, _, data)| data.is_some()) {
+        toml.push_str(&format!("{key} = \"{file}\"\n"));
     }
     let toml_path = profile_dir.join("drive.toml");
-    if let Err(e) = std::fs::write(&toml_path, &toml) {
-        eprintln!(
-            "{}",
-            strings::fmt(
-                "error.cannot_write",
-                &[
-                    ("path", &toml_path.display().to_string()),
-                    ("error", &e.to_string())
-                ]
-            )
-        );
-        crate::cli_entry::exit(1);
-    }
+    or_exit(
+        std::fs::write(&toml_path, &toml),
+        "error.cannot_write",
+        &toml_path,
+    );
     written.push("drive.toml".to_string());
 
     // Also fold in the disc's structure metadata when media is present (issue #45
@@ -534,22 +444,10 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
         id.product,
         id.revision
     );
-    println!(
-        "  {}:   {}",
-        strings::get("drive.submit_serial"),
-        serial_toml
-    );
-    println!("  {}: {}", strings::get("drive.submit_platform"), platform);
-    println!(
-        "  {}: {}",
-        strings::get("drive.submit_firmware"),
-        fw_version
-    );
-    println!(
-        "  {}:  {}",
-        strings::get("drive.submit_profile"),
-        profile_status
-    );
+    println!("{}", row("drive.submit_serial", "   ", &serial_toml));
+    println!("{}", row("drive.submit_platform", " ", &platform));
+    println!("{}", row("drive.submit_firmware", " ", &fw_version));
+    println!("{}", row("drive.submit_profile", "  ", &profile_status));
     println!(
         "  {}: {} captured",
         strings::get("drive.submit_features"),
@@ -572,19 +470,11 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
         }
     };
     let zip_path = profile_dir.join("profile.zip");
-    if let Err(e) = std::fs::write(&zip_path, &zip_data) {
-        eprintln!(
-            "{}",
-            strings::fmt(
-                "error.cannot_write",
-                &[
-                    ("path", &zip_path.display().to_string()),
-                    ("error", &e.to_string())
-                ]
-            )
-        );
-        crate::cli_entry::exit(1);
-    }
+    or_exit(
+        std::fs::write(&zip_path, &zip_data),
+        "error.cannot_write",
+        &zip_path,
+    );
     let zip_b64 = base64_encode(&zip_data);
     println!("{} bytes", zip_data.len());
 
@@ -715,13 +605,7 @@ pub(crate) fn present_for_submission(
         "{}",
         strings::fmt("drive.submit_saved", &[("dir", profile_name)])
     );
-    println!(
-        "{}",
-        strings::fmt(
-            "drive.submit_zip",
-            &[("path", &zip_path.display().to_string())]
-        )
-    );
+    println!("{}", strings::path_text("drive.submit_zip", zip_path));
     if !zip_inlined {
         println!(
             "{}",
@@ -1059,23 +943,11 @@ pub(crate) fn zip_files(
 // Write one capture file and RECORD its name in `written`: the manifest is
 // not bookkeeping, it's what bounds the archive. See `zip_files`.
 pub(crate) fn save_bin(dir: &std::path::Path, name: &str, data: &[u8], written: &mut Vec<String>) {
-    let path = dir.join(name);
-    if let Err(e) = try_save_bin(dir, name, data) {
-        // `error.cannot_write` already exists and already carries exactly
-        // this pair — a second, English-only phrasing of the same failure is
-        // the drift this catalog exists to prevent.
-        eprintln!(
-            "{}",
-            strings::fmt(
-                "error.cannot_write",
-                &[
-                    ("path", path.display().to_string().as_str()),
-                    ("error", e.to_string().as_str()),
-                ],
-            )
-        );
-        crate::cli_entry::exit(1);
-    }
+    or_exit(
+        try_save_bin(dir, name, data),
+        "error.cannot_write",
+        &dir.join(name),
+    );
     written.push(name.to_string());
 }
 
