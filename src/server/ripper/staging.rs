@@ -158,12 +158,14 @@ pub const DISC_STATE_SCHEMA: u32 = 2;
 /// Lifecycle state of a staging dir. Replaces the lifecycle marker files.
 /// `muxing` / `accept_loss` / `restart_count` are orthogonal fields on
 /// [`DiscState`], not states (a dir can be `Ripped` AND `muxing`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StagingState {
     /// was `.sweeping` — owned by the ripper, sweep+patch running/crashed.
     Sweeping,
     /// Capture stopped cleanly; identity, metadata and recovery paths are retained.
+    /// The default only for [`DiscState::new`] to fill from: a file must name its state.
+    #[default]
     Stopped,
     /// was `.ripped` — handed off; the mux worker should pick it up.
     Ripped,
@@ -212,27 +214,22 @@ fn nan_if_null<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> 
 }
 
 /// Rip/sweep telemetry carried across the hand-off (was the `RippedMarker`
-/// `rip_*` / `sweep_*` fields). Every field is `#[serde(default)]` so a marker
+/// `rip_*` / `sweep_*` fields). The struct is `#[serde(default)]` so a marker
 /// written by an older/leaner path still parses.
 #[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RipStats {
-    #[serde(default)]
     pub elapsed_secs: f64,
-    #[serde(default)]
     pub errors: u32,
-    #[serde(default, deserialize_with = "nan_if_null")]
+    #[serde(deserialize_with = "nan_if_null")]
     pub lost_video_secs: f64,
-    #[serde(default)]
     pub last_sector: u64,
-    #[serde(default)]
     pub sweep_errors: u32,
-    #[serde(default, deserialize_with = "nan_if_null")]
+    #[serde(deserialize_with = "nan_if_null")]
     pub sweep_total_lost_ms: f64,
-    #[serde(default, deserialize_with = "nan_if_null")]
+    #[serde(deserialize_with = "nan_if_null")]
     pub sweep_main_lost_ms: f64,
-    #[serde(default)]
     pub sweep_num_bad_ranges: u32,
-    #[serde(default)]
     pub sweep_largest_gap_ms: f64,
 }
 
@@ -243,7 +240,7 @@ pub struct RipStats {
 ///
 /// Every non-`state`/`schema` field is `#[serde(default)]` so partially-written
 /// or migrated files parse, and so adding a field never breaks an on-disk file.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DiscState {
     pub schema: u32,
     pub state: StagingState,
@@ -411,45 +408,7 @@ impl DiscState {
         DiscState {
             schema: DISC_STATE_SCHEMA,
             state,
-            user_metadata: None,
-            disc_identity: String::new(),
-            metadata_revision: 0,
-            replan_required: false,
-            title_identity_review: false,
-            reset_in_progress: false,
-            restart_count: 0,
-            muxing: false,
-            accept_loss: false,
-            failure_reason: None,
-            aborted_loss_attempt: 0,
-            held_loss: None,
-            needs_disc: false,
-            disc_label: String::new(),
-            disc_name: String::new(),
-            disc_format: String::new(),
-            title: String::new(),
-            year: 0,
-            media_type: MediaKind::default(),
-            tmdb_id: 0,
-            tmdb_poster: String::new(),
-            tmdb_overview: String::new(),
-            season: None,
-            disc_number: None,
-            episode_start: None,
-            title_confident: false,
-            tmdb_confident: false,
-            iso_path: String::new(),
-            mapfile_path: String::new(),
-            max_retries: 0,
-            abort_on_lost_secs: 0,
-            origin_device: String::new(),
-            rip: RipStats::default(),
-            output_format: None,
-            outputs: Vec::new(),
-            date: String::new(),
-            resumed: false,
-            title_pick: None,
-            episode_confirm: None,
+            ..Default::default()
         }
     }
 }
@@ -1393,28 +1352,45 @@ pub fn write_failed_marker(staging_disc_dir: &Path, reason: &str) -> bool {
     // Terminal transition → `state: Failed`. This atomic rewrite supersedes
     // any in-progress `.sweeping`/`.muxing` ownership so `disc_owned_by_worker`
     // can't stay true on a now-terminal dir.
-    let Ok(mut st) = state_for_write(staging_disc_dir, StagingState::Failed) else {
+    end_attempt(
+        staging_disc_dir,
+        StagingState::Failed,
+        reason,
+        |_| {},
+        "failed to persist terminal .failed quarantine — dir stays in its prior state and will keep re-dispatching to the mux worker until the staging mount recovers",
+    )
+}
+
+// End this attempt at a dir in `state` over `reason`, releasing the in-progress ownership.
+// Returns whether the write landed; `dropped` is the log line when it did not.
+fn end_attempt(
+    dir: &Path,
+    state: StagingState,
+    reason: &str,
+    apply: impl FnOnce(&mut DiscState),
+    dropped: &str,
+) -> bool {
+    let Ok(mut st) = state_for_write(dir, state) else {
         return false;
     };
-    st.state = StagingState::Failed;
+    st.state = state;
     st.failure_reason = Some(reason.to_string());
     st.muxing = false;
-    let landed = match try_write_state(staging_disc_dir, &st) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(
-                path = %state_path(staging_disc_dir).display(),
-                error = %e,
-                "failed to persist terminal .failed quarantine — dir stays in its prior state and will keep re-dispatching to the mux worker until the staging mount recovers"
-            );
-            false
-        }
-    };
+    apply(&mut st);
+    let written = try_write_state(dir, &st);
+    if let Err(e) = &written {
+        tracing::error!(path = %state_path(dir).display(), error = %e, "{dropped}");
+    }
     // Best-effort cleanup of leftover legacy marker files (a dir migrated
     // mid-life) so the reader's legacy fallback doesn't disagree with state.json.
-    remove_legacy_marker(staging_disc_dir, SWEEPING_MARKER);
-    remove_legacy_marker(staging_disc_dir, MUXING_MARKER);
-    landed
+    remove_owner_markers(dir);
+    written.is_ok()
+}
+
+// Strip the legacy in-progress markers a write of `state.json` supersedes.
+fn remove_owner_markers(dir: &Path) {
+    remove_legacy_marker(dir, SWEEPING_MARKER);
+    remove_legacy_marker(dir, MUXING_MARKER);
 }
 
 /// Best-effort removal of a named legacy marker file. Used by the unified
@@ -1439,29 +1415,13 @@ pub fn read_failed_reason(staging_disc_dir: &Path) -> Option<String> {
 /// `.sweeping`/`.muxing` markers (clear them). Best-effort. Returns whether the
 /// `state.json` write landed (see `write_failed_marker`).
 pub fn write_aborted_loss_marker(staging_disc_dir: &Path, reason: &str, attempt: u64) -> bool {
-    // Resumable-failure transition → `state: AbortedLoss`, carrying the reason
-    // and attempt count. Releases in-progress ownership like `.failed` does.
-    let Ok(mut st) = state_for_write(staging_disc_dir, StagingState::AbortedLoss) else {
-        return false;
-    };
-    st.state = StagingState::AbortedLoss;
-    st.failure_reason = Some(reason.to_string());
-    st.aborted_loss_attempt = attempt;
-    st.muxing = false;
-    let landed = match try_write_state(staging_disc_dir, &st) {
-        Ok(()) => true,
-        Err(e) => {
-            tracing::error!(
-                path = %state_path(staging_disc_dir).display(),
-                error = %e,
-                "failed to persist .aborted-loss — dir stays in its prior state and may keep re-dispatching until the staging mount recovers"
-            );
-            false
-        }
-    };
-    remove_legacy_marker(staging_disc_dir, SWEEPING_MARKER);
-    remove_legacy_marker(staging_disc_dir, MUXING_MARKER);
-    landed
+    end_attempt(
+        staging_disc_dir,
+        StagingState::AbortedLoss,
+        reason,
+        |st| st.aborted_loss_attempt = attempt,
+        "failed to persist .aborted-loss — dir stays in its prior state and may keep re-dispatching until the staging mount recovers",
+    )
 }
 
 /// Best-effort clear of the aborted-loss state. Used when the dir is promoted to
@@ -1760,8 +1720,7 @@ pub fn write_completed_marker(staging_disc_dir: &Path) {
         tracing::error!(path = %staging_disc_dir.display(), error = %e, "failed to record completion in state.json");
         return;
     }
-    remove_legacy_marker(staging_disc_dir, SWEEPING_MARKER);
-    remove_legacy_marker(staging_disc_dir, MUXING_MARKER);
+    remove_owner_markers(staging_disc_dir);
 }
 
 /// Durably write a hand-off/review marker (`.done` / `.review`) containing
@@ -1802,8 +1761,7 @@ pub fn mark_handoff(
     try_write_state(staging_disc_dir, &st)?;
     // A hand-off supersedes any in-progress ownership markers from a migrated
     // legacy dir.
-    remove_legacy_marker(staging_disc_dir, SWEEPING_MARKER);
-    remove_legacy_marker(staging_disc_dir, MUXING_MARKER);
+    remove_owner_markers(staging_disc_dir);
     Ok(())
 }
 
@@ -2143,18 +2101,7 @@ fn upgrade_legacy_to_state(dir: &Path, obs: &ScanObservations) {
 
     // Strip the now-superseded legacy marker files (`.disc-label` is left as
     // harmless bookkeeping).
-    for name in [
-        DONE_MARKER,
-        REVIEW_MARKER,
-        COMPLETED_MARKER,
-        FAILED_MARKER,
-        ABORTED_LOSS_MARKER,
-        RIPPED_MARKER,
-        SWEEPING_MARKER,
-        MUXING_MARKER,
-        ACCEPT_LOSS_MARKER,
-        RESTART_COUNT_FILE,
-    ] {
+    for name in LEGACY_FILES {
         let _ = std::fs::remove_file(dir.join(name));
     }
 }
@@ -2552,11 +2499,8 @@ fn quarantine_restart_loop(path: &Path, reason: &str) {
     );
 }
 
-// Files the ripper itself writes that carry no capture or delivery (lifecycle
-// state, markers, label, counters); their `.tmp` siblings count too.
-const RIPPER_BOOKKEEPING: &[&str] = &[
-    STATE_FILE,
-    UNREADABLE_STATE_ASIDE,
+// The marker files `state.json` replaced, all folded into it by an upgrade.
+const LEGACY_FILES: [&str; 10] = [
     DONE_MARKER,
     REVIEW_MARKER,
     COMPLETED_MARKER,
@@ -2567,12 +2511,15 @@ const RIPPER_BOOKKEEPING: &[&str] = &[
     MUXING_MARKER,
     ACCEPT_LOSS_MARKER,
     RESTART_COUNT_FILE,
-    DISC_LABEL_FILE,
 ];
 
+// A file the ripper itself writes that carries no capture or delivery (lifecycle
+// state, markers, label, counters); their `.tmp` siblings count too.
 pub(crate) fn is_ripper_bookkeeping(name: &std::ffi::OsStr) -> bool {
     let name = name.to_string_lossy();
-    RIPPER_BOOKKEEPING.contains(&name.strip_suffix(".tmp").unwrap_or(&name))
+    let name = name.strip_suffix(".tmp").unwrap_or(&name);
+    LEGACY_FILES.contains(&name)
+        || [STATE_FILE, UNREADABLE_STATE_ASIDE, DISC_LABEL_FILE].contains(&name)
 }
 
 // Whether every entry in `dir` is a file the ripper itself writes with no
