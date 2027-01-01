@@ -84,6 +84,6 @@ Codes de sortie :
   0    Succès.
   1    Échec : aucune sortie utilisable, ou une autre erreur.
   2    Utilisation : commande ou options incorrectes (ce texte a aussi été affiché).
-  3    Endommagé (disc:// -> iso:// ou disc:// -> null:// uniquement) : conservé et utilisable, mais il manque des secteurs — relancez (--multipass) pour tenter d'en récupérer davantage.
+  3    Endommagé (disc:// -> iso:// ou disc:// -> null:// uniquement) : conservé et utilisable, mais il manque des secteurs — pour iso://, relancez (--multipass) pour tenter d'en récupérer davantage.
   130  Un second Ctrl-C a forcé une sortie immédiate.
 --- STDERR ---

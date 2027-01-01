@@ -814,7 +814,7 @@ fn usage() {
         get_or(
             "usage.exit_code.damaged",
             "  3    Damaged (disc:// -> iso:// or disc:// -> null:// only): kept and \
-             usable, but short some sectors — re-run (--multipass) to try for more.",
+             usable, but short some sectors — for iso://, re-run (--multipass) to try for more.",
         ),
         get_or(
             "usage.exit_code.interrupted",
