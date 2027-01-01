@@ -1,5 +1,5 @@
 //! One request to the REAL key server for a host certificate, through the sources a drive's
-//! scan asks. qa.yml's `plan-media` runs it; every request costs quota.
+//! scan asks. host-cert.yml runs it; every request costs quota.
 //!
 //! Nothing here may print the certificate, the private key, the token or the URL: compare
 //! them to a bool and fail with fixed text.

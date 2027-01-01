@@ -174,15 +174,15 @@ So each family also exercises a different key path, which one source alone
 would not. With a service configured the suite treats a skip as a FAILURE
 (`EXPECTED_SKIPS` is emptied), so a key gap can no longer hide as a skip.
 
-**The host certificate.** The last step of `plan-media` asks the real key server for a host
+**The host certificate.** `host-cert.yml` asks the real key server for a host
 certificate (`tests/live_host_cert.rs`), through the same sources a drive's scan asks, and
 runs the login's own checks on the answer: length, type, AACS LA signature, private key. It
-makes one request per `qa.yml` run, as each costs quota, and prints neither the certificate
-nor the URL or token. A failure names the check or the HTTP status, and no disc is read
-after one. No drive takes part, so a drive that refuses the certificate (a revoked one,
-say) is not covered. Every push to `qa` runs it.
-`gh workflow run qa.yml --ref dev` runs it earlier, without a disc, but `media-verdict` is
-red there and `promote.yml` then refuses that `dev` commit.
+makes one request per run, as each costs quota, and prints neither the certificate
+nor the URL or token. A failure names the check or the HTTP status. It does not stop the
+disc legs, but a release is refused until it is green. No drive takes part, so a drive that
+refuses the certificate (a revoked one, say) is not covered. Every push to `qa` runs it.
+`gh workflow run host-cert.yml --ref dev` runs it earlier; red there, `promote.yml` refuses
+that `dev` commit.
 
 **The sign-off is asked for.** Nothing touches real media until a person
 dispatches it, and promote only moves qa to dev shas whose `ci.yml` (lint, unit

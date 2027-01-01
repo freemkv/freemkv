@@ -1,0 +1,54 @@
+name: host-cert
+
+# The real key server must give a host certificate that passes every check the login makes
+# (tests/live_host_cert.rs). Apart from qa.yml, so that a server without one does not keep the
+# disc sign-off from running. Red here still refuses a release: release-orchestrate counts
+# every workflow that ran on qa. One request per run, as each costs quota.
+
+on:
+  push:
+    branches: [qa]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-cert:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exact toolchain (freemkv rust-version)
+        run: bash .github/scripts/exact-toolchain.sh install Cargo.toml
+      - name: The siblings of this branch
+        env:
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          OR_DEV=1 bash .github/scripts/clone-siblings.sh siblings "$BRANCH"
+          mkdir -p .cargo
+          {
+            echo '[patch.crates-io]'
+            for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
+              echo "$repo = { path = \"siblings/$repo\" }"
+            done
+            echo '[patch."https://github.com/freemkv/freemkv-unlock"]'
+            echo 'freemkv-unlock = { path = "siblings/freemkv-unlock" }'
+          } > .cargo/config.toml
+      - name: Build the test
+        run: |
+          bash .github/scripts/install-linux-deps.sh build-essential
+          cargo test --test live_host_cert --no-run
+      # Apart from the build, so that no build script sees the token.
+      - name: Ask the key server for a host certificate
+        env:
+          FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
+          FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
+        run: cargo test --test live_host_cert -- --include-ignored
