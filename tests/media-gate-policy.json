@@ -19,7 +19,7 @@
                     "tests/media-gate-policy.json", "tests/media-fetch-requirements.txt"],
   "gui_features": ["gui"],
   "rerun_exempt": {
-    "libfreemkv": {".git/*": "GIT_SUFFIX stamp only; version metadata is excluded from comparison"},
+    "libfreemkv": {"[*]": "a path git itself names (HEAD, its log, the branch): GIT_SUFFIX stamp only; version metadata is excluded from comparison"},
     "freemkv": {"res/freemkv.ico": "icon: the Windows app icon resource, not code",
                 ".git/*": "server build's GIT_SUFFIX stamp only; version metadata, not code"}
   },
