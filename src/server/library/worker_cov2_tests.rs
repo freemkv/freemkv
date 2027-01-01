@@ -584,12 +584,12 @@ fn the_remux_loop_waits_runs_a_job_and_drains_on_stop() {
         replace: false,
     }]);
     {
-        let _stop = crate::server::test_stop::after(1);
+        let _stop = crate::server::test_stop::after(20);
         run(&lib, &cfg, &arbiter);
     }
     assert!(lib.running().is_none());
-    // The one pass before the stop claimed the job and ran it to its end: its ISO is gone, so
-    // it failed at planning.
+    // The stop comes after the job, which asks about it too. Its ISO is gone, so it failed at
+    // planning.
     let job = lib.queue.snapshot().jobs[0].clone();
     assert_eq!(job.state, JobState::Failed, "{job:?}");
     let lines = console(&lib);

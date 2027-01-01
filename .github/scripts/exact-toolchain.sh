@@ -44,12 +44,17 @@ mac_windows_tools() {
 # A self-hosted runner image without rustup gets it here, as rust-toolchain does.
 need_rustup() {
   mac_windows_tools
+  # Some of our Linux machines have no C compiler, which Rust links with.
+  if [ "$(uname -s)" = Linux ] && ! command -v cc >/dev/null 2>&1; then
+    bash "$(dirname "$0")/install-linux-deps.sh" build-essential
+  fi
   command -v rustup >/dev/null 2>&1 && return 0
   local bin="${CARGO_HOME:-$HOME/.cargo}/bin"
   if [ ! -x "$bin/rustup" ]; then
     # Our Macs name a mirror in RUSTUP_UPDATE_ROOT, by http, which the installer refuses for its own download.
+    # The installer runs from TMPDIR, and some of our machines run nothing from /tmp.
     curl --proto '=https' --tlsv1.2 --retry 10 --retry-connrefused -fsSL https://sh.rustup.rs \
-      | env -u RUSTUP_UPDATE_ROOT sh -s -- --default-toolchain none --no-modify-path -y
+      | env -u RUSTUP_UPDATE_ROOT TMPDIR="${RUNNER_TEMP:-${TMPDIR:-/tmp}}" sh -s -- --default-toolchain none --no-modify-path -y
   fi
   export PATH="$bin:$PATH"
   if [ -n "${GITHUB_PATH:-}" ]; then echo "$bin" >> "$GITHUB_PATH"; fi

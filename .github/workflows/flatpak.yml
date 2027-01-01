@@ -62,9 +62,7 @@ jobs:
           else
             ref=qa
           fi
-          for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
-            git clone --depth 1 --branch "$ref" "https://github.com/freemkv/$repo.git" "checkouts/$repo"
-          done
+          bash checkouts/freemkv/.github/scripts/clone-siblings.sh checkouts "$ref"
           python checkouts/freemkv/packaging/flatpak/prepare.py --checkouts checkouts --output flatpak-package
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
