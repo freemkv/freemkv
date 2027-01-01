@@ -263,7 +263,7 @@ ASSET=freemkv-cli-x86_64-freebsd
 fetch "https://github.com/freemkv/freemkv/releases/latest/download/${ASSET}"
 fetch "https://github.com/freemkv/freemkv/releases/latest/download/${ASSET}.sha256"
 sha256sum -c "${ASSET}.sha256"
-sudo install -m 755 "${ASSET}" /usr/local/bin/freemkv
+su root -c "install -m 755 ${ASSET} /usr/local/bin/freemkv"
 freemkv --version
 ```
 
@@ -278,12 +278,12 @@ may open. To let a normal user in, add to `/etc/devfs.rules`:
 add path 'pass*' mode 0660 group operator
 ```
 
-Then turn the rule on, join the group, and log out and back in:
+Then, as root, turn the rule on and add the user to the group; log out and back in afterwards:
 
 ```sh
-sudo sysrc devfs_system_ruleset=localrules
-sudo service devfs restart
-sudo pw groupmod operator -m "$USER"
+sysrc devfs_system_ruleset=localrules
+service devfs restart
+pw groupmod operator -m your-user-name
 ```
 
 The rule covers the `pass` devices of hard disks too, so allow only users you trust with the
