@@ -1358,103 +1358,57 @@ fn build_jobs<'a>(
         title_files(indices, parent, &stem, &ext)
     };
 
-    // A scheme-only sink (null://, stdio://) has no filesystem path, so it
-    // can never get per-title naming; all titles route to the SAME sink URL.
-    // Without this, `dir_jobs` derives an invalid path and `null://` wrongly fails.
-    let sink_jobs = |indices: &[usize]| -> Option<Vec<(Option<usize>, String)>> {
-        Some(
-            indices
-                .iter()
-                .map(|&idx| (Some(idx), dest.to_string()))
-                .collect(),
-        )
-    };
-
-    // `demux://` is a directory-target sink that fans each title's tracks out
-    // to ES files inside it. A single title writes straight into
-    // `demux://<dir>/`; multiple get their own `demux://<dir>/t<NN>/` subdir.
-    let demux_jobs = |indices: &[usize], base_dir: &str| -> Vec<(Option<usize>, String)> {
-        if indices.len() == 1 {
-            return vec![(Some(indices[0]), dest.to_string())];
-        }
-        let trimmed = base_dir.trim_end_matches('/');
-        // Re-prefix the ORIGINAL scheme (`demux`/`video`/`audio`/`sub`):
-        // `base_dir` has the scheme stripped, so hardcoding `demux://` would
-        // drop the kind filter and dump every track for a `video/audio/sub` rip.
+    // `demux://` is a directory-target sink that fans each title's tracks out to ES files
+    // inside it: several titles get their own `demux://<dir>/t<NN>/` subdir.
+    let demux_jobs = |indices: &[usize]| -> Vec<(Option<usize>, String)> {
+        let trimmed = parsed_dest.path_str().trim_end_matches('/');
+        // Re-prefix the ORIGINAL scheme (`demux`/`video`/`audio`/`sub`): the path has it
+        // stripped, so hardcoding `demux://` would drop the kind filter and dump every track
+        // for a `video/audio/sub` rip.
         let scheme = parsed_dest.scheme();
         indices
             .iter()
             .map(|&idx| (Some(idx), format!("{scheme}://{trimmed}/t{:02}/", idx + 1)))
             .collect()
     };
-    let demux_dir = parsed_dest.path_str().to_string();
 
-    match titles {
+    let requested = || -> Vec<usize> { title_nums.iter().map(|n| n.saturating_sub(1)).collect() };
+    let (indices, disc_name) = match titles {
+        // Scanned source: the titles `-t` names, without it every one.
         Some(t) if !t.is_empty() => {
-            // Scanned source — select which titles.
-            let indices: Vec<usize> = if title_nums.is_empty() {
-                // ALL-TITLES rip (no `-t`): one job per scanned title.
+            let indices = if title_nums.is_empty() {
                 (0..t.len()).collect()
             } else {
-                title_nums.iter().map(|n| n.saturating_sub(1)).collect()
+                requested()
             };
-            if is_scheme_only_sink(parsed_dest) {
-                // null:// / stdio:// — every title to the single sink, no naming.
-                sink_jobs(&indices)
-            } else if parsed_dest.info().is_track_output() {
-                // demux:// — directory sink with its own per-track naming.
-                Some(demux_jobs(&indices, &demux_dir))
-            } else if indices.len() == 1 && !is_dir_dest {
-                Some(vec![(Some(indices[0]), dest.to_string())])
-            } else if !is_dir_dest {
-                Some(sibling_jobs(&indices))
-            } else {
-                let disc_name = t
-                    .first()
-                    .and_then(|ti| {
-                        if ti.playlist.is_empty() {
-                            None
-                        } else {
-                            Some(sanitize_name(&ti.playlist))
-                        }
-                    })
-                    .unwrap_or_else(|| "disc".to_string());
-                dir_jobs(&indices, &disc_name)
-            }
+            let name = match t[0].playlist.as_str() {
+                "" => "disc".to_string(),
+                playlist => sanitize_name(playlist),
+            };
+            (indices, name)
         }
-        _ if is_disc && title_nums.len() > 1 => {
-            // Disc source, multiple titles requested. pipe_disc scans per title;
-            // one job per requested title.
-            let indices: Vec<usize> = title_nums.iter().map(|n| n.saturating_sub(1)).collect();
-            if is_scheme_only_sink(parsed_dest) {
-                // null:// / stdio:// — every requested title to the single sink.
-                return sink_jobs(&indices);
-            }
-            if parsed_dest.info().is_track_output() {
-                // demux:// — directory sink with its own per-track naming.
-                return Some(demux_jobs(&indices, &demux_dir));
-            }
-            if !is_dir_dest {
-                return Some(sibling_jobs(&indices));
-            }
-            dir_jobs(&indices, "disc")
-        }
-        _ if is_disc
-            && is_dir_dest
-            && title_nums.len() == 1
-            && !is_scheme_only_sink(parsed_dest)
-            && !parsed_dest.info().is_track_output() =>
-        {
-            // One title into a directory is still named per title, as for a scanned source.
-            dir_jobs(&[title_nums[0].saturating_sub(1)], "disc")
-        }
+        // A drive's titles: `pipe_disc` scans per title, one job per requested title.
+        _ if is_disc && !title_nums.is_empty() => (requested(), "disc".to_string()),
+        // No title list, single pass (a streaming source).
         _ => {
-            // No title list, single pass (disc all-titles, single -t, or a
-            // streaming source). `-t 0` was rejected during flag parsing, but
-            // saturating_sub guards a stray 0 from underflowing to usize::MAX.
             let idx = title_nums.first().map(|n| n.saturating_sub(1));
-            Some(vec![(idx, dest.to_string())])
+            return Some(vec![(idx, dest.to_string())]);
         }
+    };
+    let track_output = parsed_dest.info().is_track_output();
+    // A scheme-only sink (null://, stdio://) has no filesystem path, so it can never get
+    // per-title naming: every title goes to the SAME sink URL. A single title also takes the
+    // destination as written, except a directory, where its file is still named per title.
+    let as_written = indices.len() == 1 && (track_output || !is_dir_dest);
+    if is_scheme_only_sink(parsed_dest) || as_written {
+        let job = |idx| (Some(idx), dest.to_string());
+        Some(indices.into_iter().map(job).collect())
+    } else if track_output {
+        Some(demux_jobs(&indices))
+    } else if !is_dir_dest {
+        Some(sibling_jobs(&indices))
+    } else {
+        dir_jobs(&indices, &disc_name)
     }
 }
 
