@@ -687,6 +687,8 @@ fn aacs_generation_labels_the_carrier_and_falls_back_to_the_minor() {
 fn lang_name_resolves_codes_sanitizes_unknowns_and_marks_empty() {
     assert_eq!(lang_name("eng"), "English");
     assert_eq!(lang_name("en"), "English"); // 639-1 fallback
+    // The bibliographic code, which Blu-rays use.
+    assert_eq!(lang_name("ger"), "German");
     assert_eq!(lang_name(""), "?");
     // An unrecognized code is returned raw, but sanitized of escapes.
     let out = lang_name("\x1b[31mzz");
