@@ -88,13 +88,6 @@ export function auditState(r) {
   return ['dot-ok', '✓', tip('Checks out'), 0];
 }
 
-export function auditHtml(r) {
-  const [cls, glyph, tip] = auditState(r);
-  if (!r.mkv) return '';
-  const color = cls === 'dot-ok' ? 'var(--ok)' : cls === 'dot-bad' ? 'var(--bad)' : '#d97706';
-  return '<span title="' + esc(tip) + '" style="color:' + color + ';font-size:1rem">' + glyph + '</span>';
-}
-
 // The tracks as the quick audit stored them before it read the media detail.
 function trackRows(a) {
   const v = (a.video || []).map((c, i) => '<tr><td>' + (i + 1) + '</td><td>Video</td><td>' + esc(c) + '</td><td></td></tr>');

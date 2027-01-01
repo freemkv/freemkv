@@ -21,5 +21,5 @@ fn every_worker_spawn_site_catches_its_panic() {
                  claim set forever if the worker panics; site {sites}"
         );
     }
-    assert!(sites >= 2, "expected both web spawn sites; found {sites}");
+    assert_eq!(sites, 1, "scan and rip start in one place, start_worker");
 }

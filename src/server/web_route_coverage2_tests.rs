@@ -339,7 +339,7 @@ fn a_scan_started_from_the_dashboard_can_be_stopped() {
     // A scan first reads the settings, so it waits here, running, until the test has looked.
     let settings = cfg.write().unwrap();
     let (code, body) = exchange_with("POST", "/api/scan/zzcov2scanhalt", b"", |request| {
-        handle_scan(request, &cfg, device)
+        handle_request(request, &cfg)
     });
     let halt = ripper::device_halt(device);
     drop(settings);

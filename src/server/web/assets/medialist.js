@@ -151,7 +151,6 @@ export function mediaList(host, opts) {
       emptyEl.hidden = sorted.length > 0;
       if (!sorted.length) put(emptyEl, emptyHtml || 'Nothing to show.');
     },
-    rows() { return rows; },
     destroy() { ro.disconnect(); },
   };
   return api;

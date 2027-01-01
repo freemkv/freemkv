@@ -14,6 +14,7 @@
 //! spinning its disks up (seconds per stat) reads slow, never down.
 
 use crate::server::config::Config;
+use crate::server::util::locked;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
@@ -193,7 +194,7 @@ fn errno_in(text: &str) -> Option<i32> {
 }
 
 /// One folder's state at the last check.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Mount {
     /// What the folder is for ("Staging", "Library", ...).
     pub role: &'static str,
@@ -245,26 +246,11 @@ impl Mount {
         let now = crate::server::util::epoch_secs();
         Mount {
             observed: observed_now(),
-            probe_generation: None,
-            write_failed: false,
-            write_passed: false,
             role,
             path: path.to_path_buf(),
-            ok: false,
-            problem: None,
-            writable: None,
-            free_bytes: None,
-            total_bytes: None,
-            latency_ms: None,
             checked_at: now,
-            state: State::Ok,
-            fault: None,
-            message: None,
-            hint: None,
             since: now,
-            last_ok: None,
-            last_error: None,
-            last_error_at: None,
+            ..Default::default()
         }
     }
 
@@ -328,7 +314,7 @@ static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// The last completed check.
 pub fn mounts() -> Vec<Mount> {
-    LAST.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    locked(&LAST).clone()
 }
 
 /// Bumped whenever a folder's state or message changes.
@@ -338,8 +324,7 @@ pub fn generation() -> u64 {
 
 /// The checked folder that holds `path` (the longest configured prefix).
 pub fn status_for(path: &Path) -> Option<Mount> {
-    LAST.lock()
-        .unwrap_or_else(|e| e.into_inner())
+    locked(&LAST)
         .iter()
         .filter(|m| path.starts_with(&m.path))
         .max_by_key(|m| m.path.components().count())
@@ -503,9 +488,7 @@ fn check_with(
     let started = Instant::now();
     // A folder whose last verdict is a failed write test is tested the same way again.
     let write_tested = want_write
-        && LAST
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        && locked(&LAST)
             .iter()
             .any(|m| m.path == path && m.write_failed);
     let m = Mount::blank(role, path);
@@ -745,16 +728,7 @@ where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
-    begin_until(key, Instant::now() + limit, probe)
-}
-
-/// [`begin`] with the deadline given, so a batch can share one deadline across its folders.
-pub fn begin_until<T, F>(key: &Path, deadline: Instant, probe: F) -> Pending<T>
-where
-    T: Send + 'static,
-    F: FnOnce() -> T + Send + 'static,
-{
-    begin_with(key, Wait::Until(deadline), HANG_AFTER, probe)
+    begin_with(key, Wait::Until(Instant::now() + limit), HANG_AFTER, probe)
 }
 
 // How long a caller waits for an answer.
@@ -768,21 +742,13 @@ enum Wait {
     UntilHung,
 }
 
-// [`begin_until`] with the wait and the hang bound given.
+// [`begin`] with the wait and the hang bound given.
 fn begin_with<T, F>(key: &Path, wait: Wait, hang_after: Duration, probe: F) -> Pending<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
 {
     begin_keyed(key, mount_key(key), wait, hang_after, probe)
-}
-
-fn begin_with_origin<T, F>(key: &Path, wait: Wait, hang_after: Duration, probe: F) -> Pending<T>
-where
-    T: Send + 'static,
-    F: FnOnce(u64) -> T + Send + 'static,
-{
-    begin_keyed_origin(key, mount_key(key), wait, hang_after, probe)
 }
 
 // [`begin_with`] on the mount given: the seam the tests use.
@@ -830,7 +796,7 @@ where
     let id = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
     let generation;
     {
-        let mut held = IN_FLIGHT.probes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut held = locked(&IN_FLIGHT.probes);
         while let Some(age) = held
             .iter()
             .find(|p| p.path == key && p.mount == mount)
@@ -1053,17 +1019,11 @@ static STALE_REPORTS: std::sync::LazyLock<Mutex<StaleReports>> =
     std::sync::LazyLock::new(|| Mutex::new(StaleReports::default()));
 
 fn probe_generation() -> u64 {
-    STALE_REPORTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .generation
+    locked(&STALE_REPORTS).generation
 }
 
 fn report_fault(generation: u64, path: &Path, fault: Option<Fault>) {
-    STALE_REPORTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .record(generation, path, fault);
+    locked(&STALE_REPORTS).record(generation, path, fault);
 }
 
 // `check` for one folder, reporting a stale handle even when the caller gave up on it.
@@ -1209,9 +1169,7 @@ static WATCHED: Mutex<Vec<(&'static str, PathBuf)>> = Mutex::new(Vec::new());
 
 /// The role the health list watches `path` under ("Movies", "TV", ...), if it does.
 pub fn watched_role(path: &Path) -> Option<&'static str> {
-    WATCHED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    locked(&WATCHED)
         .iter()
         .find(|(_, p)| p == path)
         .map(|(role, _)| *role)
@@ -1219,17 +1177,8 @@ pub fn watched_role(path: &Path) -> Option<&'static str> {
 
 // Publish a probe's answer, whenever it comes, for a folder the health list shows or watches.
 fn publish_answer(mut m: Mount) {
-    let watched = WATCHED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .find(|(_, p)| *p == m.path)
-        .map(|(role, _)| *role);
-    let shown = LAST
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .iter()
-        .any(|x| x.path == m.path);
+    let watched = watched_role(&m.path);
+    let shown = locked(&LAST).iter().any(|x| x.path == m.path);
     // Worded for the watched folder, whatever role the prober gave ("output").
     if let Some(role) = watched {
         m.role = role;
@@ -1258,8 +1207,8 @@ fn publish(results: Vec<Mount>, replace_all: bool) {
 fn publish_slots(results: Vec<Slot>, replace_all: bool) {
     // Renewal and admission share one boundary. Always lock reports before LAST; neither
     // lock covers probe I/O, queue waits or the remount itself.
-    let reports = STALE_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let reports = locked(&STALE_REPORTS);
+    let mut last = locked(&LAST);
     let shape = |v: &[Mount]| -> Vec<(PathBuf, State, Option<String>)> {
         v.iter()
             .map(|m| (m.path.clone(), m.state, m.message.clone()))
@@ -1339,8 +1288,7 @@ fn publish_slots(results: Vec<Slot>, replace_all: bool) {
 /// [`CHECK_TIMEOUT`] reads "checking" until its check answers or hangs.
 pub fn refresh(cfg: &Config) {
     let folders = folders(cfg);
-    *WATCHED.lock().unwrap_or_else(|e| e.into_inner()) =
-        folders.iter().map(|(r, p, _)| (*r, p.clone())).collect();
+    *locked(&WATCHED) = folders.iter().map(|(r, p, _)| (*r, p.clone())).collect();
     let outcomes = check_folders(folders.clone(), CHECK_TIMEOUT, HANG_AFTER);
     let slots = folders
         .into_iter()
@@ -1428,7 +1376,7 @@ fn probe_write_with(
         Ok(()) => schedule_sweep(dir, true),
         Err(e) => {
             tracing::warn!(probe = %probe.display(), error = %e, "writability probe left behind");
-            let mut sweep = PROBE_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+            let mut sweep = locked(&PROBE_SWEEP);
             if !sweep.leftovers.contains(&probe) {
                 sweep.leftovers.push(probe);
             }
@@ -1466,7 +1414,7 @@ const MAX_LEFTOVERS: usize = 256;
 // our own marker went, so our leftovers there may go too (else only stale ones, when due).
 fn schedule_sweep(dir: &Path, removed: bool) {
     let leftovers: Vec<PathBuf> = {
-        let mut sweep = PROBE_SWEEP.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sweep = locked(&PROBE_SWEEP);
         let (ours, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut sweep.leftovers)
             .into_iter()
             .partition(|p| removed && p.parent() == Some(dir));
@@ -1488,18 +1436,10 @@ fn schedule_sweep(dir: &Path, removed: bool) {
         .name("probe-sweep".into())
         .spawn(move || {
             sweep_probes(&owned, &leftovers);
-            PROBE_SWEEP
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .running
-                .remove(&owned);
+            locked(&PROBE_SWEEP).running.remove(&owned);
         });
     if spawned.is_err() {
-        PROBE_SWEEP
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .running
-            .remove(dir);
+        locked(&PROBE_SWEEP).running.remove(dir);
     }
 }
 
@@ -1652,8 +1592,9 @@ where
         )));
     }
     let owned = dir.to_path_buf();
-    Ok(begin_with_origin(
+    Ok(begin_keyed_origin(
         dir,
+        mount_key(dir),
         wait,
         hang_after,
         move |generation| {
@@ -1748,14 +1689,14 @@ fn heal(cfg: &Config) {
     let now = Instant::now();
     let mut evidence = mounts();
     {
-        let reports = STALE_REPORTS.lock().unwrap_or_else(|e| e.into_inner());
+        let reports = locked(&STALE_REPORTS);
         evidence.extend(reports.paths.iter().map(|path| {
             Mount::blank("Network share", path)
                 .failed(Fault::Stale, "stale handle reported by probe".into())
         }));
     }
     {
-        let mut last = LAST_REMOUNT.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = locked(&LAST_REMOUNT);
         if !wants_remount(&evidence, Path::new(&share.mountpoint), mounted, *last, now) {
             return;
         }
@@ -1766,10 +1707,7 @@ fn heal(cfg: &Config) {
     }
     tracing::warn!(mountpoint = %share.mountpoint, mounted, "recovering container-owned NFS mount");
     if crate::server::daemon::remount_nfs(&share, mounted) {
-        STALE_REPORTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .renewed(Path::new(&share.mountpoint));
+        locked(&STALE_REPORTS).renewed(Path::new(&share.mountpoint));
     }
     refresh(cfg);
 }
