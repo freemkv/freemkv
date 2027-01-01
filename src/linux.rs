@@ -90,6 +90,7 @@ pub(crate) struct Shell {
     awake: Cell<Option<u32>>,
     /// The TMDB search window while it is open.
     tmdb: RefCell<Option<Rc<tmdb_search::TmdbSearch>>>,
+    about: glib::WeakRef<adw::AboutWindow>,
 }
 
 fn build_ui(gapp: &adw::Application) {
@@ -132,6 +133,7 @@ fn build_ui(gapp: &adw::Application) {
         painting: Cell::new(false),
         prefs: RefCell::new(None),
         tmdb: RefCell::new(None),
+        about: glib::WeakRef::new(),
     });
 
     shell.install_actions();
@@ -227,6 +229,9 @@ impl Shell {
             (a.view(), a.running(), a.opening())
         };
         self.hold_awake(running);
+        if v.needs_tick {
+            self.start_tick();
+        }
         self.window
             .set_cursor_from_name(opening.then_some("progress"));
         let main = self.main.borrow().clone();
@@ -243,9 +248,12 @@ impl Shell {
             *self.menu_label.borrow_mut() = v.log_menu_label.clone();
         }
         if let Some(p) = self.prefs.borrow().as_ref() {
-            p.paint_keydb(v.keydb_note.as_deref(), v.keydb_busy);
+            p.paint_keydb(v.keydb_line(), v.keydb_busy);
             p.paint_keyserver(self.app.borrow().keyserver_verdict());
             p.paint_tmdb_key(self.app.borrow().tmdb_key_verdict());
+        }
+        if let Some(about) = self.about.upgrade() {
+            about.set_comments(&about_comments(&v.keydb_status));
         }
         let search = self.tmdb.borrow().clone();
         if let Some(w) = search {
@@ -355,7 +363,11 @@ impl Shell {
         }
         let me = self.clone();
         let id = glib::timeout_add_local(Duration::from_millis(TICK_MS), move || {
-            me.apply(App::tick);
+            let fx = me.app.borrow_mut().tick();
+            // A tick that found nothing new repaints nothing.
+            if !fx.is_empty() {
+                me.perform(fx);
+            }
             glib::ControlFlow::Continue
         });
         *self.tick.borrow_mut() = Some(id);
@@ -475,16 +487,6 @@ impl Shell {
 
     fn show_about(self: &Rc<Self>) {
         let g = crate::strings::get;
-        let keys = self.app.borrow().settings.keydb_status();
-        let comments = format!(
-            "{} libfreemkv {}\n{} MIT\n{} {}\n{}",
-            g("gui.about.engine"),
-            libfreemkv::VERSION_LABEL,
-            g("gui.about.licence"),
-            g("gui.about.keys"),
-            keys,
-            crate::ui::tmdb_labels().credit,
-        );
         let about = adw::AboutWindow::builder()
             .transient_for(&self.window)
             .modal(true)
@@ -493,12 +495,13 @@ impl Shell {
             .application_name("freemkv")
             .application_icon(APP_ID)
             .version(format!("{} (Linux)", env!("CARGO_PKG_VERSION")))
-            .comments(comments)
+            .comments(about_comments("—"))
             .website(WEBSITE)
             .issue_url("https://github.com/freemkv/freemkv/issues")
             .license_type(gtk::License::MitX11)
             .build();
         about.present();
+        self.about.set(Some(&about));
     }
 
     /// Build (or, after a language switch, rebuild) the window's content and
@@ -688,6 +691,18 @@ fn local_path(f: &gio::File) -> Result<String, String> {
             &[("p", &f.uri())],
         )
     })
+}
+
+fn about_comments(keydb_status: &str) -> String {
+    let g = crate::strings::get;
+    format!(
+        "{} libfreemkv {}\n{} MIT\n{} {keydb_status}\n{}",
+        g("gui.about.engine"),
+        libfreemkv::VERSION_LABEL,
+        g("gui.about.licence"),
+        g("gui.about.keys"),
+        crate::ui::tmdb_labels().credit,
+    )
 }
 
 /// "Show in Folder" — the result page button, the toast and the notification.

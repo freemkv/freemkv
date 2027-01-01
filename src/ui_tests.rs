@@ -31,7 +31,7 @@ fn free_space_is_measured_off_the_caller_for_the_latest_folder() {
         MEASURED.fetch_add(1, Ordering::SeqCst);
         format!("free at {dir}")
     }
-    let free = FreeSpace::default();
+    let free = SlowText::default();
     let held = GATE.lock().unwrap();
     // A hung filesystem never holds the caller: each ask answers at once.
     for dir in ["/a", "/b", "/c"] {
@@ -54,6 +54,73 @@ fn free_space_is_measured_off_the_caller_for_the_latest_folder() {
         "—",
         "measured afresh after forget"
     );
+}
+
+// The idle tick once repainted everything, five times a second, to show this answer at all.
+#[test]
+fn an_idle_tick_repaints_only_once_a_slow_read_answers() {
+    static GATE: Mutex<()> = Mutex::new(());
+    fn slow(path: &str) -> String {
+        let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        format!("read {path}")
+    }
+    for read in [
+        |app: &mut App| app.free.get_with(&app.output_dir, slow),
+        |app: &mut App| app.keydb_status.get_with(&app.settings.keydb_path, slow),
+    ] {
+        let mut app = App::new();
+        app.output_dir = "/out".into();
+        app.settings.keydb_path = "/k/keydb.cfg".into();
+        let held = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        read(&mut app);
+        assert!(app.view().needs_tick, "only the tick collects the answer");
+        assert_eq!(app.tick(), vec![], "nothing new, and the timer runs on");
+        drop(held);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fx = loop {
+            let fx = app.tick();
+            if !fx.is_empty() {
+                break fx;
+            }
+            assert!(std::time::Instant::now() < until, "never answered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(fx, vec![Effect::Redraw, Effect::StopTicking]);
+        let v = app.view();
+        assert!(!v.needs_tick);
+        assert!(v.free_space_line.ends_with("read /out") || v.keydb_line() == "read /k/keydb.cfg");
+    }
+}
+
+#[test]
+fn a_failed_rip_is_logged_as_a_problem_and_measures_the_free_space_again() {
+    let mut app = App::new();
+    app.output_dir = "/out".into();
+    app.free.0.lock().unwrap().known = Some(("/out".into(), "9 GB".into()));
+    assert!(app.view().free_space_line.ends_with("9 GB"));
+    let st = Arc::new(RunState::default());
+    *st.outcome.lock().unwrap() = crate::engine::RunOutcome::Failed;
+    *st.summary.lock().unwrap() = "nothing written".into();
+    st.lines.lock().unwrap().push("the reason".into());
+    st.finished.store(true, Ordering::Release);
+    app.run = Some(st);
+    app.tick();
+    assert_eq!(app.log.last().map(|l| l.kind), Some(LogKind::Notice));
+    assert!(logged(&app, "the reason"));
+    assert!(app.view().free_space_line.ends_with("—"));
+}
+
+// "Auto" asked nobody: a Finder or Explorer launch has no `LANG`, so it turned to English.
+#[test]
+fn switching_to_auto_asks_the_system_for_its_locale() {
+    let mut app = App::new();
+    app.settings.language = "auto".into();
+    let asked = std::cell::Cell::new(false);
+    app.switch_language(|| {
+        asked.set(true);
+        Some("en".into())
+    });
+    assert!(asked.get());
 }
 
 #[test]
@@ -666,6 +733,39 @@ fn the_subtitle_choices_step_through_their_states() {
     assert!(app.pick_prefs.subtitles.is_empty() && app.pick_prefs.forced.is_empty());
     assert!(app.settings.sub_langs.is_empty() && app.settings.forced_sub_langs.is_empty());
     assert!(pick(&app).subs_all);
+}
+
+// A title ticked by hand took every language, whatever the preferences; Invert left tracks
+// ticked under titles it unticked.
+#[test]
+fn a_hand_tick_takes_the_preferred_tracks_and_a_second_one_all() {
+    let prefs = LangPrefs::parse("", "fra", "fra");
+    let tree = Tree::from_scan_as(&pick_disc(), "No titles", 0.0, &prefs, None);
+    let title = tree.arena.iter().position(|n| n.type_s == "Title").unwrap();
+    for want in [vec![0x80, 0x40], vec![0x80, 0x20, 0x40, 0x60], vec![]] {
+        tree.toggle(title);
+        assert_eq!(ticked_pids(&tree, 0), want);
+    }
+    for want in [vec![0x80, 0x40], vec![]] {
+        tree.invert();
+        assert_eq!(ticked_pids(&tree, 0), want);
+    }
+}
+
+#[test]
+fn the_choosers_say_what_a_missing_language_and_a_forced_list_do() {
+    let mut app = picking(pick_disc());
+    app.pick_prefs = LangPrefs::parse("jpn", "jpn", "");
+    let v = app.view().pick.unwrap();
+    assert!(v.audio_all && v.subs_all, "not on the disc: every track");
+    assert_eq!(
+        (v.audio_summary.as_str(), v.subs_summary.as_str()),
+        ("All", "All")
+    );
+    app.pick_prefs = LangPrefs::parse("", "", "fra");
+    let v = app.view().pick.unwrap();
+    assert!(!v.subs_all, "the English forced subtitles are left out");
+    assert_eq!(v.subs_summary, "All, Forced: fra");
 }
 
 #[test]
@@ -1293,6 +1393,33 @@ fn a_failed_launch_probe_proves_the_tray_is_empty() {
     assert_eq!(app.view().disc_present, Some(false));
 }
 
+// The ready screen showed its disc, so silence and "No disc" would both be wrong.
+#[test]
+fn a_listed_disc_that_does_not_open_at_startup_says_why() {
+    let mut app = App::new();
+    app.home_drives = vec![HomeDrive {
+        device: "/dev/sr0".into(),
+        display: "Drive E".into(),
+        legacy_label: "Drive E".into(),
+        present: Some(true),
+    }];
+    let p = ProbeState::new("disc:///dev/sr0", PROBE_GRACE);
+    finish_probe(&p, Err("E6000 unreadable".into()));
+    app.probe = Some(Arc::new(p));
+    app.tick();
+    assert!(logged(&app, "E6000 unreadable"), "{:?}", app.log);
+    assert_eq!(app.view().disc_present, Some(true));
+}
+
+#[test]
+fn a_closed_source_leaves_nothing_of_its_scan() {
+    let mut app = App::new();
+    app.apply_scan("iso:///nonexistent.iso", Ok(probe_scan()), false);
+    assert!(app.pick_scan.is_some());
+    app.dispatch(Cmd::Close);
+    assert!(app.pick_scan.is_none() && app.title_sizes.is_empty() && app.title_ids.is_empty());
+}
+
 // ── An explicit open while the launch probe holds the drive ─────────────
 
 fn probe_state(result: Option<Result<Scanned, String>>, done: bool) -> ProbeState {
@@ -1784,6 +1911,26 @@ fn an_open_of_another_drive_url_waits_for_the_probe() {
     assert_eq!(app.source, OTHER, "the user's open must win over the probe");
 }
 
+// Closed, the launch probe was forgotten while its worker still read the drive.
+#[test]
+fn a_drive_open_waits_for_the_closed_probe_to_let_go_or_be_given_up() {
+    for answers in [true, false] {
+        let mut app = App::new();
+        app.scan = drive_busy;
+        let p = Arc::new(ProbeState::new(PROBE_SOURCE, T29));
+        app.probe = Some(p.clone());
+        app.dispatch(Cmd::Close);
+        assert!(app.probe.is_none() && p.token.halt.is_cancelled());
+        app.open_async("disc:///dev/freemkv-test-next");
+        assert!(app.opening.is_none() && app.pending.is_some());
+        if answers {
+            finish_probe(&p, Ok(probe_scan()));
+        }
+        tick_until_settled(&mut app);
+        assert!(app.ending.is_none() && logged(&app, "drive busy"));
+    }
+}
+
 /// A file needs no drive: it is opened at once, as before.
 #[test]
 fn a_file_open_does_not_wait_for_the_probe() {
@@ -1868,6 +2015,7 @@ fn node(type_s: &str, pid: Option<u16>, title_idx: usize) -> Node {
         desc: String::new(),
         checkable: pid.is_some(),
         checked: RefCell::new(true),
+        kept: true,
         children: Vec::new(),
         info: String::new(),
         pid,
@@ -1880,6 +2028,19 @@ fn node(type_s: &str, pid: Option<u16>, title_idx: usize) -> Node {
         format: String::new(),
         notes: String::new(),
     }
+}
+
+// Every redraw once copied each cell of every row, a few hundred on a full disc.
+#[test]
+fn a_redraw_shares_the_rows_until_a_tick_moves() {
+    let app = picking(pick_disc());
+    let rows = app.view().title_rows;
+    assert!(Arc::ptr_eq(&rows, &app.view().title_rows));
+    let title = rows.iter().position(|r| r.type_s == "Title").unwrap();
+    app.tree.toggle(title);
+    let now = app.view().title_rows;
+    assert_ne!(rows[title].check, now[title].check);
+    assert_eq!(rows_sig(&rows), rows_sig(&now));
 }
 
 /// The header row's `usize::MAX` sentinel must never become a title to rip.
@@ -4027,6 +4188,32 @@ fn start_cancels_the_open_recheck_and_ignores_its_answer() {
     );
     if let Some(run) = &app.run {
         run.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+// Start's two looks at the ticks: a whole-disc output needs none, and of several titles one
+// left without audio and subtitles is enough for the warning.
+#[test]
+fn start_judges_the_ticks_by_output_and_by_title() {
+    let video_only = crate::strings::get("gui.log.video_only_warning");
+    for whole in [true, false] {
+        let out = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.output_dir = out.path().display().to_string();
+        app.apply_scan("/nonexistent/start.iso", Ok(episode_disc()), false);
+        app.tree.set_all(!whole);
+        app.format = match whole {
+            true => "Whole disc → ISO image".into(),
+            false => "Selected titles → MKV".into(),
+        };
+        let last = app.tree.arena.iter().rposition(|n| n.type_s == "Title");
+        for &track in &app.tree.arena[last.unwrap()].children {
+            app.tree.set_checked(track, false);
+        }
+        app.dispatch(Cmd::Run);
+        let run = app.run.clone().expect("the rip started");
+        run.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(logged(&app, &video_only), !whole, "{:?}", app.log);
     }
 }
 

@@ -398,7 +398,7 @@ fn a_view_row_carries_a_tick_only_when_the_row_is_a_choice() {
         let mut app = App::new();
         app.tree = tree(&sc, "All titles", 0.0);
         app.page = Page::Titles;
-        for r in app.view().title_rows {
+        for r in app.view().title_rows.iter() {
             let n = &app.tree.arena[r.index];
             assert_eq!(
                 r.check.is_some(),
@@ -518,7 +518,7 @@ fn a_view_row_reports_the_same_tri_state_the_tree_computed() {
     let rows = app.view().title_rows;
     assert_eq!(rows[t0].check, Some(Check::Mixed));
     assert_eq!(rows[t1].check, Some(Check::Off));
-    for r in &rows {
+    for r in rows.iter() {
         assert_eq!(
             r.check,
             app.tree.arena[r.index]

@@ -261,11 +261,15 @@ fn finder_target(path: &str) -> (Option<&str>, &str) {
     }
 }
 
+// On a thread of its own: `path` may be on a network share that does not answer.
 fn show_in_finder(path: &str) {
-    let (file, folder) = finder_target(path);
-    let file = file.map(NSString::from_str);
-    objc2_app_kit::NSWorkspace::sharedWorkspace()
-        .selectFile_inFileViewerRootedAtPath(file.as_deref(), &NSString::from_str(folder));
+    let path = path.to_owned();
+    let _ = std::thread::Builder::new().spawn(move || {
+        let (file, folder) = finder_target(&path);
+        let file = file.map(NSString::from_str);
+        objc2_app_kit::NSWorkspace::sharedWorkspace()
+            .selectFile_inFileViewerRootedAtPath(file.as_deref(), &NSString::from_str(folder));
+    });
 }
 
 // UNUserNotificationCenter raises (and aborts the process) outside an .app
@@ -565,16 +569,15 @@ impl TitlesSource {
     fn sync_check_states(&self, rows: &[crate::ui::Row]) {
         // Early-out when nothing about the ticks moved. The caller only reaches
         // here when `rows_sig` matched, so only checkbox state can still differ;
-        // if even that is unchanged, the clone + repaint loop below is pure waste.
-        {
-            if ticks_match(&self.ivars().rows.borrow(), rows) {
-                return;
-            }
+        // if even that is unchanged, the repaint loop below is pure waste.
+        if ticks_match(&self.ivars().rows.borrow(), rows) {
+            return;
         }
-        // The data source must serve the CURRENT ticks even when no reload
-        // happens: a row scrolled into view after this point is built by
-        // `cell_for` from exactly this Vec.
-        *self.ivars().rows.borrow_mut() = rows.to_vec();
+        // A row scrolled into view later is built by `cell_for` from this Vec. Only the ticks
+        // move: its Notes say what is painted, which `sync_notes` compares.
+        for (mine, r) in self.ivars().rows.borrow_mut().iter_mut().zip(rows) {
+            (mine.check, mine.check_enabled) = (r.check, r.check_enabled);
+        }
         let Some(ov) = self.ivars().view.borrow().clone() else {
             return;
         };
@@ -701,9 +704,8 @@ struct Ivars {
     backdrop: RefCell<Option<Retained<NSBox>>>,
     tree_scroll: RefCell<Option<Retained<NSScrollView>>>,
     grp_out: RefCell<Option<Retained<NSBox>>>,
-    // The free-space line under the output row, and the text it last showed.
+    // The free-space line under the output row.
     out_hint: RefCell<Option<Retained<NSTextField>>>,
-    hint_shown: RefCell<String>,
     on_prog: RefCell<bool>,
     win_prefs: RefCell<Option<Retained<NSWindow>>>,
     win_about: RefCell<Option<Retained<NSWindow>>>,
@@ -746,8 +748,10 @@ struct Ivars {
     bar2_row: RefCell<Vec<Retained<NSView>>>,
     pf_fields: RefCell<Vec<(String, Retained<NSTextField>)>>,
     /// Settings ▸ Keys: the keydb note and "Update keydb now", painted from
-    /// `View::keydb_note` / `View::keydb_busy`.
+    /// `View::keydb_line` / `View::keydb_busy`.
     keydb_note: RefCell<Option<Retained<NSTextField>>>,
+    /// The About window's keydb row: `View::keydb_status`.
+    about_keydb: RefCell<Option<Retained<NSTextField>>>,
     keydb_btn: RefCell<Option<Retained<NSButton>>>,
     pf_checks: RefCell<Vec<(String, Retained<NSButton>)>>,
     pf_popups: RefCell<Vec<(String, Retained<NSPopUpButton>)>>,
@@ -1136,19 +1140,20 @@ define_class!(
             let mtm = MainThreadMarker::new().unwrap();
             // Commit every field first so switching language loses no edits.
             self.commit_prefs();
-            let code = self.ivars().app.borrow().settings.language.clone();
             // Remember the visible tab so we can restore it after the rebuild.
             let tab_idx = self.ivars().tabs.borrow().as_ref().and_then(|tv| {
                 tv.selectedTabViewItem().map(|it| tv.indexOfTabViewItem(&it))
             });
-            crate::strings::set_locale(crate::ui::locale_code(&code));
+            self.ivars().app.borrow_mut().switch_language(system_locale_code);
             // Close the current (old-language) Settings window; relocalize
             // clears its cache so the reopen rebuilds it fresh.
             if let Some(w) = self.ivars().win_prefs.borrow_mut().take() {
                 w.close();
             }
             self.relocalize(mtm);
-            self.act(crate::ui::Cmd::Settings);
+            // Not `Cmd::Settings`, which a rip under way refuses.
+            let form = Box::new(self.ivars().app.borrow().settings_form().clone());
+            self.perform(vec![crate::ui::Effect::ShowSettings(form)]);
             if let Some(i) = tab_idx
                 && let Some(tv) = self.ivars().tabs.borrow().as_ref() {
                     tv.selectTabViewItemAtIndex(i);
@@ -1392,13 +1397,21 @@ define_class!(
         }
 
         #[unsafe(method(windowDidResize:))]
-        fn window_did_resize(&self, n: Option<&objc2_foundation::NSNotification>) {
-            let Some(n) = n else { return };
-            let Some(obj) = ({ n.object() }) else { return };
-            let win: &NSWindow = unsafe { &*(&*obj as *const AnyObject as *const NSWindow) };
-            if let Some(cv) = win.contentView() {
-                let b = cv.frame();
-                self.relayout(b.size.width, b.size.height);
+        fn window_did_resize(&self, n: &objc2_foundation::NSNotification) {
+            if n.object().is_some_and(|w| self.is_main(&w)) {
+                self.relayout_now();
+            }
+        }
+
+        // The main window's close is the app's, even with Settings or About still open; the
+        // TMDB window's ends its search. The other windows have no delegate.
+        #[unsafe(method(windowWillClose:))]
+        fn window_will_close(&self, n: &objc2_foundation::NSNotification) {
+            if n.object().is_some_and(|w| self.is_main(&w)) {
+                let mtm = MainThreadMarker::new().unwrap();
+                NSApplication::sharedApplication(mtm).terminate(None);
+            } else if self.ivars().win_tmdb.borrow().is_some() {
+                self.ivars().app.borrow_mut().close_tmdb_search();
             }
         }
 
@@ -1406,8 +1419,9 @@ define_class!(
         // Confirm first; on "Stop & Quit" signal the cooperative cancel, then
         // allow the close (the process exits, the partial file is left on disk).
         #[unsafe(method(windowShouldClose:))]
-        fn window_should_close(&self, _sender: &NSWindow) -> objc2::runtime::Bool {
-            objc2::runtime::Bool::new(self.confirm_quit() != QuitChoice::Stay)
+        fn window_should_close(&self, sender: &NSWindow) -> objc2::runtime::Bool {
+            let close = !self.is_main(sender) || self.confirm_quit() != QuitChoice::Stay;
+            objc2::runtime::Bool::new(close)
         }
 
         // Open the freemkv.org link in the About panel.
@@ -1427,7 +1441,11 @@ define_class!(
 
         #[unsafe(method(onTick:))]
         fn on_tick(&self, _s: Option<&AnyObject>) {
-            self.step(|a| a.tick());
+            let fx = self.ivars().app.borrow_mut().tick();
+            // A tick that found nothing new repaints nothing.
+            if !fx.is_empty() {
+                self.perform(fx);
+            }
         }
 
         #[unsafe(method(onCancelRip:))]
@@ -1454,6 +1472,11 @@ impl Controller {
         self.perform(fx);
     }
 
+    fn is_main(&self, win: &AnyObject) -> bool {
+        (self.ivars().win_main.borrow().as_ref())
+            .is_some_and(|w| std::ptr::eq(&**w as *const NSWindow as *const AnyObject, win))
+    }
+
     // The one place this shell asks "a rip is running — really quit?".
     // Shared by the window close button and every route into `terminate:`
     // (Cmd+Q, File > Quit, Dock, logout) via `applicationShouldTerminate:`.
@@ -1472,12 +1495,15 @@ impl Controller {
         )));
         // Order matters: the FIRST button added is NSAlertFirstButtonReturn,
         // which `quit_choice` reads as "Stop & Quit".
-        alert.addButtonWithTitle(&NSString::from_str(&crate::strings::get(
-            "gui.alert.stop_quit",
-        )));
-        alert.addButtonWithTitle(&NSString::from_str(&crate::strings::get(
-            "gui.alert.keep_ripping",
-        )));
+        // Return keeps ripping.
+        for (title, key) in [
+            ("gui.alert.stop_quit", ""),
+            ("gui.alert.keep_ripping", "\r"),
+        ] {
+            alert
+                .addButtonWithTitle(&NSString::from_str(&crate::strings::get(title)))
+                .setKeyEquivalent(&NSString::from_str(key));
+        }
         let choice = quit_choice(alert.runModal());
         if choice == QuitChoice::StopThenProceed {
             // The core latches the answer, cancels, and waits (bounded) for the worker.
@@ -1523,6 +1549,7 @@ impl Controller {
                 f.setStringValue(&NSString::from_str(&kept));
             }
         }
+        self.fill_output_list();
     }
 
     /// A Settings text field's live value by key; empty when it is not built.
@@ -1655,16 +1682,20 @@ impl Controller {
         }
     }
 
-    // Settings ▸ Keys from the view: the update's note (else the status the
-    // form was built with) and the button, disabled while one runs.
-    fn paint_keydb(&self, note: Option<&str>, busy: bool) {
-        if let (Some(f), Some(text)) = (self.ivars().keydb_note.borrow().as_ref(), note)
-            && f.stringValue().to_string() != text
-        {
-            f.setStringValue(&NSString::from_str(text));
+    // The keydb's line in Settings ▸ Keys and its button, disabled while an update runs, and
+    // the About window's keydb row.
+    fn paint_keydb(&self, v: &crate::ui::View) {
+        let iv = self.ivars();
+        for (label, text) in [
+            (&iv.keydb_note, v.keydb_line()),
+            (&iv.about_keydb, v.keydb_status.as_str()),
+        ] {
+            if let Some(l) = label.borrow().as_ref() {
+                tmdb::set_text(l, text);
+            }
         }
-        if let Some(b) = self.ivars().keydb_btn.borrow().as_ref() {
-            b.setEnabled(!busy);
+        if let Some(b) = iv.keydb_btn.borrow().as_ref() {
+            b.setEnabled(!v.keydb_busy);
         }
     }
 
@@ -1700,11 +1731,14 @@ impl Controller {
     fn render(&self) {
         use crate::ui::Page;
         let v = self.ivars().app.borrow().view();
+        if v.needs_tick {
+            self.start_tick();
+        }
 
         // The format list depends on the source kind, so it is re-derived on
         // every render from the view rather than only at build time.
         self.sync_formats(&v.formats, &v.format);
-        self.paint_keydb(v.keydb_note.as_deref(), v.keydb_busy);
+        self.paint_keydb(&v);
 
         // pages
         let iv = self.ivars();
@@ -1733,12 +1767,12 @@ impl Controller {
                     child.removeFromSuperview();
                 }
                 let mtm = MainThreadMarker::new().unwrap();
-                rows.setFrame(r(
-                    0.0,
-                    0.0,
-                    700.0,
-                    (v.home_drives.len() as f64 * 38.0).max(180.0),
-                ));
+                let height = (v.home_drives.len() as f64 * 38.0).max(180.0);
+                if rows.frame().size.height != height {
+                    rows.setFrame(r(0.0, 0.0, 700.0, height));
+                    // The first drive is at the top, where a taller list does not open.
+                    rows.scrollPoint(NSPoint::new(0.0, height));
+                }
                 for (index, drive) in v.home_drives.iter().enumerate() {
                     let y = rows.frame().size.height - (index as f64 + 1.0) * 38.0;
                     let label = text(
@@ -1834,12 +1868,8 @@ impl Controller {
             {
                 f.setStringValue(&NSString::from_str(&v.output_dir));
             }
-            // Set only when the line changes; the core measures it off this thread.
-            if *iv.hint_shown.borrow() != v.free_space_line
-                && let Some(h) = iv.out_hint.borrow().as_ref()
-            {
-                h.setStringValue(&NSString::from_str(&v.free_space_line));
-                *iv.hint_shown.borrow_mut() = v.free_space_line.clone();
+            if let Some(h) = iv.out_hint.borrow().as_ref() {
+                tmdb::set_text(h, &v.free_space_line);
             }
             if let Some(b) = iv.run_btn.borrow().as_ref() {
                 b.setEnabled(v.can_run);
@@ -1969,6 +1999,11 @@ impl Controller {
                 true,
             )
         };
+        // A dialog of ours runs the loop in its own mode; the core works on behind it.
+        unsafe {
+            NSRunLoop::currentRunLoop()
+                .addTimer_forMode(&t, objc2_app_kit::NSModalPanelRunLoopMode);
+        }
         *self.ivars().timer.borrow_mut() = Some(t);
     }
 
@@ -2249,7 +2284,8 @@ impl Controller {
         // Settings and About are cached, built once and reused on reopen — but
         // in the old language, so drop them; next open rebuilds them fresh.
         *self.ivars().win_prefs.borrow_mut() = None;
-        self.close_tmdb_window();
+        // The search ends with its window, which the render below closes.
+        self.ivars().app.borrow_mut().close_tmdb_search();
         if let Some(w) = self.ivars().win_about.borrow_mut().take() {
             w.close();
         }
@@ -2318,33 +2354,51 @@ impl Controller {
         // format_label below).
         let wanted: Vec<String> = popup_item_titles(groups);
         // Rebuilding unconditionally would drop the open menu mid-click.
-        if existing == wanted {
-            return;
+        if existing != wanted {
+            p.setMenu(Some(&format_menu(mtm, &wanted)));
         }
-        let menu = NSMenu::new(mtm);
-        for (gi, g) in groups.iter().enumerate() {
-            if gi > 0 {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-            for label in g.iter() {
-                let mi = unsafe {
-                    NSMenuItem::initWithTitle_action_keyEquivalent(
-                        NSMenuItem::alloc(mtm),
-                        &NSString::from_str(&crate::ui::format_label(label)),
-                        None,
-                        &NSString::from_str(""),
-                    )
-                };
-                menu.addItem(&mi);
-            }
-        }
-        p.setMenu(Some(&menu));
         // `current` is the canonical format; the menu shows localized labels.
-        p.selectItemWithTitle(&NSString::from_str(&crate::ui::format_label(current)));
-        if p.indexOfSelectedItem() < 0 {
-            p.selectItemAtIndex(0);
+        let current = NSString::from_str(&crate::ui::format_label(current));
+        if p.titleOfSelectedItem().as_ref() != Some(&current) {
+            p.selectItemWithTitle(&current);
+            if p.indexOfSelectedItem() < 0 {
+                p.selectItemAtIndex(0);
+            }
         }
     }
+
+    // The output box's list offers the saved folder.
+    fn fill_output_list(&self) {
+        let Some(f) = self.ivars().out_field.borrow().clone() else {
+            return;
+        };
+        let saved = self.ivars().app.borrow().settings.dest_dir.clone();
+        f.removeAllItems();
+        if !saved.is_empty() {
+            let saved = NSString::from_str(&saved);
+            unsafe { f.addItemWithObjectValue(&saved) };
+        }
+    }
+}
+
+// The format popup's menu: one item per title, a separator where a title is empty.
+fn format_menu(mtm: MainThreadMarker, titles: &[String]) -> Retained<NSMenu> {
+    let menu = NSMenu::new(mtm);
+    for title in titles {
+        let item = match title.is_empty() {
+            true => NSMenuItem::separatorItem(mtm),
+            false => unsafe {
+                NSMenuItem::initWithTitle_action_keyEquivalent(
+                    NSMenuItem::alloc(mtm),
+                    &NSString::from_str(title),
+                    None,
+                    &NSString::from_str(""),
+                )
+            },
+        };
+        menu.addItem(&item);
+    }
+    menu
 }
 
 // Item titles the format popup's menu WILL report once built from `groups`,
@@ -2453,37 +2507,13 @@ fn btn(mtm: MainThreadMarker, t: &str, fr: NSRect, tgt: &AnyObject, a: Sel) -> R
 /// a separate "Backup" command used to do — one control instead of three
 /// buttons whose difference nobody could name.
 fn popup_fmt(mtm: MainThreadMarker, fr: NSRect) -> Retained<NSPopUpButton> {
-    popup_fmt_for(mtm, fr, true)
-}
-
-/// `disc` = the source is a disc or disc image. A container source has no
-/// whole-disc sinks (there is no disc to image or unpack), so those rows are
-/// omitted rather than offered and then failing.
-fn popup_fmt_for(mtm: MainThreadMarker, fr: NSRect, disc: bool) -> Retained<NSPopUpButton> {
     let p = { NSPopUpButton::initWithFrame_pullsDown(NSPopUpButton::alloc(mtm), fr, false) };
     // Grouped so the ordinary case is line one. The per-kind rows are the
     // CLI's `video://`/`audio://`/`sub://` sinks, a DIFFERENT output than a
-    // demux of the same tracks. Built empty; `render` fills it from the View.
-    let groups = crate::ui::output_formats(disc, true);
-    unsafe {
-        let menu = NSMenu::new(mtm);
-        for (gi, g) in groups.iter().enumerate() {
-            if gi > 0 {
-                menu.addItem(&NSMenuItem::separatorItem(mtm));
-            }
-            for label in g.iter() {
-                let mi = NSMenuItem::initWithTitle_action_keyEquivalent(
-                    NSMenuItem::alloc(mtm),
-                    &NSString::from_str(&crate::ui::format_label(label)),
-                    None,
-                    &NSString::from_str(""),
-                );
-                menu.addItem(&mi);
-            }
-        }
-        p.setMenu(Some(&menu));
-        p.selectItemAtIndex(0);
-    }
+    // demux of the same tracks. `render` fits the main window's to the source.
+    let titles = popup_item_titles(&crate::ui::output_formats(true, true));
+    p.setMenu(Some(&format_menu(mtm, &titles)));
+    p.selectItemAtIndex(0);
     p
 }
 
@@ -3200,11 +3230,6 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     unsafe {
         let saved = c.ivars().app.borrow().settings.dest_dir.clone();
         fld.setStringValue(&NSString::from_str(&saved));
-        if !saved.is_empty() {
-            fld.addItemWithObjectValue(&Retained::cast_unchecked::<AnyObject>(NSString::from_str(
-                &saved,
-            )));
-        }
         // Without a delegate, typing into this field is silent: nothing
         // tells the model, and the next render() tick stomps the keystrokes
         // right back with the model's stale `output_dir`.
@@ -3438,6 +3463,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     content.addSubview(&logscroll);
 
     *c.ivars().out_field.borrow_mut() = Some(fld);
+    c.fill_output_list();
     *c.ivars().log.borrow_mut() = Some(tv);
     *c.ivars().backdrop.borrow_mut() = Some(backdrop.clone());
     *c.ivars().tree_scroll.borrow_mut() = Some(scroll.clone());
@@ -4498,7 +4524,7 @@ fn build_prefs(
         160.0,
     );
     *c.ivars().keydb_btn.borrow_mut() = Some(update_btn);
-    let note = t.note(mtm, &st.keydb_status(), tw);
+    let note = t.note(mtm, "—", tw);
     *c.ivars().keydb_note.borrow_mut() = Some(note);
     t.gap();
     t.field(
@@ -4535,8 +4561,7 @@ fn build_prefs(
         &crate::strings::get("gui.set.language"),
         200.0,
     );
-    // No "restart to apply" note: the switch is live (see relocalize), and
-    // Settings can't be opened mid-rip, so it always takes effect at once.
+    // No "restart to apply" note: the switch is live (see relocalize).
     // (gui.set.language_note stays in the catalogs for locale parity.)
     t.field(
         mtm,
@@ -4664,7 +4689,7 @@ fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
         (crate::strings::get("gui.about.licence"), "MIT".to_string()),
         (
             crate::strings::get("gui.about.keys"),
-            c.ivars().app.borrow().settings.keydb_status(),
+            c.ivars().app.borrow().view().keydb_status,
         ),
         (
             crate::strings::get("gui.about.website"),
@@ -4699,7 +4724,11 @@ fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
             }
             bd.addSubview(&lb);
         } else {
-            bd.addSubview(&text(mtm, &v, r(160.0, y, w - 175.0, 18.0), false, false));
+            let value = text(mtm, &v, r(160.0, y, w - 175.0, 18.0), false, false);
+            bd.addSubview(&value);
+            if k == crate::strings::get("gui.about.keys") {
+                *c.ivars().about_keydb.borrow_mut() = Some(value);
+            }
         }
         y -= 24.0;
     }

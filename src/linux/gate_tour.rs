@@ -247,7 +247,7 @@ pub(super) fn start(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>) {
     }
     shots.push_back(shot(
         "about",
-        |s| s.show_about(),
+        |s| s.act(Cmd::About),
         |_| toplevel::<adw::AboutWindow>().map(|w| w.upcast()),
         close_toplevels,
     ));

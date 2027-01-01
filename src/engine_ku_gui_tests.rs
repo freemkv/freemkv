@@ -240,6 +240,9 @@ fn gui_rip_resolves_once_per_rip() {
         let blocked = preflight_with_keys(&path, "/tmp", &[], Some(&seed)).unwrap();
         assert!(blocked.is_empty(), "{blocked:?}");
         assert_eq!(calls.len(), 1, "preflight asks nothing");
+        // Open's own preflight judges the scan it kept, and reads no image.
+        let blocked = preflight_opened(&sc, "/nonexistent/disc.iso", &[]).unwrap();
+        assert!(blocked.is_empty(), "{blocked:?}");
         let mut r = req(&iso, &out, vec![0, 1, 2]);
         r.seed = Some(seed);
         let (done, _) = run(&r);

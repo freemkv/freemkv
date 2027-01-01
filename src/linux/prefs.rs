@@ -343,7 +343,6 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
     f.entry(&k2, "keydb_url", &g("gui.set.keydb_url"));
     let keydb_row = adw::ActionRow::builder()
         .title(g("gui.set.update_keydb"))
-        .subtitle(glib::markup_escape_text(&st.keydb_status()))
         .activatable(true)
         .build();
     keydb_row.add_suffix(&gtk::Image::from_icon_name("folder-download-symbolic"));
@@ -399,7 +398,7 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
     });
     prefs.populate(st);
     let v = shell.app.borrow().view();
-    prefs.paint_keydb(v.keydb_note.as_deref(), v.keydb_busy);
+    prefs.paint_keydb(v.keydb_line(), v.keydb_busy);
     if let Some(name) = page_name {
         window.set_visible_page_name(&name);
     }
@@ -565,10 +564,8 @@ impl Prefs {
     fn apply_language(self: &Rc<Self>, shell: &Rc<Shell>) {
         let tab = self.window.visible_page_name().map(|s| s.to_string());
         self.commit(shell);
-        let lang = shell.app.borrow().settings.language.clone();
-        // The LIVE switch; "auto" makes freemkv-i18n re-detect from the
-        // environment, exactly as the CLI and the startup path do.
-        crate::strings::set_locale(crate::ui::locale_code(&lang));
+        // The environment names Linux's locale, which "Auto" re-reads.
+        shell.app.borrow_mut().switch_language(|| None);
         self.window.close();
         shell.relocalize();
         let form = shell.app.borrow().settings_form().clone();
@@ -613,14 +610,11 @@ impl Prefs {
         shell.act(Cmd::UpdateKeydb { url, path });
     }
 
-    /// The Keys row from the view: the update's note (else the status it was
-    /// built with), insensitive while one runs.
-    pub(super) fn paint_keydb(&self, note: Option<&str>, busy: bool) {
-        if let Some(text) = note {
-            let escaped = glib::markup_escape_text(text);
-            if self.keydb_row.subtitle().as_deref() != Some(escaped.as_str()) {
-                self.keydb_row.set_subtitle(&escaped);
-            }
+    /// The Keys row from the view, insensitive while an update runs.
+    pub(super) fn paint_keydb(&self, line: &str, busy: bool) {
+        let escaped = glib::markup_escape_text(line);
+        if self.keydb_row.subtitle().as_deref() != Some(escaped.as_str()) {
+            self.keydb_row.set_subtitle(&escaped);
         }
         self.keydb_row.set_sensitive(!busy);
     }

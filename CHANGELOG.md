@@ -89,6 +89,23 @@
 - **"Copy discs without keys" with ISO output** is refused at once with the reason. It failed after the start, as an ISO is decrypted while it is copied. (server only: the setting is the server's)
 - **The disk-space check** asks only for what is copied when Keep ISO is off; it refused rips that fit. (server only: the staging folder)
 - The `rip_complete` webhook carries a title corrected during the rip, and damage in a title without chapters is shown with its time. (server only: the webhook and the result card)
+- **Free space at the output folder** is measured again after a rip, and for a folder typed on Windows or Linux. It kept its old value, or stayed at "—". (app only: the CLI and the server have no such line)
+- **Settings and About open at once** when the keydb is on a network share that does not answer; its status follows when it is read. (app only: the CLI and the server have no window)
+- The app no longer repaints its whole window five times a second while it waits for a drive, a download or a lookup. (app only: the CLI and the server have no window)
+- **Language "Auto"** picked in Settings takes the system's language at once. It turned to English until the next start. (app only: the CLI and the server have no such switch)
+- **Closing the main window quits the app** also while Settings or About is open, and closing the TMDB search window ends its search. (app only: the macOS interface)
+- **Return in the "a rip is running" question keeps ripping.** It stopped the rip and quit. (app only: the macOS interface)
+- The output format and the saved output folder in the main window follow a change in Settings; Settings stays open when the language is changed during a rip; a rip's progress and a finished scan show behind an open dialog; "Show in Finder" no longer freezes the window on a slow network share; a list of five or more drives opens at its top; an unticked episode loses its file name at once. (app only: the macOS interface)
+- **Opening a disc after Close during the scan at startup** waits until the drive is free, as after any other Close, and gives up on a drive that never answers. Two scans could read one drive at once. (app only: the CLI and the server do not scan at startup)
+- **A disc found at startup that does not open** says why in the log. The app went back to its start screen without a word. (app only: the CLI and the server do not scan at startup)
+- **A disc image is scanned once when it is opened,** not twice, and a closed source no longer keeps its scan and keys in memory. (app only: the CLI and the server do not show a disc before the rip)
+- **A whole-disc output starts with no title ticked.** It asked for a title first, though it takes them all. (app only: the CLI takes the whole disc by the kind of output)
+- **The warning about a rip without audio and subtitles** also comes when only one of several titles has lost all its tracks. (app only: the CLI and the server have no track boxes)
+- The result of a failed rip is marked as a problem in the log, and the rip's last lines are no longer lost. (app only: the CLI and the server have their own logs)
+- A TMDB result without a year stays chosen when a year is typed. (app only: the CLI and the server have no such choice)
+- **A title ticked by hand takes the tracks in the preferred languages,** as the titles ticked for you do; it took every track. A second click ticks them all. (app only: the CLI and the server have no track boxes)
+- **Invert unticks the tracks of a title it unticks.** They stayed ticked. (app only: the CLI and the server have no track boxes)
+- The Audio and Subtitles choosers say "All" when the disc has none of the preferred languages, which keeps every track; they were blank. Subtitles also says so when only some forced subtitles are kept. (app only: the CLI and the server have no choosers)
 
 ## [1.8.15] — 2026-12-30
 

@@ -30,7 +30,7 @@ fn show_poster(view: &NSImageView, poster: Option<&Poster>) {
     view.setImage(image.as_deref());
 }
 
-fn set_text(l: &NSTextField, s: &str) {
+pub(super) fn set_text(l: &NSTextField, s: &str) {
     if l.stringValue().to_string() != s {
         l.setStringValue(&NSString::from_str(s));
     }
@@ -214,6 +214,8 @@ impl SearchWindow {
         );
         page.addSubview(&credit);
         win.setContentView(Some(&page));
+        // `windowWillClose:` ends the search.
+        win.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(c)));
         SearchWindow {
             win,
             field,

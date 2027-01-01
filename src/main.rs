@@ -216,7 +216,7 @@ fn display_available() -> bool {
 fn dev_harness() -> bool {
     // FMKV_FMTS=disc|file lists the output options offered for that source kind.
     if let Ok(k) = std::env::var("FMKV_FMTS") {
-        println!("(checked in the UI; see popup_fmt_for) kind={k}");
+        println!("(checked in the UI; see popup_fmt) kind={k}");
         return true;
     }
 
