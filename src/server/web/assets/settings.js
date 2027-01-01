@@ -85,6 +85,7 @@ async function mount(view, ctx) {
     }
     // The user navigated away while this loaded: the view is someone else's now.
     if ((ctx && ctx.stale()) || !$('#body', view)) return;
+    const problem = values.load_problem ? '<div class="banner bad" role="alert">⚠ <span>' + esc(values.load_problem) + '</span></div>' : '';
     const groups = schema.groups.filter(g => schema.fields.some(f => f.group === g.id));
     const html = groups.map(g => {
       const fields = schema.fields.filter(f => f.group === g.id);
@@ -94,7 +95,7 @@ async function mount(view, ctx) {
       }
       return '<section class="card" id="' + g.id + '"><h2>' + esc(g.title) + '</h2>' + inner + '</section>';
     }).join('');
-    $('#body', view).outerHTML = '<div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections">'
+    $('#body', view).outerHTML = problem + '<div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections">'
       + groups.map(g => '<a href="#' + g.id + '">' + esc(g.title) + '</a>').join('') + '</nav>'
       + '<form id="form" class="stack" novalidate>' + html
       + '<div class="savebar"><button type="submit" class="btn btn-primary" id="save">Save changes</button><button type="button" class="btn btn-ghost" id="revert">Discard</button><span class="msg" id="msg">No changes</span></div></form></div>';

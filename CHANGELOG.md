@@ -20,6 +20,7 @@
 - **Settings: a save changes only what you changed.** An open page used to send every field, so it undid changes made elsewhere since, and one old value that is no longer accepted, such as a folder or an address, blocked every other save. A failed save no longer undoes another one. (server only: its Settings page)
 - **Settings: editing the dots of a hidden address or password** is refused with the reason. An edited address was ignored and the page said "saved"; an edited password was stored with the dots. Spaces pasted around a password are removed, and the working and output folders can no longer be left empty. (server only: its Settings page)
 - Settings: going back from a section link no longer throws away what was typed, and leaving the page during a save no longer draws it over the next one. (server only: its Settings page)
+- **A settings.json that is damaged or cannot be read is no longer lost.** The server started with the default settings and the next save replaced the file. A damaged file is now kept as `settings.json.unreadable`; one that cannot be read at all is left alone, and saving is refused until it can. The Settings page and the log say so. A file saved by Notepad with a byte order mark is read. (server only: the app has its own settings file)
 
 ## [1.8.15] — 2026-12-30
 

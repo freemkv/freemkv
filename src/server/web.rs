@@ -1504,7 +1504,9 @@ pub(crate) fn resolve_webhook_entries(
 // no route is authenticated and the server binds 0.0.0.0, so cleartext
 // keyserver_secret/tmdb_api_key would hand any LAN client the operator's key.
 fn settings_json_redacted(c: &Config) -> String {
-    crate::server::settings_schema::redacted(c).to_string()
+    let mut shown = crate::server::settings_schema::redacted(c);
+    shown["load_problem"] = config::load_problem(c).into();
+    shown.to_string()
 }
 
 // Cap on a request body read fully into memory. POST bodies are small JSON
