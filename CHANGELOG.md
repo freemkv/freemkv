@@ -20,6 +20,7 @@
 - **Library: one odd entry no longer blocks every remux or the whole page.** System folders (`lost+found`, `@eaDir`, `#recycle`), macOS `._` files, broken links in the ISO folder and names that are not valid UTF-8 are left out of the listing. (server only: the CLI and the app have no library)
 - **A library remux that loses data says so, and no longer replaces the MKV you have.** Lost bytes and left-out streams show on the row, in the last result and in the log. When an MKV is already there it stays until you choose Retry; a file finished on local staging is kept for that. A Change match keeps the old files in the same case. (server only: the library page)
 - **A finished remux the share cannot put in place safely is named in the failure,** with where it is kept. (server only: the library page)
+- **The deep audit no longer calls a file clean after a read error.** When the disk or share fails a read, the file is tried again later. Damage early in a long log, or while the config folder is full, is no longer missed, and a file that is cut off counts as damaged. (server only: the library page)
 
 ## [1.8.15] — 2026-12-30
 
