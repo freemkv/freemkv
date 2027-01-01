@@ -159,7 +159,7 @@ fn no_painted_cell_carries_an_unsafe_display_char() {
         "a Language cell painted"
     );
     let mut bad = Vec::new();
-    for r in &rows {
+    for r in rows.iter() {
         let cells = [
             &r.type_s, &r.desc, &r.length, &r.size, &r.lang, &r.item, &r.format, &r.notes,
         ];

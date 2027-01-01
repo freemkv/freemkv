@@ -4888,7 +4888,7 @@ impl Shell {
         // Every row's state image matches the core's tick, checked against the
         // whole `state_for` mapping: a row with no checkbox must show none, and
         // a Mixed row must show the third glyph, not fall back to checked/unchecked.
-        for r in &v.title_rows {
+        for r in v.title_rows.iter() {
             let want = state_for_row(r);
             let got = self.widget_state(r.index);
             check(

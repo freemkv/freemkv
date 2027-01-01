@@ -401,6 +401,8 @@ pub struct Tree {
     episode_order: Vec<usize>,
     /// Why the title choice could not tick a proven selection by itself, if it could not.
     pub review: Option<TreeReview>,
+    /// The rows as last drawn ([`Tree::rows`]).
+    drawn: RefCell<Arc<Vec<Row>>>,
 }
 
 /// A title choice the disc does not prove: the reason, and (for a TV disc's episodes) the
@@ -730,7 +732,44 @@ impl Tree {
             roots,
             episode_order,
             review,
+            drawn: Default::default(),
         }
+    }
+
+    // The rows as the shells draw them. Their text is fixed once the tree is built, so a
+    // redraw only looks at the ticks again.
+    fn rows(&self) -> Arc<Vec<Row>> {
+        let mut drawn = self.drawn.borrow_mut();
+        if drawn.len() != self.arena.len() {
+            let row = |(index, n): (usize, &Node)| Row {
+                index,
+                depth: match n.type_s.as_str() {
+                    _ if self.roots.contains(&index) => 0,
+                    "Title" => 1,
+                    "Chapter" => 3,
+                    _ => 2,
+                },
+                type_s: n.type_s.clone(),
+                desc: n.desc.clone(),
+                length: n.length.clone(),
+                size: n.size.clone(),
+                lang: n.lang.clone(),
+                item: n.item.clone(),
+                format: n.format.clone(),
+                notes: n.notes.clone(),
+                check: None,
+                check_enabled: n.checkable(),
+            };
+            *drawn = Arc::new(self.arena.iter().enumerate().map(row).collect());
+        }
+        for (i, n) in self.arena.iter().enumerate() {
+            let shows = if n.checkable() { Some(i) } else { n.mirrors() };
+            let check = shows.map(|i| self.check_state(i));
+            if drawn[i].check != check {
+                Arc::make_mut(&mut drawn)[i].check = check;
+            }
+        }
+        Arc::clone(&drawn)
     }
 
     /// Tick state for a row: the row's OWN flag decides `Off`, its checkable
@@ -5763,7 +5802,7 @@ impl App {
             },
             preferred_drive: self.settings.preferred_drive.clone(),
             startup_mode: self.settings.startup_mode.clone(),
-            title_rows: self.rows(),
+            title_rows: self.tree.rows(),
             pick: self.pick_view(),
             details: self.details_view(&planned.files),
             info: self
@@ -5862,40 +5901,6 @@ impl App {
                 })
             })
             .collect()
-    }
-
-    fn rows(&self) -> Vec<Row> {
-        let mut out = Vec::new();
-        for (i, n) in self.tree.arena.iter().enumerate() {
-            let depth = if self.tree.roots.contains(&i) {
-                0
-            } else if n.type_s == "Title" {
-                1
-            } else if n.type_s == "Chapter" {
-                3
-            } else {
-                2
-            };
-            out.push(Row {
-                index: i,
-                depth,
-                type_s: n.type_s.clone(),
-                desc: n.desc.clone(),
-                length: n.length.clone(),
-                size: n.size.clone(),
-                lang: n.lang.clone(),
-                item: n.item.clone(),
-                format: n.format.clone(),
-                notes: n.notes.clone(),
-                check: if n.checkable() {
-                    Some(self.tree.check_state(i))
-                } else {
-                    n.mirrors().map(|base| self.tree.check_state(base))
-                },
-                check_enabled: n.checkable(),
-            });
-        }
-        out
     }
 }
 
@@ -6548,7 +6553,7 @@ pub struct View {
     /// Whether a live optical source is currently known to contain media.
     /// `None` means the launch probe has not answered yet.
     pub disc_present: Option<bool>,
-    pub title_rows: Vec<Row>,
+    pub title_rows: Arc<Vec<Row>>,
     /// The Notes cells that differ from `title_rows`, by row index: a title that will be
     /// saved as an episode leads with it ("S01E05 · Name"). Apart from the rows because it
     /// follows typing and ticks, which must not rebuild the tree.

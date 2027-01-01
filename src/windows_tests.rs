@@ -81,7 +81,7 @@ fn view_rows() -> Vec<Row> {
         &crate::ui::LangPrefs::default(),
     );
     app.page = Page::Titles;
-    app.view().title_rows
+    app.view().title_rows.to_vec()
 }
 
 // ── menu routing ──────────────────────────────────────────────────────

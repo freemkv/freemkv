@@ -2030,6 +2030,18 @@ fn node(type_s: &str, pid: Option<u16>, title_idx: usize) -> Node {
     }
 }
 
+// Every redraw once copied each cell of every row, a few hundred on a full disc.
+#[test]
+fn a_redraw_shares_the_rows_until_a_tick_moves() {
+    let app = picking(pick_disc());
+    let rows = app.view().title_rows;
+    assert!(Arc::ptr_eq(&rows, &app.view().title_rows));
+    app.tree.toggle(0);
+    let now = app.view().title_rows;
+    assert_ne!(rows[0].check, now[0].check);
+    assert_eq!(rows_sig(&rows), rows_sig(&now));
+}
+
 /// The header row's `usize::MAX` sentinel must never become a title to rip.
 #[test]
 fn a_header_row_with_a_pid_is_not_a_phantom_title() {
