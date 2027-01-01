@@ -1510,6 +1510,25 @@ impl Shell {
         put(&self.btn_done, l.btn_done);
     }
 
+    // Shrink and move a window that its monitor has no room for. Not in the harness, whose
+    // captures keep one size on every screen.
+    fn fit_work_area(&self) {
+        let hwnd = self.wnd.hwnd();
+        let monitor = hwnd.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST);
+        if let (Ok(window), Ok(info)) = (hwnd.GetWindowRect(), monitor.GetMonitorInfo()) {
+            let rect = |r: w::RECT| lay::Rect {
+                x: r.left,
+                y: r.top,
+                w: r.right - r.left,
+                h: r.bottom - r.top,
+            };
+            put(
+                &self.wnd,
+                lay::fit_work_area(rect(window), rect(info.rcWork)),
+            );
+        }
+    }
+
     fn relayout_now(&self) {
         if let Ok(rc) = self.wnd.hwnd().GetClientRect() {
             self.relayout(rc.right, rc.bottom);
@@ -2811,6 +2830,7 @@ impl Shell {
             // launch (only File > Open disc did that). Fixed via a one-shot timer,
             // not inline in WM_CREATE, so the empty page paints before the scan.
             if launch_probe_enabled() {
+                me.fit_work_area();
                 let _ = me
                     .wnd
                     .hwnd()

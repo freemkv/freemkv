@@ -145,6 +145,16 @@ pub fn default_size(dpi: u32) -> (i32, i32) {
     (s.px(W), s.px(H))
 }
 
+/// Where a new window goes on a monitor: no larger than its work area, and inside it. Both are
+/// outer rectangles on the screen; the window's own minimum size still applies.
+#[must_use]
+pub fn fit_work_area(window: Rect, work: Rect) -> Rect {
+    let (w, h) = (window.w.min(work.w), window.h.min(work.h));
+    let x = window.x.clamp(work.x, work.x + work.w - w);
+    let y = window.y.clamp(work.y, work.y + work.h - h);
+    Rect { x, y, w, h }
+}
+
 /// Minimum window *track* size at the given DPI. Fed to `WM_GETMINMAXINFO`,
 /// which speaks in outer-window pixels, so `windows.rs` adds the frame.
 #[must_use]
