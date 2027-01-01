@@ -195,7 +195,7 @@ pub(crate) fn card_media(row: &RipState) -> MediaMetadata {
 // here because we are the parent of `state` / `session` / `staging`.
 
 use crate::server::util::{BYTES_PER_GIB, MILLIS_PER_SEC};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -1047,7 +1047,7 @@ use session::{
     session_is_scanned, store_session, take_session,
 };
 use staging::staging_free_bytes;
-use state::{PassContext, PassProgressState, is_in_cooldown, push_pass_state};
+use state::{Card, PassContext, PassProgressState, is_in_cooldown, push_pass_state};
 
 // ─── Poll loop ─────────────────────────────────────────────────────────────
 
@@ -4050,27 +4050,32 @@ fn rip_disc_inner(
         );
     }
 
+    // What every row of this rip shows; the file it makes and the TMDB kind vary by step.
+    let card = Card {
+        device: device.to_string(),
+        disc_name: display_name.clone(),
+        disc_format: disc_format.clone(),
+        tmdb_title: tmdb_title.clone(),
+        tmdb_year,
+        tmdb_poster: tmdb_poster.clone(),
+        tmdb_overview: tmdb_overview.clone(),
+        duration: duration.clone(),
+        codecs: codecs.clone(),
+        ..Default::default()
+    };
+    let sweep_card = Card {
+        output_file: delivered_file,
+        tmdb_media_type: tmdb.as_ref().map(|t| t.media_type),
+        ..card.clone()
+    };
     update_state(
         device,
         RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
-            disc_present: true,
-            disc_name: display_name.clone(),
             // Set explicitly rather than relying on `update_state`'s carry —
             // an operator title override changes `disc_name` mid-flight, which
             // (correctly) suppresses the carry, and the label must survive it.
             disc_label: disc_name.clone(),
-            disc_format: disc_format.clone(),
-            output_file: delivered_file.clone(),
-            tmdb_title: tmdb_title.clone(),
-            tmdb_year,
-            tmdb_media_type: tmdb.as_ref().map(|t| t.media_type),
-            tmdb_poster: tmdb_poster.clone(),
-            tmdb_overview: tmdb_overview.clone(),
-            duration: duration.clone(),
-            codecs: codecs.clone(),
-            ..Default::default()
+            ..sweep_card.row("ripping")
         },
     );
 
@@ -4080,10 +4085,7 @@ fn rip_disc_inner(
     // Shared state read by event callbacks and the rip loop (copies atomics
     // into RipState every ~1s). The watchdog timestamp updates on ANY sector
     // event, not just frame writes, so skipped sectors aren't seen as stalled.
-    let wd_last_frame = Arc::new(AtomicU64::new(crate::server::util::epoch_secs()));
-    let latest_bytes_read = Arc::new(AtomicU64::new(0));
-    let rip_last_lba = Arc::new(AtomicU64::new(0));
-    let rip_current_batch = Arc::new(AtomicU16::new(batch));
+    let mux_atomics = mux::MuxAtomics::new(batch);
 
     // Wire the drive's halt-flag into the per-device Halt token, swapping
     // the top-of-function placeholder for one viewing the same AtomicBool
@@ -4291,17 +4293,7 @@ fn rip_disc_inner(
 
         // Shared pass context + title reference for progress callbacks.
         let pass_ctx = PassContext {
-            device: device.to_string(),
-            display_name: display_name.clone(),
-            disc_format: disc_format.clone(),
-            tmdb_title: tmdb_title.clone(),
-            tmdb_year,
-            tmdb_poster: tmdb_poster.clone(),
-            tmdb_overview: tmdb_overview.clone(),
-            tmdb_media_type: tmdb.as_ref().map(|t| t.media_type),
-            duration: duration.clone(),
-            codecs: codecs.clone(),
-            filename: delivered_file.clone(),
+            card: sweep_card,
             batch,
             bytes_total_disc,
             bytes_sweep,
@@ -4409,19 +4401,8 @@ fn rip_disc_inner(
                 update_state(
                     device,
                     RipState {
-                        device: device.to_string(),
-                        status: "error".to_string(),
-                        disc_present: true,
                         last_error: user_msg,
-                        disc_name: display_name.clone(),
-                        disc_format: disc_format.clone(),
-                        tmdb_title: tmdb_title.clone(),
-                        tmdb_year,
-                        tmdb_poster: tmdb_poster.clone(),
-                        tmdb_overview: tmdb_overview.clone(),
-                        duration: duration.clone(),
-                        codecs: codecs.clone(),
-                        ..Default::default()
+                        ..card.row("error")
                     },
                 );
                 unregister_halt(device);
@@ -4458,19 +4439,8 @@ fn rip_disc_inner(
                 update_state(
                     device,
                     RipState {
-                        device: device.to_string(),
-                        status: "error".to_string(),
-                        disc_present: true,
                         last_error: user_msg,
-                        disc_name: display_name.clone(),
-                        disc_format: disc_format.clone(),
-                        tmdb_title: tmdb_title.clone(),
-                        tmdb_year,
-                        tmdb_poster: tmdb_poster.clone(),
-                        tmdb_overview: tmdb_overview.clone(),
-                        duration: duration.clone(),
-                        codecs: codecs.clone(),
-                        ..Default::default()
+                        ..card.row("error")
                     },
                 );
 
@@ -4694,7 +4664,7 @@ fn rip_disc_inner(
             rip_elapsed_secs: 0.0, // mux worker re-derives elapsed from its own start
             rip_errors: 0,
             rip_lost_video_secs: main_lost_ms / MILLIS_PER_SEC,
-            rip_last_sector: rip_last_lba.load(Ordering::Relaxed),
+            rip_last_sector: mux_atomics.rip_last_lba.load(Ordering::Relaxed),
             origin_device: device.to_string(),
             sweep_errors: marker_damage.as_ref().map(|d| d.errors).unwrap_or(0),
             sweep_total_lost_ms: marker_damage
@@ -4776,19 +4746,9 @@ fn rip_disc_inner(
             let row = handoff_done_row(
                 device,
                 RipState {
-                    device: device.to_string(),
                     output_file: filename.clone(),
-                    disc_present: true,
-                    disc_name: display_name.clone(),
-                    disc_format: disc_format.clone(),
-                    tmdb_title: tmdb_title.clone(),
-                    tmdb_year,
-                    tmdb_poster: tmdb_poster.clone(),
-                    tmdb_overview: tmdb_overview.clone(),
-                    duration: duration.clone(),
-                    codecs: codecs.clone(),
                     notice: blank.notice,
-                    ..Default::default()
+                    ..card.row("done")
                 },
             );
             update_state(device, row);
@@ -4921,18 +4881,11 @@ fn rip_disc_inner(
     let _mux_span =
         tracing::span!(tracing::Level::TRACE, "rip_disc::run_mux", device=%device, total_bytes)
             .entered();
-    let mux_input_errors = Arc::new(AtomicU32::new(0));
     let mux_inputs = mux::MuxInputs {
-        device,
-        display_name: display_name.clone(),
-        disc_format: disc_format.clone(),
-        tmdb_title: tmdb_title.clone(),
-        tmdb_year,
-        tmdb_poster: tmdb_poster.clone(),
-        tmdb_overview: tmdb_overview.clone(),
-        duration: duration.clone(),
-        codecs: codecs.clone(),
-        filename: filename.clone(),
+        card: Card {
+            output_file: filename.clone(),
+            ..card.clone()
+        },
         total_bytes: mux_total_bytes,
         title_bytes_per_sec,
         total_passes,
@@ -4948,15 +4901,6 @@ fn rip_disc_inner(
         sweep_damage: sweep_damage_snapshot.clone(),
         default_audio_language: cfg_read.resolved_default_audio_language(),
     };
-    let mux_atomics = mux::MuxAtomics {
-        latest_bytes_read: latest_bytes_read.clone(),
-        rip_last_lba: rip_last_lba.clone(),
-        rip_current_batch: rip_current_batch.clone(),
-        wd_last_frame: wd_last_frame.clone(),
-        wd_bytes: Arc::new(AtomicU64::new(0)),
-        input_errors: mux_input_errors,
-    };
-
     let mux_outcome = match mux_source {
         MuxSource::StagedImage => {
             // Multipass: mux the staged ISO through the engine, keyed with what the
@@ -5030,20 +4974,9 @@ fn rip_disc_inner(
                     update_state(
                         device,
                         RipState {
-                            device: device.to_string(),
-                            status: "failed".to_string(),
-                            disc_present: true,
                             last_error: msg.clone(),
                             failure_reason: Some(msg),
-                            disc_name: display_name,
-                            disc_format,
-                            tmdb_title,
-                            tmdb_year,
-                            tmdb_poster,
-                            tmdb_overview,
-                            duration,
-                            codecs,
-                            ..Default::default()
+                            ..card.row("failed")
                         },
                     );
                     unregister_halt(device);
@@ -5054,7 +4987,7 @@ fn rip_disc_inner(
                 title_index: image_index,
                 image: &image,
             };
-            match mux::mux_iso(mux_inputs, iso_src, mux_atomics) {
+            match mux::mux_iso(mux_inputs, iso_src, mux_atomics.clone()) {
                 Ok(o) => o,
                 Err(e) => {
                     // A Stop pressed during the CSS crack surfaces as `Error::Halted`
@@ -5118,7 +5051,7 @@ fn rip_disc_inner(
                 keys: rip_keys.as_ref().ok().cloned(),
                 skip_errors: skip_read_errors(&cfg_read.on_read_error),
             };
-            match mux::mux_live(mux_inputs, live_src, mux_atomics) {
+            match mux::mux_live(mux_inputs, live_src, mux_atomics.clone()) {
                 Ok(o) => o,
                 Err(e) => {
                     // Same classification as the multipass branch: a Stop pressed
@@ -5177,20 +5110,9 @@ fn rip_disc_inner(
             update_state(
                 device,
                 RipState {
-                    device: device.to_string(),
-                    status: "failed".to_string(),
-                    disc_present: true,
-                    disc_name: display_name.clone(),
-                    disc_format: disc_format.clone(),
-                    tmdb_title: tmdb_title.clone(),
-                    tmdb_year,
-                    tmdb_poster: tmdb_poster.clone(),
-                    tmdb_overview: tmdb_overview.clone(),
-                    duration: duration.clone(),
-                    codecs: codecs.clone(),
                     last_error: failure_reason.clone().unwrap_or_default(),
                     failure_reason,
-                    ..Default::default()
+                    ..card.row("failed")
                 },
             );
         }
@@ -5216,8 +5138,8 @@ fn rip_disc_inner(
     // already logs `undelivered_streams_note` into this same log, so a summary
     // copy would be a second, differently-worded line for one event.
     let mut final_errors = mux_outcome.errors;
-    let final_last_sector = rip_last_lba.load(Ordering::Relaxed);
-    let final_current_batch = rip_current_batch.load(Ordering::Relaxed);
+    let final_last_sector = mux_atomics.rip_last_lba.load(Ordering::Relaxed);
+    let final_current_batch = mux_atomics.rip_current_batch.load(Ordering::Relaxed);
     let mut final_lost_secs = mux_outcome.lost_video_secs;
     // Demux-time loss (fails decrypt at mux, or codec-skip zero-fills): the
     // in-title estimate single-pass/resume also fold in. Captured BEFORE the
@@ -5411,25 +5333,14 @@ fn rip_disc_inner(
         update_state(
             device,
             RipState {
-                device: device.to_string(),
-                status: ui_status,
-                disc_present: true,
-                disc_name: display_name.clone(),
-                disc_format: disc_format.clone(),
                 errors: final_errors,
                 lost_video_secs: final_lost_secs,
                 last_sector: final_last_sector,
                 current_batch: final_current_batch,
                 preferred_batch: batch,
-                tmdb_title: tmdb_title.clone(),
-                tmdb_year,
-                tmdb_poster: tmdb_poster.clone(),
-                tmdb_overview: tmdb_overview.clone(),
-                duration: duration.clone(),
-                codecs: codecs.clone(),
                 last_error: ui_failure_reason.clone().unwrap_or_default(),
                 failure_reason: ui_failure_reason,
-                ..Default::default()
+                ..card.row(&ui_status)
             },
         );
         return;
@@ -5460,11 +5371,6 @@ fn rip_disc_inner(
     update_state(
         device,
         RipState {
-            device: device.to_string(),
-            status: "done".to_string(),
-            disc_present: true,
-            disc_name: display_name.clone(),
-            disc_format: disc_format.clone(),
             progress_pct: 100,
             errors: done_errors,
             lost_video_secs: done_lost_secs,
@@ -5475,12 +5381,6 @@ fn rip_disc_inner(
             notice: format!("{} {}", blank.notice, mux_outcome.notice)
                 .trim()
                 .to_string(),
-            tmdb_title: tmdb_title.clone(),
-            tmdb_year,
-            tmdb_poster: tmdb_poster.clone(),
-            tmdb_overview: tmdb_overview.clone(),
-            duration: duration.clone(),
-            codecs: codecs.clone(),
             // Carry sweep damage so the done card reflects it. Single-pass has no
             // mapfile, so the all-zero snapshot would starve classify_damage's
             // ms-branch; derive from `final_lost_secs` instead. Multipass keeps the real one.
@@ -5503,7 +5403,7 @@ fn rip_disc_inner(
             num_bad_ranges: sweep_damage_snapshot.num_bad_ranges,
             bad_ranges_truncated: sweep_damage_snapshot.bad_ranges_truncated,
             largest_gap_ms: sweep_damage_snapshot.largest_gap_ms,
-            ..Default::default()
+            ..card.row("done")
         },
     );
 
