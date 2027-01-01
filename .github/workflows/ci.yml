@@ -319,7 +319,8 @@ jobs:
   # apt-get. The musl CLI release binaries are built in release.yml.
   cli-linux:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
-    runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',cli-linux,') && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
+    # It needs Docker, which not every one of our Linux machines has.
+    runs-on: ubuntu-24.04
     defaults: { run: { shell: 'in-image.sh {0}' } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -579,7 +580,7 @@ jobs:
         shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
       - name: Install GTK4 + libadwaita development headers (Linux app)
-        timeout-minutes: 5
+        timeout-minutes: 15
         if: runner.os == 'Linux' && matrix.features != ''
         run: |
           bash freemkv/.github/scripts/install-linux-deps.sh libgtk-4-dev libadwaita-1-dev build-essential
@@ -660,7 +661,7 @@ jobs:
       # Our Macs are shared: the tools go into this job's own folder, not onto the machine.
       - name: ffmpeg and Python in this job's own folder
         if: runner.environment == 'self-hosted' && runner.os == 'macOS'
-        timeout-minutes: 5
+        timeout-minutes: 15
         run: |
           set -euo pipefail
           export PIXI_HOME="$RUNNER_TEMP/pixi" PIXI_CACHE_DIR="$RUNNER_TEMP/pixi-cache"; mkdir -p "$PIXI_HOME/bin"
@@ -670,7 +671,7 @@ jobs:
           echo "$PIXI_HOME/bin" >> "$GITHUB_PATH"
       - name: Install ffmpeg and python
         if: runner.environment != 'self-hosted' || runner.os == 'Linux'
-        timeout-minutes: 5
+        timeout-minutes: 15
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
