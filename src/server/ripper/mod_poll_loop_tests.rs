@@ -128,6 +128,11 @@ fn poll_ticks_dispatch_inserts_idle_empty_drives_and_surface_a_wedge() {
         rows.get("pollempty").map(|r| r.status.as_str()),
         Some("idle")
     );
+    let log = crate::server::log::get_device_log("pollin", 200).join("\n");
+    assert!(
+        !log.contains("the disc scan did not complete"),
+        "a failed scan is not run a second time: {log}"
+    );
     for inserted in ["pollin", "pollswap"] {
         let row = rows.get(inserted).expect("the inserted drive's tile");
         assert!(
@@ -135,4 +140,70 @@ fn poll_ticks_dispatch_inserts_idle_empty_drives_and_surface_a_wedge() {
             "{row:?}"
         );
     }
+}
+
+const NOTHING_CHILD: &str = "FREEMKV_TEST_POLL_NOTHING_CHILD";
+
+// With "On insert: nothing" a disc exchanged for another takes the old one's scan with it.
+#[test]
+fn a_swapped_disc_leaves_no_session_of_the_last_one() {
+    if cfg!(target_os = "macos") {
+        return; // The held handle is asked there, not the script.
+    }
+    if std::env::var_os(NOTHING_CHILD).is_none() {
+        let status = crate::server::util::child_test(
+            "server::ripper::poll_loop_tests::a_swapped_disc_leaves_no_session_of_the_last_one",
+            NOTHING_CHILD,
+        );
+        assert!(status.success(), "the swapped disc child failed: {status}");
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    *FAKE_POLL.lock().unwrap() = Some(FakePoll {
+        drives: vec![drive("pollswap")],
+        presence: scripted_presence,
+    });
+    let (transport, _fake) = libfreemkv::test_util::FakeTransport::new();
+    store_session(
+        "pollswap",
+        DriveSession {
+            drive: libfreemkv::Drive::from_transport(Box::new(transport)),
+            disc: None,
+            scanned: true,
+            probed: true,
+            tmdb: None,
+            device_path: "/nonexistent/pollswap".into(),
+            key_verdict: None,
+            keys: None,
+            key_error: None,
+            key_reads: KeyReads::default(),
+        },
+    );
+    update_state(
+        "pollswap",
+        RipState {
+            device: "pollswap".into(),
+            status: "idle".into(),
+            disc_present: true,
+            job_id: "disc-of-the-last-one".into(),
+            ..Default::default()
+        },
+    );
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: tmp.path().join("staging").to_string_lossy().into_owned(),
+        on_insert: "nothing".into(),
+        ..Config::default()
+    }));
+    crate::server::SHUTDOWN.store(false, Ordering::SeqCst);
+    let looping = {
+        let cfg = cfg.clone();
+        std::thread::spawn(move || drive_poll_loop(&cfg))
+    };
+    std::thread::sleep(Duration::from_secs(3));
+    crate::server::SHUTDOWN.store(true, Ordering::SeqCst);
+    looping.join().unwrap();
+    assert!(!session_is_scanned("pollswap"));
+    let rows = STATE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let row = rows.get("pollswap").unwrap();
+    assert!(row.disc_present && row.job_id.is_empty(), "{row:?}");
 }

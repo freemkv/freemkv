@@ -3773,6 +3773,45 @@ fn post_mux_marker_write_abort_releases_the_drive() {
     forget_device(device);
 }
 
+// A server restart with the finished disc still in the drive is not an insert: what waits to
+// be delivered or reviewed is kept. A job that is not finished does not stop the rip.
+#[test]
+fn a_finished_disc_found_at_the_first_look_is_left_alone() {
+    for (marker, stands_down) in [
+        (staging::COMPLETED_MARKER, true),
+        (staging::REVIEW_MARKER, true),
+        (staging::ABORTED_LOSS_MARKER, false),
+    ] {
+        let device = "sg_resident_disc_test";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = seed_scanned_disc(device, "Resident Disc", tmp.path());
+        let sanitized = crate::server::util::sanitize_path_compact("Resident Disc");
+        staging_disc_with_markers(tmp.path(), &sanitized, &[marker]);
+        assert_eq!(
+            super::finished_disc_stands_down(&cfg, device),
+            stands_down,
+            "{marker}"
+        );
+        forget_device(device);
+    }
+}
+
+#[test]
+fn the_rip_complete_webhook_names_what_the_card_names() {
+    let mut row = super::RipState {
+        disc_name: "DISC_LABEL".into(),
+        errors: 3,
+        main_lost_ms: 1500.0,
+        ..Default::default()
+    };
+    assert_eq!(super::rip_complete_event(&row, "/x").title, "DISC_LABEL");
+    row.tmdb_title = "Typed Title".into();
+    row.tmdb_year = 1999;
+    let event = super::rip_complete_event(&row, "/x");
+    assert_eq!((event.title, event.year), ("Typed Title", 1999));
+    assert_eq!((event.errors, event.lost_video_secs), (3, 1.5));
+}
+
 #[test]
 fn disc_staging_hold_sees_the_scanned_discs_loss_abort() {
     let device = "sg_loss_aborted_wrapper_test";

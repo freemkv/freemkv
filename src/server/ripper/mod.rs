@@ -1496,6 +1496,8 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
     let mut last_rescan = std::time::Instant::now();
 
     let mut had_disc: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Drives whose tray has been looked at: a disc found at the first look was there before.
+    let mut looked_at: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut probe_fail = ProbeFailTracker::default();
     let mut device_first_seen: std::collections::HashMap<String, std::time::Instant> =
         std::collections::HashMap::new();
@@ -1554,6 +1556,7 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                         continue;
                     }
                     had_disc.remove(&device);
+                    looked_at.remove(&device);
                     probe_fail.clear(&device);
                     device_first_seen.remove(&device);
                 }
@@ -1614,7 +1617,7 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                 if tick.latch() {
                     current_with_disc.insert(device.clone());
                 }
-                let (is_new_insert, action) = match tick {
+                let (is_new_insert, resident, action) = match tick {
                     ProbedTick::Answered {
                         presence,
                         is_new_insert,
@@ -1622,7 +1625,9 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                     } => {
                         probe_fail.clear(&device);
                         update_state_with(&device, |row| clear_probe_error(row, presence));
-                        (is_new_insert, action)
+                        let settled = presence != libfreemkv::DiscPresence::Settling;
+                        let resident = settled && looked_at.insert(device.clone());
+                        (is_new_insert, resident, action)
                     }
                     ProbedTick::Failed { error: e, .. } => {
                         // A drive gone from the enumeration is unplugged, not wedged: skip
@@ -1722,15 +1727,16 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                         .clone();
 
                     if on_insert == "nothing" {
-                        update_state(
-                            &device,
-                            RipState {
-                                device: device.clone(),
-                                status: "idle".to_string(),
-                                disc_present: true,
-                                ..Default::default()
-                            },
-                        );
+                        let row = RipState {
+                            device: device.clone(),
+                            status: "idle".to_string(),
+                            disc_present: true,
+                            ..Default::default()
+                        };
+                        // The session is the last disc's: a rip would read this one by it.
+                        if publish_poll_row(&device, row) {
+                            drop_session(&device);
+                        }
                         continue;
                     }
 
@@ -1771,7 +1777,12 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                                 let cancelled = device_halt(&device_for_thread)
                                     .map(|h| h.is_cancelled())
                                     .unwrap_or(false);
-                                if !cancelled {
+                                // A failed scan has said why; a second one would only repeat it.
+                                if !cancelled
+                                    && session_is_scanned(&device_for_thread)
+                                    && !(resident
+                                        && finished_disc_stands_down(&cfg, &device_for_thread))
+                                {
                                     handle_rip_request(
                                         &cfg_for_thread,
                                         &device_for_thread,
@@ -2703,6 +2714,16 @@ fn staging_hold_stands_down(cfg: &Arc<RwLock<Config>>, device: &str, purpose: Gu
     // The UI renders Accept/Resume on loss_aborted && !active.
     stand_down_idle(device, hold == StagingHold::LossAborted);
     true
+}
+
+// A disc that was in the drive before the server looked is no insert: its finished rip, not
+// delivered yet, is kept. True after reporting so.
+fn finished_disc_stands_down(cfg: &Arc<RwLock<Config>>, device: &str) -> bool {
+    use StagingHold::{Completed, HeldForReview};
+    matches!(
+        disc_staging_hold(cfg, device, false),
+        Some(Completed | HeldForReview)
+    ) && staging_hold_stands_down(cfg, device, GuardFor::InPlace)
 }
 
 // The operator's Resume skips the insert guards (A6 covers finished dirs) but must not sweep
