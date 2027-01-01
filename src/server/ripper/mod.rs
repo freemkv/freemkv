@@ -4497,22 +4497,18 @@ fn rip_disc_inner(
             let effective_abort =
                 effective_abort_secs(&cfg_read.output_format, cfg_read.abort_on_lost_secs);
             if result.aborted_for_loss {
-                crate::server::log::device_log(
-                    device,
-                    &format!(
-                        "ABORT: strategy=abort_check triggered — {:.2}s lost in main movie (threshold: {}s)",
-                        main_lost_ms_for_history / MILLIS_PER_SEC,
-                        effective_abort
-                    ),
+                let reason = format!(
+                    "aborted: {}",
+                    sweep_loss_text(
+                        output_is_iso_image(&cfg_read.output_format),
+                        result.lost_bytes,
+                        main_lost_ms_for_history,
+                        effective_abort,
+                    )
                 );
-
                 crate::server::log::device_log(
                     device,
-                    &format!(
-                        "STRATEGY_FAILURE: abort_check FAILED — data loss ({:.2}s) exceeds threshold ({}s)",
-                        main_lost_ms_for_history / MILLIS_PER_SEC,
-                        effective_abort
-                    ),
+                    &format!("STRATEGY_FAILURE: abort_check FAILED — {reason}"),
                 );
 
                 crate::server::log::device_log(
@@ -4536,11 +4532,7 @@ fn rip_disc_inner(
                     // deliver it as-is instead of re-ripping.
                     s.loss_aborted = true;
                     if s.last_error.is_empty() {
-                        s.last_error = format!(
-                            "aborted — {} lost in main movie ({})",
-                            fmt_loss(main_lost_ms_for_history),
-                            fmt_threshold(effective_abort)
-                        );
+                        s.last_error = reason.clone();
                     }
                     if !notice.is_empty() {
                         s.last_error = format!("{} {notice}", s.last_error);
@@ -4548,15 +4540,7 @@ fn rip_disc_inner(
                 });
                 // Record the abort as RESUMABLE `.aborted-loss`, not `.failed`:
                 // deterministic media damage a plain re-rip won't fix.
-                record_rip_loss_abort(
-                    device,
-                    std::path::Path::new(&staging),
-                    &format!(
-                        "aborted: {} lost in main movie ({})",
-                        fmt_loss(main_lost_ms_for_history),
-                        fmt_threshold(effective_abort)
-                    ),
-                );
+                record_rip_loss_abort(device, std::path::Path::new(&staging), &reason);
                 unregister_halt(device);
                 return; // Skip mux entirely
             }
@@ -5737,11 +5721,8 @@ fn mux_loss_aborts(
     if !completed || is_iso || !mux_contributed_loss {
         return false;
     }
-    if effective_abort == 0 {
-        total_lost_secs > 0.0
-    } else {
-        total_lost_secs > effective_abort as f64
-    }
+    // `max` ignores NaN: a read loss that could not be timed must not hide the mux's.
+    total_lost_secs.max(demux_lost_secs) > effective_abort as f64
 }
 
 // Does this `max_retries` setting select the MULTI-PASS rip route? One predicate for a decision
@@ -6414,6 +6395,19 @@ fn fmt_threshold(secs: u64) -> String {
     } else {
         format!("threshold {secs}s")
     }
+}
+
+// A capture's loss against its limit. An ISO is the whole disc: its loss is what could not be
+// read anywhere on it, not time of the film.
+fn sweep_loss_text(is_iso: bool, lost_bytes: u64, lost_ms: f64, effective_abort: u64) -> String {
+    if is_iso {
+        let sectors = lost_bytes / crate::server::util::SECTOR_BYTES;
+        return format!(
+            "{sectors} sectors of the disc could not be read (an ISO must be complete)"
+        );
+    }
+    let (lost, limit) = (fmt_loss(lost_ms), fmt_threshold(effective_abort));
+    format!("{lost} lost in main movie ({limit})")
 }
 
 /// Whether the intermediate ISO must be retained as the deliverable rather than

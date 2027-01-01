@@ -3072,8 +3072,8 @@ fn surface_interrupted_reset(dir: &Path, finished: io::Result<bool>) {
     }
 }
 
-/// Delete a finished capture's ISO and map (`files`) unless a correction asked for a
-/// replan from them. Only readable, valid state can authorize deletion; `None` when
+/// Delete a capture's ISO and map (`files`). Only the readable state of a job handed off
+/// (every output made, or its loss accepted), with no replan asked for, authorizes it; `None` when
 /// kept, else each file's outcome. Under the state lock
 /// that commits corrections they are renamed aside, so a correction then finds no saved
 /// image and is refused; the multi-GB unlinks run after the lock is released.
@@ -3091,8 +3091,13 @@ fn prune_with(
 ) -> Option<Vec<(PathBuf, io::Result<()>)>> {
     let lock = state_lock(dir);
     let state_owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    use StagingState::{Completed, Done, Review};
     let held_reason = match read_state_checked(dir) {
-        StateRead::Valid(st) if !st.replan_required => None,
+        StateRead::Valid(st)
+            if !st.replan_required && matches!(st.state, Done | Review | Completed) =>
+        {
+            None
+        }
         StateRead::Valid(_) => return None,
         StateRead::Absent => Some("state.json is absent".to_string()),
         StateRead::Unreadable(u) => Some(u.log_text()),

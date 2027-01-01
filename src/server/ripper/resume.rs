@@ -720,6 +720,24 @@ fn handle_resume_fsync_failure(device: &str, staging_dir: &Path, output_desc: &s
     }
 }
 
+// End a resume that lost more than allowed: `AbortedLoss`, whole capture and outputs kept,
+// until the operator accepts the loss or runs another pass.
+fn abort_on_loss(
+    device: &str,
+    staging_dir: &Path,
+    (display_name, disc_format, duration): (&str, &str, &str),
+    lost: &str,
+) {
+    let reason = format!("aborted: {lost}");
+    crate::server::log::device_log(device, &format!("Auto-resume {reason}. A loss is a loss."));
+    if !staging::mark_aborted_on_loss_reporting_landed(staging_dir, &reason) {
+        record_loss_abort_write_failure(device, staging_dir, &reason);
+    }
+    let error = Some(reason);
+    reset_status_after_ripping(device, "error", display_name, disc_format, duration, error);
+    super::update_state_with(device, |s| s.loss_aborted = true);
+}
+
 // Raise the operator card `handle_resume_fsync_failure` raises for its own
 // dropped terminal-write, on a dropped `.aborted-loss` write — so a
 // persistent write failure can't cause silent infinite re-dispatch.
@@ -1621,7 +1639,7 @@ fn resume_remux_within<S>(
     };
     let disc = &image.disc;
 
-    // Loss re-validation against the primary title (the classifier checks no loss).
+    // Loss re-validation (the classifier checks no loss).
     // `.get` guards a stale/out-of-range plan index.
     let primary_index = plan_outputs.first().map_or(0, |o| o.title_index);
     let title = match disc.titles.get(primary_index) {
@@ -1669,7 +1687,7 @@ fn resume_remux_within<S>(
             return;
         }
     };
-    {
+    let main_lost_ms = {
         use freemkv_engine::SectorStatus;
         let bad_ranges = map.ranges_with(&[SectorStatus::Unreadable]);
         // Scope the loss exactly as the fresh rip does (whole-disc for ISO output,
@@ -1684,53 +1702,25 @@ fn resume_remux_within<S>(
             cfg_read.abort_on_lost_secs,
         );
         // The engine's one loss verdict, the same the fresh rip gets.
+        let planned: Vec<&libfreemkv::DiscTitle> =
+            titles.iter().filter_map(|&i| disc.titles.get(i)).collect();
         let verdict =
-            freemkv_engine::loss_verdict(output_is_iso, &[&title], &bad_ranges, effective_abort);
-        let lost_secs = if verdict.lost_ms.is_finite() {
-            verdict.lost_ms / crate::server::util::MILLIS_PER_SEC
-        } else {
-            0.0
-        };
+            freemkv_engine::loss_verdict(output_is_iso, &planned, &bad_ranges, effective_abort);
         if verdict.aborts {
-            // "disc loss" for raw ISO (whole-disc scope), "title loss" for a
-            // muxed MKV/M2TS (in-title scope) — matching how `lost_secs` was
-            // computed just above.
-            let scope = if super::output_is_iso_image(&cfg_read.output_format) {
-                "disc"
-            } else {
-                "title"
-            };
-            crate::server::log::device_log(
-                device,
-                &format!(
-                    "Auto-resume aborted: {scope} loss {:.2}s exceeds threshold {}s",
-                    lost_secs, effective_abort
-                ),
+            // Resumable, as the mux-time gate below: the operator can accept the loss
+            // or re-insert the disc for another recovery pass.
+            let lost = super::sweep_loss_text(
+                output_is_iso,
+                verdict.lost_bytes,
+                verdict.lost_ms,
+                effective_abort,
             );
-            // Quarantine to a RESUMABLE `.aborted-loss` exactly as the mux-time loss
-            // gate below does: the operator can accept the loss or re-insert the disc
-            // for another recovery pass.
-            let loss_reason = format!(
-                "aborted: {scope} loss {:.2}s exceeds threshold {}s (sweep)",
-                lost_secs, effective_abort
-            );
-            if !staging::mark_aborted_on_loss_reporting_landed(&staging_dir, &loss_reason) {
-                record_loss_abort_write_failure(device, &staging_dir, &loss_reason);
-            }
-            reset_status_after_ripping(
-                device,
-                "error",
-                &display_name,
-                &disc_format,
-                &duration,
-                Some(format!(
-                    "{scope} loss {:.2}s exceeds threshold {}s",
-                    lost_secs, effective_abort
-                )),
-            );
+            let row = (&*display_name, &*disc_format, &*duration);
+            abort_on_loss(device, &staging_dir, row, &lost);
             return;
         }
-    }
+        verdict.lost_ms
+    };
 
     // 4. Build MuxInputs + run mux exactly as rip_disc does.
     // (`disc_format` + `duration` were computed up front, above.)
@@ -1811,16 +1801,8 @@ fn resume_remux_within<S>(
     // Sweep damage snapshot, re-derived from the mapfile and scoped to the
     // title being muxed.
     let sweep_damage_for_resume = {
-        use freemkv_engine::SectorStatus;
         let (bad_ranges, num_bad_ranges, bad_ranges_truncated, total_lost_ms, largest_gap_ms) =
             super::state::build_bad_ranges(&map, &title, title_bytes_per_sec);
-        let main_title_bad = map.ranges_with(&[SectorStatus::Unreadable]);
-        let main_title_bad_bytes = libfreemkv::disc::bytes_bad_in_title(&title, &main_title_bad);
-        let main_lost_ms = if title_bytes_per_sec > 0.0 {
-            main_title_bad_bytes as f64 * crate::server::util::MILLIS_PER_SEC / title_bytes_per_sec
-        } else {
-            0.0
-        };
         let errors = (map.stats().bytes_unreadable / crate::server::util::SECTOR_BYTES) as u32;
         super::mux::SweepDamageSnapshot {
             errors,
@@ -2197,66 +2179,6 @@ fn resume_remux_within<S>(
         return;
     }
 
-    // A loss is a loss. Mux-time (decrypt/codec) loss is missing in-title data
-    // the sweep never saw: the sweep §3 gate can only see mapfile-Unreadable
-    // loss, not decrypt/codec loss.
-    let demux_lost_secs = mux_outcome.lost_video_secs;
-
-    // Operator-facing loss for a resume = sweep loss (mapfile Unreadable) + demux
-    // loss (decrypt/codec skips at mux); they are disjoint, so they add.
-    let done_errors = done_sweep_damage.errors.saturating_add(mux_outcome.errors);
-    let done_lost_video_secs =
-        done_sweep_damage.main_lost_ms / crate::server::util::MILLIS_PER_SEC + demux_lost_secs;
-
-    // Mux-time loss gate (a loss is a loss). Gate the total in-title loss
-    // (sweep + mux-time decrypt/codec) against abort_on_lost_secs before filing.
-    // ISO output is exempt (whole-disc, gated by 100% elsewhere).
-    {
-        // Honour `.accept-loss` here too: the same effective threshold as the sweep
-        // gate above, so an accepted loss passes both gates.
-        let effective_abort =
-            resume_effective_abort(accept_loss, &output_format, cfg_read.abort_on_lost_secs);
-        // The SAME `mux_loss_aborts` the fresh-rip path (`rip_disc` in mod.rs) uses.
-        // `completed` is true: the incomplete-mux case returned above.
-        if super::mux_loss_aborts(
-            true,
-            super::output_is_iso_image(&output_format),
-            done_lost_video_secs,
-            demux_lost_secs,
-            effective_abort,
-        ) {
-            crate::server::log::device_log(
-                device,
-                &format!(
-                    "Auto-resume ABORT: mux-time loss — {:.2}s missing in main movie (decrypt/codec) exceeds threshold ({}s). A loss is a loss.",
-                    done_lost_video_secs, effective_abort
-                ),
-            );
-            let loss_reason = format!(
-                "aborted: {:.2}s lost at mux, decrypt/codec (threshold {}s)",
-                done_lost_video_secs, effective_abort
-            );
-            if !staging::mark_aborted_on_loss_reporting_landed(&staging_dir, &loss_reason) {
-                record_loss_abort_write_failure(device, &staging_dir, &loss_reason);
-            }
-            reset_status_after_ripping(
-                device,
-                "error",
-                &display_name,
-                &disc_format,
-                &duration,
-                Some(format!(
-                    "aborted — {:.2}s lost at mux, decrypt/codec (threshold {}s)",
-                    done_lost_video_secs, effective_abort
-                )),
-            );
-            return;
-        }
-    }
-
-    // 5. Success — write .completed, drop the hand-off marker, clear
-    // .restart_count. Honors the SAME title-confidence gate as fresh-rip
-    // (.done vs .review); fsyncs first, preserving staging on failure.
     let is_network = staging::is_network_output(&output_format, &cfg_read.network_target);
     if !staging::durability_gate_passes(is_network, || {
         staging::fsync_output_file(std::path::Path::new(&output_path))
@@ -2295,8 +2217,8 @@ fn resume_remux_within<S>(
         );
     }
     if is_fanout && !is_network {
-        // The engine's episode loop: a failed episode is dropped (its partial file deleted)
-        // and the rest still deliver; a Stop ends it.
+        // The engine's episode loop: a failed episode's partial file is deleted and the rest
+        // are still made; a Stop ends it.
         struct DeviceHaltSink<'a>(&'a str);
         impl freemkv_engine::Sink for DeviceHaltSink<'_> {
             fn should_cancel(&self) -> bool {
@@ -2315,7 +2237,7 @@ fn resume_remux_within<S>(
                 crate::server::log::device_log(
                     device,
                     &format!(
-                        "TV episode E{:02} {reason} — dropped (best-guess auto)",
+                        "TV episode E{:02} {reason} — no file made",
                         extra.episode.unwrap_or(0)
                     ),
                 );
@@ -2349,8 +2271,7 @@ fn resume_remux_within<S>(
                 dest_url: ep_dest_url,
                 batch,
                 staging_disc_dir: staging_dir.clone(),
-                // Extra episodes share the disc's captured ISO; per-title sweep
-                // damage isn't separately tracked (auto/best-guess).
+                // The first episode's row already carries the sweep damage of them all.
                 sweep_damage: super::mux::SweepDamageSnapshot::default(),
                 default_audio_language: cfg_read.resolved_default_audio_language(),
             };
@@ -2373,6 +2294,12 @@ fn resume_remux_within<S>(
                     // possibly-truncated episode to the mover.
                     if staging::fsync_output_file(std::path::Path::new(&ep_output_path)) {
                         delivered.push(extra.clone());
+                        mux_outcome.errors = mux_outcome.errors.saturating_add(o.errors);
+                        mux_outcome.lost_video_secs += o.lost_video_secs;
+                        if !o.notice.is_empty() {
+                            let note = format!("{}: {} ", extra.filename, o.notice);
+                            mux_outcome.notice.push_str(&note);
+                        }
                         crate::server::log::device_log(
                             device,
                             &format!(
@@ -2409,14 +2336,52 @@ fn resume_remux_within<S>(
             crate::server::log::device_log(device, MUX_STOPPED);
             return;
         }
-        if delivered.len() < plan_outputs.len() {
-            crate::server::log::syslog(&format!(
-                "TV resume delivered {} of {} episodes: {} — the rest were dropped (see the device log)",
-                delivered.len(),
-                plan_outputs.len(),
-                crate::server::log::sanitize_log_msg(&display_name),
-            ));
-        }
+    }
+
+    // A loss is a loss. Mux-time (decrypt/codec) loss is missing in-title data the sweep gate
+    // cannot see (it reads the mapfile). Every output counts, and one that could not be made
+    // is lost whole: nothing is handed off, and no source deleted, until it is accepted.
+    let not_made: Vec<&staging::Output> = plan_outputs
+        .iter()
+        .filter(|o| !is_network && !delivered.contains(o))
+        .collect();
+    let not_made_secs: f64 = not_made
+        .iter()
+        .filter_map(|o| disc.titles.get(o.title_index))
+        .map(|t| t.duration_secs)
+        .sum();
+    let demux_lost_secs = mux_outcome.lost_video_secs + not_made_secs;
+    // Operator-facing loss for a resume = sweep loss (mapfile Unreadable) + demux
+    // loss (decrypt/codec skips at mux); they are disjoint, so they add.
+    let done_errors = done_sweep_damage.errors.saturating_add(mux_outcome.errors);
+    let done_lost_video_secs =
+        done_sweep_damage.main_lost_ms / crate::server::util::MILLIS_PER_SEC + demux_lost_secs;
+    let mut notice = mux_outcome.notice;
+    if !not_made.is_empty() {
+        let names: Vec<&str> = not_made.iter().map(|o| o.filename.as_str()).collect();
+        notice = format!("Not made: {}. {notice}", names.join(", "));
+    }
+    let effective_abort =
+        resume_effective_abort(accept_loss, &output_format, cfg_read.abort_on_lost_secs);
+    // The SAME `mux_loss_aborts` the fresh-rip path (`rip_disc` in mod.rs) uses.
+    // `completed` is true: the incomplete-mux case returned above.
+    if (!not_made.is_empty() && !accept_loss)
+        || super::mux_loss_aborts(
+            true,
+            super::output_is_iso_image(&output_format),
+            done_lost_video_secs,
+            demux_lost_secs,
+            effective_abort,
+        )
+    {
+        let lost = format!(
+            "{} lost at mux ({}). {notice}",
+            super::fmt_loss(done_lost_video_secs * crate::server::util::MILLIS_PER_SEC),
+            super::fmt_threshold(effective_abort)
+        );
+        let row = (&*display_name, &*disc_format, &*duration);
+        abort_on_loss(device, &staging_dir, row, lost.trim_end());
+        return;
     }
 
     let marker_name = staging::handoff_label(title_confident);
@@ -2434,9 +2399,8 @@ fn resume_remux_within<S>(
         s.tmdb_overview = tmdb_overview.clone();
         s.resumed = true;
         if !plan_outputs.is_empty() {
-            // Hand off ONLY the episodes that actually muxed durably. A failed /
-            // undurable episode was dropped above (its partial file deleted); the
-            // list always contains at least the primary episode.
+            // Only the episodes that muxed durably: one that did not is a loss the
+            // operator accepted above.
             s.outputs = delivered;
         } else if s.outputs.len() <= 1 {
             // Movie / cold legacy resume: seed the single output when no plan is
@@ -2493,7 +2457,9 @@ fn resume_remux_within<S>(
         // config: this dir is resumed FROM a staged ISO, an intermediate by
         // definition. `keep_iso` still protects an ISO the operator kept.
         marker_tmdb.as_ref().map(|m| m.max_retries).unwrap_or(1),
-        super::retain_intermediate_iso(cfg_read.keep_iso, &output_format),
+        // A network sink takes one episode: the image still holds the others.
+        super::retain_intermediate_iso(cfg_read.keep_iso, &output_format)
+            || (is_fanout && is_network),
     );
 
     // Prefer the codecs the mux frame loop wrote into STATE (the `_mux`
@@ -2518,6 +2484,7 @@ fn resume_remux_within<S>(
             disc_format: disc_format.clone(),
             progress_pct: 100,
             output_file: staging_str.clone(),
+            notice,
             duration: duration.clone(),
             // Carry the TMDB metadata + codecs into the done card, mirroring
             // rip_disc's terminal state — without these the done-card for a

@@ -213,6 +213,7 @@ pub(crate) struct MuxInputs<'a> {
 
 // Outcome of a mux driver, used by the orchestrator to drive the post-mux history record +
 // final state push.
+#[derive(Default)]
 pub(crate) struct MuxOutcome {
     /// True iff the read loop drained `frame_rx` to EOF AND the post-loop
     /// `pipe.finish_with_halt(...)` returned `Ok`. This is the orchestrator's gate for writing
@@ -257,6 +258,8 @@ pub(crate) struct MuxOutcome {
     /// orchestrator reports `status="error"` with a clear `last_error`
     /// instead of the silent "stopped → idle" path an operator halt takes.
     pub(crate) read_error: Option<String>,
+    /// What the finished file lacks, for the user; empty when it is whole.
+    pub(crate) notice: String,
 }
 
 /// Per-frame UI state that the consumer needs to fill in the
@@ -1039,46 +1042,40 @@ fn map_iso_mux_outcome(
             0.0
         }
     };
+    // A mux that ended in an error after its output was opened.
+    let partial = MuxOutcome {
+        bytes_done: partial_bytes,
+        elapsed_secs,
+        speed_mbs: speed_of(partial_bytes),
+        errors: input_errors,
+        output_opened: true,
+        ..Default::default()
+    };
     match result {
-        Ok(o) if o.completed => {
-            // Non-empty `undelivered_streams` means a lossy-but-successful
-            // export despite `completed == true`. Dormant today (only the
-            // `mp4://` sink populates it), but log loudly the moment it's not.
-            if !o.undelivered_streams.is_empty() {
+        Ok(o) => {
+            let mut notice = String::new();
+            if !o.completed {
+                // A clean operator stop (halt) or a join-timeout wedge: resumable,
+                // no error marker — the orchestrator's "stopped" path handles it.
                 crate::server::log::device_log(
                     device,
-                    &undelivered_streams_note(&o.undelivered_streams),
+                    "Mux did not complete (operator stop or wedge) — staging preserved for resume",
                 );
+            } else if !o.undelivered_streams.is_empty() {
+                // A file without all its tracks: told in the log and on the done card.
+                notice = undelivered_streams_note(&o.undelivered_streams);
+                crate::server::log::device_log(device, &notice);
             }
             Ok(MuxOutcome {
-                completed: true,
+                completed: o.completed,
                 bytes_done: o.bytes_written,
                 elapsed_secs,
                 speed_mbs: speed_of(o.bytes_written),
                 errors: u32::try_from(o.errors).unwrap_or(u32::MAX),
                 lost_video_secs: lost_secs(o.lost_bytes),
-                output_opened: true,
-                finalize_error: None,
-                read_error: None,
-            })
-        }
-        Ok(o) => {
-            // A clean operator stop (halt) or a join-timeout wedge: resumable,
-            // no error marker — the orchestrator's "stopped" path handles it.
-            crate::server::log::device_log(
-                device,
-                "Mux did not complete (operator stop or wedge) — staging preserved for resume",
-            );
-            Ok(MuxOutcome {
-                completed: false,
-                bytes_done: o.bytes_written,
-                elapsed_secs,
-                speed_mbs: speed_of(o.bytes_written),
-                errors: u32::try_from(o.errors).unwrap_or(u32::MAX),
-                lost_video_secs: lost_secs(o.lost_bytes),
-                output_opened: o.output_opened,
-                finalize_error: None,
-                read_error: None,
+                output_opened: o.completed || o.output_opened,
+                notice,
+                ..Default::default()
             })
         }
         Err(e) => {
@@ -1094,38 +1091,25 @@ fn map_iso_mux_outcome(
                     format!("Header resolution or mux setup failed before output opened ({e})");
                 crate::server::log::device_log(device, &format!("Mux failed: {msg}"));
                 return Ok(MuxOutcome {
-                    completed: false,
-                    bytes_done: 0,
                     elapsed_secs,
-                    speed_mbs: 0.0,
                     errors: input_errors,
-                    lost_video_secs: 0.0,
-                    output_opened: false,
                     finalize_error: Some(msg),
-                    read_error: None,
+                    ..Default::default()
                 });
             }
-            let code = freemkv_engine::error_code(&e);
-            if code == Some(libfreemkv::error::E_NO_STREAMS) {
-                // Empty / undecryptable output — structural, quarantine.
-                let msg = "mux produced no frames (empty/undecryptable output)".to_string();
-                crate::server::log::device_log(
-                    device,
-                    "Mux produced no frames/bytes — refusing to mark complete (empty/undecryptable output)",
-                );
-                return Ok(MuxOutcome {
-                    completed: false,
-                    bytes_done: partial_bytes,
-                    elapsed_secs,
-                    speed_mbs: speed_of(partial_bytes),
-                    errors: input_errors,
-                    lost_video_secs: 0.0,
-                    output_opened: true,
-                    finalize_error: Some(msg),
-                    read_error: None,
-                });
-            }
-            match code {
+            match freemkv_engine::error_code(&e) {
+                Some(libfreemkv::error::E_NO_STREAMS) => {
+                    // Empty / undecryptable output — structural, quarantine.
+                    let msg = "mux produced no frames (empty/undecryptable output)".to_string();
+                    crate::server::log::device_log(
+                        device,
+                        "Mux produced no frames/bytes — refusing to mark complete (empty/undecryptable output)",
+                    );
+                    Ok(MuxOutcome {
+                        finalize_error: Some(msg),
+                        ..partial
+                    })
+                }
                 Some(c)
                     if c != libfreemkv::error::E_IO_ERROR
                         && c != libfreemkv::error::E_MKV_INVALID =>
@@ -1139,15 +1123,8 @@ fn map_iso_mux_outcome(
                         &format!("Mux incomplete: read error mid-stream — {cause} (MKV truncated)"),
                     );
                     Ok(MuxOutcome {
-                        completed: false,
-                        bytes_done: partial_bytes,
-                        elapsed_secs,
-                        speed_mbs: speed_of(partial_bytes),
-                        errors: input_errors,
-                        lost_video_secs: 0.0,
-                        output_opened: true,
-                        finalize_error: None,
                         read_error: Some(cause),
+                        ..partial
                     })
                 }
                 _ => {
@@ -1156,15 +1133,8 @@ fn map_iso_mux_outcome(
                     let msg = format!("{e}");
                     crate::server::log::device_log(device, &format!("Mux pipeline failed: {msg}"));
                     Ok(MuxOutcome {
-                        completed: false,
-                        bytes_done: partial_bytes,
-                        elapsed_secs,
-                        speed_mbs: speed_of(partial_bytes),
-                        errors: input_errors,
-                        lost_video_secs: 0.0,
-                        output_opened: true,
                         finalize_error: Some(msg),
-                        read_error: None,
+                        ..partial
                     })
                 }
             }

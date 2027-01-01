@@ -247,18 +247,15 @@ fn sweep_loss_abort_quarantines_to_resumable_aborted_loss() {
     // (a) Source-level: the §3 sweep-loss abort block quarantines via the marker.
     let src = crate::server::util::source_lf(include_str!("resume.rs"));
     let start = src
-        .find("\"disc loss\" for raw ISO (whole-disc scope)")
-        .expect("resume.rs should have the §3 sweep-loss scope note");
+        .find("Resumable, as the mux-time gate below")
+        .expect("resume.rs should have the §3 sweep-loss gate");
     let end = src[start..]
         .find("4. Build MuxInputs + run mux")
         .map(|i| start + i)
         .expect("resume.rs should have the mux-build step after the §3 gate");
     let region = &src[start..end];
-    // Assert on the CALL form (`staging::mark_aborted_on_loss(`), not the bare
-    // identifier — a prose mention of the symbol in a nearby comment must not
-    // satisfy this (the vacuous-substring trap).
     assert!(
-        region.contains("staging::mark_aborted_on_loss_reporting_landed("),
+        region.contains("abort_on_loss(device, &staging_dir"),
         "the §3 sweep-loss abort must quarantine to a resumable .aborted-loss (mirror §4), \
              else the worker re-dispatches the doomed dir forever"
     );
@@ -322,7 +319,7 @@ fn completed_mux_with_loss_gated_by_abort_on_lost_secs() {
     // (c) A loss is a loss: mux-time loss OVER abort_on_lost_secs quarantines
     //     to a RESUMABLE .aborted-loss, gated on the threshold.
     assert!(
-        region.contains("mark_aborted_on_loss"),
+        region.contains("abort_on_loss(device, &staging_dir"),
         "mux-time loss over threshold must quarantine to a resumable .aborted-loss"
     );
     assert!(

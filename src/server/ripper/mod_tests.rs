@@ -3307,9 +3307,20 @@ fn mux_loss_gate_fires_only_on_mux_contributed_loss_over_threshold() {
         "...including at zero tolerance"
     );
 
+    // A read loss that could not be timed (NaN) hides no mux loss over the threshold.
+    assert!(mux_loss_aborts(true, false, f64::NAN, 5.0, 2));
+
     // A NaN demux loss is not mux-contributed loss (NaN comparisons are false), so the
     // gate does not fire; the mux reports 0.0, never NaN, for a zero-bitrate title.
     assert!(!mux_loss_aborts(true, false, f64::NAN, f64::NAN, 0));
+}
+
+#[test]
+fn an_iso_says_its_loss_in_sectors_of_the_disc() {
+    let iso = sweep_loss_text(true, 3 * 2048, 0.0, 0);
+    assert!(iso.starts_with("3 sectors of the disc"), "{iso}");
+    let film = sweep_loss_text(false, 3 * 2048, 2500.0, 1);
+    assert_eq!(film, "2.50s lost in main movie (threshold 1s)");
 }
 
 #[test]

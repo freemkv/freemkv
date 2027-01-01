@@ -689,6 +689,7 @@ fn map_iso_mux_outcome_surfaces_undelivered_streams_on_a_completed_run() {
         "a completed-but-lossy mux must report its undelivered streams \
              exactly once; got {logged:?}"
     );
+    assert!(notes[0].contains(&lossy.notice) && !lossy.notice.is_empty());
     assert!(
         notes[0].contains("[1]"),
         "the note must name the streams that were dropped: {:?}",

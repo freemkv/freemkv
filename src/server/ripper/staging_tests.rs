@@ -2573,7 +2573,14 @@ fn prune_reports_missing_and_unreadable_state_but_not_absent_captures() {
 // A missing or unreadable plan cannot authorize destroying the capture needed to replan.
 #[test]
 fn prune_preserves_capture_without_trusted_state() {
-    for fault in ["absent", "corrupt", "foreign", "directory", "replan"] {
+    for fault in [
+        "absent",
+        "corrupt",
+        "foreign",
+        "directory",
+        "replan",
+        "lost",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("Heat.iso");
         let map = dir.path().join("Heat.iso.mapfile");
@@ -2583,12 +2590,12 @@ fn prune_preserves_capture_without_trusted_state() {
             "absent" => {}
             "corrupt" => fs::write(state_path(dir.path()), b"{ torn").unwrap(),
             "directory" => fs::create_dir(state_path(dir.path())).unwrap(),
-            "foreign" | "replan" => {
+            "foreign" | "replan" | "lost" => {
                 let mut st = DiscState::new(StagingState::Done);
-                if fault == "foreign" {
-                    st.schema = DISC_STATE_SCHEMA + 1;
-                } else {
-                    st.replan_required = true;
+                match fault {
+                    "foreign" => st.schema = DISC_STATE_SCHEMA + 1,
+                    "replan" => st.replan_required = true,
+                    _ => st.state = StagingState::AbortedLoss,
                 }
                 fs::write(state_path(dir.path()), serde_json::to_vec(&st).unwrap()).unwrap();
             }
