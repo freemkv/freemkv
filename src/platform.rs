@@ -225,15 +225,24 @@ mod imp {
         // still describes the right volume.
         let probe = nearest_existing(std::path::Path::new(path), |q| q.exists());
         let c = std::ffi::CString::new(probe.as_os_str().as_bytes()).ok()?;
-        let mut st = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // SAFETY: `c` is a NUL-terminated path and `st` is a writable statvfs.
-        if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        // macOS counts statvfs blocks in 32 bits, which wrap at 16 TiB; its statfs has 64.
+        #[cfg(target_os = "macos")]
+        use libc::statfs as volume_stats;
+        #[cfg(not(target_os = "macos"))]
+        use libc::statvfs as volume_stats;
+        let mut st = std::mem::MaybeUninit::<volume_stats>::uninit();
+        // SAFETY: `c` is a NUL-terminated path and `st` is a writable struct of the call's type.
+        if unsafe { volume_stats(c.as_ptr(), st.as_mut_ptr()) } != 0 {
             return None;
         }
-        // SAFETY: statvfs returned 0, so it filled `st`.
+        // SAFETY: the call returned 0, so it filled `st`.
         let st = unsafe { st.assume_init() };
+        #[cfg(target_os = "macos")]
+        let block = st.f_bsize;
+        #[cfg(not(target_os = "macos"))]
+        let block = st.f_frsize;
         #[allow(clippy::useless_conversion)]
-        Some(u64::from(st.f_bavail).saturating_mul(u64::from(st.f_frsize)))
+        Some(u64::from(st.f_bavail).saturating_mul(u64::from(block)))
     }
 }
 

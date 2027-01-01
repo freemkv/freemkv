@@ -34,6 +34,7 @@
 - **`freemkv --help | head -1` and a file name that is not valid UTF-8 no longer end in a crash message:** the first just stops, the second is a normal error. (CLI only: the app and the server take no such arguments)
 - **`update-keys` refuses an argument it does not know.** A mistyped `--keydb` was ignored, and the download replaced the default keydb. (CLI only: the app and the server have their own key settings)
 - **A settings file that cannot be read is moved aside (`.json.bad`), whatever the cause,** where the next save could replace it. (app only: the CLI and the server do not use this file)
+- On macOS, the free space of a volume over 16 TB is right. (app only: the CLI does not check it, the server does not run on macOS)
 
 ## [1.8.15] — 2026-12-30
 
