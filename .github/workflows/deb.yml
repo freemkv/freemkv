@@ -301,21 +301,31 @@ jobs:
     if: contains(needs.plan.outputs.legs, '"armhf"')
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-install-armhf,') && '["self-hosted","linux-x86","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: deb-package-armhf, path: deb-package }
+      - name: Docker
+        run: bash .github/scripts/docker-here.sh
+      # Its BuildKit brings the emulator, so the machine needs none.
+      - name: A buildx builder
+        run: bash .github/scripts/docker-here.sh builder
       - name: Install and run the armhf CLI package
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static
-          expected=$(python3 -c 'import json; print(json.load(open("deb-package/freemkv-cli-armhf.json"))["version"])')
-          docker run --rm --platform linux/arm/v7 -v "$PWD/deb-package:/deb:ro" ubuntu:24.04 sh -euc '
-            dpkg -i /deb/freemkv-cli-armhf.deb
-            dpkg-query -W -f="\${Status}\n" freemkv-cli | grep -Fx "install ok installed"
-            /usr/bin/freemkv --version
-            status=0; /usr/bin/freemkv > /dev/null 2>&1 || status=$?
-            test "$status" -eq 2' | tee cli-armhf.log
-          awk -v expected="$expected" '$1 == expected { found=1 } END { exit !found }' cli-armhf.log
+          expected=$(jq -er .version deb-package/freemkv-cli-armhf.json)
+          cat > deb-package/Dockerfile <<'IMAGE'
+          FROM ubuntu:24.04 AS installed
+          COPY freemkv-cli-armhf.deb /deb/
+          RUN dpkg -i /deb/freemkv-cli-armhf.deb
+          RUN dpkg-query -W -f='${Status}\n' freemkv-cli | grep -Fx 'install ok installed'
+          RUN /usr/bin/freemkv --version > /cli-armhf.log
+          RUN status=0; /usr/bin/freemkv > /dev/null 2>&1 || status=$?; test "$status" -eq 2
+          FROM scratch
+          COPY --from=installed /cli-armhf.log /
+          IMAGE
+          docker buildx build --platform linux/arm/v7 --progress plain --output type=local,dest=armhf deb-package
+          cat armhf/cli-armhf.log
+          awk -v expected="$expected" '$1 == expected { found=1 } END { exit !found }' armhf/cli-armhf.log
 
   publish:
     needs: [install, install-armhf]

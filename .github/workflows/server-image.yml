@@ -81,14 +81,11 @@ jobs:
           # The tag checkout lacks this workflow's commit; fetch it to overlay from.
           git fetch --no-tags --depth=1 origin "$SHA"
           git checkout "$SHA" -- docker/ .github/scripts/
-      - name: QEMU (arm/v7 harvest stage) and a buildx builder
-        run: |
-          set -euo pipefail
-          if [ "${{ matrix.slug }}" = armv7 ]; then
-            sudo apt-get update && sudo apt-get install -y qemu-user-static
-          fi
-          docker buildx create --use --name freemkv --driver docker-container
-          docker buildx inspect --bootstrap
+      - name: Docker
+        run: bash .github/scripts/docker-here.sh
+      # BuildKit runs the arm/v7 harvest stage in the QEMU it brings.
+      - name: A buildx builder
+        run: bash .github/scripts/docker-here.sh builder
       - name: Build${{ inputs.tag && ' and push by digest' || '' }}
         env:
           TAG: ${{ inputs.tag || 'dev' }}
@@ -123,6 +120,8 @@ jobs:
           pattern: server-image-digest-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
+      - name: Docker
+        run: bash .github/scripts/docker-here.sh
       - name: Publish the multi-arch manifest under both names
         env:
           TAG: ${{ inputs.tag }}

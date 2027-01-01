@@ -3,6 +3,7 @@
 #
 #   docker-here.sh        puts docker, buildx and folders that containers can see in place for the later steps
 #   docker-here.sh open   lets containers write to what the job has put into those folders so far
+#   docker-here.sh builder  starts the BuildKit that the next `docker buildx build` uses; it runs other processors' programs itself
 #
 # On our own Linux machines a job is root in a container of its own, next to a Docker daemon that is not root. That
 # daemon's client is not on PATH, it cannot see /root (where cargo and rustup live by default), and a container
@@ -36,8 +37,22 @@ open() {
   find "$work" ! -type l \( ! -perm -006 -o -type d ! -perm -007 \) -exec chmod a+rwX {} +
 }
 
+builder() {
+  if docker buildx create --use --name freemkv --driver docker-container && docker buildx inspect --bootstrap; then return; fi
+  # Our own machines refuse the privileged container buildx starts; BuildKit needs only this much of it.
+  docker buildx rm freemkv
+  docker run -d --name freemkv-buildkit --cap-add SYS_ADMIN --security-opt seccomp=unconfined \
+    --security-opt apparmor=unconfined --security-opt systempaths=unconfined --entrypoint sh \
+    moby/buildkit:buildx-stable-1 -c 'mount -o remount,rw /sys/fs/cgroup; exec buildkitd'
+  docker buildx create --use --name freemkv --driver remote docker-container://freemkv-buildkit
+  for _ in 1 2 3 4 5 6; do docker buildx inspect --bootstrap && return; sleep 3; done
+  docker logs freemkv-buildkit
+  exit 1
+}
+
 case "${1:-setup}" in
   setup) setup ;;
   open) open ;;
-  *) echo "usage: docker-here.sh [setup|open]" >&2; exit 2 ;;
+  builder) builder ;;
+  *) echo "usage: docker-here.sh [setup|open|builder]" >&2; exit 2 ;;
 esac
