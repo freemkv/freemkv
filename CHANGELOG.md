@@ -6,6 +6,7 @@
 
 - **The online key service can supply the host certificate** that a drive needs to open a Blu-ray or UHD when its firmware is not unlocked. It is asked only when the keydb has no certificate that works, or is not used. A key service without certificates changes nothing. (CLI, app, server)
 - `freemkv info -v` takes `--key-url` and `--key-auth`, as a rip does. (CLI only: the app and the server have their own settings)
+- **The container can give its files to a user of yours:** set `PUID` and `PGID`, and `UMASK` for the permissions, as with other containers. Disc images, videos, folders, logs and settings then belong to that user, and what is already in `/config` and `/staging` is given to them at start; `/output` is not touched. Without them nothing changes: the files belong to root. `RIP_USER`, which never worked in this image, is gone. (server only: its container)
 
 ### Changed
 

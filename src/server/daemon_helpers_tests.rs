@@ -106,29 +106,79 @@ fn wait_bounded_returns_a_quick_exit_and_kills_a_slow_child() {
 }
 
 #[cfg(unix)]
-fn current_user() -> String {
-    let pwd = unsafe { libc::getpwuid(libc::getuid()) };
-    assert!(!pwd.is_null());
-    unsafe { std::ffi::CStr::from_ptr((*pwd).pw_name) }
-        .to_string_lossy()
-        .into_owned()
+#[test]
+fn own_tree_leaves_mounts_and_symlink_targets_alone() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("tree");
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::create_dir(root.join("output")).unwrap();
+    std::os::unix::fs::symlink("/", root.join("link")).unwrap();
+    let me = std::fs::metadata(&root).unwrap();
+    own_tree(&root, me.uid(), me.gid(), "").expect("already owned right: nothing to do");
+    // Only root may give files away, so for others each entry reached is a refusal.
+    let mounts = format!("nas:/x {} nfs rw 0 0\n", root.join("output").display());
+    let (uid, gid) = (me.uid() + 1, me.gid());
+    let given = own_tree(&root, uid, gid, &mounts);
+    let owner = |name: &str| std::fs::symlink_metadata(root.join(name)).unwrap().uid();
+    assert_eq!(owner("output"), me.uid());
+    assert_ne!(std::fs::metadata("/").unwrap().uid(), uid);
+    match me.uid() {
+        0 => assert_eq!((owner("a/b"), owner("link")), (uid, uid)),
+        _ => assert!(given.is_err()),
+    }
+    assert!(own_tree(&tmp.path().join("missing"), uid, gid, "").is_err());
+}
+
+// Others' ids need root, which a test run has not; the image build checks those.
+#[cfg(target_os = "linux")]
+#[test]
+fn new_files_belong_to_the_configured_owner() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let me = std::fs::metadata(tmp.path()).unwrap();
+    let root = me.uid() == 0;
+    let (uid, gid) = if root {
+        (12345, 12346)
+    } else {
+        (me.uid(), me.gid())
+    };
+    let file = tmp.path().join("made");
+    // The ids are per thread: this one's are left as they are.
+    let made = file.clone();
+    std::thread::spawn(move || {
+        own_new_files(uid, gid).unwrap();
+        // A later thread inherits them, and still writes into another's 0700 folder.
+        std::thread::spawn(move || std::fs::write(made, b"x").unwrap()).join()
+    })
+    .join()
+    .unwrap()
+    .unwrap();
+    let made = std::fs::metadata(&file).unwrap();
+    assert_eq!((made.uid(), made.gid()), (uid, gid));
+    if !root {
+        let refused = std::thread::spawn(move || own_new_files(uid + 1, gid).is_err());
+        assert!(
+            refused.join().unwrap(),
+            "an id that was not taken is reported"
+        );
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn chown_recursive_walks_the_tree_without_following_symlinks() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("tree");
-    std::fs::create_dir_all(root.join("a").join("b")).unwrap();
-    std::fs::write(root.join("a").join("f"), b"x").unwrap();
-    std::os::unix::fs::symlink("/nonexistent-target", root.join("dangling")).unwrap();
-    chown_recursive(&root, &current_user()).expect("chown to self succeeds");
-    let err = chown_recursive(&root, "fmkv-no-such-user-zz").unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-    let err = chown_recursive(&root, "bad\0user").unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    let err = chown_recursive(&tmp.path().join("missing"), &current_user()).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+fn owner_numbers_are_checked() {
+    let id = |raw: &str| env_number("PUID", Some(raw.into()), 10, u32::MAX - 1);
+    assert_eq!(
+        (id("1000"), id(" 99 "), id("0")),
+        (Some(1000), Some(99), Some(0))
+    );
+    for bad in ["", "abc", "-1", "+1", "1000:1000", "4294967295"] {
+        assert_eq!(id(bad), None, "{bad:?}");
+    }
+    let mask = |raw: &str| env_number("UMASK", Some(raw.into()), 8, 0o777);
+    assert_eq!((mask("022"), mask("0002")), (Some(0o022), Some(0o002)));
+    assert_eq!((mask("088"), mask("7777")), (None, None));
 }
 
 #[test]

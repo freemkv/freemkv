@@ -34,6 +34,12 @@ services:
       #
       - AUTORIP_DIR=/config              # where settings.json + logs live
       - PORT=8080                        # web bind port (can't change at runtime)
+      # Who owns the files the server makes: the numbers `id -u` and `id -g` show on the host.
+      # Unset, they belong to root. What is already in /config and /staging is given to them
+      # at start; /output never is, and on a network share it must be writable for them.
+      # - PUID=1000                      # user
+      # - PGID=1000                      # group (default: the PUID number)
+      # - UMASK=022                      # octal: permissions new files and folders do not get
       # Tracing filter (env-filter syntax). Default `autorip=info,libfreemkv=warn`
       # (`autorip` directives also cover the daemon's `freemkv::server` targets).
       # Crank to debug for deep-dives: `AUTORIP_LOG_LEVEL=autorip=debug`. The

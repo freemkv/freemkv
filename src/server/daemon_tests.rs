@@ -129,36 +129,6 @@ fn keydb_link_never_deletes_a_populated_directory() {
 }
 
 #[test]
-fn valid_usernames_accepted() {
-    for u in [
-        "autorip",
-        "rip",
-        "_svc",
-        "a",
-        "rip-user_1",
-        "abcdefghijklmnopqrstuvwxyz012345",
-    ] {
-        assert!(is_valid_username(u), "{u:?} should be valid");
-    }
-}
-
-#[test]
-fn invalid_usernames_rejected() {
-    for u in [
-        "",                                  // empty
-        "1rip",                              // leading digit
-        "-rip",                              // leading dash
-        "Rip",                               // uppercase
-        "rip:x",                             // colon (passwd injection)
-        "rip\nroot:x:0:0",                   // newline injection
-        "abcdefghijklmnopqrstuvwxyz0123456", // 33 chars, too long
-        "rip user",                          // space
-    ] {
-        assert!(!is_valid_username(u), "{u:?} should be rejected");
-    }
-}
-
-#[test]
 fn shell_single_quote_wraps_and_escapes() {
     assert_eq!(shell_single_quote("plain"), "'plain'");
     assert_eq!(shell_single_quote("a b"), "'a b'");

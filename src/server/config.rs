@@ -153,9 +153,9 @@ impl<'de> Deserialize<'de> for WebhookEntry {
 /// Runtime config. Single source of truth is `settings.json` on disk;
 /// the UI POSTs updates to it via `/api/settings`.
 ///
-/// Only `PORT`, `AUTORIP_DIR`, `AUTORIP_LOG_LEVEL`, `RIP_USER`, and `NFS_*` are read from the
-/// environment (all bootstrap-only, needed before `settings.json` can be loaded). Every other
-/// field is operator-facing and UI-only, with no env-var fallback.
+/// Only `PORT`, `AUTORIP_DIR`, `AUTORIP_LOG_LEVEL`, `PUID`, `PGID`, `UMASK` and `NFS_*` are read
+/// from the environment (all bootstrap-only, needed before `settings.json` can be loaded). Every
+/// other field is operator-facing and UI-only, with no env-var fallback.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Bootstrap-only (env `PORT`, set before the server binds). Never

@@ -708,19 +708,6 @@ fn probe_health(port: u16) -> i32 {
 #[cfg(unix)]
 fn run_bootstrap() {
     let autorip_dir = std::env::var("AUTORIP_DIR").unwrap_or_else(|_| "/config".to_string());
-    // RIP_USER is interpolated raw into /etc/passwd, /etc/group and the KEYDB
-    // symlink path; a newline or colon could corrupt the account database.
-    // Validate against a conservative username shape, else fall back to default.
-    let rip_user = match std::env::var("RIP_USER") {
-        Ok(u) if is_valid_username(&u) => u,
-        Ok(u) => {
-            eprintln!(
-                "bootstrap: RIP_USER {u:?} is not a valid username (^[a-z_][a-z0-9_-]{{0,31}}$); using 'autorip'"
-            );
-            "autorip".to_string()
-        }
-        Err(_) => "autorip".to_string(),
-    };
 
     // Working directories
     for sub in ["logs", "freemkv"] {
@@ -733,31 +720,12 @@ fn run_bootstrap() {
         eprintln!("bootstrap: mkdir /staging: {e}");
     }
 
-    // User creation (no useradd — append to /etc/passwd + /etc/group).
-    // Idempotent: skip if a line already starts with the username. Only
-    // runs at uid 0; the container needs root for SCSI + mount(2) anyway.
-    if unsafe { libc::getuid() } == 0 {
-        ensure_user_entry(&rip_user);
-        if let Err(e) = chown_recursive(std::path::Path::new("/staging"), &rip_user) {
-            eprintln!("bootstrap: chown /staging: {e}");
-        }
-        if let Err(e) = chown_recursive(std::path::Path::new(&autorip_dir), &rip_user) {
-            eprintln!("bootstrap: chown {autorip_dir}: {e}");
-        }
-    }
-
-    // Symlink for KEYDB lookup path
-    let freemkv_cfg = format!("/home/{rip_user}/.config/freemkv");
-    if let Some(parent) = std::path::Path::new(&freemkv_cfg).parent()
-        && let Err(e) = std::fs::create_dir_all(parent)
+    // Where installs from before settings.json had their keydb folder; nothing here reads it.
+    let old = Path::new("/home/autorip/.config/freemkv");
+    if let Err(e) = std::fs::create_dir_all("/home/autorip/.config")
+        .and_then(|()| link_keydb_dir(&Path::new(&autorip_dir).join("freemkv"), old))
     {
-        eprintln!("bootstrap: mkdir {}: {e}", parent.display());
-    }
-    if let Err(e) = link_keydb_dir(
-        std::path::Path::new(&format!("{autorip_dir}/freemkv")),
-        std::path::Path::new(&freemkv_cfg),
-    ) {
-        eprintln!("bootstrap: symlink {freemkv_cfg}: {e}");
+        eprintln!("bootstrap: symlink {}: {e}", old.display());
     }
 
     // Snapshot env for the udev-triggered rip-on-insert path. udev-trigger.sh
@@ -796,6 +764,108 @@ fn run_bootstrap() {
             eprintln!("bootstrap: {} already mounted, skipping", share.mountpoint);
         }
     }
+    apply_owner(&autorip_dir);
+}
+
+// `PUID`, `PGID` and `UMASK`: who owns what the server makes, as in other containers. All
+// unset leaves everything root's. Last in the bootstrap: what came before needs plain root.
+#[cfg(unix)]
+fn apply_owner(autorip_dir: &str) {
+    let number = |name, radix, max| env_number(name, std::env::var_os(name), radix, max);
+    if let Some(mask) = number("UMASK", 8, 0o777) {
+        // SAFETY: umask cannot fail.
+        unsafe { libc::umask(mask as libc::mode_t) };
+    }
+    let (puid, pgid) = (
+        number("PUID", 10, u32::MAX - 1),
+        number("PGID", 10, u32::MAX - 1),
+    );
+    let Some(gid) = pgid.or(puid) else {
+        return;
+    };
+    let uid = puid.unwrap_or(0);
+    let mounts = mount_table().unwrap_or_default();
+    for dir in ["/staging", autorip_dir] {
+        if let Err(e) = own_tree(Path::new(dir), uid, gid, &mounts) {
+            eprintln!("bootstrap: not everything in {dir} could be given to {uid}:{gid}: {e}");
+        }
+    }
+    match own_new_files(uid, gid) {
+        Ok(()) => eprintln!("bootstrap: new files belong to {uid}:{gid}"),
+        Err(e) => eprintln!("bootstrap: PUID/PGID {uid}:{gid} could not be used: {e}"),
+    }
+}
+
+// The number in the variable `name`; `None` when it is unset or, said on stderr, unusable.
+#[cfg(unix)]
+fn env_number(name: &str, raw: Option<OsString>, radix: u32, max: u32) -> Option<u32> {
+    let raw = raw?.to_string_lossy().trim().to_string();
+    let number = u32::from_str_radix(&raw, radix).ok();
+    let number = number.filter(|n| *n <= max && !raw.starts_with('+'));
+    if number.is_none() && !raw.is_empty() {
+        eprintln!("bootstrap: {name}={raw:?} is not valid and is ignored");
+    }
+    number
+}
+
+// Give `path` and everything in it to `uid:gid`. A symlink is changed itself, never followed,
+// and a mount inside it (an output folder, say) is left alone. Goes on past a failure and
+// returns the first.
+#[cfg(unix)]
+fn own_tree(path: &Path, uid: u32, gid: u32, mounts: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    let mut result = Ok(());
+    if (meta.uid(), meta.gid()) != (uid, gid) {
+        result = std::os::unix::fs::lchown(path, Some(uid), Some(gid));
+    }
+    if meta.is_dir() {
+        for entry in std::fs::read_dir(path)?.flatten() {
+            let inner = entry.path();
+            if !listed_in(mounts, &inner.to_string_lossy()) {
+                result = result.and(own_tree(&inner, uid, gid, mounts));
+            }
+        }
+    }
+    result
+}
+
+/// Files made from here on by this thread, and by every thread it starts, belong to `uid:gid`.
+///
+/// Only the filesystem ids change, so the process stays root for the drive's vendor commands and
+/// for mounting; an exec (ffmpeg, mount, the relaunch) is plain root again. Leaving uid 0 takes
+/// the file capabilities out of the effective set but not the permitted one: they are put back,
+/// as a drive's device node is often root's alone (0600) and no group would open it.
+#[cfg(target_os = "linux")]
+fn own_new_files(uid: u32, gid: u32) -> std::io::Result<()> {
+    // capset(2), version 3: effective, permitted and inheritable, twice for 64 capabilities.
+    let mut head = [0x2008_0522u32, 0];
+    let mut caps = [0u32; 6];
+    // SAFETY: the two arrays have the layout version 3 reads and writes.
+    unsafe {
+        libc::setfsgid(gid);
+        libc::setfsuid(uid);
+        // Neither reports a failure; an impossible id changes nothing and answers the current one.
+        if (
+            libc::setfsuid(u32::MAX) as u32,
+            libc::setfsgid(u32::MAX) as u32,
+        ) != (uid, gid)
+        {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        if libc::syscall(libc::SYS_capget, head.as_mut_ptr(), caps.as_mut_ptr()) == 0 {
+            (caps[0], caps[3]) = (caps[1], caps[4]);
+            if libc::syscall(libc::SYS_capset, head.as_mut_ptr(), caps.as_ptr()) == 0 {
+                return Ok(());
+            }
+        }
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn own_new_files(_: u32, _: u32) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// The in-container NFS share, when the operator configured one.
@@ -961,91 +1031,6 @@ fn shell_single_quote(v: &str) -> String {
     }
     out.push('\'');
     out
-}
-
-// Validate a Unix username against `^[a-z_][a-z0-9_-]{0,31}$` — the
-// conservative POSIX-portable shape. Rejects colon/newline (would corrupt
-// /etc/passwd or /etc/group when interpolated) and empty/overlong values.
-fn is_valid_username(user: &str) -> bool {
-    let mut chars = user.chars();
-    let Some(first) = chars.next() else {
-        return false; // empty
-    };
-    if !(first.is_ascii_lowercase() || first == '_') {
-        return false;
-    }
-    if user.len() > 32 {
-        return false;
-    }
-    chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
-}
-
-#[cfg(unix)]
-fn ensure_user_entry(user: &str) {
-    use std::io::Write;
-    let passwd = std::fs::read_to_string("/etc/passwd").unwrap_or_default();
-    if !passwd.lines().any(|l| l.starts_with(&format!("{user}:")))
-        && let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/etc/passwd")
-    {
-        let _ = writeln!(f, "{user}:x:1000:1000::/home/{user}:/bin/sh");
-    }
-    let group = std::fs::read_to_string("/etc/group").unwrap_or_default();
-    if !group.lines().any(|l| l.starts_with(&format!("{user}:")))
-        && let Ok(mut f) = std::fs::OpenOptions::new().append(true).open("/etc/group")
-    {
-        let _ = writeln!(f, "{user}:x:1000:");
-    }
-}
-
-#[cfg(unix)]
-fn chown_recursive(path: &std::path::Path, user: &str) -> std::io::Result<()> {
-    use std::ffi::CString;
-    let c_user =
-        CString::new(user).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    // Look up uid/gid. With a freshly-written /etc/passwd line above
-    // we know uid=gid=1000, but resolving keeps this honest if the
-    // entry was already there with different IDs.
-    let pwd = unsafe { libc::getpwnam(c_user.as_ptr()) };
-    if pwd.is_null() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("getpwnam({user}) failed"),
-        ));
-    }
-    let uid = unsafe { (*pwd).pw_uid };
-    let gid = unsafe { (*pwd).pw_gid };
-
-    fn lchown_path(p: &std::path::Path, uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result<()> {
-        use std::os::unix::ffi::OsStrExt;
-        let c_path = std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-        if unsafe { libc::lchown(c_path.as_ptr(), uid, gid) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(())
-    }
-
-    fn walk(p: &std::path::Path, uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result<()> {
-        // lchown the entry itself (does NOT follow a symlink target — the
-        // deliberate choice this fn already made).
-        lchown_path(p, uid, gid)?;
-        // Recurse only into REAL directories: entry.file_type() doesn't follow
-        // symlinks, so a symlink-to-dir is treated as a leaf — this stops a
-        // symlink from steering the walk (and chown) outside the intended tree.
-        if let Ok(entries) = std::fs::read_dir(p) {
-            for entry in entries.flatten() {
-                let ft = entry.file_type()?;
-                if ft.is_dir() {
-                    walk(&entry.path(), uid, gid)?;
-                } else {
-                    // Files and symlinks: lchown the entry, never descend.
-                    lchown_path(&entry.path(), uid, gid)?;
-                }
-            }
-        }
-        Ok(())
-    }
-    walk(path, uid, gid)
 }
 
 /// Strip trailing slashes from a mount path for comparison, preserving a
