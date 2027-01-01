@@ -235,33 +235,25 @@ pub fn keyserver_url_startup_warning(cfg: &Config) -> Option<String> {
     )
 }
 
-/// ScanOptions for a **live-drive** structure scan. Lookup-free (the library
-/// resolves no keys), plus the AACS host credentials for the authenticated
-/// handshake — sourced from the keydb, *independent of `key_source`* (a locked
-/// drive needs the cert even in online mode; an unlocked / firmware-unlocked
-/// drive takes the OEM Volume-ID path and ignores them).
+/// ScanOptions for a **live-drive** structure scan. No key is looked up; the key source picked
+/// in settings also gives the host certificate for a drive that needs one (an unlocked drive
+/// does not). It is asked during the scan, under the scan's Stop; nothing is read here.
 pub fn drive_scan_opts(cfg: &Config) -> libfreemkv::ScanOptions {
-    drive_scan_opts_with(cfg, &libfreemkv::Halt::new())
+    scan_opts_from(crate::plan_core::key_params(&key_settings(cfg)).sources())
 }
 
-/// [`drive_scan_opts`] under a job's Stop, which ends the wait for a keydb that does not answer.
-pub(crate) fn drive_scan_opts_with(
-    cfg: &Config,
-    halt: &libfreemkv::Halt,
-) -> libfreemkv::ScanOptions {
-    scan_opts_with_keydb(&keydb_path(cfg), halt)
-}
-
-/// Live-drive [`ScanOptions`](libfreemkv::ScanOptions) with host credentials
-/// sourced from a specific keydb path — the handshake's only keydb dependency
-/// (an unlocked / firmware-unlocked drive ignores them).
+/// [`drive_scan_opts`] with the keydb at `keydb` as the one source.
 pub fn drive_scan_opts_for_keydb(keydb: &Path) -> libfreemkv::ScanOptions {
-    scan_opts_with_keydb(keydb, &libfreemkv::Halt::new())
+    let params = freemkv_engine::KeyParams {
+        keydb_path: Some(keydb.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    scan_opts_from(freemkv_engine::key_sources(&params))
 }
 
-fn scan_opts_with_keydb(keydb: &Path, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
+fn scan_opts_from(key_sources: Vec<Box<dyn KeySource>>) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
-        credentials: freemkv_engine::keys::drive_credentials_with(keydb, halt),
+        key_sources,
         ..Default::default()
     }
 }

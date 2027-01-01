@@ -27,7 +27,8 @@ pub(crate) struct InfoFlags {
     pub verbose: bool,
     pub full: bool,
     pub basic: bool,
-    pub keydb: Option<String>,
+    /// Where `-v` looks up the disc's keys and a drive's host certificates, as a rip does.
+    pub keys: crate::pipe::KeyConfig,
     /// The raw `--log-level` value when it failed to parse, so `run` can
     /// report it instead of the value silently becoming level 1.
     pub bad_log_level: Option<String>,
@@ -54,10 +55,9 @@ pub(crate) fn parse_info_flags(args: &[String]) -> InfoParse {
         match args[i].as_str() {
             "--quiet" | "-q" => f.quiet = true,
             "--verbose" | "-v" => f.verbose = true,
-            // `--keydb PATH`: used only on `-v` to resolve keys for the crypto block.
-            // Accept + capture its value on every path so it isn't mistaken for a
-            // positional / unknown option.
-            "--keydb" => {
+            // The key flags of a rip, used on `-v` for the crypto block and on a loose clip.
+            // Their values are taken on every path, so none is mistaken for an unknown option.
+            flag @ ("--keydb" | "--key-url" | "--key-auth") => {
                 // Only a real value, never the next flag: `info --keydb
                 // --full` used to set the keydb path to "--full" and drop the
                 // `--full`. See `cli_entry::is_flag_token`.
@@ -65,7 +65,12 @@ pub(crate) fn parse_info_flags(args: &[String]) -> InfoParse {
                     .get(i + 1)
                     .filter(|v| !crate::cli_entry::is_flag_token(v))
                 {
-                    f.keydb = Some(v.clone());
+                    let value = match flag {
+                        "--keydb" => &mut f.keys.keydb_path,
+                        "--key-url" => &mut f.keys.key_url,
+                        _ => &mut f.keys.key_auth,
+                    };
+                    *value = Some(v.clone());
                     i += 1;
                 }
             }
@@ -133,7 +138,7 @@ pub(crate) fn run(device: Option<&str>, args: &[String]) {
         verbose,
         full,
         basic,
-        keydb,
+        keys,
         bad_log_level,
     } = *flags;
 
@@ -158,15 +163,9 @@ pub(crate) fn run(device: Option<&str>, args: &[String]) {
         Some(p) => libfreemkv::DeviceTarget::Path(std::path::PathBuf::from(p)),
         None => libfreemkv::DeviceTarget::Autodetect,
     };
-    // Normal `info` is a fast keyless scan; `-v` supplies AACS host credentials so
-    // the handshake captures the VID + Unit_Key_RO.inf a locked drive needs. Open's
-    // bring-up is advisory/non-fatal — `session.scan` below is the authoritative gate.
+    // Open's bring-up is advisory/non-fatal — `session.scan` below is the authoritative gate.
     let keyspec = libfreemkv::KeySpec {
-        credentials: if verbose {
-            crate::pipe::drive_credentials(&keydb)
-        } else {
-            None
-        },
+        key_sources: scan_sources(&keys, verbose),
         ..Default::default()
     };
     let session = freemkv_engine::drive::open_session(target, keyspec).unwrap_or_else(|e| {
@@ -182,7 +181,16 @@ pub(crate) fn run(device: Option<&str>, args: &[String]) {
         crate::cli_entry::exit(1);
     });
 
-    report_session(session, &out, verbose, full, basic, &keydb);
+    report_session(session, &out, verbose, full, basic, &keys);
+}
+
+// The sources `info`'s drive scan may ask for a host certificate: on `-v` those of a rip, for
+// the Volume ID a locked drive gives only then. Without `-v` none: a fast keyless scan.
+fn scan_sources(keys: &crate::pipe::KeyConfig, verbose: bool) -> crate::rip_keys::Sources {
+    match verbose {
+        true => crate::pipe::cert_sources(keys),
+        false => Vec::new(),
+    }
 }
 
 // Scan an opened session and print the report. Split from `run` so tests can drive a fake.
@@ -192,7 +200,7 @@ pub(crate) fn report_session(
     verbose: bool,
     full: bool,
     basic: bool,
-    keydb: &Option<String>,
+    keys: &crate::pipe::KeyConfig,
 ) {
     // Reads PGS streams to detect forced subtitles from content, matching a rip's
     // muxer. Gated to verbose: it needs AACS keys for encrypted UHD subtitles and
@@ -276,10 +284,10 @@ pub(crate) fn report_session(
 
     // Verbose: hardware/disc facts, blank line, then the AACS crypto block. Key
     // resolution runs only here (`-v`): sample ciphertext from the live drive and
-    // resolve against the local keydb, so the crypto block shows a real unit-key set.
+    // resolve under the key flags, so the crypto block shows a real unit-key set.
     if verbose {
         let status = if disc.aacs.is_some() {
-            crate::pipe::resolve_info_keys(&mut drive, &disc, keydb, out)
+            crate::pipe::resolve_info_keys(&mut drive, &disc, keys, out)
         } else {
             None
         };

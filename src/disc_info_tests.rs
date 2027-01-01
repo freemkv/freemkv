@@ -69,7 +69,7 @@ fn known_info_flags_are_honoured() {
         panic!("a list of valid flags must parse");
     };
     assert!(f.full && f.quiet && f.verbose && f.basic);
-    assert_eq!(f.keydb.as_deref(), Some("/tmp/k.cfg"));
+    assert_eq!(f.keys.keydb_path.as_deref(), Some("/tmp/k.cfg"));
     // Short forms too.
     let InfoParse::Ok(f) = parse_info_flags(&args(&["-f", "-q", "-v", "-b"])) else {
         panic!("short forms must parse");
@@ -85,7 +85,7 @@ fn a_value_flag_does_not_swallow_the_flag_that_follows_it() {
     let InfoParse::Ok(f) = parse_info_flags(&args(&["--keydb", "--full"])) else {
         panic!("a missing --keydb value must not turn --full into one");
     };
-    assert_eq!(f.keydb, None, "--full is a flag, not a keydb path");
+    assert_eq!(f.keys.keydb_path, None, "--full is not a keydb path");
     assert!(f.full, "--full was the user's request and must still apply");
 
     // Same for the two logging flags, whose values are consumed here only
@@ -104,8 +104,34 @@ fn a_value_flag_does_not_swallow_the_flag_that_follows_it() {
     let InfoParse::Ok(f) = parse_info_flags(&args(&["--keydb", "/tmp/k.cfg", "--full"])) else {
         panic!("a well-formed list must still parse");
     };
-    assert_eq!(f.keydb.as_deref(), Some("/tmp/k.cfg"));
+    assert_eq!(f.keys.keydb_path.as_deref(), Some("/tmp/k.cfg"));
     assert!(f.full);
+}
+
+// `info -v` takes a rip's key flags and lets the drive's scan ask those sources for a host
+// certificate; without `-v` the scan has none to ask.
+#[test]
+fn verbose_info_scans_with_the_key_sources_of_a_rip() {
+    let parse = |v: &[&str]| match parse_info_flags(&args(v)) {
+        InfoParse::Ok(f) => f,
+        other => panic!("{other:?}"),
+    };
+    let asked = |f: &InfoFlags| crate::rip_keys::labels(&scan_sources(&f.keys, f.verbose));
+    let url = [
+        "--key-url",
+        "https://8.8.8.8/decode",
+        "--key-auth",
+        "s3cret",
+    ];
+    let keydb = ["--keydb", "/tmp/k.cfg"];
+    let online = parse(&[&["-v"][..], &url].concat());
+    assert_eq!(asked(&online), ["online"]);
+    assert_eq!(online.keys.key_auth.as_deref(), Some("s3cret"));
+    assert!(!format!("{online:?}").contains("s3cret"));
+    let both = parse(&[&["-v"][..], &keydb, &url].concat());
+    assert_eq!(asked(&both), ["keydb", "online"]);
+    assert_eq!(asked(&parse(&["-v", "--keydb", "/tmp/k.cfg"])), ["keydb"]);
+    assert!(asked(&parse(&[&keydb[..], &url].concat())).is_empty());
 }
 
 #[test]

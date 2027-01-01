@@ -169,16 +169,11 @@ fn the_open_token_reaches_the_drive_scan_and_the_resolve() {
         src[a..a + src[a..].find("\n}\n").unwrap()].to_string()
     };
     let scan = body("\nfn drive_scan(");
-    assert!(scan.contains("fe::open_scan_with(") && scan.contains("&tok.halt,"));
+    assert!(scan.contains("fe::open_scan_from(") && scan.contains("&tok.halt,"));
     assert!(scan.contains("&tok.progress,"), "{scan}");
-    // FT15g(a): the cold keydb parse for the drive's host certs holds `busy()`.
-    let creds = scan
-        .find("session_credentials(keys, &tok.halt)")
-        .expect("credentials");
-    let busy = scan
-        .find("tok.progress.busy()")
-        .expect("busy over the parse");
-    assert!(busy < creds && creds < scan.find("fe::open_scan_with(").unwrap());
+    // FT15g(a): the scan itself reads the sources for a host cert, with `busy()` held there.
+    let certs = scan.find("cert_sources(keys)").expect("the key sources");
+    assert!(certs > scan.find("fe::open_scan_from(").unwrap(), "{scan}");
     let open = body("\npub fn scan_disc_with_keys(");
     assert!(open.contains("drive_scan(source, keys, tok)"), "{open}");
     assert!(
@@ -320,8 +315,12 @@ fn gui_surfaces_e7034_then_retry_finishes() {
         assert!(sc.needs_disc && sc.keys.is_none(), "{sc:?}");
         let mut retry = req(&iso, &out, vec![0]);
         retry.vid_from = Some("disc://".into());
+        crate::rip_keys::take_scanned_with();
         let (done, _) = with_drive(drive, || run(&retry));
         done.expect("Retry with the disc");
+        // Its drive scan may ask the same source for a host certificate.
+        let asked = crate::rip_keys::take_scanned_with();
+        assert_eq!(asked, [vec!["online"]]);
     });
     let vids: Vec<_> = calls.all().iter().map(|c| c.vid).collect();
     assert_eq!(vids, vec![None, Some(VID)], "Open, then Retry with the VID");

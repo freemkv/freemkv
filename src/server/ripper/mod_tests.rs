@@ -1816,8 +1816,9 @@ fn scan_opts_raw_copy_follows_capture_without_keys() {
             keydb_path: Some("/nonexistent/autorip-test/keydb.cfg".into()),
             ..Default::default()
         };
-        let opts = super::scan_opts_for(&cfg, &libfreemkv::Halt::new());
+        let opts = super::scan_opts_for(&cfg);
         assert_eq!(opts.raw_copy, capture);
+        assert_eq!(opts.key_sources.len(), 1, "asked for a host certificate");
     }
 }
 

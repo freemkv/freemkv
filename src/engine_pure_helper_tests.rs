@@ -47,10 +47,10 @@ fn a_failed_mux_keeps_an_untouched_earlier_output_and_removes_its_own() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// `session_credentials` reads the host certs from the same `~`-expanded keydb as key lookup.
+// A drive's scan takes the host certs from the same `~`-expanded keydb as key lookup.
 #[cfg(unix)]
 #[test]
-fn session_credentials_expand_a_tilde_keydb_path() {
+fn cert_sources_expand_a_tilde_keydb_path() {
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let home = std::env::temp_dir().join(format!("fmkv-creds-home-{}", std::process::id()));
@@ -67,15 +67,16 @@ fn session_credentials_expand_a_tilde_keydb_path() {
         keydb_path: "~/keydb.cfg".into(),
         ..Default::default()
     };
-    let creds = super::session_credentials(&keys, &libfreemkv::Halt::new());
+    let sources = super::cert_sources(&keys);
     unsafe {
         match old {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
         }
     }
+    let certs: Vec<usize> = sources.iter().map(|s| s.host_certs(None).len()).collect();
     std::fs::remove_dir_all(&home).ok();
-    assert!(creds.is_some(), "a ~/ keydb path must reach the host certs");
+    assert_eq!(certs, [1], "a ~/ keydb path must reach the host certs");
 }
 
 use super::{fmt_damage_time, purpose_label};

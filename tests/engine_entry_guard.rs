@@ -26,6 +26,11 @@ const FORBIDDEN: &[&str] = &[
     "fe::patch(",
     "DiscSession::open",
     "Drive::open(",
+    // A drive's host certificates come from the key sources (`open_scan_from`), never read apart.
+    "DriveCredentials",
+    "drive_credentials",
+    "::open_scan(",
+    "::open_scan_with(",
 ];
 
 /// Front-end files allowed a direct call, and how many. Empty, and may only stay so.

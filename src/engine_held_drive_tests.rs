@@ -103,7 +103,7 @@ fn open_with(fx: &Fx, answer: Answer, calls: &Calls) -> (HeldDrive, KeySet, Fake
 type OpenScan = Box<
     dyn FnOnce(
         libfreemkv::DeviceTarget,
-        Option<libfreemkv::DriveCredentials>,
+        crate::rip_keys::Sources,
         bool,
     ) -> Result<libfreemkv::DiscSession, libfreemkv::Error>,
 >;

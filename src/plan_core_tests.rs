@@ -23,11 +23,31 @@ fn one_key_rule_for_every_front_end() {
 
     let online = key_params(&keys(KeyMode::OnlineOnly));
     assert!(online.online_only, "the engine then skips the keydb");
-    assert_eq!(
-        online.cert_keydb.as_deref(),
-        Some("/k/keydb.cfg"),
-        "the handshake still reads host certificates"
-    );
+}
+
+// A drive's host certificates follow the key setting: no keydb for an online-only request.
+#[test]
+fn each_key_mode_gives_certificates_the_sources_of_its_keys() {
+    for (mode, want) in [
+        (KeyMode::Both, vec!["keydb", "online"]),
+        (KeyMode::LocalOnly, vec!["keydb"]),
+        (KeyMode::OnlineOnly, vec!["online"]),
+    ] {
+        let params = key_params(&keys(mode));
+        let certs: Vec<_> = params.sources().iter().map(|s| s.label()).collect();
+        assert_eq!(certs, want, "{mode:?}");
+        let keys = freemkv_engine::key_source_factory(&params.params())();
+        let keys: Vec<_> = keys.iter().map(|s| s.label()).collect();
+        assert_eq!(keys, want, "{mode:?}");
+    }
+    // The CLI's flags: `--key-url` alone is the service alone, for both.
+    let flags = CliKeys {
+        key_url: Some("https://keys.example/keys".into()),
+        ..Default::default()
+    };
+    let sources = key_params(&cli_key_settings(&flags, "/k/keydb.cfg")).sources();
+    let labels: Vec<_> = sources.iter().map(|s| s.label()).collect();
+    assert_eq!(labels, ["online"]);
 }
 
 #[test]

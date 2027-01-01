@@ -765,8 +765,8 @@ fn a_stop_ends_a_live_scan_and_leaves_the_drive_idle() {
     }
 }
 
-// The keydb can be a pipe, or on a share that does not answer. The host certificates are read
-// from it before a scan's first command, and a Stop ends that read too.
+// The keydb can be a pipe, or on a share that does not answer. The scan reads the host
+// certificates from it when the drive needs one, and a Stop ends that read too.
 #[cfg(unix)]
 #[test]
 fn a_stop_ends_a_scan_that_waits_for_the_keydb() {
@@ -805,20 +805,20 @@ fn a_stop_ends_a_scan_that_waits_for_the_keydb() {
             }
             let _ = tx.send(());
         });
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        let log = || crate::server::log::get_device_log(&s.device, 200).join("\n");
-        while !log().contains("Initializing...") {
-            assert!(std::time::Instant::now() < deadline, "{name}: {}", log());
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        // No line tells that the read began; the commands before it take no time here.
-        std::thread::sleep(Duration::from_millis(500));
+        // Opening the pipe to write waits until it is read; held open, it gives nothing.
+        let (opened, reading) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = opened.send(std::fs::File::options().write(true).open(&keydb));
+        });
+        let writer = reading.recv_timeout(Duration::from_secs(20));
+        let log = crate::server::log::get_device_log(&s.device, 200);
+        assert!(writer.is_ok(), "{name}: the keydb was never read: {log:?}");
+        // The scan itself reads it, not a step before it or the key lookup after it.
+        let last = log.last().expect("a line");
+        assert!(last.ends_with("Scanning titles..."), "{name}: {log:?}");
         device_halt(&s.device).expect("a token").cancel();
         let ended = rx.recv_timeout(Duration::from_secs(10));
-        if ended.is_err() {
-            // A writer that comes and goes ends the read the Stop did not.
-            let _ = std::fs::File::options().write(true).open(&keydb);
-        }
+        drop(writer);
         assert!(ended.is_ok(), "{name}: the Stop never ended the keydb read");
         let row = s.row();
         assert_eq!(row.status, "idle", "{name}: {}", row.last_error);

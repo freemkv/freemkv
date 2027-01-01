@@ -126,10 +126,14 @@ fn rip_opening(
 ) -> (Result<String, String>, Vec<String>) {
     TEST_REOPEN.with(|t| *t.borrow_mut() = Some(open));
     let image = first.img.image.clone();
-    let scan = move |_: libfreemkv::DeviceTarget,
-                     _: Option<libfreemkv::DriveCredentials>,
-                     raw: bool| session(image, raw);
-    let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+    let scan = move |_: libfreemkv::DeviceTarget, certs: crate::rip_keys::Sources, raw: bool| {
+        crate::rip_keys::record_scan(&certs);
+        session(image, raw)
+    };
+    let f = factory(
+        &[(Answer::Keydb, &[K1, K2]), (Answer::Online, &[K1, K2])],
+        &Calls::default(),
+    );
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         with_sources(f, || {
             run_disc_scanning(r, &UiSink(st.clone()), st, None, scan)
@@ -138,6 +142,21 @@ fn rip_opening(
     TEST_REOPEN.with(|t| *t.borrow_mut() = None);
     let res = res.unwrap_or_else(|p| std::panic::resume_unwind(p));
     (res, lines(st))
+}
+
+// The rip's scan and each title's reopen may ask the sources the keys come from for a host
+// certificate, in the same order.
+#[test]
+fn every_drive_scan_of_a_rip_gets_the_key_sources() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("cov2-certs");
+    let r = req(&dir.path().join("out"), "MKV", vec![0, 1]);
+    crate::rip_keys::take_scanned_with();
+    let (res, log, reopened) = rip(&r, &fx, fx.img.image.clone());
+    assert!(res.is_ok(), "{res:?} {log:?}");
+    assert_eq!(reopened, 2);
+    let asked = crate::rip_keys::take_scanned_with();
+    assert_eq!(asked, vec![vec!["keydb", "online"]; 3]);
 }
 
 // Stopped while its file is being written, a title off the drive leaves what it has: the file

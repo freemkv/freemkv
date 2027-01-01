@@ -176,6 +176,29 @@ fn drive_titles_are_each_reopened() {
     }
 }
 
+// The up-front scan and each title's reopen may ask the sources the keys come from for a host
+// certificate, in the same order.
+#[test]
+fn every_drive_scan_of_a_rip_gets_the_key_sources() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    let dir = TempDir::new("pdc-certs");
+    let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
+    let opens = Rc::new(Cell::new(0));
+    let open = swapping(fx.img.image.clone(), fx.img.image.clone(), &opens);
+    let both = factory(
+        &[(Answer::Keydb, &[K1, K2]), (Answer::Online, &[K1, K2])],
+        &Calls::default(),
+    );
+    crate::rip_keys::take_scanned_with();
+    let (code, text) = with_sources(both, || {
+        with_drive(open, || run_cli(SRC, &dest, &["-t", "all"]))
+    });
+    assert_eq!(code, 0, "{text}");
+    assert_eq!(opens.get(), 3, "{text}");
+    let asked = crate::rip_keys::take_scanned_with();
+    assert_eq!(asked, vec![vec!["keydb", "online"]; 3]);
+}
+
 // A disc with no key for its title stops after the resolve, before any reopen.
 #[test]
 fn a_drive_without_its_key_stops_after_the_resolve() {

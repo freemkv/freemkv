@@ -204,13 +204,13 @@ use crate::server::config::Config;
 use crate::server::keysource::KeyReads;
 use crate::server::planner::{MediaMetadata, ScopeMode, TitleRequest};
 
-// Live-drive structure scan options: lookup-free, plus AACS host credentials for the
-// handshake. With capture_without_keys an unreadable AACS key file does not stop the
-// scan: the disc is captured raw (libfreemkv records E7031 and refuses keys).
-pub(crate) fn scan_opts_for(cfg: &Config, halt: &libfreemkv::Halt) -> libfreemkv::ScanOptions {
+// Live-drive structure scan options: lookup-free, plus the key sources for a host certificate.
+// With capture_without_keys an unreadable AACS key file does not stop the scan: the disc is
+// captured raw (libfreemkv records E7031 and refuses keys).
+pub(crate) fn scan_opts_for(cfg: &Config) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
         raw_copy: cfg.capture_without_keys,
-        ..crate::server::keysource::drive_scan_opts_with(cfg, halt)
+        ..crate::server::keysource::drive_scan_opts(cfg)
     }
 }
 
@@ -490,16 +490,16 @@ pub fn plan_line(p: &freemkv_engine::Plan) -> String {
         key_url,
         key_auth,
         online_only,
-        cert_keydb,
+        // Not read by the engine: the sources above give the certificates too.
+        cert_keydb: _,
     } = keys;
     format!(
         "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
-         force={force} keydb={} online={} auth={} online_only={online_only} certs={}",
+         force={force} keydb={} online={} auth={} online_only={online_only}",
         streams.is_all(),
         keydb_path.is_some(),
         key_url.is_some(),
         key_auth.is_some(),
-        cert_keydb.is_some(),
     )
 }
 
@@ -1848,7 +1848,8 @@ pub fn scan_disc(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str) {
     scan_disc_for(cfg, device, device_path, false);
 }
 
-// The scan's session on the drive at `device_path`; a test may hand it a drive instead.
+// The scan's session on the drive at `device_path`; a test may hand it a drive instead. The
+// scan's own options (`scan_opts_for`) bring the key sources.
 fn open_scan_session(
     device_path: &str,
     halt: &libfreemkv::Halt,
@@ -2014,7 +2015,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
 
     // Full scan — titles, streams, AACS keys
     crate::server::log::device_log(device, "Scanning titles...");
-    let scan_opts = scan_opts_for(&cfg_read, &halt);
+    let scan_opts = scan_opts_for(&cfg_read);
     // Arm the scan-phase watchdog: WARNs every 15s while scan/resolve runs,
     // torn down by the drop-guard when this block returns.
     let scan_wd = ScanWatchdog::arm(device);
@@ -3406,7 +3407,7 @@ fn rip_disc_inner(
                 tracing::warn!(device = %device, error = %e, "drive probe_disc failed (continuing)");
             }
 
-            let scan_opts = scan_opts_for(&cfg_read, &scan_halt);
+            let scan_opts = scan_opts_for(&cfg_read);
             crate::server::log::device_log(device, "Scanning titles...");
             // Scan-phase watchdog (same as scan_disc): WARNs every 15s while
             // scan/resolve runs, torn down by the drop-guard.
@@ -4281,8 +4282,7 @@ fn rip_disc_inner(
             &mapfile_path,
             user_halt.clone(),
         );
-        let stop = libfreemkv::Halt::from_arc(user_halt.clone());
-        let scan_opts = || scan_opts_for(&cfg_read, &stop);
+        let scan_opts = || scan_opts_for(&cfg_read);
         let setup =
             passes::DriveSetup::of(&disc, &session.drive, &scan_opts, pass_sink.lost.clone());
         let mut host = passes::ServerPassHost {
@@ -6837,7 +6837,7 @@ fn aacs_failure_message(err: Option<&libfreemkv::Error>) -> String {
         ec::E_AACS_VID_NEEDS_DISC => error_line(code, VID_NEEDS_DISC_MESSAGE),
 
         // Host certs were offered, but every one failed a local check before any
-        // drive round-trip — a keydb problem, not a rejection (distinct from
+        // drive round-trip — a key source problem, not a rejection (distinct from
         // E_AACS_NO_HOST_CERT: certs WERE present here).
         ec::E_AACS_NO_USABLE_HOST_CERT => error_line(
             code,

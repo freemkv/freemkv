@@ -72,8 +72,7 @@ impl std::fmt::Debug for CliKeys {
 }
 
 /// The CLI's key flags as settings: `--key-url` with no `--keydb` asks only the key service;
-/// otherwise the keydb (`--keydb`, else `default_keydb`) and then the service. The keydb
-/// path also supplies the drive handshake's host certificates.
+/// otherwise the keydb (`--keydb`, else `default_keydb`) and then the service.
 pub fn cli_key_settings(k: &CliKeys, default_keydb: &str) -> KeySettings {
     let online_only = k.key_url.is_some() && k.keydb.is_none();
     KeySettings {
@@ -90,8 +89,8 @@ pub fn cli_key_settings(k: &CliKeys, default_keydb: &str) -> KeySettings {
 
 /// The key-source parameters of `k`, by one rule for every front end: the keydb (skipped
 /// by the engine when the request is online-only), the online service and its token unless
-/// the request is local-only or has no URL. The drive handshake takes its host
-/// certificates from the keydb path in every mode.
+/// the request is local-only or has no URL. A drive's host certificates come from the same
+/// sources ([`KeyParamsData::sources`]).
 pub fn key_params(k: &KeySettings) -> KeyParamsData {
     let nonempty = |s: &Option<String>| s.as_ref().filter(|s| !s.trim().is_empty()).cloned();
     let url = nonempty(&k.key_url).filter(|_| k.mode != KeyMode::LocalOnly);
@@ -101,7 +100,7 @@ pub fn key_params(k: &KeySettings) -> KeyParamsData {
         key_auth: url.as_ref().and_then(|_| nonempty(&k.key_auth)),
         key_url: url,
         online_only,
-        cert_keydb: nonempty(&k.keydb_path),
+        cert_keydb: None,
     }
 }
 

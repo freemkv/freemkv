@@ -181,12 +181,12 @@ fn info_clip_keys_walks_up_to_the_disc_folder() {
     let url = format!("m2ts://{}", clip.display());
     let found = with_sources(
         factory(&[(Answer::Keydb, &[K1])], &Calls::default()),
-        || info_clip_keys(&url, None),
+        || info_clip_keys(&url, &KeyConfig::default()),
     );
     assert!(matches!(found, Ok(Some(_))));
     let refused = crate::output::capture(|| {
         with_sources(factory(&[], &Calls::default()), || {
-            info_clip_keys(&url, None)
+            info_clip_keys(&url, &KeyConfig::default())
         })
     })
     .0;
@@ -196,10 +196,13 @@ fn info_clip_keys_walks_up_to_the_disc_folder() {
     std::fs::write(&lone, libfreemkv::test_util::synthetic_bd_clip(16)).unwrap();
     let lone_url = format!("m2ts://{}", lone.display());
     let none = with_sources(factory(&[], &Calls::default()), || {
-        info_clip_keys(&lone_url, None)
+        info_clip_keys(&lone_url, &KeyConfig::default())
     });
     assert!(matches!(none, Ok(None)));
-    assert!(matches!(info_clip_keys("mkv:///x.mkv", None), Ok(None)));
+    assert!(matches!(
+        info_clip_keys("mkv:///x.mkv", &KeyConfig::default()),
+        Ok(None)
+    ));
 }
 
 // A loose clip whose disc folder holds no key for it stops before any output.
@@ -229,12 +232,12 @@ fn resolve_info_keys_over_a_fake_drive() {
     let mut drive = libfreemkv::Drive::from_transport(Box::new(t.with_image(fx.img.image.clone())));
     let quiet = Output::new(false, true);
     let none = with_sources(factory(&[], &Calls::default()), || {
-        resolve_info_keys(&mut drive, &fx.disc, &None, &quiet)
+        resolve_info_keys(&mut drive, &fx.disc, &KeyConfig::default(), &quiet)
     });
     assert!(none.is_none());
     let held = with_sources(
         factory(&[(Answer::Keydb, &[K1])], &Calls::default()),
-        || resolve_info_keys(&mut drive, &fx.disc, &None, &quiet),
+        || resolve_info_keys(&mut drive, &fx.disc, &KeyConfig::default(), &quiet),
     )
     .expect("the source holds the disc's key");
     assert_eq!((held.proven, held.declared), (1, Some(1)), "{held:?}");
@@ -274,14 +277,18 @@ fn drive_open_errors_render_for_the_user() {
 #[test]
 fn key_flags_feed_the_drive_handshake_and_the_ssrf_warning() {
     let dir = TempDir::new("cov-keys");
-    let missing = Some(dir.path().join("no-keydb.cfg").display().to_string());
     let keys = KeyConfig {
-        keydb_path: missing.clone(),
+        keydb_path: Some(dir.path().join("no-keydb.cfg").display().to_string()),
         key_url: Some("http://127.0.0.1/keys".into()),
         key_auth: None,
     };
-    assert_eq!(keys.keydb_path(), &missing);
-    assert!(drive_credentials(keys.keydb_path()).is_none());
+    assert_eq!(crate::rip_keys::labels(&cert_sources(&keys)), ["keydb"]);
+    let usable = KeyConfig {
+        key_url: Some("https://8.8.8.8/decode".into()),
+        ..keys.clone()
+    };
+    let both = crate::rip_keys::labels(&cert_sources(&usable));
+    assert_eq!(both, ["keydb", "online"]);
     let ((), text) = crate::output::capture(|| warn_ssrf_rejected(&keys, &loud()));
     assert!(!text.is_empty(), "a rejected key URL is reported");
 }
@@ -532,7 +539,7 @@ fn info_shows_the_error_code_of_a_failed_key_lookup() {
     let sources = factory(&[(Answer::Unavailable, &[K1])], &Calls::default());
     let (status, text) = crate::output::capture(|| {
         with_sources(sources, || {
-            resolve_info_keys(&mut drive, &fx.disc, &None, &loud())
+            resolve_info_keys(&mut drive, &fx.disc, &KeyConfig::default(), &loud())
         })
     });
     assert!(status.is_none());

@@ -2,6 +2,7 @@
 use super::{report_session, title_lines};
 use crate::ku_fixtures::{Fx, bd_image};
 use crate::output::Output;
+use crate::pipe::KeyConfig;
 use libfreemkv::test_util::FakeTransport;
 
 fn session(fx: &Fx) -> libfreemkv::DiscSession {
@@ -24,7 +25,8 @@ fn a_clear_disc_reports_in_every_listing_mode() {
     ] {
         let out = Output::new(false, false);
         let ((), text) = crate::output::capture(|| {
-            report_session(session(&fx), &out, false, full, basic, &None)
+            let keys = KeyConfig::default();
+            report_session(session(&fx), &out, false, full, basic, &keys)
         });
         let count = |needle: &str| text.lines().filter(|l| l.contains(needle)).count();
         assert_eq!(count(".mpls"), rows, "full={full} basic={basic}: {text}");
@@ -39,10 +41,13 @@ fn a_clear_disc_reports_in_every_listing_mode() {
 fn a_verbose_report_on_an_encrypted_disc_runs_the_key_block() {
     let fx = bd_image(&[Some([0x11; 16]), None], 1);
     let tmp = tempfile::tempdir().unwrap();
-    let keydb = Some(tmp.path().join("no-keydb.cfg").display().to_string());
+    let keys = KeyConfig {
+        keydb_path: Some(tmp.path().join("no-keydb.cfg").display().to_string()),
+        ..KeyConfig::default()
+    };
     let out = Output::new(true, false);
     let ((), text) =
-        crate::output::capture(|| report_session(session(&fx), &out, true, false, false, &keydb));
+        crate::output::capture(|| report_session(session(&fx), &out, true, false, false, &keys));
     let hash = &fx.disc.aacs.as_ref().unwrap().disc_hash;
     assert!(text.contains(&format!("Disc hash: {hash}")), "{text}");
     assert!(text.contains("Keys: none (0 unit keys)"), "{text}");
@@ -50,10 +55,10 @@ fn a_verbose_report_on_an_encrypted_disc_runs_the_key_block() {
     // Without `-v` there is no key block, and `-q` prints nothing at all.
     let out = Output::new(false, false);
     let ((), text) =
-        crate::output::capture(|| report_session(session(&fx), &out, false, false, false, &keydb));
+        crate::output::capture(|| report_session(session(&fx), &out, false, false, false, &keys));
     assert!(!text.contains("Keys: "), "{text}");
     let out = Output::new(false, true);
     let ((), text) =
-        crate::output::capture(|| report_session(session(&fx), &out, false, true, false, &None));
+        crate::output::capture(|| report_session(session(&fx), &out, false, true, false, &keys));
     assert_eq!(text, "");
 }

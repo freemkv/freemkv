@@ -48,7 +48,7 @@ fn fresh(
 ) -> (
     impl FnOnce(
         libfreemkv::DeviceTarget,
-        Option<libfreemkv::DriveCredentials>,
+        crate::rip_keys::Sources,
         bool,
     ) -> Result<libfreemkv::DiscSession, libfreemkv::Error>,
     FakeHandle,
@@ -56,7 +56,7 @@ fn fresh(
     let (t, fake) = FakeTransport::new();
     let t = t.with_image(fx.img.image.clone());
     let scan = move |_: libfreemkv::DeviceTarget,
-                     _: Option<libfreemkv::DriveCredentials>,
+                     _: crate::rip_keys::Sources,
                      raw: bool|
           -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
         let mut s =

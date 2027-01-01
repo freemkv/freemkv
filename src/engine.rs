@@ -1552,15 +1552,10 @@ fn eject_source_with(
     Ok(device)
 }
 
-/// Host certs / credentials for the AACS bus handshake, from the keydb — the
-/// same input the CLI's `drive_credentials` builds. Passed to the shared `fe::open_scan`.
-/// A Stop on `halt` ends the read with none, and the scan under the same token ends `Halted`.
-fn session_credentials(
-    keys: &KeyConfig,
-    halt: &libfreemkv::Halt,
-) -> Option<libfreemkv::DriveCredentials> {
-    let path = key_settings(keys).keydb_path?;
-    freemkv_engine::keys::drive_credentials_with(std::path::Path::new(&path), halt)
+/// The sources a drive's scan asks for host certificates: those of the rip's keys
+/// ([`key_factory`]), in the same order. The scan reads them, under its own Stop.
+fn cert_sources(keys: &KeyConfig) -> crate::rip_keys::Sources {
+    crate::rip_keys::cert_sources(&key_params(keys))
 }
 
 // Normalize the GUI's KeyConfig into the engine's KeyParams. Preserves the
@@ -1650,16 +1645,16 @@ pub fn plan_line(p: &freemkv_engine::Plan) -> String {
         key_url,
         key_auth,
         online_only,
-        cert_keydb,
+        // Not read by the engine: the sources above give the certificates too.
+        cert_keydb: _,
     } = keys;
     format!(
         "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
-         force={force} keydb={} online={} auth={} online_only={online_only} certs={}",
+         force={force} keydb={} online={} auth={} online_only={online_only}",
         streams.is_all(),
         keydb_path.is_some(),
         key_url.is_some(),
         key_auth.is_some(),
-        cert_keydb.is_some(),
     )
 }
 
@@ -1700,21 +1695,17 @@ pub fn scan_disc_with_keys(
     Ok(sc)
 }
 
-/// Open and scan the drive behind `source` with NO key call (`fe::open_scan_with`) under
+/// Open and scan the drive behind `source` with NO key call (`fe::open_scan_from`) under
 /// the open's token (stop design v5 §4.3): the disc, and the session holding the drive.
 fn drive_scan(
     source: &str,
     keys: &KeyConfig,
     tok: &OpenToken,
 ) -> Result<(libfreemkv::Disc, libfreemkv::DiscSession), String> {
-    // The cold keydb parse is work with no progress signal; T29 must not fire on it.
-    let credentials = {
-        let _busy = tok.progress.busy();
-        session_credentials(keys, &tok.halt)
-    };
-    let mut session = fe::open_scan_with(
+    // The library holds `progress` busy while a source is read for a certificate (T29).
+    let mut session = fe::open_scan_from(
         disc_target(source),
-        credentials,
+        cert_sources(keys),
         false,
         &tok.halt,
         &tok.progress,
@@ -3902,12 +3893,8 @@ fn open_rip_image(
     let watch = CancelWatch::new(state);
     let drive_disc = match &req.vid_from {
         Some(drive) => Some(
-            crate::rip_keys::drive_scan(
-                drive,
-                session_credentials(&req.keys, &watch.halt),
-                &watch.halt,
-            )
-            .map_err(|e| drive_error(&e))?,
+            crate::rip_keys::drive_scan(drive, cert_sources(&req.keys), &watch.halt)
+                .map_err(|e| drive_error(&e))?,
         ),
         None => None,
     };
@@ -4658,29 +4645,24 @@ fn iso_recovery_result(
 // once, then runs the chosen sink via fe::run_titles (same loop the ISO path uses). NEEDS
 // HARDWARE VALIDATION end-to-end.
 fn run_disc(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<String, String> {
-    run_disc_scanning(req, sink, state, HOLD.take(), |target, credentials, raw| {
-        open_scan(state, target, credentials, raw)
+    run_disc_scanning(req, sink, state, HOLD.take(), |target, certs, raw| {
+        open_scan(state, target, certs, raw)
     })
 }
 
-// `session_credentials` under the run's Stop, for the scan the run makes next.
-fn run_credentials(
-    state: &Arc<RunState>,
-    keys: &KeyConfig,
-) -> Option<libfreemkv::DriveCredentials> {
-    session_credentials(keys, &CancelWatch::new(state).halt)
-}
-
-/// The engine's drive scan under the run's Stop, which ends the bring-up and the scan `Halted`.
+/// The engine's drive scan under the run's Stop, which ends the bring-up, the scan and a wait
+/// for a certificate source `Halted`.
 /// Only for that long: the drive's later commands are stopped by the run that sends them.
 fn open_scan(
     state: &Arc<RunState>,
     target: libfreemkv::DeviceTarget,
-    credentials: Option<libfreemkv::DriveCredentials>,
+    certs: crate::rip_keys::Sources,
     raw_copy: bool,
 ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
     let (watch, progress) = (CancelWatch::new(state), libfreemkv::halt::Liveness::new());
-    fe::open_scan_with(target, credentials, raw_copy, &watch.halt, &progress)
+    #[cfg(test)]
+    crate::rip_keys::record_scan(&certs);
+    fe::open_scan_from(target, certs, raw_copy, &watch.halt, &progress)
 }
 
 /// A title's failed drive reopen, passed on as is; tests stand a fake drive in for it.
@@ -4748,7 +4730,7 @@ fn run_disc_scanning(
     held: Option<HeldDrive>,
     scan: impl FnOnce(
         libfreemkv::DeviceTarget,
-        Option<libfreemkv::DriveCredentials>,
+        crate::rip_keys::Sources,
         bool,
     ) -> Result<libfreemkv::DiscSession, libfreemkv::Error>,
 ) -> Result<String, String> {
@@ -4764,12 +4746,8 @@ fn run_disc_scanning(
     let (mut session, disc, open_keys) = match reuse_held(held, req, raw_copy, sink) {
         Some(reused) => reused,
         None => {
-            let mut session = scan(
-                disc_target(&req.source),
-                run_credentials(state, &req.keys),
-                raw_copy,
-            )
-            .map_err(|e| drive_error(&e))?;
+            let mut session = scan(disc_target(&req.source), cert_sources(&req.keys), raw_copy)
+                .map_err(|e| drive_error(&e))?;
             let disc = session.take_disc().ok_or("scan produced no disc")?;
             (session, disc, None)
         }
@@ -5036,7 +5014,7 @@ fn run_disc_scanning(
         let mut session = match open_scan(
             state,
             disc_target(&req.source),
-            run_credentials(state, &req.keys),
+            cert_sources(&req.keys),
             false,
         )
         .or_else(reopen_stand_in)

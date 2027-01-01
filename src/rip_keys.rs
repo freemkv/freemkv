@@ -8,6 +8,9 @@ use freemkv_engine as fe;
 use libfreemkv::keys::{KeyRing, KeyScope, KeySetStatus};
 use libfreemkv::{Disc, Error, Halt, KeySourceFactory, SectorSource};
 
+/// The configured key sources, in the order they are asked.
+pub type Sources = Vec<Box<dyn libfreemkv::KeySource>>;
+
 /// The per-source walk of a resolution: labels, node enums and counts, never key bytes.
 pub type Trace = libfreemkv::aacs::trace::ResolutionTrace;
 
@@ -21,6 +24,27 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
     static TEST_DRIVE: std::cell::RefCell<Option<FakeDrive>> =
         const { std::cell::RefCell::new(None) };
+    /// The labels of the sources each faked drive scan on this thread was given.
+    static SCANNED_WITH: std::cell::RefCell<Vec<Vec<&'static str>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The labels of `sources`, in order.
+#[cfg(test)]
+pub fn labels(sources: &[Box<dyn libfreemkv::KeySource>]) -> Vec<&'static str> {
+    sources.iter().map(|s| s.label()).collect()
+}
+
+/// Take what [`SCANNED_WITH`] recorded.
+#[cfg(test)]
+pub fn take_scanned_with() -> Vec<Vec<&'static str>> {
+    SCANNED_WITH.with(|t| std::mem::take(&mut *t.borrow_mut()))
+}
+
+/// Record a faked drive scan given `certs`.
+#[cfg(test)]
+pub fn record_scan(certs: &[Box<dyn libfreemkv::KeySource>]) {
+    SCANNED_WITH.with(|t| t.borrow_mut().push(labels(certs)));
 }
 
 /// The key sources a rip asks, built from the user's settings or flags. The factory is
@@ -31,6 +55,12 @@ pub fn sources(params: &fe::KeyParams) -> KeySourceFactory {
         return f;
     }
     fe::key_source_factory(params)
+}
+
+/// The sources a drive's scan asks for host certificates: the list [`sources`] builds for the
+/// keys, in the same order. Nothing is read here, only when the drive needs a certificate.
+pub fn cert_sources(params: &fe::KeyParams) -> Sources {
+    sources(params)()
 }
 
 /// Run `f` with every [`sources`] call on this thread answered by `fake`.
@@ -55,17 +85,15 @@ pub fn with_drive<T>(scan: FakeDrive, f: impl FnOnce() -> T) -> T {
 /// Scan the disc in the drive at `source` (`disc://` or `disc://DEVICE`) with NO key call
 /// (KU §4.2): the disc's in-memory VID for an image whose keys need it (E7034), for the
 /// GUI's Start after the disc is inserted. The CLI has no such step (USER 2026-09-28).
-/// `halt`, the run's Stop, ends the bring-up and the scan.
+/// `certs` ([`cert_sources`]) are asked when the drive needs a host certificate. `halt`, the
+/// run's Stop, ends the bring-up and the scan.
 // The GUI's; the CLI binary builds this module without the GUI off macOS.
 #[allow(dead_code)]
-pub fn drive_scan(
-    source: &str,
-    credentials: Option<libfreemkv::DriveCredentials>,
-    halt: &Halt,
-) -> Result<Disc, Error> {
+pub fn drive_scan(source: &str, certs: Sources, halt: &Halt) -> Result<Disc, Error> {
     #[cfg(test)]
     if let Some(scan) = TEST_DRIVE.with(|t| *t.borrow()) {
-        let _ = (source, credentials, halt);
+        let _ = (source, halt);
+        record_scan(&certs);
         return scan();
     }
     let target = match libfreemkv::parse_url(source) {
@@ -73,7 +101,7 @@ pub fn drive_scan(
         _ => libfreemkv::DeviceTarget::Autodetect,
     };
     let progress = libfreemkv::halt::Liveness::new();
-    let mut session = fe::open_scan_with(target, credentials, false, halt, &progress)?;
+    let mut session = fe::open_scan_from(target, certs, false, halt, &progress)?;
     session.take_disc().ok_or(Error::NoStreams)
 }
 

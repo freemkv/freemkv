@@ -264,11 +264,18 @@ fn save_keydb_overwrites_existing_at_service_path() {
     assert!(!written.contains("0xAAAA"), "old content fully replaced");
 }
 
-// `drive_scan_opts_for_keydb` must wire `DriveCredentials` when the keydb
-// carries a host cert, so the AACS handshake gets it — no existing test
-// drove this function with a real keydb fixture before.
+// The sources of a scan's options, and how many host certificates each holds.
+fn cert_sources(opts: &libfreemkv::ScanOptions) -> Vec<(&'static str, usize)> {
+    assert!(opts.credentials.is_none(), "the sources are the only route");
+    let sources = opts.key_sources.iter();
+    sources
+        .map(|s| (s.label(), s.host_certs(None).len()))
+        .collect()
+}
+
+// A keydb with a host cert gives it to the AACS handshake through the scan's key sources.
 #[test]
-fn drive_scan_opts_for_keydb_wires_credentials_when_host_certs_present() {
+fn drive_scan_opts_for_keydb_offers_its_host_certs() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("keydb.cfg");
     // A single AACS 1.0 host-cert row: 20-byte priv key + 92-byte cert,
@@ -282,34 +289,49 @@ fn drive_scan_opts_for_keydb_wires_credentials_when_host_certs_present() {
     std::fs::write(&path, line).unwrap();
 
     let opts = drive_scan_opts_for_keydb(&path);
-    let credentials = opts
-        .credentials
-        .expect("a keydb with a host cert must produce Some(DriveCredentials)");
-    assert!(
-        !credentials.host_certs.is_empty(),
-        "the wired credentials must actually carry the cert"
-    );
+    assert_eq!(cert_sources(&opts), [("keydb", 1)]);
 }
 
-/// A keydb with NO host certs (or no keydb at all) must yield `None` —
-/// not `Some` wrapping an empty cert list, which would look "present"
-/// to a caller checking `.is_some()` while carrying nothing usable.
+// The key source picked in settings gives a live drive's host certificates as it gives the
+// keys: in online mode the keydb on disk is left out of both.
 #[test]
-fn drive_scan_opts_for_keydb_no_credentials_without_host_certs() {
+fn a_drive_scan_asks_the_key_source_picked_in_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let keydb = tmp.path().join("keydb.cfg");
+    std::fs::write(&keydb, b"0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n").unwrap();
+    for (key_source, want) in [("local", "keydb"), ("online", "online")] {
+        let cfg = Config {
+            key_source: key_source.into(),
+            keydb_path: Some(keydb.to_string_lossy().into_owned()),
+            keyserver_url: "https://8.8.8.8/decode".into(),
+            ..Config::default()
+        };
+        let labels = |sources: &[Box<dyn KeySource>]| -> Vec<&'static str> {
+            sources.iter().map(|s| s.label()).collect()
+        };
+        assert_eq!(labels(&drive_scan_opts(&cfg).key_sources), [want]);
+        assert_eq!(labels(&build_sources(&cfg)), [want], "the keys");
+    }
+}
+
+/// A keydb with NO host certs (or no keydb at all) offers none, and is no error.
+#[test]
+fn drive_scan_opts_for_keydb_offers_nothing_without_host_certs() {
     let tmp = tempfile::tempdir().unwrap();
     // A keydb with disc entries but no `| HC |` row.
     let path = tmp.path().join("keydb.cfg");
     std::fs::write(&path, b"0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n").unwrap();
-    let opts = drive_scan_opts_for_keydb(&path);
-    assert!(
-        opts.credentials.is_none(),
-        "no host certs must mean no DriveCredentials at all"
+    assert_eq!(
+        cert_sources(&drive_scan_opts_for_keydb(&path)),
+        [("keydb", 0)]
     );
 
     // No keydb file at all — same expectation.
     let missing = tmp.path().join("does-not-exist.cfg");
-    let opts2 = drive_scan_opts_for_keydb(&missing);
-    assert!(opts2.credentials.is_none());
+    assert_eq!(
+        cert_sources(&drive_scan_opts_for_keydb(&missing)),
+        [("keydb", 0)]
+    );
 }
 
 /// A minimal keyless, encrypted `Disc` with no AACS state.

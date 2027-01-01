@@ -507,15 +507,16 @@ fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String>
 /// Every rip asks these sources once, up front, through the one resolve (KU §2.1). When
 /// both `--keydb` and `--key-url` are given, the keydb is consulted first (local-first),
 /// so an offline hit never makes a key-service round-trip. Passing `--key-url` alone
-/// bypasses the keydb entirely. See [`key_params`] for the full source-list policy.
-#[derive(Default, Clone)]
+/// bypasses the keydb entirely. See [`key_params`] for the full source-list policy. A drive's
+/// host certificates come from the same sources.
+#[derive(Default, Clone, PartialEq, Eq)]
 pub struct KeyConfig {
     /// `--keydb PATH` — local `keydb.cfg` (else the standard location).
-    keydb_path: Option<String>,
+    pub(crate) keydb_path: Option<String>,
     /// `--key-url URL` — remote key-service base URL (enables the online source).
-    key_url: Option<String>,
+    pub(crate) key_url: Option<String>,
     /// `--key-auth TOKEN` — bearer token sent to the key service (optional).
-    key_auth: Option<String>,
+    pub(crate) key_auth: Option<String>,
 }
 
 impl std::fmt::Debug for KeyConfig {
@@ -531,14 +532,6 @@ impl std::fmt::Debug for KeyConfig {
                 &crate::plan_core::redacted(self.key_auth.as_deref()),
             )
             .finish()
-    }
-}
-
-impl KeyConfig {
-    /// The keydb path as an `Option<String>`, for the drive-handshake host-cert
-    /// lookup (which always comes from a keydb, independent of the online source).
-    fn keydb_path(&self) -> &Option<String> {
-        &self.keydb_path
     }
 }
 
@@ -1725,34 +1718,25 @@ fn dest_is_directory(dest: &str, parsed_dest: &libfreemkv::StreamUrl) -> bool {
     dest.ends_with('/') || std::path::Path::new(parsed_dest.path_str()).is_dir()
 }
 
-pub(crate) fn drive_credentials(
-    keydb_path: &Option<String>,
-) -> Option<libfreemkv::DriveCredentials> {
-    freemkv_engine::keys::drive_credentials_with(
-        &resolved_keydb_path(keydb_path),
-        crate::cli_stop::token(),
-    )
+/// The sources a drive scan under `keys` takes host certificates from: those of its keys.
+pub(crate) fn cert_sources(keys: &KeyConfig) -> crate::rip_keys::Sources {
+    crate::rip_keys::cert_sources(&key_params(keys))
 }
 
 /// `freemkv info -v`'s key status (KU §2.5: "`freemkv info` … `Titles([main])` for status"):
-/// one resolve against the local keydb, its walk shown; `None` when it refused, the reason
-/// shown too: a keydb that cannot be read is not a disc without a key.
+/// one resolve under the key settings a rip has, its walk shown; `None` when it refused, the
+/// reason shown too: a keydb that cannot be read is not a disc without a key.
 pub(crate) fn resolve_info_keys(
     drive: &mut libfreemkv::Drive,
     disc: &libfreemkv::Disc,
-    keydb_path: &Option<String>,
+    keys: &KeyConfig,
     out: &Output,
 ) -> Option<libfreemkv::keys::KeySetStatus> {
-    let keys = KeyConfig {
-        keydb_path: keydb_path.clone(),
-        key_url: None,
-        key_auth: None,
-    };
     // The main title, or its review candidates when it needs review: `info` reports, it never
     // refuses (the engine's plain-rip scope).
     let scope =
         freemkv_engine::keys::rip_scope(disc, &[], freemkv_engine::keys::RipOutput::Streams);
-    let factory = key_source_factory(&keys, out);
+    let factory = key_source_factory(keys, out);
     let (set, trace) = crate::rip_keys::resolve(disc, drive, scope, &factory, None, None);
     emit_resolution_trace(out, &trace);
     match set {
@@ -1824,8 +1808,7 @@ fn key_params(keys: &KeyConfig) -> freemkv_engine::KeyParams {
 
 /// The CLI's key flags as the front-end-neutral settings: `--key-url` with no `--keydb`
 /// asks only the key service; otherwise the keydb (the explicit one, or the default
-/// path) and then the service. The default keydb path also supplies the drive
-/// handshake's host certificates.
+/// path) and then the service.
 pub(crate) fn key_settings(keys: &KeyConfig) -> crate::plan_core::KeySettings {
     let (flags, default) = cli_keys(keys);
     crate::plan_core::cli_key_settings(&flags, &default)
@@ -1916,25 +1899,22 @@ fn device_target(source: &str) -> libfreemkv::DeviceTarget {
     }
 }
 
-// Every CLI drive scan runs under the process Ctrl-C token (stop design v5 §4.3 item 1).
+// Every CLI drive scan runs under the process Ctrl-C token (stop design v5 §4.3 item 1), its
+// host certificates coming from the sources `keys` names.
 fn open_drive_scan(
     target: libfreemkv::DeviceTarget,
-    credentials: Option<libfreemkv::DriveCredentials>,
+    keys: &KeyConfig,
     raw: bool,
 ) -> Result<libfreemkv::DiscSession, libfreemkv::Error> {
+    let certs = cert_sources(keys);
     #[cfg(test)]
     if let Some(opened) = TEST_DRIVE.with(|t| t.borrow_mut().as_mut().map(|open| open(raw))) {
-        let _ = (target, credentials);
+        let _ = target;
+        crate::rip_keys::record_scan(&certs);
         return opened;
     }
     let progress = libfreemkv::halt::Liveness::new();
-    freemkv_engine::open_scan_with(
-        target,
-        credentials,
-        raw,
-        crate::cli_stop::token(),
-        &progress,
-    )
+    freemkv_engine::open_scan_from(target, certs, raw, crate::cli_stop::token(), &progress)
 }
 
 // The failure of a title's drive reopen. A Ctrl-C there is a full stop, not a failed title.
@@ -1953,8 +1933,7 @@ type DriveScan = (libfreemkv::Disc, Box<dyn libfreemkv::SectorSource>, String);
 /// Open and scan the drive at `source` with NO key call (KU §3.2 `open_scan`): the disc,
 /// its raw reader for the rip's one resolve, and the device path.
 fn scan_rip_drive(source: &str, keys: &KeyConfig) -> Result<DriveScan, libfreemkv::Error> {
-    let credentials = drive_credentials(keys.keydb_path());
-    let mut session = open_drive_scan(device_target(source), credentials, false)?;
+    let mut session = open_drive_scan(device_target(source), keys, false)?;
     let device = session.device_path().to_string();
     let disc = session.take_disc().ok_or(libfreemkv::Error::NoStreams)?;
     session.stage_drive_as_reader();
@@ -2024,18 +2003,14 @@ fn loose_clip_keys(
 }
 
 /// The keys `info` opens a loose clip with: looked up from its disc folder as a rip does
-/// (1.8.0), in `keydb` when given, else the standard location. `Err` once the refusal is shown.
+/// (1.8.0), under the same key settings. `Err` once the refusal is shown.
 pub(crate) fn info_clip_keys(
     source: &str,
-    keydb: Option<String>,
+    keys: &KeyConfig,
 ) -> Result<Option<libfreemkv::keys::KeyRing>, ()> {
     match libfreemkv::parse_url(source) {
         libfreemkv::StreamUrl::M2ts { path } => {
-            let keys = KeyConfig {
-                keydb_path: keydb,
-                ..KeyConfig::default()
-            };
-            loose_clip_keys(&path, &keys, &Output::new(false, false))
+            loose_clip_keys(&path, keys, &Output::new(false, false))
         }
         _ => Ok(None),
     }
@@ -2097,9 +2072,8 @@ fn pipe_disc(
     out.raw_inline(Normal, &strings::fmt("rip.opening", &[("device", source)]));
     // KU §3.3: each title reopens the drive with `open_scan` (no key call) and reads
     // through the rip's one set, after `is_for`. Tray unlock is guaranteed by `Drive::drop`.
-    let credentials = drive_credentials(keys.keydb_path());
-    let mut session = open_drive_scan(device_target(source), credentials, false)
-        .map_err(|e| reopen_failure(&e))?;
+    let mut session =
+        open_drive_scan(device_target(source), keys, false).map_err(|e| reopen_failure(&e))?;
     // ── Pre-flight validation (borrows the scanned disc; no drive I/O) ──
     let batch = libfreemkv::disc::detect_max_batch_sectors(session.device_path());
     // Resolved -a/-s PID selection for this title (default = keep all).
@@ -2387,16 +2361,16 @@ fn plan_line(p: &freemkv_engine::Plan) -> String {
         key_url,
         key_auth,
         online_only,
-        cert_keydb,
+        // Not read by the engine: the sources above give the certificates too.
+        cert_keydb: _,
     } = keys;
     format!(
         "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
-         force={force} keydb={} online={} auth={} online_only={online_only} certs={}",
+         force={force} keydb={} online={} auth={} online_only={online_only}",
         streams.is_all(),
         keydb_path.is_some(),
         key_url.is_some(),
         key_auth.is_some(),
-        cert_keydb.is_some(),
     )
 }
 

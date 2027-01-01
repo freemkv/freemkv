@@ -663,7 +663,7 @@ fn info_cmd(args: &[String]) {
             crate::disc_info::print_disc_titles(&disc, &flags);
         }
         u if info_lists_streams(u) => {
-            // Same parser as the iso/dir/disc arms: `--keydb` is honoured, an unknown flag exits 1.
+            // Same parser as the iso/dir/disc arms: the key flags count, an unknown flag exits 1.
             let flags = match crate::disc_info::parse_info_flags(&args[1..]) {
                 crate::disc_info::InfoParse::Ok(f) => f,
                 crate::disc_info::InfoParse::Help => {
@@ -674,7 +674,7 @@ fn info_cmd(args: &[String]) {
                     crate::disc_info::reject_unknown_option(&opt)
                 }
             };
-            let Ok(keys) = crate::pipe::info_clip_keys(url, flags.keydb.clone()) else {
+            let Ok(keys) = crate::pipe::info_clip_keys(url, &flags.keys) else {
                 exit(1);
             };
             match freemkv_engine::stream_info(url, keys, &libfreemkv::Halt::new()) {

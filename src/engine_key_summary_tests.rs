@@ -125,6 +125,18 @@ fn key_source_setting_controls_whether_the_online_service_is_used() {
         })
     };
 
+    // A drive's host certificates follow the setting too.
+    for (setting, want) in [
+        ("Local keydb only", vec!["keydb"]),
+        ("keydb, then online", vec!["keydb", "online"]),
+        ("Online key service only", vec!["online"]),
+    ] {
+        let certs = crate::rip_keys::labels(&super::cert_sources(&cfg(setting)));
+        assert_eq!(certs, want, "{setting}");
+        let keys = crate::rip_keys::labels(&super::key_sources(&cfg(setting))());
+        assert_eq!(keys, want, "{setting}");
+    }
+
     let local = super::key_params(&cfg("Local keydb only"));
     assert!(
         local.key_url.is_none(),
