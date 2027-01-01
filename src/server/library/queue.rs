@@ -104,6 +104,12 @@ pub struct Job {
     pub retire: bool,
     /// An MKV existed at `target` when the job was queued and may be replaced.
     pub replace: bool,
+    /// What each new file lost in its mux, by its target ([`crate::lossy`]); whole files are absent.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub loss: BTreeMap<String, String>,
+    /// The user saw the loss and chose Retry: a file with loss may replace an existing one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept_loss: bool,
     pub state: JobState,
     pub queued_at: u64,
     #[serde(default)]
@@ -147,6 +153,12 @@ impl Job {
         matches!(self.state, JobState::Queued | JobState::Running)
             || self.staged.is_some()
             || self.outputs.iter().any(|o| o.staged.is_some())
+    }
+
+    /// Everything this job's new files lost, or `None` when they are whole.
+    pub(crate) fn all_loss(&self) -> Option<String> {
+        let all: Vec<&str> = self.loss.values().map(String::as_str).collect();
+        (!all.is_empty()).then(|| all.join("\n"))
     }
 
     /// Whether `target` is this job's row target or one of its output targets.
@@ -294,6 +306,9 @@ pub enum JobResult {
         secs: u64,
         finished_at: u64,
         writing_app: Option<String>,
+        /// What the new files lost; `None` when they are whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loss: Option<String>,
     },
     Failed {
         /// The library error code, when the failure carried one.
@@ -794,6 +809,8 @@ impl Queue {
                 owned,
                 retire,
                 replace: item.replace,
+                loss: BTreeMap::new(),
+                accept_loss: false,
                 state: JobState::Queued,
                 queued_at: now,
                 started_at: None,
@@ -1005,6 +1022,31 @@ impl Queue {
         })
     }
 
+    /// Record what the new file of job `id` for `target` lost (`None`: it is whole).
+    pub(crate) fn set_loss(&self, id: u64, target: &Path, loss: Option<String>) {
+        let key = target.to_string_lossy().into_owned();
+        self.mutate_if(|f| {
+            let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
+                return ((), false);
+            };
+            let changed = job.loss.get(&key) != loss.as_ref();
+            match loss {
+                Some(loss) => job.loss.insert(key, loss),
+                None => job.loss.remove(&key),
+            };
+            ((), changed)
+        });
+    }
+
+    /// The user chose to replace the files of `isos` even by ones with loss: their active jobs may.
+    pub(crate) fn accept_loss(&self, isos: &std::collections::HashSet<PathBuf>) {
+        self.mutate(|f| {
+            for job in f.jobs.iter_mut().filter(|j| isos.contains(&j.iso)) {
+                job.accept_loss |= matches!(job.state, JobState::Queued | JobState::Running);
+            }
+        });
+    }
+
     /// Register a source-refused verified pair and its uncertainty together. On failure
     /// the pair remains an orphan; adoption must not infer proof from the ISO pathname.
     pub(crate) fn retain_unproven_output(
@@ -1186,7 +1228,8 @@ impl Queue {
     }
 
     /// Queue the kept file for `target` to be copied in now, at the head of the queue, with a
-    /// fresh series of automatic retries. False when there is none, or it is running.
+    /// fresh series of automatic retries and, when it has loss, the say to replace with it.
+    /// False when there is none, or it is running.
     pub fn retry_staged_now(&self, target: &Path) -> bool {
         self.mutate(|f| {
             let Some(pos) = f.jobs.iter().rposition(|j| {
@@ -1202,6 +1245,7 @@ impl Queue {
             job.not_before = None;
             job.attempts = 0;
             job.first_failed_at = None;
+            job.accept_loss |= !job.loss.is_empty();
             let head = f
                 .jobs
                 .iter()
@@ -1327,6 +1371,8 @@ impl Queue {
                     owned: None,
                     retire: false,
                     replace: item.replace,
+                    loss: BTreeMap::new(),
+                    accept_loss: false,
                     state: JobState::Queued,
                     queued_at: now,
                     started_at: None,

@@ -32,7 +32,7 @@ function statePills(r, hold) {
     return outputs + '<span class="pill warn" data-keep="1"' + tip + '>Queued' + (why ? ' · ' + esc(why) : '') + '</span>' + log;
   }
   if (res && res.outcome === 'done') {
-    return outputs + '<span class="pill ok" data-keep="1" title="Remuxed in ' + esc(runtime(res.secs) || res.secs + 's') + ', ' + esc(when(res.finished_at)) + '">✓ Done · ' + bytes(res.size_bytes) + '</span>' + log;
+    return outputs + '<span class="pill ' + (res.loss ? 'warn' : 'ok') + '" data-keep="1" title="Remuxed in ' + esc(runtime(res.secs) || res.secs + 's') + ', ' + esc(when(res.finished_at)) + (res.loss ? '\n' + esc(res.loss) : '') + '">' + (res.loss ? '! Done with loss' : '✓ Done') + ' · ' + bytes(res.size_bytes) + '</span>' + log;
   }
   if (res && res.outcome === 'failed') {
     const f = (j && j.failure) || res;
@@ -68,10 +68,12 @@ function actHtml(r) {
   if (active(r)) return '';
   if (!can(r)) return r.iso ? '<button class="btn btn-ghost btn-sm" data-match>Change match</button>' : '';
   const failed = r.result && r.result.outcome === 'failed';
-  const label = failed ? 'Retry' : r.kind === 'iso_only' ? 'Create' : 'Remux';
+  // The new file had loss and the old MKV was kept: this Retry is the say to replace it.
+  const lossy = failed && r.mkv && r.job && r.job.loss && r.job.loss[r.target];
+  const label = lossy ? 'Retry anyway' : failed ? 'Retry' : r.kind === 'iso_only' ? 'Create' : 'Remux';
   const tone = failed || r.needs_remux ? 'btn-primary' : 'btn-ghost';
   if (needsEpisodes(r)) return '<button class="btn btn-ghost btn-sm" data-match>Change match</button><button class="btn btn-sm btn-primary" data-episodes>Confirm episodes</button>';
-  return '<button class="btn btn-ghost btn-sm" data-match>Change match</button><button class="btn btn-sm ' + tone + '" data-remux>' + label + '</button>';
+  return '<button class="btn btn-ghost btn-sm" data-match>Change match</button><button class="btn btn-sm ' + tone + '" data-remux' + (lossy ? ' data-lossy title="' + esc(lossy) + '"' : '') + '>' + label + '</button>';
 }
 
 // Confirm a remux's episodes: the ticks save on its match (with the numbers shown) and requeue.

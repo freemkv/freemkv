@@ -738,6 +738,8 @@ fn job_for(dir: &Path, id: u64) -> Job {
         owned: None,
         retire: false,
         replace: true,
+        loss: Default::default(),
+        accept_loss: false,
         state: JobState::Running,
         queued_at: 0,
         started_at: None,

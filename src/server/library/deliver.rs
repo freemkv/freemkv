@@ -27,6 +27,7 @@ const KEPT_TMP: &str = ".staged.json.tmp";
 // A sidecar is a few hundred bytes; anything far larger is not one.
 const SIDECAR_MAX: u64 = 1 << 20;
 const STEM_MAX: usize = 80;
+const STEM_MAX_BYTES: usize = 200;
 // Two probes of the same bytes agree; this only absorbs a float's JSON round trip.
 const RUNTIME_EPSILON: f64 = 0.001;
 
@@ -252,6 +253,8 @@ struct Sidecar {
     failed_phase: String,
     error: String,
     error_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    loss: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -293,6 +296,8 @@ pub(crate) struct KeptInfo {
     /// The last failure's Display and error code.
     pub error: String,
     pub error_code: Option<u16>,
+    /// What the mux lost ([`crate::lossy`]); `None` for a whole file.
+    pub loss: Option<String>,
     record: Sidecar,
 }
 
@@ -309,6 +314,7 @@ impl KeptInfo {
             attempts: record.attempts,
             error: record.error.clone(),
             error_code: record.error_code,
+            loss: record.loss.clone(),
             record,
         }
     }
@@ -974,6 +980,7 @@ pub(crate) struct Finished<'a> {
     pub expected_secs: Option<f64>,
     pub verified: &'a libfreemkv::MkvProbe,
     pub target_before: TargetStamp,
+    pub loss: Option<String>,
 }
 
 /// Deliver `f.file` to `f.target`. `Ok(replaced)` removes the local file; a storage failure
@@ -1018,7 +1025,7 @@ pub(crate) fn deliver_finished(
 fn kept_paths(stage: &Path, target: &Path) -> (PathBuf, PathBuf) {
     let hash = super::index::path_hash(target);
     let stem = target.file_stem().unwrap_or_default().to_string_lossy();
-    let stem: String = stem
+    let mut stem: String = stem
         .chars()
         .map(|c| {
             if c.is_control() || "/\\:*?\"<>|".contains(c) {
@@ -1029,6 +1036,10 @@ fn kept_paths(stage: &Path, target: &Path) -> (PathBuf, PathBuf) {
         })
         .take(STEM_MAX)
         .collect();
+    // With the hash and `.staged.json.tmp` it must stay a legal name (255 bytes), in any script.
+    while stem.len() > STEM_MAX_BYTES {
+        stem.pop();
+    }
     let name = format!("{stem}.{:012x}", hash >> 16);
     (
         stage.join(format!("{name}{KEPT_MKV}")),
@@ -1116,6 +1127,7 @@ fn record_of(f: &Finished<'_>, want: Expect, phase: &str, cause: &io::Error) -> 
         failed_phase: String::new(),
         error: String::new(),
         error_code: None,
+        loss: f.loss.clone(),
     };
     record.failed(phase, cause);
     record
@@ -1460,6 +1472,12 @@ impl Sink for Capture<'_> {
     }
 }
 
+/// What `outcome` lost of the file for `target`, one line each, or `None` when it is whole.
+pub(crate) fn loss_of(outcome: &libfreemkv::MuxOutcome, target: &Path) -> Option<String> {
+    let lines = crate::lossy::lossy_lines(outcome, &target.display().to_string());
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The job's numbered files in the staging folder, as [`remux_via_stage`] names them.
 pub(crate) fn stage_file(stage: &Path, job_id: u64) -> PathBuf {
     stage.join(format!("{job_id}.mkv"))
@@ -1508,6 +1526,7 @@ pub(crate) fn remux_via_stage(
         expected_secs,
         verified: &report.verified,
         target_before,
+        loss: loss_of(&report.outcome, &request.target),
     };
     report.replaced = deliver_finished(&finished, sink, &Halt::new(), &OsIo, retention_failure)?;
     Ok(report)

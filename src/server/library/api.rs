@@ -256,17 +256,24 @@ pub fn handle(
             let eligible = wanted.len();
             let wanted: std::collections::HashSet<PathBuf> = wanted.into_iter().collect();
             let pick = |r: &super::RowView| r.target.as_ref().is_some_and(|t| wanted.contains(t));
-            let creates = lib
-                .listing(&d)
-                .rows
-                .iter()
-                .any(|r| pick(r) && r.mkv.is_none());
+            let rows = lib.listing(&d).rows;
+            let creates = rows.iter().any(|r| pick(r) && r.mkv.is_none());
             if let Some(why) = lib.queue_block(&d, creates) {
                 err(request, 409, &why);
                 return None;
             }
             match lib.enqueue_checked(&d, pick) {
-                Ok(n) => queued(request, n, eligible),
+                Ok(n) => {
+                    // The Retry of a remux that kept the old MKV because the new one has loss.
+                    if body_flag(&body, "accept_loss") {
+                        let isos = rows
+                            .iter()
+                            .filter(|r| pick(r))
+                            .filter_map(|r| r.iso.clone());
+                        lib.queue.accept_loss(&isos.collect());
+                    }
+                    queued(request, n, eligible)
+                }
                 Err(error) => err(request, 500, &error),
             }
         }
@@ -405,6 +412,12 @@ pub fn handle(
         _ => return Some(request),
     }
     None
+}
+
+// Whether the JSON `body` sets `key` to true.
+fn body_flag(body: &str, key: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .is_ok_and(|v| v.get(key).and_then(|b| b.as_bool()) == Some(true))
 }
 
 // Clear staging deletes only what holds nothing undelivered; staging owns the rule.

@@ -304,14 +304,16 @@ fn a_landing_over_a_folder_is_refused_and_a_gone_target_needs_its_partial() {
     std::fs::create_dir_all(&folder).unwrap();
     sink.expect_landing(&folder, "main", Some(stamp), None);
     sink.event(&Event::Phase { name: "replace" });
-    assert_eq!(sink.landing_refused().as_deref(), Some(folder.as_path()));
+    assert_eq!(sink.refusal(), Some(Refusal::TargetChanged));
     assert!(sink.should_cancel());
 
     let gone = t.path().join("gone.mkv");
     sink.expect_landing(&gone, "main", Some(stamp), None);
     sink.event(&Event::Phase { name: "replace" });
-    assert!(sink.landing_refused().is_none());
-    assert!(sink.landing_unsaved().is_some(), "no partial to record");
+    assert!(
+        matches!(sink.refusal(), Some(Refusal::Unsaved(_))),
+        "no partial to record"
+    );
     assert!(sink.landed_stamp().is_none());
     assert!(sink.should_cancel());
 }
