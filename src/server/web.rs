@@ -150,32 +150,27 @@ const PAGES: &[&str] = &[
     "/system",
 ];
 
-pub fn run(cfg: &Arc<RwLock<Config>>) {
+/// Take the web port; `None`, logged, when that fails: without a UI the daemon is no use, and the
+/// restart policy tries again.
+pub fn bind(cfg: &RwLock<Config>) -> Option<Server> {
     let port = cfg.read().unwrap_or_else(|e| e.into_inner()).port;
     let addr = format!("0.0.0.0:{}", port);
-    let server = match Server::http(&addr) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            // Bind failure is unrecoverable — without a UI we have a dead
-            // daemon. Signal SHUTDOWN so main exits non-zero and the
-            // container restart policy recovers us.
-            crate::server::log::syslog(&format!(
-                "FATAL: web server bind failed on {}: {} — signalling shutdown",
-                addr, e
-            ));
-            tracing::error!(
-                address = %addr,
-                error = %e,
-                "web bind failed; signalling shutdown so the container restart policy recovers us"
-            );
-            crate::server::WEB_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
-            crate::server::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-            return;
+    match Server::http(&addr) {
+        Ok(server) => {
+            crate::server::log::syslog(&format!("Web server listening on {addr}"));
+            tracing::info!(address = %addr, "web server listening");
+            Some(server)
         }
-    };
+        Err(e) => {
+            crate::server::log::syslog(&format!("FATAL: web server bind failed on {addr}: {e}"));
+            tracing::error!(address = %addr, error = %e, "web bind failed");
+            None
+        }
+    }
+}
+
+pub fn run(cfg: &Arc<RwLock<Config>>, server: &Server) {
     let _ = STARTED.set(std::time::Instant::now());
-    crate::server::log::syslog(&format!("Web server listening on {}", addr));
-    tracing::info!(address = %addr, "web server listening");
     serve(cfg, |timeout| server.recv_timeout(timeout));
     tracing::info!("web server stopping");
 }
@@ -2024,7 +2019,7 @@ fn carries_body(request: &tiny_http::Request) -> bool {
 // lifetime, so this is the tighter bound.
 const MAX_SSE_CLIENTS: usize = 8;
 
-static INFLIGHT_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static INFLIGHT_HANDLERS: AtomicUsize = AtomicUsize::new(0);
 // Open /events streams, oldest first, each with a stop flag. A client that
 // vanished can leave its stream blocked, so a new one over the cap evicts the
 // oldest, and every stream ends after SSE_MAX_LIFETIME (the browser reconnects).
@@ -2081,17 +2076,13 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Wait up to `timeout` for every in-flight HTTP handler (a settings save, the
-/// reboot response itself) to finish; whether they all did.
-pub(crate) fn wait_idle(timeout: std::time::Duration) -> bool {
-    wait_for_zero(&INFLIGHT_HANDLERS, timeout)
-}
-
-fn wait_for_zero(counter: &AtomicUsize, timeout: std::time::Duration) -> bool {
+/// Wait up to `timeout` for every request `counter` counts (an HTTP handler, the reboot response
+/// itself included, or a webhook) to finish; whether they all did.
+pub(crate) fn wait_for_zero(counter: &AtomicUsize, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while counter.load(Ordering::SeqCst) != 0 {
         if std::time::Instant::now() >= deadline {
-            tracing::warn!("HTTP handlers still running at shutdown; stopping without them");
+            tracing::warn!("HTTP requests still running at shutdown; stopping without them");
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -3475,12 +3466,15 @@ fn handle_sse(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
 }
 
 /// How long one write to an SSE client may block before the stream is dropped.
-const SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // tiny_http hides the socket: find the connection to `peer` among this process's
 // descriptors and set its write timeout. Unix only; elsewhere TCP's own timers apply.
 #[cfg(unix)]
-fn set_write_timeout_for_peer(peer: std::net::SocketAddr, timeout: std::time::Duration) -> bool {
+pub(crate) fn set_write_timeout_for_peer(
+    peer: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> bool {
     let Ok(dir) = std::fs::read_dir("/dev/fd").or_else(|_| std::fs::read_dir("/proc/self/fd"))
     else {
         return false;
@@ -3554,7 +3548,7 @@ fn socket_peer(fd: i32) -> Option<std::net::SocketAddr> {
 }
 
 #[cfg(not(unix))]
-fn set_write_timeout_for_peer(_: std::net::SocketAddr, _: std::time::Duration) -> bool {
+pub(crate) fn set_write_timeout_for_peer(_: std::net::SocketAddr, _: std::time::Duration) -> bool {
     false
 }
 

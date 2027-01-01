@@ -25,7 +25,7 @@ use crate::server::config::Config;
 /// This is the single source of truth for *where autorip's keydb lives* — both
 /// the key *reads* (the scan/decrypt path) and the keydb *writes* (first-boot
 /// download, daily refresh, the web "Update KEYDB" button) MUST resolve through
-/// here so they agree. See [`save_keydb`] / [`keydb_exists`].
+/// here so they agree. See [`save_keydb`].
 pub fn keydb_path(cfg: &Config) -> PathBuf {
     resolve_keydb(
         cfg.keydb_path.as_deref(),
@@ -71,17 +71,6 @@ fn legacy_home_keydb() -> Option<PathBuf> {
 fn legacy_keydb_under(home: Option<std::ffi::OsString>) -> Option<PathBuf> {
     home.filter(|h| !h.is_empty())
         .map(|home| PathBuf::from(home).join(".config/freemkv/keydb.cfg"))
-}
-
-/// Does autorip's keydb already exist at the service-canonical path?
-///
-/// The startup gate (daemon.rs) MUST use this — not an exe-local default — so the
-/// "already have a keydb, skip download" decision is made against the file the
-/// rip will actually load. Using the same resolver as the reads keeps the gate,
-/// the writes, and the reads on one path. (Bug f750a5e fixed the reads but left
-/// the startup gate and the writes on the exe-local path.)
-pub fn keydb_exists(cfg: &Config) -> bool {
-    keydb_path(cfg).exists()
 }
 
 /// Validate and persist raw keydb bytes to autorip's service-canonical path.

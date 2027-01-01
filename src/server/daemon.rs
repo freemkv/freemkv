@@ -2,7 +2,7 @@
 
 use super::{
     REBOOT, SHUTDOWN, TERMINATE, VERSION_LABEL, config, keysource, log, mover, muxer, observe,
-    ripper, web,
+    ripper, web, webhook,
 };
 
 use std::ffi::OsString;
@@ -38,6 +38,8 @@ const STOP_DEADLINE: Duration = Duration::from_secs(
 const STOP_LOG_GRACE: Duration = Duration::from_secs(3);
 // Cadence of the KEYDB refresh and log prune threads, in one-second SHUTDOWN polls.
 const DAILY: Duration = Duration::from_secs(24 * 3600);
+// Wait after a KEYDB fetch that failed (the network may come up after the server).
+const KEYDB_RETRY: Duration = Duration::from_secs(15 * 60);
 
 /// Run the server shell. `argv` is everything after `freemkv server`.
 ///
@@ -121,9 +123,11 @@ pub fn run(argv: Vec<String>) {
         eprintln!("freemkv server: --bootstrap is Linux-only; running the daemon directly");
     }
 
-    // Panic hook FIRST — before observe::init, so a panic during tracing
-    // setup still hits post-mortem handling. tracing::error! is a no-op
-    // before init, but log::syslog still records, so it's still useful.
+    // Tracing — sets up stderr + autorip.log + autorip.jsonl sinks. Filter
+    // via AUTORIP_LOG_LEVEL (default `autorip=info,libfreemkv=warn`).
+    observe::init();
+
+    // After the sinks are up: until then the default hook prints a panic on stderr.
     std::panic::set_hook(Box::new(|info| {
         let loc = info
             .location()
@@ -144,10 +148,6 @@ pub fn run(argv: Vec<String>) {
         tracing::error!(thread = %thread, location = %loc, message = %msg, "panic");
         log::syslog(&format!("PANIC in thread '{thread}' at {loc}: {msg}"));
     }));
-
-    // Tracing — sets up stderr + autorip.log + autorip.jsonl sinks. Filter
-    // via AUTORIP_LOG_LEVEL (default `autorip=info,libfreemkv=warn`).
-    observe::init();
 
     // Rotate the system log if it has grown large across restarts. Also
     // re-checked on the log-prune tick below, bounding a long-uptime daemon too.
@@ -174,29 +174,12 @@ pub fn run(argv: Vec<String>) {
         log::syslog(&msg);
     }
 
-    // The local KEYDB only matters for the `local` key source. In `online`
-    // mode keys come from the key service and a local keydb would only shadow
-    // it (libfreemkv default-search), so skip the download entirely.
-    let online_keys = keysource::uses_online(&cfg.read().unwrap_or_else(|e| e.into_inner()));
-
-    // Ensure KEYDB exists — download on first boot if URL is configured
-    if online_keys {
-        log::syslog("Online key source — skipping local KEYDB download");
-    } else if keysource::keydb_exists(&cfg.read().unwrap_or_else(|e| e.into_inner())) {
-        log::syslog("KEYDB found");
-    } else {
-        let url = cfg
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .keydb_url
-            .clone();
-        if !url.is_empty() {
-            log::syslog("KEYDB not found, downloading...");
-            // Route through the address guard (validate_fetch_url + pinned
-            // resolver): LAN hosts are fine, unreachable addresses are refused.
-            fetch_keydb(&cfg, &url, true);
-        }
-    }
+    // Before any worker and before staging is touched: a port that is taken usually means
+    // another copy of the server is at work on the same drives and folders.
+    let Some(server) = web::bind(&cfg) else {
+        observe::flush_before_exit();
+        std::process::exit(1);
+    };
 
     // Start mover thread. Joined on shutdown so an in-flight file move
     // isn't truncated into a partial OUTPUT_DIR file.
@@ -221,37 +204,14 @@ pub fn run(argv: Vec<String>) {
     // Start web server thread
     let web_handle = std::thread::spawn({
         let cfg = cfg.clone();
-        move || web::run(&cfg)
+        move || web::run(&cfg, &server)
     });
 
-    // Start KEYDB auto-update thread — single source of truth for periodic
-    // refresh. Pre-0.13 a cron entry also spawned a second binary that raced
-    // this thread for /dev/sg* and port 8080; that path was removed.
+    // The one place that fetches the KEYDB unasked: at start when it is missing or a day old,
+    // then daily.
     let keydb_handle = std::thread::spawn({
-        let cfg2 = cfg.clone();
-        move || {
-            tracing::info!("keydb update thread starting (24h interval)");
-            loop {
-                if crate::server::sleep_unless_shutdown(DAILY) {
-                    break;
-                }
-                // Online key source resolves out-of-band; no local keydb to keep
-                // fresh (and refreshing one would only shadow the service).
-                let (online, url) = {
-                    let c = cfg2.read().unwrap_or_else(|e| e.into_inner());
-                    (keysource::uses_online(&c), c.keydb_url.clone())
-                };
-                if online || url.is_empty() {
-                    continue;
-                }
-                tracing::info!(url_origin = %crate::server::webhook::webhook_url_origin(&url), "keydb: starting daily update");
-                // SSRF-guarded fetch (see keysource::refresh_keydb) — the daily
-                // refresh must not bypass the address allow-list that the
-                // settings save and manual update already enforce.
-                fetch_keydb(&cfg2, &url, false);
-            }
-            tracing::info!("keydb update thread stopping");
-        }
+        let cfg = cfg.clone();
+        move || while !crate::server::sleep_unless_shutdown(keydb_tick(&cfg)) {}
     });
 
     // Log prune thread — replaces the v0.25.5 cron-based cleanup. retention_days
@@ -306,8 +266,8 @@ pub fn run(argv: Vec<String>) {
     if relaunch_requested() {
         relaunch(&relaunch_info);
     }
+    observe::flush_before_exit();
     if crate::server::WEB_FAILED.load(Ordering::Acquire) {
-        observe::flush_before_exit();
         std::process::exit(stop_exit_code());
     }
 }
@@ -348,6 +308,7 @@ fn stop_services(
     }
     progress.start("web");
     progress.start("http handlers");
+    progress.start("webhooks");
     if join_rips(bounds.rips) {
         progress.finish("rip threads");
     } else {
@@ -360,7 +321,13 @@ fn stop_services(
     let web_deadline = Instant::now() + bounds.web;
     done &= progress.finish_if("web", join_bounded(web, "web", bounds.web));
     let left = web_deadline.saturating_duration_since(Instant::now());
-    done &= progress.finish_if("http handlers", web::wait_idle(left));
+    done &= progress.finish_if(
+        "http handlers",
+        web::wait_for_zero(&web::INFLIGHT_HANDLERS, left),
+    );
+    // A rip that ended just now still has its notification to send.
+    let left = web_deadline.saturating_duration_since(Instant::now());
+    done &= progress.finish_if("webhooks", web::wait_for_zero(&webhook::INFLIGHT, left));
     done &= clear_markers(progress);
     if done {
         log::syslog("autorip stopped");
@@ -575,40 +542,33 @@ fn exit_now(code: i32) {
     std::process::exit(code);
 }
 
-// Fetch KEYDB from `url` (`keysource::refresh_keydb`) and log the outcome. `boot` picks the
-// first-boot download's log wording over the daily refresh's.
-fn fetch_keydb(cfg: &std::sync::RwLock<config::Config>, url: &str, boot: bool) {
-    use keysource::KeydbError;
-    let (saved, save_failed, too_large, read_failed, fetch_failed) = if boot {
-        (
-            "KEYDB downloaded",
-            "KEYDB save failed",
-            "KEYDB download failed: response exceeded size limit",
-            "KEYDB download read failed",
-            "KEYDB download failed",
-        )
-    } else {
-        (
-            "KEYDB updated",
-            "KEYDB update failed",
-            "KEYDB daily update: response exceeded size limit",
-            "KEYDB daily update: response read failed",
-            "KEYDB update failed",
-        )
+// Fetch the KEYDB when it is missing or a day old; how long until the next look. Only the local
+// key source reads it. The file's own date counts, so restarts neither skip nor repeat a day.
+fn keydb_tick(cfg: &std::sync::RwLock<config::Config>) -> Duration {
+    let (online, url, path) = {
+        let c = cfg.read().unwrap_or_else(|e| e.into_inner());
+        let online = keysource::uses_online(&c);
+        (online, c.keydb_url.clone(), keysource::keydb_path(&c))
     };
-    match keysource::refresh_keydb(cfg, url, crate::server::web::KEYDB_TRANSFER_BUDGET) {
-        Ok(r) => log::syslog(&format!(
-            "{saved}: {} entries -> {}",
-            r.entries,
-            r.path.display()
-        )),
-        Err(KeydbError::Save(e)) => log::syslog(&format!("{save_failed}: {e}")),
-        Err(KeydbError::TooLarge) => log::syslog(too_large),
-        Err(KeydbError::Read) => log::syslog(read_failed),
-        Err(e) => log::syslog(&format!(
-            "{fetch_failed} for {}: {e}",
-            crate::server::webhook::webhook_url_origin(url)
-        )),
+    if online || url.is_empty() {
+        return DAILY;
+    }
+    let saved = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let age = saved.map_or(DAILY, |at| at.elapsed().unwrap_or_default());
+    if age < DAILY {
+        return DAILY - age;
+    }
+    match keysource::refresh_keydb(cfg, &url, web::KEYDB_TRANSFER_BUDGET) {
+        Ok(r) => {
+            let (entries, path) = (r.entries, r.path.display());
+            log::syslog(&format!("KEYDB updated: {entries} entries -> {path}"));
+            DAILY
+        }
+        Err(e) => {
+            let origin = webhook::webhook_url_origin(&url);
+            log::syslog(&format!("KEYDB update failed for {origin}: {e}"));
+            KEYDB_RETRY
+        }
     }
 }
 
@@ -728,10 +688,9 @@ fn run_bootstrap() {
         eprintln!("bootstrap: symlink {}: {e}", old.display());
     }
 
-    // Snapshot env for the udev-triggered rip-on-insert path. udev-trigger.sh
-    // sources this file, so a raw newline in a value (e.g. a bad TMDB_API_KEY)
-    // could inject a line. Single-quote each value, escaping embedded quotes.
-    if let Err(e) = write_env_snapshot(std::path::Path::new("/etc/autorip.env"), std::env::vars()) {
+    // All udev-trigger.sh reads from here.
+    let port = healthcheck_port(std::env::var("PORT").ok().as_deref());
+    if let Err(e) = std::fs::write("/etc/autorip.env", format!("PORT={port}\n")) {
         eprintln!("bootstrap: write /etc/autorip.env: {e}");
     }
 
@@ -977,62 +936,6 @@ fn link_keydb_dir(target: &std::path::Path, link: &std::path::Path) -> std::io::
     std::os::unix::fs::symlink(target, link)
 }
 
-// Write the udev-trigger env snapshot to `path`, mode 0600 (it carries `TMDB_API_KEY`).
-#[cfg(unix)]
-fn write_env_snapshot(
-    path: &std::path::Path,
-    vars: impl Iterator<Item = (String, String)>,
-) -> std::io::Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .open(path)?;
-    for (k, v) in vars {
-        if matches!(
-            k.as_str(),
-            "TMDB_API_KEY"
-                | "STAGING_DIR"
-                | "OUTPUT_DIR"
-                | "MOVIE_DIR"
-                | "TV_DIR"
-                | "MIN_LENGTH"
-                | "MAIN_FEATURE"
-                | "AUTO_EJECT"
-                | "ON_INSERT"
-                | "ABORT_ON_ERROR"
-                | "AUTORIP_DIR"
-                | "PORT"
-                | "KEYDB_PATH"
-                | "AUTORIP_LOG_LEVEL"
-        ) {
-            writeln!(f, "{k}={}", shell_single_quote(&v))?;
-        }
-    }
-    // `mode` applies only on creation; tighten a pre-existing 0644 file too.
-    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-}
-
-// Wrap a value in single quotes for safe inclusion in a POSIX-shell
-// `KEY=value` line that will be `.`-sourced. Embedded quotes use the
-// standard `'\''` idiom, so the result is always exactly one shell token.
-fn shell_single_quote(v: &str) -> String {
-    let mut out = String::with_capacity(v.len() + 2);
-    out.push('\'');
-    for c in v.chars() {
-        if c == '\'' {
-            out.push_str("'\\''");
-        } else {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    out
-}
-
 /// Strip trailing slashes from a mount path for comparison, preserving a
 /// bare "/". So "/mnt/nfs/" and "/mnt/nfs" compare equal.
 fn normalize_mount_path(s: &str) -> &str {
@@ -1123,10 +1026,12 @@ fn log_prune_tick(cfg: &std::sync::RwLock<crate::server::config::Config>) {
     log::rotate_system_log_if_large();
 }
 
-// Delete `.log` files under `log_dir` older than `retention_days`. Replaces
-// the v0.25.5 cron-based cleanup (no cron daemon needed). Single-shot; the
-// caller drives the daily cadence.
+// Delete `.log` files under `log_dir` older than `retention_days`; 0 keeps them for ever.
+// Single-shot; the caller drives the daily cadence.
 fn prune_old_logs(log_dir: &str, retention_days: u64) {
+    if retention_days == 0 {
+        return;
+    }
     // `retention_days * 86_400` can overflow u64 for an absurd value
     // (silent wraparound in release could delete fresh logs). Guard
     // both the multiply and the subtraction.
@@ -1136,29 +1041,15 @@ fn prune_old_logs(log_dir: &str, retention_days: u64) {
     let Some(cutoff) = cutoff else {
         return;
     };
-    // The tracing daily appender holds `autorip.log.<today>` (UTC) open; if the
-    // daemon logged nothing for > retention_days its mtime can fall before the
-    // cutoff, so never prune the active appender file (see active_log_filenames).
-    let active = active_log_filenames(&crate::server::util::format_date());
     // Recurse so the archive subdir (logs/rips/, where archive_device_log
     // writes per-rip files — the dir that actually grows over time) is
     // pruned too, not just the top-level live logs.
-    let pruned = prune_dir_recursive(std::path::Path::new(log_dir), cutoff, &active);
+    let pruned = prune_dir_recursive(std::path::Path::new(log_dir), cutoff);
     if pruned > 0 {
         log::syslog(&format!(
             "log prune: removed {pruned} files older than {retention_days}d from {log_dir}"
         ));
     }
-}
-
-/// The log filenames the tracing appenders are actively writing to, which
-/// retention must never delete out from under an open FD. The human log rolls
-/// daily as `autorip.log.<UTC-date>`; its bare base is included for the not-yet-
-/// rolled case. (`autorip.jsonl` is non-rolling and already excluded by
-/// `is_prunable_log_name`.) `today` is a parameter (rather than read here via
-/// `format_date()`) so a test can inject a fixed date.
-fn active_log_filenames(today: &str) -> Vec<String> {
-    vec!["autorip.log".to_string(), format!("autorip.log.{today}")]
 }
 
 // Whether a filename is one of the log files retention applies to.
@@ -1172,11 +1063,7 @@ fn is_prunable_log_name(path: &std::path::Path) -> bool {
 // Recursively delete log files under `dir` older than `cutoff` (descends into
 // subdirs, e.g. logs/rips/), returning the count removed. IO errors on
 // entries are swallowed — pruning is best-effort, must never break the daemon.
-fn prune_dir_recursive(
-    dir: &std::path::Path,
-    cutoff: std::time::SystemTime,
-    active: &[String],
-) -> u32 {
+fn prune_dir_recursive(dir: &std::path::Path, cutoff: std::time::SystemTime) -> u32 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
@@ -1185,18 +1072,11 @@ fn prune_dir_recursive(
         let path = entry.path();
         let Ok(ft) = entry.file_type() else { continue };
         if ft.is_dir() {
-            pruned += prune_dir_recursive(&path, cutoff, active);
+            pruned += prune_dir_recursive(&path, cutoff);
             continue;
         }
-        if !is_prunable_log_name(&path) {
-            continue;
-        }
-        // Never delete the file an appender currently holds open.
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| active.iter().any(|a| a == n))
-        {
+        // `autorip.log` is held open (observe.rs, which bounds it by size).
+        if !is_prunable_log_name(&path) || path.ends_with("autorip.log") {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };

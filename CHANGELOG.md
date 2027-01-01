@@ -30,6 +30,9 @@
 - A Retry that is not available stays greyed out, the Debug logging switch shows its new state at once and says when `AUTORIP_LOG_LEVEL` sets the level, and a tab in the background no longer makes the server list the staging folder every five seconds. (server only: its web pages)
 - **A webhook's own `Content-Type` replaces the built-in one** instead of being sent next to it, which some receivers refuse. (server only: webhooks are its)
 - **The server starts and keeps its logs when the log folder is not writable or the disk is full:** it crashed at start before, or never logged again. `autorip.log` now has a size limit (it grows to 256 MB, then starts anew and keeps one older file) in place of one file per day. (server only: its logs)
+- **A second server on the same port stops before it touches anything:** it used to start work on the drives and the staging folder first. (server only: the app has no port)
+- **The server's web page is up at once on a first start:** it waited for the KEYDB download. A download that fails is tried again after 15 minutes instead of a day, and a server restarted every day still refreshes its KEYDB. (server only: the app downloads the KEYDB on request)
+- The notification of a rip that ends as the server stops is still sent, the last log lines are written, and "Keep logs for" set to 0 keeps every log instead of deleting them all. (server only: its stop and its logs)
 
 ## [1.8.15] — 2026-12-30
 

@@ -372,7 +372,7 @@ pub static FIELDS: &[Field] = &[
     field("decrypt_threads", "CPU cores for unlocking", G::Performance, Kind::Number { max: 256 }, N(0),
         "How many CPU cores unlock discs. 0 = all of them."),
     field("log_retention_days", "Keep logs for (days)", G::Performance, Kind::Number { max: MAX_RETENTION_DAYS }, N(30),
-        "Drive logs older than this are deleted."),
+        "Drive logs older than this are deleted. 0 keeps them for ever."),
     field("max_rip_duration_secs", "Rip time limit (seconds)", G::Hidden, Kind::Number { max: MAX_DURATION_SECS }, N(28_800),
         "Longest a rip may run across every pass."),
     field("min_pass_budget_secs", "Minimum pass budget (seconds)", G::Hidden, Kind::Number { max: MAX_DURATION_SECS }, N(5_400),

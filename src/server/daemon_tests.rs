@@ -30,8 +30,8 @@ fn log_prune_tick_rotates_an_oversized_system_log() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-// Log retention has to see ROLLED files: `tracing-appender`'s daily
-// rotation writes `autorip.log.YYYY-MM-DD`, whose `Path::extension()`
+// Log retention has to see ROLLED files: versions before 1.8.16
+// wrote `autorip.log.YYYY-MM-DD`, whose `Path::extension()`
 // is the date, so an `extension() == "log"` check would skip every rolled file.
 
 #[test]
@@ -83,31 +83,6 @@ fn scratch(tag: &str) -> std::path::PathBuf {
 
 #[cfg(unix)]
 #[test]
-fn env_snapshot_is_private_and_failures_surface() {
-    use std::os::unix::fs::PermissionsExt;
-    let d = scratch("env");
-    let f = d.join("autorip.env");
-    std::fs::write(&f, "old").unwrap();
-    std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let vars = vec![
-        ("TMDB_API_KEY".to_string(), "k'ey".to_string()),
-        ("HOME".to_string(), "/nope".to_string()),
-    ];
-    write_env_snapshot(&f, vars.into_iter()).unwrap();
-    assert_eq!(
-        std::fs::metadata(&f).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    assert_eq!(
-        std::fs::read_to_string(&f).unwrap(),
-        "TMDB_API_KEY='k'\\''ey'\n"
-    );
-    assert!(write_env_snapshot(&d.join("missing/x.env"), std::iter::empty()).is_err());
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[cfg(unix)]
-#[test]
 fn keydb_link_never_deletes_a_populated_directory() {
     let d = scratch("link");
     let target = d.join("cfg/freemkv");
@@ -126,18 +101,6 @@ fn keydb_link_never_deletes_a_populated_directory() {
     assert_eq!(std::fs::read_link(&link).unwrap(), target);
     link_keydb_dir(&target, &link).unwrap();
     let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
-fn shell_single_quote_wraps_and_escapes() {
-    assert_eq!(shell_single_quote("plain"), "'plain'");
-    assert_eq!(shell_single_quote("a b"), "'a b'");
-    // Newline stays inside the single quotes — cannot start a new line.
-    assert_eq!(shell_single_quote("a\nb"), "'a\nb'");
-    // Embedded single quote uses the '\'' idiom.
-    assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
-    // Shell metacharacters are inert inside single quotes.
-    assert_eq!(shell_single_quote("$(rm -rf /)"), "'$(rm -rf /)'");
 }
 
 #[test]
@@ -181,27 +144,13 @@ fn prune_recurses_into_subdirs_and_only_touches_old_logs() {
     filetime_set(&old, old_time);
 
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
-    let pruned = prune_dir_recursive(&d, cutoff, &[]);
+    let pruned = prune_dir_recursive(&d, cutoff);
 
     assert_eq!(pruned, 1, "only the old archived log should be pruned");
     assert!(!old.exists(), "old archived log should be gone");
     assert!(keep_nonlog.exists(), "non-.log file must be kept");
     assert!(fresh.exists(), "fresh log must be kept");
     let _ = std::fs::remove_dir_all(&d);
-}
-
-// active_log_filenames must use the caller's injected date, not re-read the
-// clock itself — otherwise two calls straddling UTC midnight could disagree.
-#[test]
-fn active_log_filenames_uses_the_injected_date_not_the_clock() {
-    let names = active_log_filenames("2000-01-01");
-    assert_eq!(
-        names,
-        vec![
-            "autorip.log".to_string(),
-            "autorip.log.2000-01-01".to_string()
-        ]
-    );
 }
 
 // The active tracing appender file must survive a prune even when its mtime
@@ -216,14 +165,7 @@ fn prune_never_deletes_the_active_appender_log() {
     let _ = std::fs::remove_dir_all(&d);
     std::fs::create_dir_all(&d).unwrap();
 
-    // Read the clock exactly once: reusing crate::server::util::format_date() here
-    // and again for active_log_filenames() could straddle a UTC-midnight
-    // rollover and disagree on "today", flaking the assertions below.
-    let today = crate::server::util::format_date();
-
-    // Today's rolled human log — the file the daily appender holds open.
-    let active_name = format!("autorip.log.{today}");
-    let active = d.join(&active_name);
+    let active = d.join("autorip.log");
     std::fs::write(&active, b"x").unwrap();
     // A stale rolled log from a prior day — a legitimate prune target.
     let stale = d.join("autorip.log.1999-01-01");
@@ -235,11 +177,17 @@ fn prune_never_deletes_the_active_appender_log() {
     filetime_set(&stale, old_time);
 
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 86_400);
-    let pruned = prune_dir_recursive(&d, cutoff, &active_log_filenames(&today));
+    let pruned = prune_dir_recursive(&d, cutoff);
 
     assert_eq!(pruned, 1, "only the stale rolled log should be pruned");
     assert!(active.exists(), "the active appender log must be kept");
     assert!(!stale.exists(), "the stale rolled log should be gone");
+
+    // 0 days keeps every log.
+    std::fs::write(&stale, b"x").unwrap();
+    filetime_set(&stale, old_time);
+    prune_old_logs(&d.to_string_lossy(), 0);
+    assert!(stale.exists());
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -1107,6 +1055,9 @@ fn shipped_stop_grace_outlasts_the_stop_deadline() {
 // Rips and services share one budget: time the rips leave goes to the services.
 #[test]
 fn services_get_the_time_the_rips_leave() {
+    if !in_child("services_get_the_time_the_rips_leave") {
+        return;
+    }
     let (release, wait) = std::sync::mpsc::channel::<()>();
     let mover = std::thread::spawn(move || {
         let _ = wait.recv();

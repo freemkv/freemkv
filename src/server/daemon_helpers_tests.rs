@@ -47,47 +47,50 @@ fn keydb_cfg(path: &std::path::Path) -> std::sync::RwLock<config::Config> {
     })
 }
 
-#[test]
-fn fetch_keydb_saves_a_good_download_in_both_wordings() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dest = tmp.path().join("keydb.cfg");
-    let cfg = keydb_cfg(&dest);
-    for boot in [true, false] {
-        let _ = std::fs::remove_file(&dest);
-        let (port, h) = serve(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n\
-              0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n",
-        );
-        fetch_keydb(&cfg, &format!("http://127.0.0.1:{port}/k"), boot);
-        h.join().unwrap();
-        assert!(dest.is_file(), "boot={boot}: keydb not saved");
-    }
+const KEYDB_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n\
+      0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n";
+
+// One tick against a server that answers `reply`; the wait it asks for.
+fn tick(cfg: &std::sync::RwLock<config::Config>, reply: &'static [u8]) -> Duration {
+    let (port, h) = serve(reply);
+    cfg.write().unwrap().keydb_url = format!("http://127.0.0.1:{port}/k");
+    let wait = keydb_tick(cfg);
+    h.join().unwrap();
+    wait
 }
 
+// A first fetch that fails is tried again soon, not a day later; a restart goes by the
+// file's own date, so a server restarted daily still refreshes it.
 #[test]
-fn fetch_keydb_logs_each_failure_without_writing() {
+fn keydb_is_fetched_when_missing_or_a_day_old() {
     let tmp = tempfile::tempdir().unwrap();
     let dest = tmp.path().join("keydb.cfg");
     let cfg = keydb_cfg(&dest);
-    for boot in [true, false] {
-        let (port, h) = serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        fetch_keydb(&cfg, &format!("http://127.0.0.1:{port}/k"), boot);
-        h.join().unwrap();
-        fetch_keydb(&cfg, "ftp://example.com/k", boot);
-    }
+    let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(tick(&cfg, gone), KEYDB_RETRY);
     assert!(!dest.exists());
+    assert_eq!(tick(&cfg, KEYDB_OK), DAILY);
+    assert!(dest.is_file());
+    // An hour old: not fetched (nothing listens any more), due in the day's other 23 hours.
+    let age = |hours: u64| {
+        let file = std::fs::File::options().append(true).open(&dest).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+        file.set_modified(at).unwrap();
+    };
+    age(1);
+    let wait = keydb_tick(&cfg);
+    assert!(
+        wait <= Duration::from_secs(23 * 3600) && wait > KEYDB_RETRY,
+        "{wait:?}"
+    );
+    age(25);
+    assert_eq!(keydb_tick(&cfg), KEYDB_RETRY, "a day old and unreachable");
+    assert_eq!(tick(&cfg, KEYDB_OK), DAILY);
+    cfg.write().unwrap().keydb_url.clear();
+    assert_eq!(keydb_tick(&cfg), DAILY);
     // A save under a regular file cannot create its directory.
-    let blocker = tmp.path().join("file");
-    std::fs::write(&blocker, b"x").unwrap();
-    let cfg = keydb_cfg(&blocker.join("sub").join("keydb.cfg"));
-    for boot in [true, false] {
-        let (port, h) = serve(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n\
-              0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n",
-        );
-        fetch_keydb(&cfg, &format!("http://127.0.0.1:{port}/k"), boot);
-        h.join().unwrap();
-    }
+    let blocked = keydb_cfg(&dest.join("sub").join("keydb.cfg"));
+    assert_eq!(tick(&blocked, KEYDB_OK), KEYDB_RETRY);
 }
 
 #[cfg(unix)]
