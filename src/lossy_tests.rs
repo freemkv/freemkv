@@ -63,6 +63,19 @@ fn excluded_lines_name_the_container_and_each_track() {
     );
 }
 
+// What `mkv://` itself cannot store no other container keeps: no advice to use `mkv://`.
+#[test]
+fn an_mkv_that_leaves_a_track_out_is_not_advised_to_be_an_mkv() {
+    crate::strings::set_locale("en");
+    let odd = audio(0x1100, libfreemkv::Codec::Unknown(0));
+    let lines = excluded_lines(
+        "mkv:///o/x.mkv",
+        &title(vec![video(libfreemkv::Codec::Hevc), odd]),
+    );
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(!lines[0].contains("://"), "{lines:?}");
+}
+
 // J23: "the generic pre-mux fit report leaves out declared-only extension tracks".
 #[test]
 fn j23_a_declared_only_mp2_extension_is_never_in_the_excluded_note() {

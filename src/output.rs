@@ -32,6 +32,11 @@ fn write_quietly(w: &mut impl Write, text: &str, newline: bool) {
     let _ = w.flush();
 }
 
+/// What this binary's `println!` and `print!` write with (`main.rs`).
+pub fn stdout(text: std::fmt::Arguments<'_>, newline: bool) {
+    write_quietly(&mut std::io::stdout().lock(), &text.to_string(), newline);
+}
+
 /// Single filter point for all CLI output.
 ///
 /// Holds the configured verbosity; each `print`/`raw`/`blank` call passes the

@@ -195,22 +195,26 @@ pub fn run(device: Option<&str>, args: &[String]) {
         DriveParse::Unknown(opt) => crate::disc_info::reject_unknown_option(&opt),
     };
 
-    let mut session = match device {
-        Some(p) => freemkv_engine::drive::open(Path::new(p)).unwrap_or_else(|e| {
-            eprintln!(
-                "{}",
-                strings::fmt(
-                    "error.open_failed",
-                    &[("device", p), ("error", &e.to_string())]
-                )
-            );
-            crate::cli_entry::exit(1);
-        }),
-        None => libfreemkv::find_drive().unwrap_or_else(|| {
+    let found = match device {
+        Some(_) => None,
+        None => libfreemkv::find_drive(),
+    };
+    let mut session = found.unwrap_or_else(|| {
+        // The drive named, or one that is there but was not opened: its open says why.
+        let first = || libfreemkv::list_drives().into_iter().next().map(|d| d.path);
+        let Some(path) = device.map(str::to_string).or_else(first) else {
             eprintln!("{}", strings::get("error.no_drive"));
             crate::cli_entry::exit(1);
-        }),
-    };
+        };
+        freemkv_engine::drive::open(Path::new(&path)).unwrap_or_else(|e| {
+            let error = crate::pipe::fmt_err(&e);
+            eprintln!(
+                "{}",
+                strings::fmt("error.open_failed", &[("device", &path), ("error", &error)])
+            );
+            crate::cli_entry::exit(1);
+        })
+    });
 
     share_drive(
         &mut session,

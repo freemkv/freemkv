@@ -224,6 +224,34 @@ fn a_clean_export_says_nothing_about_undelivered_tracks() {
     );
 }
 
+// A run of several titles says in its summary that one lost data, and why the app refused one.
+#[test]
+fn a_title_loop_summary_names_lossy_titles_and_the_refusal() {
+    let (st, tally) = (super::RunState::default(), super::Tally::default());
+    tally.muxed(&st, 0, &clean_outcome(), "/out/a.mkv");
+    tally.muxed(&st, 1, &byte_lossy_outcome(), "/out/b.mkv");
+    tally.refuse(2, "the disc was swapped".into());
+    let failed = fe::RipOutcome::Failed {
+        title_index: 2,
+        code: None,
+        kind: ErrorKind::Other,
+        data: String::new(),
+    };
+    let msg = tally.summary(failed, 3, "/out").unwrap_err();
+    assert!(msg.contains("2 of 3 titles written"), "{msg}");
+    assert!(
+        msg.contains("title 3 failed: the disc was swapped"),
+        "{msg}"
+    );
+    assert!(msg.ends_with("data lost in 1 title, see the log"), "{msg}");
+
+    let tally = super::Tally::default();
+    tally.muxed(&st, 0, &clean_outcome(), "/out/a.mkv");
+    let written = fe::RipOutcome::Ok { titles_written: 1 };
+    let msg = tally.summary(written, 1, "/out").unwrap();
+    assert_eq!(msg, "1 title written to /out");
+}
+
 #[test]
 fn a_stream_conversion_halted_by_cancel_says_so_not_written() {
     let cancelled = libfreemkv::MuxOutcome {
@@ -370,8 +398,20 @@ fn a_lossy_extraction_reports_the_unreadable_span_in_mib() {
     let msg = summarize_extract(&res, std::path::Path::new("/out/Disc"));
     assert_eq!(
         msg,
-        "Decrypted file tree written to /out/Disc — 3 files, 3.0 MiB unreadable"
+        "Decrypted file tree written to /out/Disc — 3 files, 3.0 MiB unreadable or not decrypted, \
+         left blank"
     );
+}
+
+// Units that could not be decrypted leave no unreadable byte, only `complete` false.
+#[test]
+fn an_output_short_without_a_byte_count_is_called_incomplete() {
+    let tree = libfreemkv::ExtractResult {
+        complete: false,
+        ..extract_result(false, 3, 0)
+    };
+    let msg = summarize_extract(&tree, std::path::Path::new("/out/Disc"));
+    assert!(msg.ends_with("3 files, incomplete"), "{msg}");
 }
 
 #[test]

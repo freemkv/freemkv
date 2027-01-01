@@ -216,6 +216,25 @@ fn a_drive_without_its_key_stops_after_the_resolve() {
     assert!(!mkv.exists());
 }
 
+// A named title is checked like every other: a reopen that reads it from other sectors, off a
+// disc with the same keys, writes nothing.
+#[test]
+fn a_named_title_that_moved_between_scans_writes_nothing() {
+    let dir = TempDir::new("pdc-moved");
+    let dest = format!("mkv://{}", dir.path().join("out.mkv").display());
+    let (fx, moved) = (
+        bd_image_sized(&[(Some(K1), 24)], 1),
+        bd_image_sized(&[(Some(K1), 32)], 1),
+    );
+    let opens = Rc::new(Cell::new(0));
+    let open = swapping(fx.img.image.clone(), moved.img.image.clone(), &opens);
+    let (code, text) = with_sources(keyed(), || {
+        with_drive(open, || run_cli(SRC, &dest, &["-t", "1"]))
+    });
+    assert_eq!((code, opens.get()), (1, 2), "{text}");
+    assert_eq!(names(dir.path()), [""; 0], "{text}");
+}
+
 // A reopen that finds another disc refuses the rip's keys for it; one that finds fewer
 // titles refuses the missing one; one whose drive is gone fails the title.
 #[test]

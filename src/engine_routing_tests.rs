@@ -335,7 +335,7 @@ fn every_gui_mux_site_reports_the_streams_it_could_not_deliver() {
     // 1 + 2. The single-file/container conversion (`run_stream`): both the
     //        line it pushes and the summary it returns.
     let stream = slice(
-        "let o = stopped_before_output(run_title(&plan, with, sink))",
+        "let o = run_title(&plan, 0, with, sink)",
         "// Whether a demux rip must give each title its own subdirectory.",
     );
     assert!(
@@ -355,11 +355,11 @@ fn every_gui_mux_site_reports_the_streams_it_could_not_deliver() {
 
     // 3. The ISO/image per-title loop.
     let iso_loop = slice(
-        "        let muxed = stopped_before_output(run_title(&plan, with, sink));",
+        "        match run_title(&plan, idx, with, sink) {",
         "            Err(e) => {",
     );
     assert!(
-        iso_loop.contains("lossy_lines(&o, &target)"),
+        iso_loop.contains("tally.muxed(state, idx, &o, &target)"),
         "the ISO per-title loop must report everything the mux lost"
     );
 
@@ -369,7 +369,7 @@ fn every_gui_mux_site_reports_the_streams_it_could_not_deliver() {
         "            Err(e) => {",
     );
     assert!(
-        disc_loop.contains("lossy_lines(&o, &target)"),
+        disc_loop.contains("tally.muxed(state, idx, &o, &target)"),
         "the live-drive per-title loop must report everything the mux lost"
     );
 }
@@ -1777,6 +1777,17 @@ fn the_gui_raw_disc_to_iso_scan_requests_raw_copy() {
 #[test]
 fn an_iso_copy_takes_the_cli_copy_verdict() {
     assert!(iso_recovery_result(&clean_result(), "/x.iso", None).is_ok());
+    // Nothing unread, yet not whole: said, without the advice to read again.
+    let undecrypted = fe::MultipassResult {
+        complete: false,
+        ..clean_result()
+    };
+    let msg = iso_recovery_result(&undecrypted, "/x.iso", None).expect("kept");
+    let blank = crate::disc_copy_verdict::undecrypted_note(false, 0, 0).expect("said");
+    assert!(
+        msg.contains(&blank) && !msg.contains("--multipass"),
+        "{msg}"
+    );
     let no_data = fe::MultipassResult {
         good_bytes: 0,
         unreadable_bytes: 1_048_576,

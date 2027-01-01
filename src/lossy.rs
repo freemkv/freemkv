@@ -75,14 +75,18 @@ pub fn excluded_lines(dest: &str, title: &libfreemkv::DiscTitle) -> Vec<String> 
     let container = container_name(&url);
     let reasons: Vec<libfreemkv::SkipReason> = report.skipped.iter().map(|&(_, r)| r).collect();
     let count = report.skipped.len().to_string();
-    let header = if report.skipped.len() == 1 {
+    let keep = keep_for(&reasons);
+    let header = if keep == url.scheme() {
+        // No other container keeps them: no advice to use one.
+        undelivered_header(report.skipped.len())
+    } else if report.skipped.len() == 1 {
         crate::strings::fmt_or(
             "mux.excluded_header_one",
             "Note: {count} track can't be stored in {container} and will be left out (use {keep}:// to keep it):",
             &[
                 ("count", count.as_str()),
                 ("container", container),
-                ("keep", keep_for(&reasons)),
+                ("keep", keep),
             ],
         )
     } else {
@@ -92,7 +96,7 @@ pub fn excluded_lines(dest: &str, title: &libfreemkv::DiscTitle) -> Vec<String> 
             &[
                 ("count", count.as_str()),
                 ("container", container),
-                ("keep", keep_for(&reasons)),
+                ("keep", keep),
             ],
         )
     };

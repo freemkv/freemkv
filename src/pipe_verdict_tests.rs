@@ -260,6 +260,7 @@ fn a_lossy_copy_reports_its_loss_and_exits_with_its_own_code() {
             std::path::Path::new("/nonexistent/x.iso"),
             None,
             std::time::Instant::now(),
+            true,
             &quiet,
         )
     });
@@ -268,6 +269,24 @@ fn a_lossy_copy_reports_its_loss_and_exits_with_its_own_code() {
         printed.contains("--multipass"),
         "a damaged copy reports its loss and the retry even under -q: {printed:?}"
     );
+    // Neither a copy of an image or a read test, which has no mapfile to go on from, nor one
+    // that read everything and could not decrypt a part is told to read again.
+    let undecrypted = freemkv_engine::CopyResult {
+        bytes_unreadable: 0,
+        ..lossy
+    };
+    let blank = crate::disc_copy_verdict::undecrypted_note(false, 0, 0).expect("said");
+    for (copy, resumable) in [(&lossy, false), (&undecrypted, true)] {
+        let path = std::path::Path::new("/nonexistent/x.iso");
+        let now = std::time::Instant::now();
+        let (code, printed) = crate::output::capture(|| {
+            super::render_copy(copy, None, path, None, now, resumable, &quiet)
+        });
+        assert_eq!(code, DISC_COPY_DAMAGED_EXIT, "{printed}");
+        assert!(!printed.contains("--multipass"), "{printed:?}");
+        // What is blank is said, also under -q.
+        assert_eq!(printed.contains(&blank), resumable, "{printed:?}");
+    }
 
     let src = include_str!("pipe.rs").replace("\r\n", "\n");
     let start = src
@@ -306,6 +325,7 @@ fn a_kept_key_file_is_reported_before_complete() {
                 std::path::Path::new("/nonexistent/x.iso"),
                 names,
                 std::time::Instant::now(),
+                true,
                 out,
             )
         })

@@ -21,6 +21,44 @@ fn combined_output(out: &std::process::Output) -> String {
     )
 }
 
+// With `stdio://`, stdout is the ripped stream: a message about a wrong flag goes to stderr.
+#[test]
+fn a_wrong_flag_keeps_a_stdio_stream_clean() {
+    let args = ["iso://absent.iso", "stdio://", "--bogus"];
+    let out = freemkv().args(args).output().expect("failed to run");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--bogus"));
+}
+
+// A reader that has gone (`freemkv --help | head -1`) ends the output, not the program.
+#[test]
+fn a_closed_stdout_is_not_a_panic() {
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    drop(reader);
+    let out = freemkv()
+        .arg("--help")
+        .stdout(writer)
+        .output()
+        .expect("ran");
+    assert!(out.status.success(), "{out:?}");
+}
+
+// An argument that is no text is an error that shows it, not a panic.
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+    let arg = std::ffi::OsStr::from_bytes(b"iso://Am\xe9lie.iso");
+    let out = freemkv().arg("info").arg(arg).output().expect("ran");
+    let combined = combined_output(&out);
+    assert_eq!(out.status.code(), Some(1), "{combined}");
+    assert!(
+        combined.contains("lie.iso") && !combined.contains("panicked"),
+        "{combined}"
+    );
+}
+
 // ── No arguments ────────────────────────────────────────────────────────────
 
 // CLI build only: a bare launch of the app build opens the window (see tests/launch.rs).

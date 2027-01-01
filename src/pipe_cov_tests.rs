@@ -293,6 +293,36 @@ fn key_flags_feed_the_drive_handshake_and_the_ssrf_warning() {
     assert!(!text.is_empty(), "a rejected key URL is reported");
 }
 
+// A rip whose every title was skipped wrote nothing, and says so with a failing exit code.
+#[test]
+fn a_rip_that_wrote_no_title_is_no_success() {
+    let code = |titles_written| {
+        let outcome = freemkv_engine::RipOutcome::Ok { titles_written };
+        crate::output::capture(|| titles_exit_code(&outcome, &loud()))
+    };
+    assert_eq!(code(2), (0, String::new()));
+    let (failed, text) = code(0);
+    assert_eq!(failed, 1);
+    assert!(
+        text.contains(&crate::strings::get("gui.result.nothing")),
+        "{text}"
+    );
+}
+
+// What the engine warns of is shown, also under -q; its other lines are not.
+#[test]
+fn the_engines_warnings_reach_the_user() {
+    use freemkv_engine::{Level, Sink as _};
+    let out = Output::new(false, true);
+    let sink = CliTitleSink(&out);
+    let ((), text) = crate::output::capture(|| {
+        sink.log(Level::Info, "pass 1");
+        sink.log(Level::Warn, "the drive stopped answering");
+        sink.log(Level::Error, "title 1 failed");
+    });
+    assert_eq!(text.trim(), "the drive stopped answering");
+}
+
 #[test]
 fn the_title_loop_sink_reports_a_skipped_stub() {
     crate::strings::set_locale("en");
@@ -436,7 +466,7 @@ fn render_copy_grades_a_stop_an_empty_read_and_a_lossy_disc() {
     };
     let now = std::time::Instant::now();
     let grade = |r: &freemkv_engine::CopyResult, disc: Option<&libfreemkv::Disc>| -> i32 {
-        crate::output::capture(|| render_copy(r, disc, iso, None, now, &quiet)).0
+        crate::output::capture(|| render_copy(r, disc, iso, None, now, true, &quiet)).0
     };
     assert_eq!(grade(&copy(true, 1 << 20, 0), None), 1);
     assert_eq!(grade(&copy(false, 0, 1 << 20), None), 1);

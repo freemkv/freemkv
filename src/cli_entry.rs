@@ -981,50 +981,47 @@ fn help_update_keys() {
     println!("{}", crate::strings::get("help.update_keys.flag_url"));
 }
 
-// Resolve where update-keys saves the downloaded keydb: --keydb <path> wins, else the standard
-// search/default location.
-fn update_keys_dest(args: &[String]) -> std::path::PathBuf {
-    let mut keydb: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--keydb" {
-            // Only a real value, never the next flag or URL (as `info --keydb`).
-            if let Some(v) = args
-                .get(i + 1)
-                .filter(|v| !is_flag_token(v) && !is_url_token(v))
-            {
-                keydb = Some(v.clone());
-                i += 1;
+/// End on an argument that is not UTF-8, such as an old file name: no URL can hold it.
+pub(crate) fn refuse_argument(arg: &std::ffi::OsStr) -> ! {
+    crate::strings::init();
+    let url = arg.to_string_lossy().into_owned();
+    let e = libfreemkv::Error::StreamUrlInvalid { url };
+    eprintln!("{}", crate::pipe::render_error(&e));
+    exit(1);
+}
+
+// The `--url` of update-keys and where it saves the keydb: `--keydb <path>`, else the standard
+// search/default location. An argument it does not know is an error: a mistyped `--keydb` would
+// replace the default keydb.
+fn update_keys_args(args: &[String]) -> Result<(Option<&str>, std::path::PathBuf), &str> {
+    let (mut url, mut keydb) = (None, None);
+    let mut it = args.iter().peekable();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--url" | "-u" => url = it.next().map(String::as_str),
+            flag @ ("--keydb" | "--log-level" | "--log-file") => {
+                // Only a real value, never the next flag or URL (as `info --keydb`).
+                let value = it.next_if(|v| !is_flag_token(v) && !is_url_token(v));
+                if flag == "--keydb" {
+                    keydb = value.cloned().or(keydb);
+                }
             }
+            "--quiet" | "-q" | "--verbose" | "-v" => {}
+            unknown => return Err(unknown),
         }
-        i += 1;
     }
-    crate::pipe::resolved_keydb_path(&keydb)
+    Ok((url, crate::pipe::resolved_keydb_path(&keydb)))
 }
 
 fn update_keys(args: &[String]) {
-    let mut url: Option<&str> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--url" | "-u" => {
-                i += 1;
-                url = args.get(i).map(|s| s.as_str());
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let url = match url {
-        Some(u) => u,
-        None => {
+    let (url, dest) = match update_keys_args(args) {
+        Ok((Some(url), dest)) => (url, dest),
+        Ok((None, _)) => {
             eprintln!("{}", crate::strings::get("keys.usage"));
             exit(1);
         }
+        Err(unknown) => crate::disc_info::reject_unknown_option(unknown),
     };
-    // The download lands at the `--keydb` path when given, else the standard
-    // location.
-    let dest = update_keys_dest(args);
     // Fetch keydb bytes via ureq (HTTP+HTTPS) and hand them to the keydb source to
     // verify + atomically save. The CLI supplies its own SSRF-guarded transport
     // (`crate::keydb_fetch::fetch`); the keydb source stays transport-agnostic.

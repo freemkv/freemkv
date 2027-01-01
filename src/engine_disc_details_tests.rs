@@ -110,6 +110,10 @@ fn the_aacs_block_shows_mkb_hash_and_a_non_zero_vid() {
         let line = format!("Bus Encryption Required: {want}");
         assert!(disc_details(&d, "x").contains(&line), "{line}");
     }
+    // A disc whose MKB could not be read has no version to show.
+    d.aacs.as_mut().unwrap().mkb_version = None;
+    let unread = disc_details(&d, "x");
+    assert!(!unread.iter().any(|l| l.starts_with("MKB")), "{unread:?}");
     assert!(
         lines.contains(&"Disc hash: deadbeef".to_string()),
         "{lines:?}"

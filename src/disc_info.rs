@@ -29,9 +29,6 @@ pub(crate) struct InfoFlags {
     pub basic: bool,
     /// Where `-v` looks up the disc's keys and a drive's host certificates, as a rip does.
     pub keys: crate::pipe::KeyConfig,
-    /// The raw `--log-level` value when it failed to parse, so `run` can
-    /// report it instead of the value silently becoming level 1.
-    pub bad_log_level: Option<String>,
 }
 
 /// Outcome of parsing an `info` flag list. `Help` and `Unknown` are returned
@@ -82,11 +79,8 @@ pub(crate) fn parse_info_flags(args: &[String]) -> InfoParse {
                     .get(i + 1)
                     .filter(|v| !crate::cli_entry::is_flag_token(v))
                 {
-                    match v.parse::<u8>() {
-                        Ok(n) if n >= 2 => f.verbose = true,
-                        Ok(_) => {}
-                        Err(_) => f.bad_log_level = Some(v.clone()),
-                    }
+                    // One that is no number was reported when logging started.
+                    f.verbose |= v.parse::<u8>().is_ok_and(|n| n >= 2);
                     i += 1;
                 }
             }
@@ -139,21 +133,10 @@ pub(crate) fn run(device: Option<&str>, args: &[String]) {
         full,
         basic,
         keys,
-        bad_log_level,
     } = *flags;
 
     let out = Output::new(verbose, quiet);
 
-    if let Some(v) = &bad_log_level {
-        out.raw(
-            Normal,
-            &strings::fmt_or(
-                "error.log_level_not_a_number",
-                "--log-level: expected a number 1–4, got '{value}', ignored",
-                &[("value", v)],
-            ),
-        );
-    }
     out.raw(Normal, &format!("freemkv {}", env!("CARGO_PKG_VERSION")));
     out.blank(Normal);
     out.print(Normal, "disc.scanning");
@@ -314,6 +297,8 @@ pub(crate) fn report_session(
 
         if let Some(ref aacs) = disc.aacs {
             emit_aacs_block(out, aacs, status.as_ref());
+        } else if let Some(e) = &disc.aacs_error {
+            out.raw(Normal, &crate::pipe::fmt_err(e));
         }
     }
 
@@ -684,7 +669,9 @@ fn emit_aacs_block(
 ) {
     out.blank(Normal);
     // The crypto block leads with the MKB generation.
-    out.raw(Normal, &format!("MKB v{}", aacs.mkb_version.unwrap_or(0)));
+    if let Some(version) = aacs.mkb_version {
+        out.raw(Normal, &format!("MKB v{version}"));
+    }
     out.raw(Normal, &format!("Disc hash: {}", aacs.disc_hash));
     // Volume ID (from the SCSI AACS handshake). Absent on an ISO scan
     // (no handshake) — the 16 bytes stay zero there, so only show it
@@ -750,8 +737,9 @@ fn lang_name(code: &str) -> String {
     if code.is_empty() {
         return "?".to_string();
     }
-    isolang::Language::from_639_3(code)
-        .or_else(|| isolang::Language::from_639_1(code))
+    // The engine's table knows every form of a code, such as a Blu-ray's `ger` for `deu`.
+    let known = freemkv_engine::canonical_language_code(code);
+    isolang::Language::from_639_3(known.as_deref().unwrap_or(code))
         .map(|l| l.to_name().to_string())
         // An unrecognized code falls back to the raw on-disc bytes; sanitize it,
         // as these come from an untrusted MPLS/IFO language field and could carry

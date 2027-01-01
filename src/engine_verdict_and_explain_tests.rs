@@ -1,36 +1,44 @@
-use super::{explain, recovery_terminal_result};
+use super::{explain, fe, recovery_terminal_result};
 
 // A recovery aborted for loss is an ERROR, never a completed rip, for
 // both output kinds; a halt is an Ok cancel. Mutation caught: returning
 // Ok for aborted_for_loss, or dropping halt-outranks-loss precedence.
 #[test]
-fn a_loss_abort_is_an_error_not_a_completed_rip() {
-    // Halt → Ok cancel, image kept, both output kinds.
-    assert!(matches!(
-        recovery_terminal_result(true, false, true, "d.iso"),
-        Some(Ok(_))
-    ));
-    assert!(matches!(
-        recovery_terminal_result(true, false, false, "d.iso"),
-        Some(Ok(_))
-    ));
-    // Loss abort → Err, both output kinds. This is the exit-0-over-damage bug.
-    assert!(matches!(
-        recovery_terminal_result(false, true, true, "d.iso"),
-        Some(Err(_))
-    ));
-    assert!(matches!(
-        recovery_terminal_result(false, true, false, "d.iso"),
-        Some(Err(_))
-    ));
-    // Neither terminal → proceed to the normal write/mux path.
-    assert!(recovery_terminal_result(false, false, true, "d.iso").is_none());
-    // Halt outranks a coincident loss abort — "you stopped it" wins, and it
-    // is an Ok cancel, not an Err.
-    assert!(matches!(
-        recovery_terminal_result(true, true, false, "d.iso"),
-        Some(Ok(_))
-    ));
+fn a_loss_abort_or_a_dead_drive_is_an_error_not_a_completed_rip() {
+    let ended = |halted, aborted_for_loss, wedged, want_iso| {
+        let result = fe::MultipassResult {
+            unreadable_bytes: 3 << 20,
+            pending_bytes: 0,
+            good_bytes: 1 << 30,
+            main_lost_ms: 0.0,
+            lost_bytes: 3 << 20,
+            severity: fe::DamageSeverity::Serious,
+            passes: 1,
+            aborted_for_loss,
+            halted,
+            wedged,
+            complete: false,
+        };
+        recovery_terminal_result(&result, want_iso, "d.iso")
+    };
+    for want_iso in [true, false] {
+        // Halt → Ok cancel, image kept. It outranks a coincident abort: "you stopped it" wins.
+        for (aborted, wedged) in [(false, false), (true, false), (false, true)] {
+            assert!(matches!(
+                ended(true, aborted, wedged, want_iso),
+                Some(Ok(_))
+            ));
+        }
+        // Loss abort, or a drive that stopped answering → Err that names the loss and the image.
+        for (aborted, wedged) in [(true, false), (false, true)] {
+            let said = ended(false, aborted, wedged, want_iso).expect("terminal");
+            let said = said.expect_err("no completed rip");
+            assert!(said.contains("d.iso") && said.contains("3.0"), "{said}");
+            assert_eq!(said.contains("run again to resume"), wedged, "{said}");
+        }
+        // Neither terminal → proceed to the normal write/mux path.
+        assert!(ended(false, false, false, want_iso).is_none());
+    }
 }
 
 // explain must equal what the CLI renders for the same error.E<code> key

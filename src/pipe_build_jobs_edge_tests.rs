@@ -69,6 +69,36 @@ fn one_disc_title_into_a_directory_is_named_per_title() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+// A name the run makes up never replaces a file that is there: all of the run's files take the
+// first number that is free for every one. The one file the user named is written to as it is.
+#[test]
+fn made_up_names_step_aside_for_files_that_are_there() {
+    let out = Output::new(false, true);
+    let dir = super::tests::temp_path("numbered");
+    std::fs::create_dir_all(&dir).unwrap();
+    for there in ["disc_t2.mkv", "disc_t1 (2).mkv", "sel_t1.mkv", "sel.mkv"] {
+        std::fs::write(dir.join(there), b"an earlier rip").unwrap();
+    }
+    let jobs = |nums: &[usize], into: bool, name: &str| -> Vec<String> {
+        let dest = format!("mkv://{}", dir.join(name).display());
+        let jobs = build_jobs(&None, true, nums, into, &dest, &parse_url(&dest), &out);
+        let urls = jobs.expect("jobs").into_iter().map(|(_, url)| url);
+        urls.map(|url| url.rsplit(['/', '\\']).next().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        jobs(&[1, 2], true, ""),
+        ["disc_t1 (3).mkv", "disc_t2 (3).mkv"]
+    );
+    assert_eq!(jobs(&[3], true, ""), ["disc_t3.mkv"]);
+    assert_eq!(
+        jobs(&[1, 2], false, "sel.mkv"),
+        ["sel_t1 (2).mkv", "sel_t2 (2).mkv"]
+    );
+    assert_eq!(jobs(&[1], false, "sel.mkv"), ["sel.mkv"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // Several titles of an image onto a single-file name: one file per title beside it
 // (`-t 3 -t 4 mkv://d/sel.mkv` -> `d/sel_t3.mkv`, `d/sel_t4.mkv`).
 #[test]
