@@ -169,7 +169,7 @@ fn fmts_gate_decision_honors_capture_without_keys() {
 #[test]
 fn fmts_gate_plan_routes_side_effects() {
     assert_eq!(
-        fmts_gate_plan(FmtsGate::Proceed),
+        fmts_gate_plan(FmtsGate::Proceed, false),
         FmtsGatePlan {
             defer_forensic_mux: false,
             quarantine: false,
@@ -177,7 +177,7 @@ fn fmts_gate_plan_routes_side_effects() {
         "Proceed rips normally — no deferral, no quarantine"
     );
     assert_eq!(
-        fmts_gate_plan(FmtsGate::CaptureOnly),
+        fmts_gate_plan(FmtsGate::CaptureOnly, false),
         FmtsGatePlan {
             defer_forensic_mux: true,
             quarantine: false,
@@ -185,12 +185,16 @@ fn fmts_gate_plan_routes_side_effects() {
         "CaptureOnly must defer the forensic mux (capture ISO now), not quarantine"
     );
     assert_eq!(
-        fmts_gate_plan(FmtsGate::Skip),
+        fmts_gate_plan(FmtsGate::Skip, false),
         FmtsGatePlan {
             defer_forensic_mux: false,
             quarantine: true,
         },
         "Skip must quarantine the staging dir, not set the deferral flag"
+    );
+    assert!(
+        !fmts_gate_plan(FmtsGate::Skip, true).quarantine,
+        "an image captured before stays resumable"
     );
 }
 
@@ -971,6 +975,7 @@ fn key_file_unreadable_renders_clean_the_disc_advice() {
     let s = format_lib_error("Disc scan", &Error::AacsKeyFileUnreadable);
     assert!(s.starts_with("Disc scan failed:"), "msg: {s}");
     assert!(s.to_lowercase().contains("clean the disc"), "msg: {s}");
+    assert!(super::is_key_refusal(&Error::AacsKeyFileUnreadable));
     let s = aacs_failure_message(Some(&Error::AacsKeyFileUnreadable));
     assert!(s.starts_with("Error: E7031 "), "msg: {s}");
     assert!(s.contains("Unit_Key_RO.inf"), "msg: {s}");

@@ -329,6 +329,7 @@ fn is_key_refusal_code(code: u16) -> bool {
             | c::E_WHOLE_DISC_KEY_MISSING
             | c::E_FMTS_KEY_MISSING
             | c::E_AACS_VID_NEEDS_DISC
+            | c::E_AACS_KEY_FILE_UNREADABLE
     ) || is_key_source_failure_code(code)
 }
 
@@ -601,7 +602,8 @@ struct FmtsGatePlan {
     quarantine: bool,
 }
 
-fn fmts_gate_plan(gate: FmtsGate) -> FmtsGatePlan {
+// An image captured before (`has_image`) waits for its keys and stays resumable.
+fn fmts_gate_plan(gate: FmtsGate, has_image: bool) -> FmtsGatePlan {
     match gate {
         FmtsGate::Proceed => FmtsGatePlan {
             defer_forensic_mux: false,
@@ -613,7 +615,7 @@ fn fmts_gate_plan(gate: FmtsGate) -> FmtsGatePlan {
         },
         FmtsGate::Skip => FmtsGatePlan {
             defer_forensic_mux: false,
-            quarantine: true,
+            quarantine: !has_image,
         },
     }
 }
@@ -629,7 +631,7 @@ const KEY_SERVICE_RETRY_ATTEMPTS: u32 = 3;
 const KEY_SERVICE_UNREACHABLE_STATUS: &str = "Key service unreachable — autorip could not \
     connect to the online key service, so it never said anything about this disc. \
     Nothing is known yet about whether this disc has a key. This is usually temporary; \
-    autorip will retry. (no reply received)";
+    press Rip to try again. (no reply received)";
 
 /// `key_status` / `last_error` text for a rate-limited (quota) key service.
 const KEY_SERVICE_QUOTA_STATUS: &str = "Key service busy — the online key service is \
@@ -689,8 +691,8 @@ fn key_service_unexpected_reason(code: u16) -> String {
 fn key_service_server_error_status(code: u16) -> String {
     format!(
         "Key service error — the online key service is reachable but is failing on its own \
-         side, so it never said anything about this disc. This is usually temporary; autorip \
-         will retry. (service replied HTTP {code})"
+         side, so it never said anything about this disc. This is usually temporary; press \
+         Rip to try again. (service replied HTTP {code})"
     )
 }
 
@@ -994,6 +996,15 @@ fn seed_needs_reresolve(
             Some(R::Unauthorized(_) | R::NotAsked | R::NotLicensed | R::Unexpected(_))
         )
 }
+
+// Whether a disc without keys is still copied, to be muxed once it has them. An ISO output is
+// decrypted as it is copied, so it cannot be.
+fn captures_without_keys(cfg: &Config) -> bool {
+    cfg.capture_without_keys && !output_is_iso_image(&cfg.output_format)
+}
+
+const ISO_NEEDS_KEYS: &str = "An ISO output cannot be captured without keys: it is decrypted as \
+    it is copied. Choose MKV or M2TS output to save the disc for later.";
 
 // `last_error` for a keyless disc not ripped with capture-without-keys off.
 // `msg` may already carry the "No keys — " lead; drop it rather than print it twice.
@@ -2202,7 +2213,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
         &disc,
         keyed,
         keys.as_ref().err(),
-        cfg_read.capture_without_keys,
+        captures_without_keys(&cfg_read),
         key_reach,
     );
     let (keys, key_error) = match keys {
@@ -3744,7 +3755,7 @@ fn rip_disc_inner(
             &disc,
             keyed,
             rip_keys.as_ref().err(),
-            cfg_read.capture_without_keys,
+            captures_without_keys(&cfg_read),
             seed_verdict,
         );
         update_state_with(device, |s| s.key_status = status);
@@ -3752,7 +3763,7 @@ fn rip_disc_inner(
     let mut key_verdict: Option<crate::server::keysource::ServiceReachability> = None;
     if should_retry_online_keys(
         crate::server::keysource::uses_online(&cfg_read),
-        cfg_read.capture_without_keys,
+        captures_without_keys(&cfg_read),
         disc.encrypted,
         !keyed,
     ) && let Err(e) = rip_keys
@@ -3806,7 +3817,7 @@ fn rip_disc_inner(
             return;
         }
         let msg = &keyless_msg;
-        if cfg_read.capture_without_keys {
+        if captures_without_keys(&cfg_read) {
             crate::server::log::device_log(
                 device,
                 &format!(
@@ -3814,15 +3825,19 @@ fn rip_disc_inner(
                 ),
             );
         } else {
+            let mut error = keyless_not_ripping_error(msg);
+            let mut advice = "Enable \"capture without keys\" to save an ISO for later.";
+            if cfg_read.capture_without_keys {
+                advice = ISO_NEEDS_KEYS;
+                error = format!("{error} {advice}");
+            }
             crate::server::log::device_log(
                 device,
-                &format!(
-                    "{msg}\nNo keys — not ripping. Enable \"capture without keys\" to save an ISO for later."
-                ),
+                &format!("{msg}\nNo keys — not ripping. {advice}"),
             );
             update_state_with(device, |s| {
                 s.status = "error".to_string();
-                s.last_error = keyless_not_ripping_error(msg);
+                s.last_error = error;
             });
             unregister_halt(device);
             return;
@@ -4101,11 +4116,11 @@ fn rip_disc_inner(
     // them Pending proceeds: its image asks for them once at the mux (KU §5.4).
     if disc.format == libfreemkv::DiscFormat::Fmts && key_scope != libfreemkv::keys::KeyScope::None
     {
-        let gate = fmts_gate_decision(!fmts_missing, cfg_read.capture_without_keys);
+        let gate = fmts_gate_decision(!fmts_missing, captures_without_keys(&cfg_read));
         // Pure side-effect routing (unit-tested via `fmts_gate_plan`): CaptureOnly sets
         // the deferred-mux flag; Skip quarantines the staging dir. Driving both from the
         // plan keeps the gate's behavior mutation-verifiable.
-        let plan = fmts_gate_plan(gate);
+        let plan = fmts_gate_plan(gate, std::path::Path::new(&iso_path_str).exists());
         defer_forensic_mux = plan.defer_forensic_mux;
         match gate {
             FmtsGate::Proceed => {
