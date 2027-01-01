@@ -391,24 +391,45 @@ fn eject_of_a_missing_drive_answers_its_error_and_frees_the_row() {
     remove_row(device);
 }
 
-#[cfg(target_os = "linux")]
+// An accepted loss goes on by itself: an image to the mux worker, a single-pass rip's
+// finished file to the mover. The tile is free at once; with neither, it is refused.
 #[test]
-fn accept_loss_reopens_the_dir_and_hands_it_to_a_worker() {
-    use crate::server::ripper::staging::{DiscState, StagingState};
+fn accept_loss_hands_the_staged_rip_on() {
+    use crate::server::ripper::staging::{self, DiscState, Output, StagingState};
     let tmp = tempfile::tempdir().unwrap();
     let cfg = cfg_in(tmp.path());
     let device = "zzcov2accept";
-    let job = "cov2acceptjob";
-    let dir = tmp.path().join("staging").join(job);
-    std::fs::create_dir_all(&dir).unwrap();
-    ripper::staging::write_state(&dir, &DiscState::new(StagingState::AbortedLoss));
-    std::fs::write(dir.join(ripper::staging::FAILED_MARKER), b"").unwrap();
-    row(device, "error", job);
-    let (code, body) = call(&cfg, "POST", &format!("/api/accept-loss/{device}"), b"");
-    assert_eq!(code, 200, "{body}");
-    assert!(!dir.join(ripper::staging::FAILED_MARKER).exists());
-    assert!(ripper::join_rip_thread(device, Duration::from_secs(60)).is_ok());
-    assert_eq!(status(device), "error", "no such drive to re-mux from");
+    for (job, files, code, state) in [
+        (
+            "image",
+            &["Heat.iso", "Heat.iso.mapfile"][..],
+            200,
+            StagingState::Ripped,
+        ),
+        ("file", &["Heat.mkv"][..], 200, StagingState::Done),
+        ("nothing", &[][..], 500, StagingState::AbortedLoss),
+    ] {
+        let dir = tmp.path().join("staging").join(job);
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in files {
+            std::fs::write(dir.join(file), b"staged").unwrap();
+        }
+        let mut st = DiscState::new(StagingState::AbortedLoss);
+        st.title_confident = true;
+        st.outputs = vec![Output {
+            filename: "Heat.mkv".into(),
+            ..Default::default()
+        }];
+        staging::write_state(&dir, &st);
+        row(device, "error", job);
+        let (got, body) = call(&cfg, "POST", &format!("/api/accept-loss/{device}"), b"");
+        assert_eq!(got, code, "{job}: {body}");
+        let after = staging::read_state(&dir).unwrap();
+        assert_eq!(after.state, state, "{job}");
+        assert_eq!(after.accept_loss, job == "image", "{job}");
+        assert_eq!(after.outputs, st.outputs, "{job}");
+        assert_eq!(status(device), "idle", "{job}");
+    }
     remove_row(device);
 }
 

@@ -1025,15 +1025,48 @@ pub fn mutate_state(
     write_state_unlocked(staging_disc_dir, &st)
 }
 
-/// The one-shot accept-loss REOPEN transition: move a terminal/abort dir back to
-/// the re-muxable `Ripped` hand-off state and clear the failure bookkeeping, so
-/// the operator's "Accept damage" re-muxes the existing ISO instead of being
-/// refused. A dir in any other state is left untouched (so a `Done`/`Completed`
-/// dir is never wrongly reopened). Shared by the web `handle_accept_loss` handler
-/// and its test so the two can't drift.
+/// The operator accepts the loss a job was stopped for, and the job goes on: a staged image
+/// back to the mux worker with the one-shot override armed, the finished file of a
+/// single-pass rip (which has no image) to the mover. Errs, changing nothing, when there is
+/// neither, or when the state cannot be saved.
+pub fn accept_loss(dir: &Path) -> io::Result<()> {
+    if super::resume::find_iso_and_mapfile(dir).is_none() {
+        let finished = read_state(dir).filter(|st| {
+            st.state == StagingState::AbortedLoss
+                && !st.outputs.is_empty()
+                && (st.outputs.iter()).all(|o| fsync_output_file(&dir.join(&o.filename)))
+        });
+        let Some(st) = finished else {
+            return Err(io::Error::other(
+                "neither a disc image nor a finished file is staged; rip the disc again",
+            ));
+        };
+        return mark_handoff(dir, st.title_confident, |_| ());
+    }
+    if read_state(dir).is_some() {
+        mutate_state_if_present(dir, apply_accept_loss_reopen);
+    } else {
+        write_accept_loss_marker(dir);
+    }
+    if !accept_loss_requested(dir) {
+        return Err(io::Error::other(
+            "could not save the accept-damage override (check staging permissions)",
+        ));
+    }
+    let _ = std::fs::remove_file(dir.join(FAILED_MARKER));
+    clear_aborted_loss_marker(dir);
+    clear_restart_count(dir);
+    crate::server::muxer::release_retry_hold(dir);
+    Ok(())
+}
+
+/// A terminal/abort dir back to the re-muxable `Ripped` hand-off state, the one-shot
+/// override armed and the failure bookkeeping cleared. A dir in any other state keeps it
+/// (a `Done`/`Completed` dir is never wrongly reopened).
 pub fn apply_accept_loss_reopen(s: &mut DiscState) {
     if matches!(s.state, StagingState::AbortedLoss | StagingState::Failed) {
         s.state = StagingState::Ripped;
+        s.accept_loss = true;
     }
     s.failure_reason = None;
     s.restart_count = 0;

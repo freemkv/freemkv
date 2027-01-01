@@ -2820,10 +2820,11 @@ fn snapshot_hold(snap: &staging::StagingSnapshot) -> Option<StagingHold> {
 }
 
 // Leave a skipped disc idle (not stuck "scanning") and release its drive session.
-fn stand_down_idle(device: &str, loss_aborted: bool) {
+pub(crate) fn stand_down_idle(device: &str, loss_aborted: bool) {
     update_state_with(device, |s| {
         s.status = "idle".to_string();
         s.disc_present = true;
+        s.last_error.clear();
         s.loss_aborted = loss_aborted;
     });
     drop_session(device);
@@ -5266,6 +5267,26 @@ fn rip_disc_inner(
         crate::server::log::device_log(device, &format!("Mux failed: {reason}"));
     }
 
+    // What the mover files the finished output under: recorded at the hand-off, or with a loss
+    // abort, whose file goes to the mover once the operator accepts the loss.
+    let stamp_handoff = |s: &mut staging::DiscState| {
+        s.title = display_name.clone();
+        s.disc_name = disc_name.clone();
+        s.disc_format = disc_format.clone();
+        s.year = tmdb_year;
+        s.tmdb_id = tmdb_id;
+        s.tmdb_poster = tmdb_poster.clone();
+        s.tmdb_overview = tmdb_overview.clone();
+        s.title_confident = title_confident;
+        s.stamp_resolved(&request.media);
+        s.outputs = vec![staging::Output {
+            filename: filename.clone(),
+            title_index: main_idx,
+            title_identity: Some(selected_identity.clone()),
+            ..Default::default()
+        }];
+    };
+
     // ── Mux-time loss gate (a loss is a loss) ─────────────────────────────
     // Catches mux-time (decrypt/codec) loss the pre-mux gate can't see. Over
     // threshold → RESUMABLE `.aborted-loss`. ISO is exempt; only fires on mux-caused loss.
@@ -5281,33 +5302,22 @@ fn rip_disc_inner(
             demux_lost_secs,
             effective_abort,
         ) {
-            crate::server::log::device_log(
-                device,
-                &format!(
-                    "ABORT: mux-time loss — {:.2}s missing in main movie (decrypt/codec) exceeds threshold ({}s). A loss is a loss.",
-                    total_lost_secs, effective_abort
-                ),
+            let reason = format!(
+                "aborted: {} lost at mux, decrypt/codec ({})",
+                fmt_loss(total_lost_secs * MILLIS_PER_SEC),
+                fmt_threshold(effective_abort)
             );
+            crate::server::log::device_log(device, &format!("{reason}. A loss is a loss."));
+            let staging_path = std::path::Path::new(&staging);
+            staging::mutate_state_if_present(staging_path, &stamp_handoff);
+            record_rip_loss_abort(device, staging_path, &reason);
             update_state_with(device, |s| {
                 s.status = "error".to_string();
                 s.loss_aborted = true;
                 if s.last_error.is_empty() {
-                    s.last_error = format!(
-                        "aborted — {} lost at mux, decrypt/codec ({})",
-                        fmt_loss(total_lost_secs * MILLIS_PER_SEC),
-                        fmt_threshold(effective_abort)
-                    );
+                    s.last_error = reason;
                 }
             });
-            record_rip_loss_abort(
-                device,
-                std::path::Path::new(&staging),
-                &format!(
-                    "aborted: {:.2}s lost at mux, decrypt/codec ({})",
-                    total_lost_secs,
-                    fmt_threshold(effective_abort)
-                ),
-            );
             unregister_halt(device);
             return;
         }
@@ -5340,23 +5350,9 @@ fn rip_disc_inner(
             // crash barrier, so a crash can't leave a dir without a hand-off.
             // Carries mover metadata + season/tmdb_id/disc.
             let staging_disc_path = std::path::Path::new(&staging);
-            let mkv_leaf = filename.clone();
-            if let Err(e) = staging::mark_handoff(staging_disc_path, title_confident, |s| {
-                s.title = display_name.clone();
-                s.disc_name = disc_name.clone();
-                s.disc_format = disc_format.clone();
-                s.year = tmdb_year;
-                s.tmdb_id = tmdb_id;
-                s.tmdb_poster = tmdb_poster.clone();
-                s.tmdb_overview = tmdb_overview.clone();
-                s.stamp_resolved(&request.media);
-                s.outputs = vec![staging::Output {
-                    filename: mkv_leaf,
-                    title_index: main_idx,
-                    title_identity: Some(selected_identity.clone()),
-                    ..Default::default()
-                }];
-            }) {
+            if let Err(e) =
+                staging::mark_handoff(staging_disc_path, title_confident, &stamp_handoff)
+            {
                 // The MKV is staged, but the mover keys off this marker — without
                 // it the file sits forever with no signal. Surface staged-but-unqueued.
                 abort_post_mux_preserving_staging(
