@@ -14,6 +14,7 @@ on:
     paths:
       - 'docker/**'
       - '.github/scripts/server-image.sh'
+      - '.github/scripts/docker-here.sh'
       - '.github/workflows/server-image.yml'
       - 'Cargo.toml'
       - 'Cargo.lock'

@@ -692,6 +692,7 @@ jobs:
   # crash on the way. A debug build, the only one with the FMKV_* hooks. Then it captures
   # every screen and state for the ui-screenshots gallery (ui-gallery).
   gui-gate:
+    name: gui-gate (${{ matrix.os }}, ${{ matrix.runner }}, ${{ matrix.bin }})
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     strategy:
       fail-fast: false
@@ -885,7 +886,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
-          sparse-checkout: src
+          sparse-checkout: |
+            src
+            .github/scripts
       # The same-named branch, so paired changes test together; else dev.
       - name: Check out freemkv-i18n and freemkv-engine
         shell: bash
