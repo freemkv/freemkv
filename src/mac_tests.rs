@@ -798,6 +798,58 @@ fn stop_and_quit_hands_the_stop_to_the_core_source_inspection_only() {
     );
 }
 
+// Source inspection only: each needs a window server.
+#[test]
+fn windows_menus_and_dialogs_follow_the_core_source_inspection_only() {
+    for (method, needle, without) in [
+        (
+            "fn window_will_close(",
+            ".terminate(None)",
+            "Settings would outlive the main window",
+        ),
+        (
+            "fn window_will_close(",
+            "close_tmdb_search()",
+            "the closed search would run on",
+        ),
+        (
+            "fn confirm_quit(",
+            "(\"gui.alert.keep_ripping\", \"\\r\")",
+            "Return would stop the rip",
+        ),
+        (
+            "fn start_tick(",
+            "NSModalPanelRunLoopMode",
+            "a dialog would hold up the core",
+        ),
+        (
+            "fn sync_formats(",
+            "p.titleOfSelectedItem()",
+            "the format shown could be an old one",
+        ),
+        (
+            "fn commit_prefs(",
+            "self.fill_output_list();",
+            "the list would offer the old folder",
+        ),
+        (
+            "fn on_apply_language(",
+            "ShowSettings(form)",
+            "Settings would vanish during a rip",
+        ),
+        (
+            "fn show_in_finder(",
+            "std::thread",
+            "a slow share would freeze the window",
+        ),
+    ] {
+        assert!(
+            fn_body(prod_src(), method).contains(needle),
+            "{method}…): {without}"
+        );
+    }
+}
+
 // STOPGAP, NOT COVERAGE: whether AppKit calls back on ⌘Q needs a live
 // `NSApplication`, which this crate cannot stand up in a unit test.
 // Source inspection only; fails if any of the three delegate pieces is removed.

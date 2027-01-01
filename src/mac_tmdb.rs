@@ -214,6 +214,8 @@ impl SearchWindow {
         );
         page.addSubview(&credit);
         win.setContentView(Some(&page));
+        // `windowWillClose:` ends the search.
+        win.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(c)));
         SearchWindow {
             win,
             field,
