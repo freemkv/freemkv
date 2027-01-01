@@ -28,6 +28,7 @@ fn test_state_json_serialization_round_trip() {
         failure_finalize: false,
         failure_space: false,
         disc_format: "bluray".to_string(),
+        bus_encryption: "Yes".to_string(),
         progress_pct: 42,
         progress_gb: 13.5,
         speed_mbs: 27.3,
@@ -105,6 +106,7 @@ fn test_state_json_serialization_round_trip() {
         "disc_label must not be serialized into the state JSON"
     );
     assert_eq!(v["disc_format"], "bluray");
+    assert_eq!(v["bus_encryption"], "Yes");
     assert_eq!(v["progress_pct"], 42);
     assert!(
         (v["progress_gb"].as_f64().unwrap() - 13.5).abs() < 1e-9,
