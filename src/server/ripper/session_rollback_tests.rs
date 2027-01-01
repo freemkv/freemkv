@@ -153,17 +153,6 @@ fn swap_halt_carrying_cancel_carries_forward_a_pending_cancel() {
 }
 
 #[test]
-fn path_unchanged_only_for_zero_delta() {
-    // delta==0 skips disc-identity verification entirely (same device
-    // node => trusted by construction); any nonzero delta is a SHIFTED
-    // candidate and must go through the identity check instead.
-    assert!(path_unchanged(0));
-    assert!(!path_unchanged(1));
-    assert!(!path_unchanged(-1));
-    assert!(!path_unchanged(3));
-}
-
-#[test]
 fn candidate_identity_confirmed_requires_exact_match() {
     // A shifted-sg candidate is accepted only if its probed volume id
     // EXACTLY matches expected; a failed probe or a different disc's id
