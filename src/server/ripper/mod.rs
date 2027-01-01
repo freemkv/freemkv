@@ -3224,46 +3224,41 @@ fn abort_post_mux_preserving_staging(device: &str, log_line: &str, last_error: &
 
 // Fire the drive-free `rip_complete` webhook: disc read finished, drive free. FIRST of three
 // pipeline hooks (rip → mux → move).
-#[allow(clippy::too_many_arguments)]
-fn fire_rip_complete_webhook(
-    cfg: &Config,
-    device: &str,
-    display_name: &str,
-    disc_format: &str,
-    tmdb_poster: &str,
-    tmdb_year: u16,
-    duration: &str,
-    codecs: &str,
-    iso_path_str: &str,
-) {
-    let (errors, lost_video_secs) = {
+fn fire_rip_complete_webhook(cfg: &Config, device: &str, iso_path_str: &str) {
+    let row = {
         let s = state::STATE.lock().unwrap_or_else(|e| e.into_inner());
-        s.get(device)
-            .map(|rs| (rs.errors, rs.main_lost_ms / MILLIS_PER_SEC))
-            .unwrap_or((0, 0.0))
+        s.get(device).cloned().unwrap_or_default()
     };
-    let size_gb = std::fs::metadata(iso_path_str)
-        .map(|m| m.len() as f64 / BYTES_PER_GIB)
-        .unwrap_or(0.0);
-    crate::server::webhook::send_rich(
-        cfg,
-        crate::server::webhook::WebhookEvent::Rip,
-        &crate::server::webhook::RipEvent {
-            event: "rip_complete",
-            title: display_name,
-            year: tmdb_year,
-            format: disc_format,
-            poster_url: tmdb_poster,
-            duration,
-            codecs,
-            size_gb,
-            speed_mbs: 0.0,
-            elapsed_secs: 0.0,
-            output_path: iso_path_str,
-            errors,
-            lost_video_secs,
+    let event = rip_complete_event(&row, iso_path_str);
+    crate::server::webhook::send_rich(cfg, crate::server::webhook::WebhookEvent::Rip, &event);
+}
+
+// The event in the words of the drive's card, which a correction made during the rip changed.
+fn rip_complete_event<'a>(
+    row: &'a RipState,
+    output_path: &'a str,
+) -> crate::server::webhook::RipEvent<'a> {
+    crate::server::webhook::RipEvent {
+        event: "rip_complete",
+        title: if row.tmdb_title.is_empty() {
+            &row.disc_name
+        } else {
+            &row.tmdb_title
         },
-    );
+        year: row.tmdb_year,
+        format: &row.disc_format,
+        poster_url: &row.tmdb_poster,
+        duration: &row.duration,
+        codecs: &row.codecs,
+        size_gb: std::fs::metadata(output_path)
+            .map(|m| m.len() as f64 / BYTES_PER_GIB)
+            .unwrap_or(0.0),
+        speed_mbs: 0.0,
+        elapsed_secs: 0.0,
+        output_path,
+        errors: row.errors,
+        lost_video_secs: row.main_lost_ms / MILLIS_PER_SEC,
+    }
 }
 
 /// Rip a disc. Reuses the existing drive session from scan_disc.
@@ -4126,7 +4121,7 @@ fn rip_disc_inner(
     // update reuses it instead of recomputing from whole-disc bytes_unreadable
     // (which inflates the card when out-of-title menus are scratched).
     let mut main_lost_ms = 0.0f64;
-    let mut blank_notice = String::new();
+    let mut blank = BlankPacks::default();
 
     // FMTS CaptureOnly deferral: set when the rip's set lacks the forensic keys with
     // capture-without-keys on. Muxing now would emit garbage — defer and preserve the ISO.
@@ -4196,65 +4191,6 @@ fn rip_disc_inner(
         let iso_path = std::path::Path::new(&iso_path_str);
         let bytes_total_disc = (session.drive.read_capacity().unwrap_or(0) as u64) * 2048;
 
-        // Pre-flight: require enough free space for the remaining ISO data and
-        // the planned mux outputs, else a too-small disk ENOSPCs mid-rip.
-        // AUTORIP_SKIP_DISKCHECK=1 bypasses this for diagnostics only.
-        let skip_diskcheck =
-            skip_diskcheck_value(std::env::var("AUTORIP_SKIP_DISKCHECK").ok().as_deref());
-        if bytes_total_disc == 0 && !skip_diskcheck {
-            // read_capacity() returned 0/unknown, so the image size is
-            // uncomputable; tell the operator why the check didn't run.
-            crate::server::log::device_log(
-                device,
-                "disk-space preflight skipped: drive reported unknown capacity (read_capacity=0); \
-                 a too-small staging volume will ENOSPC mid-rip",
-            );
-        }
-        if bytes_total_disc > 0 && !skip_diskcheck {
-            let remaining_iso_bytes = if resume_sweep {
-                resume_remaining_iso_bytes(
-                    std::path::Path::new(&mapfile_path_str),
-                    iso_path,
-                    bytes_total_disc,
-                )
-            } else {
-                None
-            };
-            let title_output_bytes =
-                mux_output_reserve_bytes(&disc.titles, &cfg_read, &request, title.size_bytes);
-            let required = disk_space_required_bytes(
-                bytes_total_disc,
-                title_output_bytes,
-                remaining_iso_bytes,
-            );
-            if let Some(avail) = staging_free_bytes(&staging) {
-                if avail < required {
-                    let msg = disk_space_preflight_message(required, &staging, avail);
-                    crate::server::log::device_log(device, &msg);
-                    update_state_with(device, |s| {
-                        s.status = "error".to_string();
-                        s.last_error = msg.clone();
-                    });
-                    unregister_halt(device);
-                    drop_session(device);
-                    return;
-                }
-            } else {
-                // statvfs failed (missing path / unmounted volume / non-POSIX
-                // fs), so free space can't be computed; tell the operator why
-                // rather than silently skipping. Mirrors the unknown-capacity branch.
-                crate::server::log::device_log(
-                    device,
-                    &format!(
-                        "disk-space preflight skipped: could not read free space at {} \
-                         (path missing or volume not mounted?); a too-small or unmounted \
-                         staging volume will ENOSPC mid-rip",
-                        staging,
-                    ),
-                );
-            }
-        }
-
         // An MKV rip that discards its ISO after the mux sweeps only what the mux reads; an
         // ISO deliverable or a kept ISO sweeps the whole disc.
         let staged = staged_titles(&disc.titles, &cfg_read, &request, main_idx);
@@ -4295,6 +4231,62 @@ fn rip_disc_inner(
                 ),
             );
             bytes_swept_total = bytes_sweep;
+        }
+
+        // Pre-flight: require enough free space for the remaining ISO data and
+        // the planned mux outputs, else a too-small disk ENOSPCs mid-rip.
+        // AUTORIP_SKIP_DISKCHECK=1 bypasses this for diagnostics only.
+        let skip_diskcheck =
+            skip_diskcheck_value(std::env::var("AUTORIP_SKIP_DISKCHECK").ok().as_deref());
+        if bytes_total_disc == 0 && !skip_diskcheck {
+            // read_capacity() returned 0/unknown, so the image size is
+            // uncomputable; tell the operator why the check didn't run.
+            crate::server::log::device_log(
+                device,
+                "disk-space preflight skipped: drive reported unknown capacity (read_capacity=0); \
+                 a too-small staging volume will ENOSPC mid-rip",
+            );
+        }
+        if bytes_total_disc > 0 && !skip_diskcheck {
+            let remaining_iso_bytes = if resume_sweep {
+                resume_remaining_iso_bytes(
+                    std::path::Path::new(&mapfile_path_str),
+                    iso_path,
+                    bytes_total_disc,
+                )
+            } else {
+                None
+            };
+            let title_output_bytes =
+                mux_output_reserve_bytes(&disc.titles, &cfg_read, &request, title.size_bytes);
+            let required =
+                disk_space_required_bytes(bytes_sweep, title_output_bytes, remaining_iso_bytes);
+            if let Some(avail) = staging_free_bytes(&staging) {
+                if avail < required {
+                    let msg = disk_space_preflight_message(required, &staging, avail);
+                    crate::server::log::device_log(device, &msg);
+                    update_state_with(device, |s| {
+                        s.status = "error".to_string();
+                        s.last_error = msg.clone();
+                    });
+                    unregister_halt(device);
+                    drop_session(device);
+                    return;
+                }
+            } else {
+                // statvfs failed (missing path / unmounted volume / non-POSIX
+                // fs), so free space can't be computed; tell the operator why
+                // rather than silently skipping. Mirrors the unknown-capacity branch.
+                crate::server::log::device_log(
+                    device,
+                    &format!(
+                        "disk-space preflight skipped: could not read free space at {} \
+                         (path missing or volume not mounted?); a too-small or unmounted \
+                         staging volume will ENOSPC mid-rip",
+                        staging,
+                    ),
+                );
+            }
         }
 
         // Shared pass context + title reference for progress callbacks.
@@ -4525,12 +4517,11 @@ fn rip_disc_inner(
         if uses_multipass(cfg_read.max_retries) {
             // The engine's one loss verdict.
             main_lost_ms = result.main_lost_ms;
-            let blank = blank_packs(std::path::Path::new(&mapfile_path_str));
+            blank = blank_packs(std::path::Path::new(&mapfile_path_str));
             update_state_with(device, |s| {
                 s.errors = s.errors.saturating_add(blank.sectors);
                 s.notice.clone_from(&blank.notice);
             });
-            blank_notice = blank.notice;
 
             // ISO output is whole-disc and must be byte-complete: the per-title
             // tolerance is ignored (forced to 0). MKV/M2TS use the configured value.
@@ -4548,7 +4539,10 @@ fn rip_disc_inner(
                 );
                 crate::server::log::device_log(
                     device,
-                    &format!("STRATEGY_FAILURE: abort_check FAILED — {reason}. {blank_notice}"),
+                    &format!(
+                        "STRATEGY_FAILURE: abort_check FAILED — {reason}. {}",
+                        blank.notice
+                    ),
                 );
 
                 crate::server::log::device_log(
@@ -4591,7 +4585,7 @@ fn rip_disc_inner(
                     result.complete,
                     main_lost_ms,
                     effective_abort,
-                    &blank_notice,
+                    &blank.notice,
                 ),
             );
         }
@@ -4664,17 +4658,7 @@ fn rip_disc_inner(
             // Rip stage done (ISO delivery — no mux stage follows; the ISO is
             // the deliverable and the mover fires move_complete later). Fire
             // the drive-free hook at the eject decision point.
-            fire_rip_complete_webhook(
-                &cfg_read,
-                device,
-                &display_name,
-                &disc_format,
-                &tmdb_poster,
-                tmdb_year,
-                &duration,
-                &codecs,
-                &iso_path_str,
-            );
+            fire_rip_complete_webhook(&cfg_read, device, &iso_path_str);
             if should_auto_eject(cfg_read.auto_eject, device) {
                 if let Some(h) = device_halt(device) {
                     h.cancel();
@@ -4761,6 +4745,11 @@ fn rip_disc_inner(
                 return;
             }
         };
+        // The names may have taken a while to fetch again.
+        if user_halt.load(Ordering::Relaxed) {
+            crate::server::log::device_log(device, "Rip cancelled — skipping mux.");
+            return;
+        }
         let staging_path = std::path::Path::new(&staging);
         let inline_fallback = inline_mux_delivers(&plan);
         let handed = hand_off_or_keep(device, inline_fallback, || {
@@ -4798,7 +4787,7 @@ fn rip_disc_inner(
                     tmdb_overview: tmdb_overview.clone(),
                     duration: duration.clone(),
                     codecs: codecs.clone(),
-                    notice: blank_notice,
+                    notice: blank.notice,
                     ..Default::default()
                 },
             );
@@ -4806,17 +4795,7 @@ fn rip_disc_inner(
             // Rip stage done: the ISO is staged and the drive is now free.
             // Fire the drive-free hook here, at the eject decision point,
             // BEFORE the separate mux worker later fires mux_complete.
-            fire_rip_complete_webhook(
-                &cfg_read,
-                device,
-                &display_name,
-                &disc_format,
-                &tmdb_poster,
-                tmdb_year,
-                &duration,
-                &codecs,
-                &iso_path_str,
-            );
+            fire_rip_complete_webhook(&cfg_read, device, &iso_path_str);
             if should_auto_eject(cfg_read.auto_eject, device) {
                 // eject_drive handles drain + drop_session + unregister_halt
                 // internally. Cancel the halt first so any in-flight work
@@ -4839,17 +4818,7 @@ fn rip_disc_inner(
         // Rip stage done even on the fallback path: the drive is released here,
         // before the inline mux runs, so fire the drive-free hook now (the
         // inline mux fires mux_complete when the .mkv is written, below).
-        fire_rip_complete_webhook(
-            &cfg_read,
-            device,
-            &display_name,
-            &disc_format,
-            &tmdb_poster,
-            tmdb_year,
-            &duration,
-            &codecs,
-            &iso_path_str,
-        );
+        fire_rip_complete_webhook(&cfg_read, device, &iso_path_str);
         drop(session);
 
         // Capture bytes_unreadable for the mux call site (outside this branch),
@@ -4875,9 +4844,9 @@ fn rip_disc_inner(
                 &mux_state,
             );
         }
-        // Snapshot the damage fields just written to STATE so mux carries them
-        // forward each tick; without it, push_state's Default would zero them.
-        sweep_damage_snapshot = sweep_damage_from_state(device).unwrap_or_default();
+        // The passes' damage, which the row just pushed no longer has in full; the mux
+        // carries it forward each tick.
+        sweep_damage_snapshot = marker_damage.unwrap_or_default();
         MuxSource::StagedImage
     } else {
         MuxSource::Drive(Box::new(session.drive))
@@ -5264,7 +5233,7 @@ fn rip_disc_inner(
         // Only Unreadable counts as "lost" — NonTried/NonTrimmed/NonScraped at
         // the end means the rip was interrupted, not those bytes damaged.
         let bad_bytes = stats.bytes_unreadable;
-        final_errors = (bad_bytes / 2048) as u32;
+        final_errors = ((bad_bytes / 2048) as u32).saturating_add(blank.sectors);
         // Use the in-title-scoped loss already computed by abort_lost_ms() (same
         // gate used above). Whole-disc `bad_bytes / bps` inflates the 'done' card
         // when out-of-title menus/trailers are scratched but the gate accepted it.
@@ -5503,7 +5472,7 @@ fn rip_disc_inner(
             current_batch: final_current_batch,
             preferred_batch: batch,
             output_file: staging.clone(),
-            notice: format!("{blank_notice} {}", mux_outcome.notice)
+            notice: format!("{} {}", blank.notice, mux_outcome.notice)
                 .trim()
                 .to_string(),
             tmdb_title: tmdb_title.clone(),
@@ -5943,6 +5912,7 @@ fn handoff_done_row(device: &str, card: RipState) -> RipState {
 
 // The encrypted packs no key opens, blank in a finished copy. All of its sectors were read, so
 // only the engine's count in the map's header tells of them (it has no public accessor).
+#[derive(Default)]
 struct BlankPacks {
     sectors: u32,
     // For the operator; empty when there are none.
