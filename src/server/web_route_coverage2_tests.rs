@@ -206,17 +206,17 @@ fn serve_admits_caps_and_stops_then_refuses_new_work() {
     serve(&cfg, |_| Err(std::io::Error::other("accept thread gone")));
     assert!(crate::server::WEB_FAILED.load(Ordering::SeqCst));
 
-    // run() binds, sees the shutdown and returns; a taken port fails the bind.
+    // run() sees the shutdown and returns; a taken port fails the bind.
     let free = TcpListener::bind("0.0.0.0:0")
         .unwrap()
         .local_addr()
         .unwrap()
         .port();
     cfg.write().unwrap().port = free;
-    run(&cfg);
+    run(&cfg, &bind(&cfg).expect("a free port"));
     let blocker = TcpListener::bind("0.0.0.0:0").unwrap();
     cfg.write().unwrap().port = blocker.local_addr().unwrap().port();
-    run(&cfg);
+    assert!(bind(&cfg).is_none());
     drop(blocker);
 
     let (code, body) = call(&cfg, "GET", "/events", b"");

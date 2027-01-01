@@ -228,11 +228,52 @@ fn an_untouched_form_keeps_the_masked_values() {
     assert_eq!(c.keydb_path, before.keydb_path);
 }
 
+// An edit inside the dots would be stored as the secret, or dropped while the page said "saved".
+#[test]
+fn a_part_masked_value_is_refused_and_a_pasted_one_trimmed() {
+    let mut c = Config {
+        tmdb_api_key: "old".into(),
+        keydb_url: "https://h.example/tok/keydb".into(),
+        ..Config::default()
+    };
+    for body in [
+        json!({"tmdb_api_key": format!("{SECRET_SENTINEL}x")}),
+        json!({"keydb_url": format!("https://other.example/{SECRET_SENTINEL}")}),
+    ] {
+        let refused = parse_patch(&body, &c).unwrap_err();
+        assert!(refused.contains("enter the whole value"), "{refused}");
+    }
+    let p = parse_patch(&json!({"tmdb_api_key": " new\n"}), &c).unwrap();
+    apply(&mut c, &p);
+    assert_eq!(c.tmdb_api_key, "new");
+}
+
+// A stored value today's rules refuse blocks no other save, until it is put into use.
+#[test]
+fn only_changed_values_are_checked() {
+    let c = Config {
+        output_dir: "relative".into(),
+        output_format: "mkv".into(),
+        network_target: "0.0.0.0:9000".into(),
+        ..Config::default()
+    };
+    let body = json!({"output_dir": "relative", "auto_eject": false});
+    assert!(parse_patch(&body, &c).is_ok());
+    let started = json!({"output_format": "network"});
+    assert!(
+        parse_patch(&started, &c)
+            .unwrap_err()
+            .contains("network_target")
+    );
+}
+
 #[test]
 fn save_time_path_rules_refuse_bad_paths() {
     let c = Config::default();
     for body in [
         json!({"staging_dir": "../../etc"}),
+        json!({"staging_dir": " "}),
+        json!({"output_dir": ""}),
         json!({"output_dir": "relative"}),
         json!({"output_dir": "/a/../b"}),
         json!({"movie_dir": "../escape"}),

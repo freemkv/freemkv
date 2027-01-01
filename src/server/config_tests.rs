@@ -308,6 +308,49 @@ fn corrupt_settings_reverts_to_defaults_without_panicking() {
     std::fs::write(base.settings_file(), r#"{"max_retries": 5, "abort_on_l"#).unwrap();
     let loaded = load_saved(cfg_in(&d));
     assert_eq!(loaded.max_retries, Config::default().max_retries);
+    // The file is kept, the page says so, and a save starts a new one.
+    let kept = d.join("settings.json.unreadable");
+    assert!(
+        std::fs::read_to_string(&kept)
+            .unwrap()
+            .starts_with(r#"{"max_retries": 5"#)
+    );
+    assert!(
+        load_problem(&loaded)
+            .unwrap()
+            .contains("settings.json.unreadable")
+    );
+    save(&loaded).unwrap();
+    assert!(kept.exists());
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// A file that could not be read may be whole: no save replaces it. (A folder in its place
+// fails the read on every system.)
+#[test]
+fn a_settings_file_that_cannot_be_read_is_never_replaced() {
+    let d = scratch("unreadable");
+    let path = cfg_in(&d).settings_file();
+    std::fs::create_dir(&path).unwrap();
+    let loaded = load_saved(cfg_in(&d));
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, r#"{"max_retries": 5}"#).unwrap();
+    assert!(save(&loaded).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        r#"{"max_retries": 5}"#
+    );
+    assert!(load_problem(&loaded).unwrap().contains("cannot be saved"));
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+// Notepad saves UTF-8 with a byte order mark.
+#[test]
+fn a_byte_order_mark_is_no_damage() {
+    let d = scratch("bom");
+    let loaded = load_with(&d, "\u{FEFF}{\"max_retries\": 5}");
+    assert_eq!(loaded.max_retries, 5);
+    assert!(load_problem(&loaded).is_none());
     let _ = std::fs::remove_dir_all(&d);
 }
 

@@ -141,7 +141,7 @@ pub(crate) fn active_urls(entries: &[WebhookEntry], event: WebhookEvent) -> Vec<
 // the event with a warning rather than spawning.
 use std::sync::atomic::{AtomicUsize, Ordering};
 const MAX_INFLIGHT: usize = 8;
-static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 // Attempt to claim one slot of a bounded concurrency counter. Returns `true` and increments
 // `counter` if below `max`, else leaves it untouched and returns `false`.
@@ -246,8 +246,14 @@ fn send(
     body: &str,
     headers: &std::collections::BTreeMap<String, String>,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    let agent = crate::server::web::webhook_agent();
-    let mut request = agent.post(url).header("Content-Type", "application/json");
+    let mut request = crate::server::web::webhook_agent().post(url);
+    // `header` adds; the hook's own type must replace ours, not join it.
+    if !headers
+        .keys()
+        .any(|n| n.eq_ignore_ascii_case("content-type"))
+    {
+        request = request.header("Content-Type", "application/json");
+    }
     for (name, value) in headers {
         request = request.header(name, value);
     }

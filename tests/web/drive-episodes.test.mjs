@@ -69,9 +69,10 @@ async function bannersHtml() {
   const source = await readFile(new URL('../../src/server/web/assets/ripper.js', import.meta.url), 'utf8');
   const ui = await readFile(new URL('../../src/server/web/assets/ui.js', import.meta.url), 'utf8');
   const context = vm.createContext({ escLinks: s => s, lossAborted: () => false });
-  // The real `esc` from ui.js.
+  // The real `esc`, `fmtMs` and `lossText` from ui.js.
   const at = ui.indexOf('export function esc(');
   vm.runInContext(ui.slice(at + 'export '.length, ui.indexOf('\n', at)), context);
+  vm.runInContext(ui.slice(ui.indexOf('export function fmtMs('), ui.indexOf('export function clock(')).replaceAll('export ', ''), context);
   vm.runInContext(source.slice(source.indexOf('function bannersHtml('), source.indexOf('function actionsFor(')), context);
   return context.bannersHtml;
 }
@@ -82,4 +83,13 @@ test('a finished rip shows its notice, escaped', async () => {
   assert.match(html, /Keeps &lt;img src=x onerror=&quot;a\(\)&quot;&gt; &amp; more/);
   assert.ok(!html.includes('<img'), html);
   assert.equal((await bannersHtml())({ status: 'done', notice: '' }), '');
+});
+
+test('a finished rip that lost video says how much, a clean one says nothing', async () => {
+  const banners = await bannersHtml();
+  const html = banners({ status: 'done', errors: 40, total_lost_ms: 2500, main_lost_ms: 500 });
+  assert.match(html, /class="banner warn".*about 2\.50 s of video is lost, 500 ms of it in the main title/);
+  assert.match(banners({ status: 'done', num_bad_ranges: 1 }), /Part of the disc is missing from this rip\./);
+  assert.equal(banners({ status: 'done', errors: 0, total_lost_ms: 0, lost_video_secs: 0, num_bad_ranges: 0 }), '');
+  assert.equal(banners({ status: 'ripping', total_lost_ms: 2500 }), '', 'a running rip has its own figures');
 });

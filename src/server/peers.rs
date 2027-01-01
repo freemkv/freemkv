@@ -16,9 +16,18 @@ fn file(cfg: &Arc<RwLock<Config>>) -> std::path::PathBuf {
     std::path::Path::new(&cfg.read().unwrap_or_else(|e| e.into_inner()).autorip_dir)
         .join("libraries.json")
 }
+// A damaged list is kept beside the file, not replaced, and the connections start over.
 fn read(cfg: &Arc<RwLock<Config>>) -> Result<Vec<Peer>, String> {
-    match std::fs::read(file(cfg)) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+    let path = file(cfg);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).or_else(|e| {
+            let kept = super::library::set_aside(&path).map_err(|e| e.to_string())?;
+            super::log::syslog(&format!(
+                "The list of connected Libraries is damaged ({e}); kept as {}",
+                kept.display()
+            ));
+            Ok(vec![])
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
         Err(e) => Err(e.to_string()),
     }
@@ -110,28 +119,16 @@ fn new_id() -> String {
             .as_nanos()
     )
 }
-fn identity(cfg: &Arc<RwLock<Config>>) -> Result<String, String> {
-    let _guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
-    let path = file(cfg).with_file_name("library-id");
-    match std::fs::read_to_string(&path) {
-        Ok(id) => Ok(id),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let id = new_id();
-            std::fs::write(path, &id).map_err(|e| e.to_string())?;
-            Ok(id)
-        }
-        Err(e) => Err(e.to_string()),
-    }
+// Tells this server from another for as long as it runs. Not stored: a copied /config would make
+// two servers one.
+fn identity(cfg: &Arc<RwLock<Config>>) -> String {
+    use std::hash::{BuildHasher as _, RandomState};
+    static START: std::sync::LazyLock<RandomState> = std::sync::LazyLock::new(RandomState::new);
+    format!("{:x}", START.hash_one(file(cfg)))
 }
 fn save(cfg: &Arc<RwLock<Config>>, peers: &[Peer]) -> Result<(), String> {
-    let path = file(cfg);
-    let tmp = path.with_extension("tmp");
-    std::fs::write(
-        &tmp,
-        serde_json::to_vec_pretty(peers).map_err(|e| e.to_string())?,
-    )
-    .map_err(|e| e.to_string())?;
-    std::fs::rename(tmp, path).map_err(|e| e.to_string())
+    let list = serde_json::to_vec_pretty(peers).map_err(|e| e.to_string())?;
+    super::ripper::staging::write_marker_durable(&file(cfg), &list).map_err(|e| e.to_string())
 }
 fn connect(cfg: &Arc<RwLock<Config>>, body: &str) -> Result<Option<String>, String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "Invalid JSON")?;
@@ -148,7 +145,7 @@ fn connect(cfg: &Arc<RwLock<Config>>, body: &str) -> Result<Option<String>, Stri
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&url)
         .trim();
-    if name.len() > 100 {
+    if name.chars().count() > 100 {
         return Err("Library name must be at most 100 characters".into());
     }
     let return_url = v["return_url"]
@@ -156,7 +153,7 @@ fn connect(cfg: &Arc<RwLock<Config>>, body: &str) -> Result<Option<String>, Stri
         .filter(|s| !s.trim().is_empty())
         .map(origin)
         .transpose()?;
-    let local_id = identity(cfg)?;
+    let local_id = identity(cfg);
     // No lock across network I/O: simultaneous connects and self-detection must not deadlock.
     let agent = agent();
     let mut response = agent
@@ -228,10 +225,7 @@ pub fn handle(request: Request, cfg: &Arc<RwLock<Config>>) {
         return;
     }
     if url == "/api/peers/identity" && *request.method() == Method::Get {
-        return match identity(cfg) {
-            Ok(id) => reply(request, 200, serde_json::json!({"id": id})),
-            Err(e) => reply(request, 500, serde_json::json!({"error": e})),
-        };
+        return reply(request, 200, serde_json::json!({"id": identity(cfg)}));
     }
     if url == "/api/peers" && *request.method() == Method::Post {
         let Ok((request, body)) = web::read_json_body(request) else {
@@ -288,19 +282,26 @@ pub fn handle(request: Request, cfg: &Arc<RwLock<Config>>) {
     } else {
         (request, String::new())
     };
+    // Stop can spend 60 seconds draining a worker before replying; a title list or a TMDB search
+    // outlasts the connection checks' own 5.
+    let limit = std::time::Duration::from_secs(if is_post { 65 } else { 30 });
     let agent = agent();
     let destination = format!("{}{target}", peer.url);
     let response = if is_post {
         agent
             .post(destination)
-            // Stop can spend 60 seconds draining a worker before replying.
             .config()
-            .timeout_global(Some(std::time::Duration::from_secs(65)))
+            .timeout_global(Some(limit))
             .build()
             .content_type("application/json")
             .send(body.as_bytes())
     } else {
-        agent.get(destination).call()
+        agent
+            .get(destination)
+            .config()
+            .timeout_global(Some(limit))
+            .build()
+            .call()
     };
     match response {
         Ok(mut response) => {
@@ -381,11 +382,18 @@ fn relay_events(request: Request, origin: &str) {
         .with_header(tiny_http::Header::from_bytes("Content-Type", "text/event-stream").unwrap())
         .with_header(tiny_http::Header::from_bytes("Cache-Control", "no-cache").unwrap())
         .with_header(tiny_http::Header::from_bytes("X-Accel-Buffering", "no").unwrap());
+    if let Some(peer) = request.remote_addr().copied() {
+        web::set_write_timeout_for_peer(peer, web::SSE_WRITE_TIMEOUT);
+    }
     let mut downstream = request.upgrade("sse", response);
     let mut reader = upstream.body_mut().as_reader();
     let mut buf = [0; 8192];
     while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 || downstream.write_all(&buf[..n]).is_err() || downstream.flush().is_err() {
+        if n == 0
+            || super::stopping()
+            || downstream.write_all(&buf[..n]).is_err()
+            || downstream.flush().is_err()
+        {
             break;
         }
     }

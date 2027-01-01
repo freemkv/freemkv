@@ -27,6 +27,8 @@ export async function openConsole() {
   let seen = 0;
   let queued = 0;
   let queue = null;
+  let off = () => {}, closed = false;
+  t.onClose(() => { closed = true; off(); });
   const show = (running) => {
     t.status(statusHtml(running, queued), running ? running.pct : 0);
     if (running) {
@@ -52,7 +54,8 @@ export async function openConsole() {
   } catch (e) {
     t.idle('could not load the console: ' + e.message);
   }
-  const off = subscribe('library', (f) => {
+  if (closed) return;
+  off = subscribe('library', (f) => {
     queued = f.queued;
     queue = { paused: f.paused, queued: f.queued };
     const lines = (f.lines || []).filter(l => l.seq > seen);
@@ -71,44 +74,45 @@ export async function openConsole() {
     }
     show(f.running);
   });
-  t.onClose(off);
 }
 
 /** A title's last remux transcript; live when that title is running now. */
 export async function openTitleLog(title) {
   const t = terminal({ title: 'freemkv — ' + title + ' (log)' });
+  const url = '/api/library/log?title=' + encodeURIComponent(title);
+  let off = () => {}, closed = false, loading = false, again = false, live = false;
+  t.onClose(() => { closed = true; off(); });
+  // Only new lines are added, so a reader who scrolled up stays there.
+  const load = async () => {
+    const { lines } = await api('GET', url);
+    const had = t.lines(), last = had[had.length - 1];
+    const at = last ? lines.findLastIndex(l => l.ts === last.ts && l.text === last.text) : -1;
+    if (at < 0) t.clear();
+    t.append(lines.slice(at + 1));
+    t.idle(t.lines().length ? null : 'No remux log for this title yet.');
+  };
+  // At most once a second; a request in between is met at the end of that second.
+  const reload = async () => {
+    if (loading) { again = true; return; }
+    loading = true;
+    await load().catch(() => { /* keep what is shown */ });
+    setTimeout(() => { loading = false; if (again && !closed) { again = false; reload(); } }, 1000);
+  };
   try {
-    const c = await api('GET', '/api/library/log?title=' + encodeURIComponent(title));
-    t.append(c.lines);
-    if (!c.lines.length) t.idle('No remux log for this title yet.');
-    t.setInfo('<a href="/api/library/log?raw=1&title=' + encodeURIComponent(title) + '" target="_blank" style="color:inherit">raw log</a>');
+    await load();
+    t.setInfo('<a href="' + url + '&raw=1" target="_blank" style="color:inherit">raw log</a>');
     t.scrollEnd();
   } catch (e) {
     toast('Could not load the log: ' + e.message, 'bad');
     t.idle('could not load the log');
     return;
   }
-  let reloading = false;
-  const reload = async () => {
-    if (reloading) return;
-    reloading = true;
-    try {
-      const c = await api('GET', '/api/library/log?title=' + encodeURIComponent(title));
-      t.clear();
-      t.append(c.lines);
-    } catch (e) { /* keep what is shown */ }
-    setTimeout(() => { reloading = false; }, 1000);
-  };
-  const off = subscribe('library', (f) => {
-    const r = f.running;
-    if (r && r.title === title) {
-      if ((f.lines || []).some(l => l.job === r.job_id)) reload();
-      t.status(statusHtml(r, 0), r.pct);
-      t.progress(r.line, r.pct);
-    } else {
-      t.status(null);
-      t.progress(null);
-    }
+  if (closed) return;
+  off = subscribe('library', (f) => {
+    const r = f.running && f.running.title === title ? f.running : null;
+    if (r ? (f.lines || []).some(l => l.job === r.job_id) : live) reload();
+    live = !!r;
+    t.status(statusHtml(r, 0), r && r.pct);
+    t.progress(r && r.line, r && r.pct);
   });
-  t.onClose(off);
 }

@@ -26,6 +26,11 @@ function bannerOne(message, path, since, hint, waits, slow) {
 /** The hold's role while the queue file could not be read: a file, and nothing waits on it. */
 export const QUEUE_FILE_ROLE = 'queue file';
 
+/** Shown with the last listing while refreshing it fails; '' when it is current. */
+export function offlineBanner(err) {
+  return err ? '<div class="banner bad" role="alert">⚠ <span>This is the last known state: ' + esc(err.message) + '. Trying again…</span></div>' : '';
+}
+
 /** One banner per failed folder, then one per folder still being checked, or the queue's hold
     when a preflight found the problem before the next check did; '' when every folder answers.
     A queue file that cannot be read is its own hold: its banner comes first, beside any folder's,

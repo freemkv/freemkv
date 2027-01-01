@@ -151,3 +151,16 @@ test('a folder going bad or coming back reaches the page without a refetch', asy
   h.sources[0].send('library', { ...frame(0), hold: null, folders: [] });
   assert.equal(shown.hold, null, 'a cleared hold clears');
 });
+
+test('a lost stream tells a page with old data that the server is gone', async () => {
+  const h = await harness();
+  let error;
+  h.lib.watch((d, err, liveOnly) => { if (!liveOnly) error = err; });
+  h.requests[0].resolve(listing(1));
+  await h.flush();
+  h.sources[0].onerror();
+  await h.advance(1500);
+  h.requests[1].reject(new Error('gone'));
+  await h.flush();
+  assert.equal(error.message, 'gone');
+});

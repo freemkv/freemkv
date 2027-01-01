@@ -52,7 +52,8 @@ export function libraryConnection(peer, changed) {
       pending.delete(path); notify();
     }
   }
-  const details = () => failedSince == null
+  // The server lists the staging folder for these: not for a tab nobody looks at.
+  const details = () => failedSince == null && !globalThis.document?.hidden
     ? Promise.all([load('/api/system', 'sys'), load('/api/review', 'reviews')]) : Promise.resolve();
   const tick = () => {
     if (peer.id || Date.now() - lastState >= 3000) load('/api/state', 'snapshot');

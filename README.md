@@ -95,6 +95,9 @@ Set the host output and staging paths, retain `/config` across upgrades, then
 open `http://localhost:8080`. Configure ripping, keys and library destinations
 in the web UI. Existing autorip configuration directories remain supported.
 
+The files it makes belong to root unless `PUID` and `PGID` name a user and group;
+`UMASK` sets their permissions. The Compose example shows all three.
+
 A source build enables the server with `--features server`; launch it with
 `freemkv server`. The `gui` feature enables the desktop shell. With neither
 feature, the binary provides the CLI only.

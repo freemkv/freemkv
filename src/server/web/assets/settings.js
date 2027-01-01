@@ -85,6 +85,7 @@ async function mount(view, ctx) {
     }
     // The user navigated away while this loaded: the view is someone else's now.
     if ((ctx && ctx.stale()) || !$('#body', view)) return;
+    const problem = values.load_problem ? '<div class="banner bad" role="alert">⚠ <span>' + esc(values.load_problem) + '</span></div>' : '';
     const groups = schema.groups.filter(g => schema.fields.some(f => f.group === g.id));
     const html = groups.map(g => {
       const fields = schema.fields.filter(f => f.group === g.id);
@@ -94,7 +95,7 @@ async function mount(view, ctx) {
       }
       return '<section class="card" id="' + g.id + '"><h2>' + esc(g.title) + '</h2>' + inner + '</section>';
     }).join('');
-    $('#body', view).outerHTML = '<div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections">'
+    $('#body', view).outerHTML = problem + '<div class="settings-layout"><nav class="settings-nav" aria-label="Settings sections">'
       + groups.map(g => '<a href="#' + g.id + '">' + esc(g.title) + '</a>').join('') + '</nav>'
       + '<form id="form" class="stack" novalidate>' + html
       + '<div class="savebar"><button type="submit" class="btn btn-primary" id="save">Save changes</button><button type="button" class="btn btn-ghost" id="revert">Discard</button><span class="msg" id="msg">No changes</span></div></form></div>';
@@ -153,7 +154,7 @@ async function mount(view, ctx) {
       }, 'Connect');
     });
     const form = $('#form', view);
-    const initial = JSON.stringify(collect());
+    const initial = collect();
 
     function current(key) {
       const on = form.querySelector('input[data-key="' + key + '"]:checked');
@@ -187,7 +188,15 @@ async function mount(view, ctx) {
       }
       return out;
     }
-    const dirty = () => JSON.stringify(collect()) !== initial;
+    // Only what was changed here is saved, so a change made elsewhere since is kept. A field
+    // shown for one choice goes with that choice.
+    const changes = () => {
+      const all = collect(), out = {};
+      for (const k in all) if (JSON.stringify(all[k]) !== JSON.stringify(initial[k])) out[k] = all[k];
+      for (const f of schema.fields) if (f.show_if && f.key in out) out[f.show_if.key] = all[f.show_if.key];
+      return out;
+    };
+    const dirty = () => Object.keys(changes()).length > 0;
     function paintDirty() {
       const d = dirty();
       const msg = $('#msg', form);
@@ -247,14 +256,15 @@ async function mount(view, ctx) {
       e.preventDefault();
       const btn = $('#save', form);
       const msg = $('#msg', form);
-      const body = collect();
+      const body = changes();
       let lastError = '';
       const r = await act(btn, () => api('POST', '/api/settings', body).catch(err => { lastError = err.message; throw err; }), 'Save');
       if (r) {
+        toast('Settings saved', 'ok');
+        if (ctx.stale()) return;
         const y = window.scrollY;
         await mount(view, ctx);
         window.scrollTo(0, y);
-        toast('Settings saved', 'ok');
       } else {
         msg.classList.add('bad');
         msg.textContent = 'Not saved: ' + (lastError || 'the server refused it');

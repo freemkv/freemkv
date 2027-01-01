@@ -5,7 +5,7 @@
 // Every device action goes through `api()` via `driveAction`, which reports
 // a refusal (a 409 while a worker unwinds) instead of reading it as success.
 
-import { esc, escLinks, $, put, fill, api, act, toast, twoStep, terminal, modal, bytes, plural, ICON } from './ui.js';
+import { esc, escLinks, $, put, fill, api, act, toast, twoStep, terminal, modal, bytes, plural, fmtMs, lossText, ICON } from './ui.js';
 import { subscribe } from './bus.js';
 import { connections, subscribeConnections, driveState, busyDriveCount } from './connection.js';
 import { openTitlesDialog, driveTitles } from './titles.js';
@@ -25,15 +25,6 @@ function fmtSpeed(mbs) {
 }
 function fmtBytes(b) {
   return b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : b >= 1024 ? (b / 1024).toFixed(1) + ' KB' : b + ' B';
-}
-function fmtMs(ms) {
-  if (ms == null || !isFinite(ms)) return '';
-  if (ms < 1) return '<1 ms';
-  if (ms < 1000) return ms.toFixed(0) + ' ms';
-  const t = ms / 1000;
-  if (t < 60) return t.toFixed(2) + ' s';
-  const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = Math.floor(t % 60);
-  return h ? h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0') : m + ':' + String(s).padStart(2, '0');
 }
 function fmtElapsed(s) {
   if (!s || s < 0) return '';
@@ -58,7 +49,7 @@ function stateLabel(s) {
   if (s.status === 'scanning') return 'Scanning';
   if (s.status === 'detecting') return 'Detecting';
   if (s.status === 'error') return 'Error';
-  if (s.status === 'done') return 'Done';
+  if (s.status === 'done') return lossText(s) ? 'Done · with damage' : 'Done';
   if (s.status === 'moving') return 'Finishing up';
   if (!discIn(s)) return 'No disc';
   if (!(s.tmdb_title || s.disc_name)) return 'Disc inserted';
@@ -67,7 +58,7 @@ function stateLabel(s) {
 function dotClass(s) {
   if (ACTIVE.includes(s.status)) return 'dot-teal';
   if (s.status === 'error') return 'dot-bad';
-  if (s.status === 'done') return 'dot-ok';
+  if (s.status === 'done') return lossText(s) ? 'dot-warn' : 'dot-ok';
   return discIn(s) ? 'dot-warn' : 'dot-idle';
 }
 
@@ -179,6 +170,8 @@ function bannersHtml(s) {
   if (s.last_error && (s.errors > 0 || s.status === 'error' || lossAborted(s))) {
     h += '<div class="banner bad">⚠ <span>' + escLinks(s.last_error) + '</span></div>';
   }
+  const loss = s.status === 'done' && lossText(s);
+  if (loss) h += '<div class="banner warn">⚠ <span>' + esc(loss) + '</span></div>';
   if (s.notice) h += '<div class="banner warn">ⓘ <span>' + esc(s.notice) + '</span></div>';
   // An episode set the disc does not prove: the operator confirms it before the rip runs.
   if (s.confirm && s.job_id && !ACTIVE.includes(s.status)) {
@@ -191,7 +184,16 @@ function bannersHtml(s) {
   return h;
 }
 
-/* [label, endpoint, kind, confirm?] per state: exactly the choices autorip offered. */
+/* Whether the disc's last rip is finished but not in the library yet: ripping again deletes it. */
+function undelivered(s, library) {
+  const { reviews = [], snapshot = {} } = library || {}, job = s.job_id;
+  return !!job && (reviews.some(r => r.dir === job)
+    || [snapshot._mux_dir, ...(snapshot._mux_queue_dirs || [])].some(d => d && d.split(/[\\/]/).pop() === job)
+    || (snapshot._move_queue || []).includes(job.replaceAll('_', ' ') + ' (moving)'));
+}
+
+/* [label, endpoint, kind, confirm?] per state: exactly the choices autorip offered.
+   `confirm` is true, or the question the second click answers. */
 function actionsFor(dev, s) {
   const active = ACTIVE.includes(s.status);
   const scanned = !!(s.tmdb_title || s.disc_name);
@@ -208,7 +210,7 @@ function actionsFor(dev, s) {
     else if (s.resumable) {
       a.push([s.resumable === 'remux' ? 'Resume (re-mux)' : 'Resume', '/api/rip/' + dev + '?resume=yes', 'primary']);
       a.push(['Start over', '/api/rip/' + dev + '?resume=no', 'ghost', true]);
-    } else a.push(['Rip', '/api/rip/' + dev + '?resume=no', 'primary']);
+    } else a.push(['Rip', '/api/rip/' + dev + '?resume=no', 'primary', s._undelivered && 'Delete the finished rip?']);
   } else if (discIn(s)) {
     a.push(['Scan', '/api/scan/' + dev, 'primary']);
   }
@@ -230,7 +232,7 @@ async function driveAction(btn, dev, label, url) {
 
 function actionsHtml(dev, s) {
   const btns = actionsFor(dev, s).map(([label, url, kind, two]) =>
-    '<button class="btn btn-' + kind + ' btn-sm" data-url="' + esc(url) + '" data-label="' + esc(label) + '"' + (two ? ' data-two' : '') + '>' + esc(label) + '</button>').join('');
+    '<button class="btn btn-' + kind + ' btn-sm" data-url="' + esc(url) + '" data-label="' + esc(label) + '"' + (two ? ' data-two="' + esc(two === true ? 'Confirm' : two) + '"' : '') + '>' + esc(label) + '</button>').join('');
   const edit = s.job_id && ['idle', 'ripping', 'error'].includes(s.status) && (s.tmdb_title || s.disc_name) ? '<button class="btn btn-ghost btn-sm" data-title>Change title</button>' : '';
   // Titles can be chosen any time before the rip starts.
   const titles = s.job_id && ['idle', 'error'].includes(s.status) && (s.tmdb_title || s.disc_name) && !lossAborted(s) ? '<button class="btn btn-ghost btn-sm" data-titles>Titles…</button>' : '';
@@ -309,7 +311,7 @@ function errorRows(list, kind) {
     + list.map(e => '<div class="pipe-row pipe-err"><span class="dot ' + (e.stopped ? 'dot-warn' : 'dot-bad') + '"></span><div class="grow"><div class="name mono">' + esc(e.path) + '</div>'
       + '<div class="sub">' + esc(e.reason || '') + '</div>' + (e.hint ? '<div class="sub">' + esc(e.hint) + '</div>' : '') + '</div>'
       + (kind === 'move' ? '<span class="sub">' + (e.worker_active ? 'Waiting for filesystem — retry unavailable.' : e.retrying ? 'Retrying now.' : e.retry_held ? 'Automatic retries stopped.' : 'Waiting before retry.') + '</span>' : '')
-      + '<button class="btn btn-ghost btn-sm"' + (e.worker_active || e.retrying ? ' disabled' : '') + ' data-clear="' + kind + '" data-path="' + esc(e.path) + '">' + (kind === 'move' ? 'Retry' : e.stopped ? 'Start' : 'Clear') + '</button></div>').join('');
+      + '<button class="btn btn-ghost btn-sm"' + (e.worker_active || e.retrying ? ' data-off disabled' : '') + ' data-clear="' + kind + '" data-path="' + esc(e.path) + '">' + (kind === 'move' ? 'Retry' : e.stopped ? 'Start' : 'Clear') + '</button></div>').join('');
 }
 
 function muxHtml(state, sys, empty = true) {
@@ -648,6 +650,7 @@ export default {
         let el = cards.get(dev);
         if (!el) { el = makeCard(dev); cards.set(dev, el); }
         if (drivesEl.children[i] !== el) drivesEl.insertBefore(el, drivesEl.children[i] || null);
+        state[dev]._undelivered = undelivered(state[dev], connections.get(deviceOwner(dev))?.value);
         paintCard(el, dev, state[dev]);
         if (state[dev]._offline) {
           put($('.state', el), 'Offline · last known state');
@@ -672,7 +675,7 @@ export default {
           // headings or duplicate empty-state sections in the shared boxes.
           const badge = r.peer.id ? ' <span class="badge badge-muted">' + esc(r.peer.name) + (r.offline ? ' · offline' : '') + '</span>' : '';
           put(el, content.replace(/(<div class="name(?: mono)?"[^>]*>)(.*?)(<\/div>)/g, (_, open, name, close) => open + name + badge + close));
-          el.querySelectorAll('button').forEach(b => { b.disabled = !!r.offline || b.classList.contains('busy'); });
+          el.querySelectorAll('button').forEach(b => { b.disabled = !!r.offline || b.hasAttribute('data-off') || b.classList.contains('busy'); });
         });
         let empty = target.querySelector('[data-empty]');
         const nothing = ![...target.children].some(el => el.dataset.kind && !el.hidden);
@@ -706,7 +709,7 @@ export default {
       const b = e.target.closest('button[data-url]');
       if (!b) return;
       const go = (btn) => driveAction(btn, dev, b.dataset.label, b.dataset.url);
-      if (b.dataset.two != null) twoStep(b, go); else go(b);
+      if (b.dataset.two != null) twoStep(b, go, b.dataset.two); else go(b);
     });
     root.addEventListener('click', async (e) => {
       const owner = e.target.closest('[data-peer]')?.dataset.peer || '';

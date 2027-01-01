@@ -61,7 +61,8 @@ export function refresh() {
 /** Refetch now (after the user did something). */
 export function refreshNow() { dirty = true; clearTimeout(timer); timer = null; return fetchNow(); }
 
-subscribe('reconnect', () => { if (subs.size) refresh(); });
+// A lost stream asks once more, so a page on old data learns that the server is gone.
+for (const kind of ['reconnect', 'lost']) subscribe(kind, () => { if (subs.size) refresh(); });
 
 subscribe('library', (f) => {
   latestFrame = f;

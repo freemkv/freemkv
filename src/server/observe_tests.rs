@@ -8,7 +8,11 @@ fn jsonl_rotates_by_size_without_splitting_lines() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("autorip.jsonl");
     let limit = 1000u64;
-    let mut w = SizeCappedFile::open(path.clone(), limit).unwrap();
+    let mut w = SizeCappedFile {
+        path: path.clone(),
+        limit,
+        file: None,
+    };
     let line = format!("{{\"m\":\"{}\"}}\n", "x".repeat(40));
     for _ in 0..30 {
         w.write_all(line.as_bytes()).unwrap();
@@ -23,6 +27,23 @@ fn jsonl_rotates_by_size_without_splitting_lines() {
     for l in live.lines().chain(old.lines()) {
         assert_eq!(format!("{l}\n"), line, "line split across files");
     }
+}
+
+// A log that could not be opened (an unwritable folder, a full disk) goes on once it can be.
+#[test]
+fn a_log_that_cannot_be_opened_is_tried_again() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("later/autorip.log");
+    let mut w = SizeCappedFile {
+        path: path.clone(),
+        limit: 1000,
+        file: None,
+    };
+    assert!(w.write_all(b"lost\n").is_err());
+    std::fs::create_dir(dir.path().join("later")).unwrap();
+    w.write_all(b"kept\n").unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "kept\n");
 }
 
 /// Both filter strings must parse — a typo here would mean the

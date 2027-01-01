@@ -292,6 +292,20 @@ export function terminal({ title = 'freemkv', tools = '' } = {}) {
 
 // ── Formatting ─────────────────────────────────────────────────────────────
 
+export function fmtMs(ms) {
+  if (ms == null || !isFinite(ms)) return '';
+  if (ms < 1) return '<1 ms';
+  if (ms < 1000) return ms.toFixed(0) + ' ms';
+  const t = ms / 1000;
+  return t < 60 ? t.toFixed(2) + ' s' : hms(Math.floor(t));
+}
+/** What a finished rip lost, as one sentence; '' when everything was read. */
+export function lossText(s) {
+  const ms = Math.max(s.total_lost_ms || 0, (s.lost_video_secs || 0) * 1000);
+  if (!(ms > 0 || s.errors > 0 || s.num_bad_ranges > 0 || s.bytes_lost > 0)) return '';
+  return 'Part of the disc is missing from this rip' + (ms > 0 ? ': about ' + fmtMs(ms) + ' of video is lost' : '')
+    + (s.main_lost_ms > 0 ? ', ' + fmtMs(s.main_lost_ms) + ' of it in the main title' : '') + '.';
+}
 export function clock(ts) {
   const d = new Date(ts * 1000);
   return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');

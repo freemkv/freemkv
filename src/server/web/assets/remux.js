@@ -9,7 +9,7 @@ import { chipFilter } from './chips.js';
 import { muxedHtml, openDetails, noteText, queueOne, outdated } from './details.js';
 import { dotHtml } from './library.js';
 import { openConsole, openTitleLog } from './console.js';
-import { folderBanner, queuedNote, stagedPill, stagedActions } from './folders.js';
+import { folderBanner, offlineBanner, queuedNote, stagedPill, stagedActions } from './folders.js';
 import { openTitlesDialog } from './titles.js';
 
 const can = r => r.kind === 'remux' || r.kind === 'iso_only';
@@ -503,12 +503,14 @@ export default {
       if (txt && txt.firstChild && txt.firstChild.nodeType === 3) txt.firstChild.nodeValue = liveText(p);
     }
 
+    let offline = '';
     ctx.cleanup.push(watch((d, err, liveOnly) => {
       if (err && !d) { put($('#lede', view), '<span style="color:var(--bad)">Could not load the library: ' + esc(err.message) + '</span>'); return; }
+      if (!liveOnly) offline = offlineBanner(err);
       const held = !!(last && last.hold) !== !!d.hold;
       last = d;
       if (liveOnly && !held) paintLive(d.live); else paint();
-      put($('#folders', view), folderBanner(d.folders, d.hold, true));
+      put($('#folders', view), offline + folderBanner(d.folders, d.hold, true));
     }));
   },
 };

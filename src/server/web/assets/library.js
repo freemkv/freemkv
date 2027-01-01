@@ -6,7 +6,7 @@ import { watch, refreshNow } from './libdata.js';
 import { mediaList } from './medialist.js';
 import { chipFilter } from './chips.js';
 import { muxedHtml, auditState, openDetails, outdated, videoLabel, issueText } from './details.js';
-import { folderBanner, unhealthy, stagedNote, remuxLinkLabel } from './folders.js';
+import { folderBanner, offlineBanner, unhealthy, stagedNote, remuxLinkLabel } from './folders.js';
 
 const FILTERS = [
   ['all', 'All'],
@@ -258,13 +258,15 @@ export default {
       if (!running && !held && b) b.remove();
     };
     const paintFolders = (d) => {
-      put($('#folders', view), folderBanner(d.folders, d.hold, false));
+      put($('#folders', view), offline + folderBanner(d.folders, d.hold, false));
       paintRemuxLink();
     };
     ctx.onLibrary((f) => { running = f.running; paintRemuxLink(); });
     api('GET', '/api/library/console').then(c => { running = c.running; paintRemuxLink(); }).catch(() => {});
+    let offline = '';
     ctx.cleanup.push(watch((d, err, liveOnly) => {
       if (err && !d) { put($('#lede', view), '<span style="color:var(--bad)">Could not load the library: ' + esc(err.message) + '</span>'); return; }
+      if (!liveOnly) offline = offlineBanner(err);
       last = d;
       if (liveOnly) paintLive(d); else paint();
       paintFolders(d);

@@ -131,9 +131,8 @@ fn sample_units_are_all_aacs_scrambled() {
     ));
 }
 
-// autorip's keydb writes and the startup existence check must land on the
-// same service-canonical path the reads resolve through (keydb_path /
-// keydb_exists) — save_keydb writes straight there, no relocate dance.
+// autorip's keydb writes must land on the same service-canonical path the reads and
+// the daily refresh resolve through (keydb_path) — save_keydb writes straight there, no relocate dance.
 #[test]
 fn save_keydb_writes_to_service_path_and_existence_agrees() {
     let tmp = tempfile::tempdir().unwrap();
@@ -146,7 +145,7 @@ fn save_keydb_writes_to_service_path_and_existence_agrees() {
 
     // The path the reads will resolve and the gate must check.
     assert_eq!(keydb_path(&cfg), dest);
-    assert!(!keydb_exists(&cfg), "no keydb written yet");
+    assert!(!keydb_path(&cfg).exists(), "no keydb written yet");
 
     // A minimal valid keydb body: one disc-entry line (`0x<hash> = <title>`),
     // matching the parser's real rule that a `0x` line is an entry only if it
@@ -159,7 +158,7 @@ fn save_keydb_writes_to_service_path_and_existence_agrees() {
     assert_eq!(result.path, dest, "save must target the service path");
     assert!(dest.exists(), "keydb file must exist at the service path");
     assert!(
-        keydb_exists(&cfg),
+        keydb_path(&cfg).exists(),
         "startup existence gate must now see the keydb the write produced"
     );
     assert_eq!(result.entries, 1, "one 0x entry");
@@ -205,7 +204,7 @@ fn keydb_resolvers_agree_on_autorip_dir_default() {
         "no override → canonical <autorip_dir>/keydb.cfg, never $HOME-derived"
     );
     // The existence gate resolves through the same path the reads use.
-    assert!(keydb_exists(&cfg));
+    assert!(keydb_path(&cfg).exists());
 }
 
 // An explicit `keydb_path` overrides the service default, and the existence
@@ -226,12 +225,12 @@ fn explicit_keydb_path_overrides_default_and_gate_honors_it() {
         explicit,
         "explicit keydb_path must win over the service default"
     );
-    assert!(!keydb_exists(&cfg), "file not created yet");
+    assert!(!keydb_path(&cfg).exists(), "file not created yet");
 
     std::fs::create_dir_all(explicit.parent().unwrap()).unwrap();
     std::fs::write(&explicit, b"0xAAAA\n").unwrap();
     assert!(
-        keydb_exists(&cfg),
+        keydb_path(&cfg).exists(),
         "existence gate must see the file at the explicit path"
     );
 }

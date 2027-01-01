@@ -145,11 +145,13 @@ pub fn get_device_log(device: &str, lines: usize) -> Vec<String> {
 /// and the newest sequence number handed out so far (the next `since`).
 pub fn get_device_log_since(device: &str, since: u64) -> (u64, Vec<(u64, String)>) {
     let logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let newest = NEXT_SEQ.load(std::sync::atomic::Ordering::Relaxed) - 1;
+    // A number from before a restart, which starts the count again: all lines are new.
+    let since = if since > newest { 0 } else { since };
     let lines = logs
         .get(device)
         .map(|log| log.iter().filter(|(s, _)| *s > since).cloned().collect())
         .unwrap_or_default();
-    let newest = NEXT_SEQ.load(std::sync::atomic::Ordering::Relaxed) - 1;
     (newest, lines)
 }
 

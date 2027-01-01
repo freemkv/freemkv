@@ -447,6 +447,16 @@ fn debug_log_route_answers() {
     assert_eq!(code, 200, "{body}");
 }
 
+// "No matches" is only said when TMDB answered.
+#[test]
+fn a_failed_tmdb_search_is_an_error() {
+    use crate::server::tmdb::Problem;
+    assert_eq!(tmdb_answer(Ok(Vec::new())), (200, "[]".to_string()));
+    let (status, body) = tmdb_answer(Err(Problem::BadKey));
+    assert_eq!(status, 502);
+    assert!(body.contains("API key"), "{body}");
+}
+
 #[test]
 fn debug_log_filters_by_level_device_text_and_count() {
     let content = [
@@ -478,11 +488,9 @@ fn debug_log_filters_by_level_device_text_and_count() {
         "an invalid device is ignored"
     );
     assert_eq!(count("/api/debug?q=needle"), 1);
-    assert_eq!(
-        count("/api/debug?q=%07"),
-        5,
-        "a control-byte filter is ignored"
-    );
+    // A filter that matches nothing shows nothing; it is never dropped.
+    assert_eq!(count("/api/debug?q=%07"), 0);
+    assert_eq!(count("/api/debug?q=%C3%A9"), 0);
     assert_eq!(
         filter_debug_log("/api/debug?n=1", &content),
         r#"{"level":"TRACE","msg":"epsilon"}"#

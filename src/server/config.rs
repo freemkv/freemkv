@@ -153,9 +153,9 @@ impl<'de> Deserialize<'de> for WebhookEntry {
 /// Runtime config. Single source of truth is `settings.json` on disk;
 /// the UI POSTs updates to it via `/api/settings`.
 ///
-/// Only `PORT`, `AUTORIP_DIR`, `AUTORIP_LOG_LEVEL`, `RIP_USER`, and `NFS_*` are read from the
-/// environment (all bootstrap-only, needed before `settings.json` can be loaded). Every other
-/// field is operator-facing and UI-only, with no env-var fallback.
+/// Only `PORT`, `AUTORIP_DIR`, `AUTORIP_LOG_LEVEL`, `PUID`, `PGID`, `UMASK` and `NFS_*` are read
+/// from the environment (all bootstrap-only, needed before `settings.json` can be loaded). Every
+/// other field is operator-facing and UI-only, with no env-var fallback.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
     /// Bootstrap-only (env `PORT`, set before the server binds). Never
@@ -678,31 +678,56 @@ fn remove_stale_temps(settings: &std::path::Path, max_age: std::time::Duration) 
     }
 }
 
+// Per settings file that could not be used at start: what to tell the operator, and whether
+// the file is still in place, where a save would replace it.
+static LOAD_PROBLEMS: std::sync::Mutex<std::collections::BTreeMap<String, (String, bool)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn load_problem_of(path: &str) -> Option<(String, bool)> {
+    let problems = LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+    problems.get(path).cloned()
+}
+
+/// What the Settings page says when `settings.json` could not be used at start.
+pub(crate) fn load_problem(cfg: &Config) -> Option<String> {
+    load_problem_of(&cfg.settings_file()).map(|(text, _)| text)
+}
+
 fn load_saved(mut cfg: Config) -> Config {
     let path = cfg.settings_file();
     remove_stale_temps(
         std::path::Path::new(&path),
         std::time::Duration::from_secs(3600),
     );
-    let data = match std::fs::read_to_string(&path) {
-        Ok(data) => data,
-        Err(e) => {
-            // ENOENT is the legitimate first-boot case — stay silent. Any
-            // other io error (perms, NFS stale handle) means we're falling
-            // back to defaults for a non-obvious reason; surface it.
-            if e.kind() != std::io::ErrorKind::NotFound {
-                tracing::warn!(path = %path, error = %e, "settings.json unreadable - using defaults");
-            }
-            return cfg;
-        }
+    let read = match std::fs::read(&path) {
+        // First start.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return cfg,
+        Err(e) => Err((e.to_string(), false)),
+        Ok(data) => serde_json::from_slice::<serde_json::Value>(
+            data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&data),
+        )
+        .map_err(|e| (e.to_string(), true))
+        .and_then(|v| match v.is_object() {
+            true => Ok(v),
+            false => Err(("not a settings file".to_string(), true)),
+        }),
     };
-    let saved = match serde_json::from_str::<serde_json::Value>(&data) {
+    let saved = match read {
         Ok(saved) => saved,
-        Err(e) => {
-            // A parse failure (e.g. partial write from a SIGKILL mid-save,
-            // seen with Watchtower restarts) silently reverts all fields
-            // to defaults. Warn so the operator can see why.
-            tracing::warn!(path = %path, error = %e, "settings.json failed to parse - all settings reverting to defaults");
+        Err((reason, damaged)) => {
+            let aside = damaged
+                .then(|| crate::server::library::set_aside(std::path::Path::new(&path)).ok())
+                .flatten();
+            let kept = aside.as_ref().map_or(
+                "It is left as it is, and settings cannot be saved until it is readable and the server was restarted.".to_string(),
+                |to| format!("It was kept as {}.", to.display()),
+            );
+            let text = format!(
+                "{path} could not be read ({reason}), so the default settings are in use. {kept}"
+            );
+            crate::server::log::syslog(&text);
+            let mut problems = LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+            problems.insert(path, (text, aside.is_none()));
             return cfg;
         }
     };
@@ -719,6 +744,9 @@ fn load_saved(mut cfg: Config) -> Config {
 /// can surface the failure instead of falsely reporting success.
 pub fn save(cfg: &Config) -> std::io::Result<()> {
     let path = cfg.settings_file();
+    if let Some((text, true)) = load_problem_of(&path) {
+        return Err(std::io::Error::other(text));
+    }
     let json = match serde_json::to_string_pretty(cfg) {
         Ok(json) => json,
         Err(e) => {

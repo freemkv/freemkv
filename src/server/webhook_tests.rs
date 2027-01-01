@@ -29,9 +29,20 @@ fn custom_headers_and_test_status() {
                     .as_str(),
                 "another-secret"
             );
+            let kinds: Vec<_> = request
+                .headers()
+                .iter()
+                .filter(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.as_str())
+                .collect();
+            assert_eq!(
+                kinds,
+                ["application/vnd.hook+json"],
+                "the hook's own type, once"
+            );
             request.respond(tiny_http::Response::empty(status)).unwrap();
         });
-        let hook = WebhookEntry::parse(0, &serde_json::json!({"url":format!("http://{address}/Library/Refresh"),"headers":{"Authorization":"MediaBrowser Token=\"secret-test-key\"","X-API-Key":"another-secret"}})).unwrap();
+        let hook = WebhookEntry::parse(0, &serde_json::json!({"url":format!("http://{address}/Library/Refresh"),"headers":{"Authorization":"MediaBrowser Token=\"secret-test-key\"","X-API-Key":"another-secret","content-type":"application/vnd.hook+json"}})).unwrap();
         let result = super::test(&hook);
         if status == 204 {
             assert_eq!(result.unwrap(), 204);

@@ -6,6 +6,7 @@
 
 - **The online key service can supply the host certificate** that a drive needs to open a Blu-ray or UHD when its firmware is not unlocked. It is asked only when the keydb has no certificate that works, or is not used. A key service without certificates changes nothing. (CLI, app, server)
 - `freemkv info -v` takes `--key-url` and `--key-auth`, as a rip does. (CLI only: the app and the server have their own settings)
+- **The container can give its files to a user of yours:** set `PUID` and `PGID`, and `UMASK` for the permissions, as with other containers. Disc images, videos, folders, logs and settings then belong to that user, and what is already in `/config` and `/staging` is given to them at start; `/output` is not touched. Without them nothing changes: the files belong to root. `RIP_USER`, which never worked in this image, is gone. (server only: its container)
 
 ### Changed
 
@@ -56,6 +57,25 @@
 - On macOS, the free space of a volume over 16 TB is right. (app only: the CLI does not check it, the server does not run on macOS)
 - **`freemkv info --share` says why a drive that is there could not be opened,** instead of "no drive found". `info -v` says why a disc's key data could not be read. `info` names languages that a disc gives by their other code (`ger`, `fre`), and no longer reports a wrong `--log-level` twice. (CLI only: the app and the server have their own disc display)
 - A track that MKV itself cannot store is no longer listed with the advice to use `mkv://`. (CLI, app only: the server has its own messages)
+- **A finished rip that lost video says so** on its card and in the browser's notification: how much, and how much of it is in the main title. It was a plain green "Done". (server only: its dashboard; the CLI and the app already did)
+- **Settings: a save changes only what you changed.** An open page used to send every field, so it undid changes made elsewhere since, and one old value that is no longer accepted, such as a folder or an address, blocked every other save. A failed save no longer undoes another one. (server only: its Settings page)
+- **Settings: editing the dots of a hidden address or password** is refused with the reason. An edited address was ignored and the page said "saved"; an edited password was stored with the dots. Spaces pasted around a password are removed, and the working and output folders can no longer be left empty. (server only: its Settings page)
+- Settings: going back from a section link no longer throws away what was typed, and leaving the page during a save no longer draws it over the next one. (server only: its Settings page)
+- **A settings.json that is damaged or cannot be read is no longer lost.** The server started with the default settings and the next save replaced the file. A damaged file is now kept as `settings.json.unreadable`; one that cannot be read at all is left alone, and saving is refused until it can. The Settings page and the log say so. A file saved by Notepad with a byte order mark is read. (server only: the app has its own settings file)
+- **Search TMDB says why it found nothing** when TMDB was not reached, was busy or rejected the API key. It said "No matches". (server only: its dashboard; the app already did)
+- Keeping the name of a held rip while changing it from movie to TV, or back, no longer gives it the number of another title. (server only: its review list)
+- **Rip asks before it deletes a finished rip** of the same disc that is not in the library yet: one held for review, or waiting for its mux or its move. One click was enough. (server only: its dashboard)
+- **Library and Remux say when the server does not answer,** and that what they show is the last known state. (server only: its web pages)
+- **The open log of a remux** shows its last lines without reopening it, and no longer jumps to the end while you read back. An open drive or system log shows the lines written after a restart of the server. (server only: its web pages)
+- A Retry that is not available stays greyed out, the Debug logging switch shows its new state at once and says when `AUTORIP_LOG_LEVEL` sets the level, and a tab in the background no longer makes the server list the staging folder every five seconds. (server only: its web pages)
+- **A webhook's own `Content-Type` replaces the built-in one** instead of being sent next to it, which some receivers refuse. (server only: webhooks are its)
+- **The server starts and keeps its logs when the log folder is not writable or the disk is full:** it crashed at start before, or never logged again. `autorip.log` now has a size limit (it grows to 256 MB, then starts anew and keeps one older file) in place of one file per day. (server only: its logs)
+- **A second server on the same port stops before it touches anything:** it used to start work on the drives and the staging folder first. (server only: the app has no port)
+- **The server's web page is up at once on a first start:** it waited for the KEYDB download. A download that fails is tried again after 15 minutes instead of a day, and a server restarted every day still refreshes its KEYDB. (server only: the app downloads the KEYDB on request)
+- The notification of a rip that ends as the server stops is still sent, the last log lines are written, and "Keep logs for" set to 0 keeps every log instead of deleting them all. (server only: its stop and its logs)
+- **Connected Libraries survive a power loss and a copied configuration:** the list is written safely, a damaged one is kept as `libraries.json.unreadable`, and two servers made from one `/config` no longer take each other for themselves. Title lists and TMDB searches on a connected Library have 30 seconds instead of 5. (server only: the app connects to none)
+- A Windows folder with the read-only attribute is no longer reported as not writable; the attribute forbids nothing there. (server only: folder checks are its)
+- The Docker Compose example keeps unfinished rips across a reboot of the host (staging was in `/tmp`), limits Docker's own log and no longer switches off the Debug button. (server only: its container)
 
 ## [1.8.15] — 2026-12-30
 
