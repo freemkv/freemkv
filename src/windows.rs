@@ -3073,14 +3073,23 @@ impl Shell {
 
 /// The widest of `labels` in a combo's own font, in pixels.
 fn combo_text_width(c: &gui::ComboBox, labels: &[String]) -> i32 {
-    let Ok(dc) = c.hwnd().GetDC() else {
+    widest_text(c.hwnd(), labels)
+}
+
+// How wide `text` draws in a control's own font, in pixels.
+fn text_width(hwnd: &w::HWND, text: &str) -> i32 {
+    widest_text(hwnd, &[text])
+}
+
+fn widest_text(hwnd: &w::HWND, texts: &[impl AsRef<str>]) -> i32 {
+    let Ok(dc) = hwnd.GetDC() else {
         return 0;
     };
-    let font = unsafe { c.hwnd().SendMessage(msg::WmGetFont {}) };
+    let font = unsafe { hwnd.SendMessage(msg::WmGetFont {}) };
     let _font = font.as_ref().and_then(|f| dc.SelectObject(f).ok());
-    labels
+    texts
         .iter()
-        .filter_map(|t| dc.GetTextExtentPoint32(t).ok())
+        .filter_map(|t| dc.GetTextExtentPoint32(t.as_ref()).ok())
         .map(|sz| sz.cx)
         .max()
         .unwrap_or(0)
@@ -4588,10 +4597,8 @@ impl Shell {
         true
     }
 
-    // The state-image index the TREE CONTROL is actually showing for a row.
-    // Read back from the widget, not the model: the missing-checkbox bug on
-    // macOS lived exactly here — `View` was right, the cell was wrong.
-    fn widget_state(&self, row: usize) -> Option<u32> {
+    // The tree item showing core row `row`.
+    fn tree_item(&self, row: usize) -> Option<w::HTREEITEM> {
         fn find<'a>(
             it: impl Iterator<Item = w::gui::TreeViewItem<'a, usize>>,
             row: usize,
@@ -4606,7 +4613,14 @@ impl Shell {
             }
             None
         }
-        let h = find(self.tree.items().iter_root(), row)?;
+        find(self.tree.items().iter_root(), row)
+    }
+
+    // The state-image index the TREE CONTROL is actually showing for a row.
+    // Read back from the widget, not the model: the missing-checkbox bug on
+    // macOS lived exactly here — `View` was right, the cell was wrong.
+    fn widget_state(&self, row: usize) -> Option<u32> {
+        let h = self.tree_item(row)?;
         let st = unsafe {
             self.tree.hwnd().SendMessage(msg::TvmGetItemState {
                 hitem: &h,
@@ -5629,11 +5643,7 @@ impl Shell {
             );
         }
         for (k, c) in &self.prefs.combos {
-            let mut info = w::COMBOBOXINFO::default();
-            let _ = unsafe {
-                c.hwnd()
-                    .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
-            };
+            let info = combo_info(c);
             let shown = c.items().selected_text().ok().flatten().unwrap_or_default();
             let tw = text_width(c.hwnd(), &shown);
             let box_w = info.rcItem.right - info.rcItem.left;
@@ -5674,11 +5684,7 @@ impl Shell {
             };
             unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: true }) };
             pump(400);
-            let mut info = w::COMBOBOXINFO::default();
-            let _ = unsafe {
-                c.hwnd()
-                    .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
-            };
+            let info = combo_info(c);
             let shot = format!("{dir}/{name}-{}-open.bmp", key.replace('_', "-"));
             g.check(
                 "open-dropdown-has-ink",
@@ -5705,30 +5711,22 @@ impl Shell {
         self.review_tour(dir, &mut g);
         g
     }
-
-    // The tree item showing core row `row`.
-    fn tree_item(&self, row: usize) -> Option<w::HTREEITEM> {
-        fn find<'a>(
-            it: impl Iterator<Item = w::gui::TreeViewItem<'a, usize>>,
-            row: usize,
-        ) -> Option<w::HTREEITEM> {
-            for item in it {
-                if *item.data().borrow() == row {
-                    return Some(unsafe { item.htreeitem().raw_copy() });
-                }
-                if let Some(found) = find(item.iter_children(), row) {
-                    return Some(found);
-                }
-            }
-            None
-        }
-        find(self.tree.items().iter_root(), row)
-    }
 }
 
 // ── the review tour ─────────────────────────────────────────────────────────
 // After the gate's checks: every screen and state the `ui-screenshots` gallery shows that the
 // checks did not capture. A capture that fails is a `GATE NOTE`, never a gate failure.
+
+// A combo's box and the window of its list.
+#[cfg(debug_assertions)]
+fn combo_info(c: &gui::ComboBox) -> w::COMBOBOXINFO {
+    let mut info = w::COMBOBOXINFO::default();
+    let _ = unsafe {
+        c.hwnd()
+            .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
+    };
+    info
+}
 
 /// The timer that captures a modal popup (a menu, a file dialog) from inside its own loop.
 #[cfg(debug_assertions)]
@@ -5929,11 +5927,7 @@ impl Shell {
     ) {
         unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: true }) };
         pump(400);
-        let mut info = w::COMBOBOXINFO::default();
-        let _ = unsafe {
-            c.hwnd()
-                .SendMessage(msg::CbGetComboBoxInfo { data: &mut info })
-        };
+        let info = combo_info(c);
         tour_shot(dir, name, &info.hwndList, g);
         unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: false }) };
         pump(200);
@@ -6092,16 +6086,6 @@ impl Shell {
             tour_shot(dir, name, &main, g);
         }
     }
-}
-
-// How wide `text` draws in a control's own font, in pixels.
-fn text_width(hwnd: &w::HWND, text: &str) -> i32 {
-    let Ok(dc) = hwnd.GetDC() else {
-        return 0;
-    };
-    let font = unsafe { hwnd.SendMessage(msg::WmGetFont {}) };
-    let _font = font.as_ref().and_then(|f| dc.SelectObject(f).ok());
-    dc.GetTextExtentPoint32(text).map_or(0, |sz| sz.cx)
 }
 
 // Tests, two tiers, both via `cargo test` on Windows: pure shell decisions (no
