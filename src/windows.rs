@@ -578,6 +578,8 @@ enum LogPlan {
     Keep,
     /// Append `log[n..]`; everything before it is already on screen.
     Append(usize),
+    /// Cut the lines dropped from the front, which leaves `log[..n]`, then append `log[n..]`.
+    Trim(usize),
     Rebuild,
 }
 
@@ -592,9 +594,14 @@ struct LogShown {
 
 // `None` means the pane's content is unknown (fresh view): rebuild.
 fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
-    match shown {
-        Some(s) if s.first == first && s.len == len => LogPlan::Keep,
-        Some(s) if s.first == first && s.len < len => LogPlan::Append(s.len),
+    let Some(s) = shown else {
+        return LogPlan::Rebuild;
+    };
+    // How many of the shown lines are still in the log.
+    match (s.first + s.len as u64).saturating_sub(first) as usize {
+        kept if s.first == first && kept == len => LogPlan::Keep,
+        kept if s.first == first && kept < len => LogPlan::Append(kept),
+        kept if s.first < first && 0 < kept && kept < len => LogPlan::Trim(kept),
         _ => LogPlan::Rebuild,
     }
 }
@@ -2236,28 +2243,31 @@ impl Shell {
                 self.log.set_selection(n, n);
                 (true, true)
             }
-            LogPlan::Append(from) => {
+            LogPlan::Append(from) | LogPlan::Trim(from) => {
                 // Appending moves the selection to the end, so text the user is selecting or
-                // copying is selected again after, as the macOS and GTK logs keep theirs. Raw
-                // EM_GETSEL: `msg::EmGetSel` passes its references' addresses, not the u32s'.
-                let (mut start, mut end) = (0u32, 0u32);
-                unsafe {
-                    self.log.hwnd().SendMessage(msg::Wm {
-                        msg_id: co::EM::GETSEL.into(),
-                        wparam: &mut start as *mut u32 as usize,
-                        lparam: &mut end as *mut u32 as isize,
-                    });
+                // copying is selected again after, as the macOS and GTK logs keep theirs.
+                let (mut start, mut end) = self.log_selection();
+                let replace = |from: i32, to: i32, text: w::WString| {
+                    self.log.set_selection(from, to);
+                    unsafe {
+                        self.log.hwnd().SendMessage(msg::EmReplaceSel {
+                            can_be_undone: false,
+                            replacement_text: text,
+                        })
+                    };
+                };
+                let mut n = self.log.hwnd().GetWindowTextLength().unwrap_or(0);
+                if matches!(plan, LogPlan::Trim(_)) {
+                    let kept = log_text(&v.log[..from]).encode_utf16().count() as i32;
+                    let cut = (n - kept).max(0);
+                    // An allocated empty string: `from_str("")` would pass a null pointer.
+                    replace(0, cut, w::WString::new_alloc_buf(1));
+                    n -= cut;
+                    (start, end) = ((start - cut).max(0), (end - cut).max(0));
                 }
-                let n = self.log.hwnd().GetWindowTextLength().unwrap_or(0);
-                self.log.set_selection(n, n);
-                unsafe {
-                    self.log.hwnd().SendMessage(msg::EmReplaceSel {
-                        can_be_undone: false,
-                        replacement_text: w::WString::from_str(log_tail_text(&v.log, from)),
-                    });
-                }
+                replace(n, n, w::WString::from_str(log_tail_text(&v.log, from)));
                 if start != end {
-                    self.log.set_selection(start as i32, end as i32);
+                    self.log.set_selection(start, end);
                 }
                 (true, start == end)
             }
@@ -2279,6 +2289,20 @@ impl Shell {
         self.sync_log_menu_title(&v.log_menu_label);
         self.sync_menu_enabled();
         self.relayout_now();
+    }
+
+    // The characters selected in the log pane, `start..end`. Raw EM_GETSEL: `msg::EmGetSel`
+    // passes its references' addresses, not the u32s'.
+    fn log_selection(&self) -> (i32, i32) {
+        let (mut start, mut end) = (0u32, 0u32);
+        unsafe {
+            self.log.hwnd().SendMessage(msg::Wm {
+                msg_id: co::EM::GETSEL.into(),
+                wparam: &mut start as *mut u32 as usize,
+                lparam: &mut end as *mut u32 as isize,
+            });
+        }
+        (start as i32, end as i32)
     }
 
     // Fill the selection bar's choosers from the view: the Titles list, and the

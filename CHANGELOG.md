@@ -28,6 +28,7 @@
 - **The first window fits the screen.** On a laptop screen, such as 1920x1080 at 150%, it was larger than the screen, with the log or the title bar out of sight. (app only: the Windows interface)
 - **After a move to a monitor with another scale,** the open Format and Titles lists are wide enough for their entries, and the icon in the title bar is sharp. (app only: the Windows interface)
 - **The tick boxes of the title list** follow every click of a quick double click, and the Space key. A second quick click was ignored, which left a title ticked or unticked against the choice. (app only: the Windows interface; macOS and Linux already did)
+- **Text selected in the log stays selected** when the log drops its oldest lines during a long rip. (app only: the Windows interface; macOS already did)
 
 ## [1.8.15] — 2026-12-30
 

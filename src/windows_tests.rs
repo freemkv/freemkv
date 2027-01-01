@@ -220,7 +220,7 @@ fn a_mirror_row_shows_its_tick_disabled() {
 
 // ── the incremental log pane ──────────────────────────────────────────
 // `render` used to re-append the whole log whenever a line arrived: O(n)
-// per line, O(n^2) over a rip. Only a clear or a front trim may rebuild.
+// per line, O(n^2) over a rip. Only a clear may rebuild.
 fn log_of(lines: &[&str]) -> Vec<LogLine> {
     lines
         .iter()
@@ -246,7 +246,7 @@ fn a_new_line_appends_only_the_tail() {
 }
 
 #[test]
-fn a_clear_or_trim_rebuilds_and_a_fresh_pane_rebuilds() {
+fn a_clear_rebuilds_a_trim_cuts_and_a_fresh_pane_rebuilds() {
     let full = Some(LogShown {
         first: 0,
         len: 5_000,
@@ -260,7 +260,7 @@ fn a_clear_or_trim_rebuilds_and_a_fresh_pane_rebuilds() {
     );
     assert_eq!(
         log_plan(full, 1_000, 5_200),
-        LogPlan::Rebuild,
+        LogPlan::Trim(4_000),
         "front-trimmed at the cap yet longer than what was shown"
     );
 }
@@ -586,6 +586,26 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
     check(
         "space-toggles-the-selected-title",
         first != second && [first, second].contains(&Some(ST_CHECKED)),
+    );
+
+    // Text selected in the log stays selected when the core drops the oldest lines.
+    sh.app_mut(|a| {
+        a.dispatch(Cmd::ClearLog);
+        (0..4_990).for_each(|i| a.say(LogKind::Detail, &format!("line {i}")));
+    });
+    let place = || sh.drive_log().find("line 4900").map_or(-1, |at| at as i32);
+    let before = place();
+    sh.log.set_selection(before, before + 9);
+    sh.app_mut(|a| (0..20).for_each(|_| a.say(LogKind::Detail, "more")));
+    let log = sh.app.borrow().view().log;
+    check("the-log-was-trimmed", log.len() < 4_990 && place() < before);
+    check(
+        "a-trimmed-log-shows-the-rest",
+        sh.drive_log() == log_text(&log),
+    );
+    check(
+        "the-selection-stays-on-its-text",
+        sh.log_selection() == (place(), place() + 9),
     );
 
     // On a monitor with twice the scale the open format list still shows its entries whole.
