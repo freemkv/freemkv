@@ -20,6 +20,7 @@
 - **Flatpak and Snap: the computer stays awake during a rip.** The sandbox kept freemkv from holding off sleep. (app only: the command line in these packages still cannot)
 - **Linux: Open and the other commands that wait for an eject are greyed out while the disc is ejected,** and Open on a drive of the start screen is named in the log at once. (app only: the macOS and Windows interfaces already did)
 - **Linux: quitting with Settings open keeps the changes made in it.** (app only: the macOS and Windows Settings have OK and Cancel)
+- **Linux: Browse no longer freezes the window** when the output folder is on a share that does not answer, and a picked or dropped file or folder whose name is not UTF-8 is refused; a folder with a changed name was written beside it. (app only: the command line takes its paths as typed)
 
 ## [1.8.15] — 2026-12-30
 

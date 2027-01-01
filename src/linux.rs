@@ -370,9 +370,9 @@ impl Shell {
         on_pick: impl FnOnce(String) + 'static,
     ) {
         let dlg = gtk::FileDialog::builder().title(title).modal(true).build();
-        let start = std::path::Path::new(initial);
-        if !initial.is_empty() && start.is_dir() {
-            dlg.set_initial_folder(Some(&gio::File::for_path(start)));
+        // Not looked at here, as its share may not answer; GTK falls back to a parent.
+        if !initial.is_empty() {
+            dlg.set_initial_folder(Some(&gio::File::for_path(initial)));
         }
         if filter_source {
             let media = gtk::FileFilter::new();
@@ -396,15 +396,9 @@ impl Shell {
         }
         let me = self.clone();
         let done = move |r: Result<gio::File, glib::Error>| {
-            let msg = match r {
-                Ok(f) => match f.path() {
-                    Some(p) => return on_pick(p.to_string_lossy().into_owned()),
-                    None => crate::strings::fmt_or(
-                        "gui.log.pick_not_local",
-                        "Only local files and folders can be used: {p}",
-                        &[("p", &f.uri())],
-                    ),
-                },
+            let msg = match r.as_ref().map(local_path) {
+                Ok(Ok(p)) => return on_pick(p),
+                Ok(Err(msg)) => msg,
                 Err(e) if e.matches(gtk::DialogError::Dismissed) => return,
                 Err(e) => crate::strings::fmt_or(
                     "gui.log.pick_failed",
@@ -580,15 +574,14 @@ impl Shell {
             if me.app.borrow().blocked(&Cmd::Open) {
                 return false;
             }
-            let Some(path) = value
-                .get::<gdk::FileList>()
-                .ok()
-                .and_then(|l| l.files().first().and_then(|f| f.path()))
-            else {
+            let files = value.get::<gdk::FileList>().map(|l| l.files());
+            let Some(file) = files.ok().and_then(|f| f.into_iter().next()) else {
                 return false;
             };
-            let p = path.to_string_lossy().into_owned();
-            me.apply(|a| a.open_dropped(&p));
+            match local_path(&file) {
+                Ok(p) => me.apply(|a| a.open_dropped(&p)),
+                Err(msg) => me.say(LogKind::Notice, &msg),
+            }
             true
         });
         self.window.add_controller(drop);
@@ -659,6 +652,19 @@ impl Shell {
             me.window.close();
         });
     }
+}
+
+// The path of a picked or dropped file, or why it cannot be used. One that is not UTF-8 would
+// reach the core changed, and there name another file.
+fn local_path(f: &gio::File) -> Result<String, String> {
+    let path = f.path().and_then(|p| p.into_os_string().into_string().ok());
+    path.ok_or_else(|| {
+        crate::strings::fmt_or(
+            "gui.log.pick_not_local",
+            "Only local files and folders can be used: {p}",
+            &[("p", &f.uri())],
+        )
+    })
 }
 
 /// "Show in Folder" — the result page button, the toast and the notification.
