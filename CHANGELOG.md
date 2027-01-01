@@ -78,6 +78,7 @@
 - A Windows folder with the read-only attribute is no longer reported as not writable; the attribute forbids nothing there. (server only: folder checks are its)
 - The Docker Compose example keeps unfinished rips across a reboot of the host (staging was in `/tmp`), limits Docker's own log and no longer switches off the Debug button. (server only: its container)
 - **Loss that cannot be measured in time is called unknown.** The log said "0.000s lost", and the webhook 0 seconds; the webhook now sends `null`. (server only: the app and the CLI give the bytes)
+- **Stop ends a remux that is still being planned** when the share with its disc image hangs. It waited until the share answered. (server only: the Library's remux queue)
 - **TV discs: loss in the second and later episodes counts.** It was neither shown nor held against the limit, and an episode that could not be made was dropped and the disc image deleted. The job is now held, with everything kept, until you accept the loss or run another pass. (server only: the mux queue)
 - **"Accept & deliver" always delivers.** After a single-pass rip it left the finished file in staging and locked the disc out; after a multi-pass rip it ended with an error card. (server only: the rip queue)
 - **A disc image whose mux keeps failing** is tried again after an ever longer pause, up to 15 minutes, and no longer stops the Library's remux each time. It was muxed again every 10 seconds. (server only: the mux queue)
