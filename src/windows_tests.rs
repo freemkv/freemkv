@@ -806,3 +806,14 @@ fn the_keyserver_token_field_is_secure_source_inspection_only() {
              legible during screen-sharing or a recording"
     );
 }
+
+// ── Explorer and the system language ──────────────────────────────────
+
+#[test]
+fn explorer_opens_a_folder_itself_and_highlights_a_file() {
+    assert_eq!(explorer_arg(r"D:\Movies", true), "\"D:\\Movies\"");
+    assert_eq!(
+        explorer_arg("D:/Movies/log.txt", false),
+        "/select,\"D:\\Movies\\log.txt\""
+    );
+}

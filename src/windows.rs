@@ -2485,14 +2485,23 @@ fn log_tail_text(log: &[LogLine], from: usize) -> String {
 
 // ── platform effects ──────────────────────────────────────────────────────
 
-/// `explorer /select,"<path>"` opens the containing folder with the item
-/// highlighted — the Explorer equivalent of macOS's "reveal in Finder".
+// Explorer's argument for `p`: a folder opens itself, a file is highlighted in its own folder.
+// Explorer takes no forward slashes.
+fn explorer_arg(p: &str, folder: bool) -> String {
+    let p = p.replace('/', "\\");
+    match folder {
+        true => format!("\"{p}\""),
+        false => format!("/select,\"{p}\""),
+    }
+}
+
+/// Show a file or folder in Explorer — the equivalent of macOS's "reveal in Finder".
 fn reveal_in_explorer(p: &str) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt as _;
     // `raw_arg` bypasses Rust's argument quoting: explorer.exe needs the
     // literal `/select,"<path>"` form, which normal escaping would mangle.
     std::process::Command::new("explorer.exe")
-        .raw_arg(format!("/select,\"{p}\""))
+        .raw_arg(explorer_arg(p, std::path::Path::new(p).is_dir()))
         .spawn()
         .map(drop)
 }

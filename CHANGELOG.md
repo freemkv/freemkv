@@ -19,6 +19,7 @@
 - **A file dialog that cannot be opened** says so in the log; nothing happened at all. (app only: the Windows interface; Linux already did)
 - The Browse dialogs of Settings hold the Settings window while they are open, so a folder chosen after OK is no longer lost. (app only: the Windows interface)
 - **A file whose name is not valid Unicode** opened with the app no longer keeps it from starting: the window opens, and the log says that the source cannot be read. (app only: the Windows interface)
+- **"Show in Explorer" opens the folder of the rip** instead of its parent folder with it highlighted, also for a destination typed with forward slashes. (app only: the Windows interface)
 
 ## [1.8.15] — 2026-12-30
 
