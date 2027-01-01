@@ -704,6 +704,120 @@ pub(super) fn save_user_metadata_for_device(
     save_user_metadata_inner(dir, metadata, Some((identity, label, device)), false)
 }
 
+// What an operator's correction is told when its job cannot take it.
+struct Refusals {
+    resetting: &'static str,
+    delivered: &'static str,
+    /// A single pass keeps no image to plan from.
+    no_image: &'static str,
+    image_gone: &'static str,
+}
+
+const TITLE_REFUSALS: Refusals = Refusals {
+    resetting: "capture reset is incomplete; finish Start over before editing metadata",
+    delivered: "delivery has started; the staged job can no longer be retitled",
+    no_image: "changing the episode plan needs a saved ISO; stop this single-pass rip first",
+    image_gone: "this rip's saved disc image is no longer in staging (it is removed after muxing unless Keep ISO is on), so its title plan cannot be rebuilt. The correction was not saved; keep the current plan, or rip the disc again to change it",
+};
+
+const PICK_REFUSALS: Refusals = Refusals {
+    resetting: "capture reset is incomplete; finish Start over before choosing titles",
+    delivered: "delivery has started; the staged job's titles can no longer be changed",
+    no_image: "changing the titles needs a saved ISO; stop this single-pass rip first",
+    image_gone: "this rip's saved disc image is no longer in staging, so its titles cannot be changed; rip the disc again to change them",
+};
+
+// The saved state a correction starts from, if the job can still take one. `fresh` allows a
+// job with no state yet; `review` wants a held one. The caller holds the state lock through
+// `commit_correction`.
+fn open_correction(
+    dir: &Path,
+    refusals: &Refusals,
+    fresh: bool,
+    review: bool,
+) -> io::Result<DiscState> {
+    let st = match read_state_checked(dir) {
+        StateRead::Valid(st) => *st,
+        StateRead::Absent if fresh => DiscState::new(StagingState::Stopped),
+        StateRead::Unreadable(u) => return Err(u.to_io_error()),
+        StateRead::Absent => {
+            return Err(io::Error::other(
+                "staging state unavailable; retry after scan",
+            ));
+        }
+    };
+    if st.reset_in_progress {
+        return Err(io::Error::other(refusals.resetting));
+    }
+    if review && st.state != StagingState::Review {
+        return Err(io::Error::other("not a held rip"));
+    }
+    if matches!(st.state, StagingState::Done | StagingState::Completed) {
+        return Err(io::Error::other(refusals.delivered));
+    }
+    Ok(st)
+}
+
+// Ask for a new plan when the correction `changes` the one the outputs were made by, or the
+// job is `held` for it. A replan rebuilds outputs from the saved image; once that was pruned
+// after the mux (checked under the lock the prune holds), refuse rather than flag one.
+fn ask_replan(
+    dir: &Path,
+    st: &mut DiscState,
+    refusals: &Refusals,
+    changes: bool,
+    held: bool,
+) -> io::Result<()> {
+    if st.title_identity_review && st.iso_path.is_empty() {
+        return Err(io::Error::other(
+            "review needs the retained ISO to rebuild the title plan",
+        ));
+    }
+    if changes
+        && st.max_retries == 0
+        && st.iso_path.is_empty()
+        && (st.state == StagingState::Sweeping || !st.outputs.is_empty())
+    {
+        return Err(io::Error::other(refusals.no_image));
+    }
+    if st.title_identity_review || (changes && !st.outputs.is_empty()) || held {
+        if !saved_image_present(dir, st) {
+            return Err(io::Error::other(refusals.image_gone));
+        }
+        st.title_identity_review = false;
+        st.replan_required = true;
+    }
+    Ok(())
+}
+
+// Commit a correction as a new revision, stamped with the drive it came from. It and its
+// Review -> Done/Ripped transition are applied before the sole durable write, never in a
+// preliminary transaction using old data.
+fn commit_correction(
+    dir: &Path,
+    mut st: DiscState,
+    origin: Option<(&str, &str, &str)>,
+) -> io::Result<u64> {
+    st.metadata_revision = st
+        .metadata_revision
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("metadata revision exhausted"))?;
+    if let Some((identity, label, device)) = origin {
+        st.disc_identity = identity.to_string();
+        st.disc_label = label.to_string();
+        st.origin_device = device.to_string();
+    }
+    apply_user_metadata(&mut st);
+    if st.state == StagingState::Ripped && st.replan_required {
+        st.failure_reason = None;
+        st.needs_disc = false;
+    }
+    write_state_unlocked(dir, &st)?;
+    // Return this commit's revision while still holding the state lock: a
+    // subsequent read could instead observe another request's commit.
+    Ok(st.metadata_revision)
+}
+
 fn save_user_metadata_inner(
     dir: &Path,
     mut metadata: UserMetadata,
@@ -725,90 +839,19 @@ fn save_user_metadata_inner(
     }
     let lock = state_lock(dir);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut st = match read_state_checked(dir) {
-        StateRead::Valid(st) => *st,
-        StateRead::Absent if origin.is_some() => DiscState::new(StagingState::Stopped),
-        StateRead::Unreadable(u) => return Err(u.to_io_error()),
-        StateRead::Absent => {
-            return Err(io::Error::other(
-                "staging state unavailable; retry after scan",
-            ));
-        }
-    };
-    if st.reset_in_progress {
-        return Err(io::Error::other(
-            "capture reset is incomplete; finish Start over before editing metadata",
-        ));
-    }
-    if require_review && st.state != StagingState::Review {
-        return Err(io::Error::other("not a held rip"));
-    }
-    if matches!(st.state, StagingState::Done | StagingState::Completed) {
-        return Err(io::Error::other(
-            "delivery has started; the staged job can no longer be retitled",
-        ));
-    }
-    let mut needs_replan = false;
-    if st.title_identity_review {
-        if st.iso_path.is_empty() {
-            return Err(io::Error::other(
-                "review needs the retained ISO to rebuild the title plan",
-            ));
-        }
-        st.title_identity_review = false;
-        st.replan_required = true;
-        needs_replan = true;
-    }
+    let mut st = open_correction(dir, &TITLE_REFUSALS, origin.is_some(), require_review)?;
     // Use the persisted execution mode, not settings which may have changed
     // since capture began.
     let plan_changes = metadata_changes_plan(&st, &metadata);
-    if plan_changes
-        && st.max_retries == 0
-        && st.iso_path.is_empty()
-        && (st.state == StagingState::Sweeping || !st.outputs.is_empty())
-    {
-        return Err(io::Error::other(
-            "changing the episode plan needs a saved ISO; stop this single-pass rip first",
-        ));
-    }
-    if (plan_changes && !st.outputs.is_empty())
-        || (st.state == StagingState::Review && st.outputs.is_empty() && !st.iso_path.is_empty())
-    {
-        st.replan_required = true;
-        needs_replan = true;
-    }
-    // A replan rebuilds outputs from the saved image; once it was pruned after the
-    // mux (checked under the lock the prune holds), refuse rather than flag one.
-    if needs_replan && !saved_image_present(dir, &st) {
-        return Err(io::Error::other(
-            "this rip's saved disc image is no longer in staging (it is removed after muxing unless Keep ISO is on), so its title plan cannot be rebuilt. The correction was not saved; keep the current plan, or rip the disc again to change it",
-        ));
-    }
-    st.metadata_revision = st
-        .metadata_revision
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("metadata revision exhausted"))?;
-    if let Some((identity, label, device)) = origin {
-        st.disc_identity = identity.to_string();
-        st.disc_label = label.to_string();
-        st.origin_device = device.to_string();
-    }
+    let unplanned =
+        st.state == StagingState::Review && st.outputs.is_empty() && !st.iso_path.is_empty();
+    ask_replan(dir, &mut st, &TITLE_REFUSALS, plan_changes, unplanned)?;
     // An episode set names no one feature: a Movie plans its main title, not the first episode.
     if !metadata.media_type.is_tv() && st.title_pick.as_ref().is_some_and(|p| p.len() > 1) {
         st.title_pick = None;
     }
     st.user_metadata = Some(metadata);
-    // Apply the NEW correction and its Review -> Done/Ripped transition before
-    // the sole durable write, never in a preliminary transaction using old data.
-    apply_user_metadata(&mut st);
-    if st.state == StagingState::Ripped && st.replan_required {
-        st.failure_reason = None;
-        st.needs_disc = false;
-    }
-    write_state_unlocked(dir, &st)?;
-    // Return this commit's revision while still holding the state lock: a
-    // subsequent read could instead observe another request's commit.
-    Ok(st.metadata_revision)
+    commit_correction(dir, st, origin)
 }
 
 // Whether the capture's ISO is still in staging. A stat error reads as absent
@@ -869,32 +912,18 @@ pub(crate) fn save_title_pick(
     expected_revision: Option<u64>,
     check: impl FnOnce(&DiscState) -> io::Result<()>,
 ) -> io::Result<u64> {
-    let review = matches!(origin, PickOrigin::Review);
+    let origin = match origin {
+        PickOrigin::Device {
+            identity,
+            label,
+            device,
+        } => Some((identity, label, device)),
+        PickOrigin::Review => None,
+    };
+    let review = origin.is_none();
     let lock = state_lock(dir);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    let mut st = match read_state_checked(dir) {
-        StateRead::Valid(st) => *st,
-        StateRead::Absent if !review => DiscState::new(StagingState::Stopped),
-        StateRead::Unreadable(u) => return Err(u.to_io_error()),
-        StateRead::Absent => {
-            return Err(io::Error::other(
-                "staging state unavailable; retry after scan",
-            ));
-        }
-    };
-    if st.reset_in_progress {
-        return Err(io::Error::other(
-            "capture reset is incomplete; finish Start over before choosing titles",
-        ));
-    }
-    if review && st.state != StagingState::Review {
-        return Err(io::Error::other("not a held rip"));
-    }
-    if matches!(st.state, StagingState::Done | StagingState::Completed) {
-        return Err(io::Error::other(
-            "delivery has started; the staged job's titles can no longer be changed",
-        ));
-    }
+    let mut st = open_correction(dir, &PICK_REFUSALS, !review, review)?;
     if expected_revision.is_some_and(|expected| expected != st.metadata_revision) {
         return Err(io::Error::other(
             "the disc's title or titles changed meanwhile; refresh and choose again",
@@ -902,64 +931,15 @@ pub(crate) fn save_title_pick(
     }
     check(&st)?;
     let changes = st.title_pick != pick;
-    let mut needs_replan = false;
-    if st.title_identity_review {
-        if st.iso_path.is_empty() {
-            return Err(io::Error::other(
-                "review needs the retained ISO to rebuild the title plan",
-            ));
-        }
-        st.title_identity_review = false;
-        st.replan_required = true;
-        needs_replan = true;
-    }
-    if changes
-        && st.max_retries == 0
-        && st.iso_path.is_empty()
-        && (st.state == StagingState::Sweeping || !st.outputs.is_empty())
-    {
-        return Err(io::Error::other(
-            "changing the titles needs a saved ISO; stop this single-pass rip first",
-        ));
-    }
-    if (changes && !st.outputs.is_empty())
-        || (st.state == StagingState::Review && !st.iso_path.is_empty())
-    {
-        st.replan_required = true;
-        needs_replan = true;
-    }
-    if needs_replan && !saved_image_present(dir, &st) {
-        return Err(io::Error::other(
-            "this rip's saved disc image is no longer in staging, so its titles cannot be changed; rip the disc again to change them",
-        ));
-    }
-    st.metadata_revision = st
-        .metadata_revision
-        .checked_add(1)
-        .ok_or_else(|| io::Error::other("metadata revision exhausted"))?;
-    if let PickOrigin::Device {
-        identity,
-        label,
-        device,
-    } = origin
-    {
-        st.disc_identity = identity.to_string();
-        st.disc_label = label.to_string();
-        st.origin_device = device.to_string();
-    }
+    let held = st.state == StagingState::Review && !st.iso_path.is_empty();
+    ask_replan(dir, &mut st, &PICK_REFUSALS, changes, held)?;
     st.title_pick = pick;
     st.episode_confirm = None;
     // Confirming a held capture's titles also confirms the name it shows, as Keep this name.
     if review && st.user_metadata.is_none() {
         st.user_metadata = Some(UserMetadata::shown_by(&st));
     }
-    apply_user_metadata(&mut st);
-    if st.state == StagingState::Ripped && st.replan_required {
-        st.failure_reason = None;
-        st.needs_disc = false;
-    }
-    write_state_unlocked(dir, &st)?;
-    Ok(st.metadata_revision)
+    commit_correction(dir, st, origin)
 }
 
 fn write_state_unlocked(staging_disc_dir: &Path, st: &DiscState) -> io::Result<()> {
@@ -2833,13 +2813,7 @@ fn reset_capture_with(
             ));
         }
     };
-    let keep = !verified_identity.is_empty()
-        || old.as_ref().is_some_and(|s| {
-            !s.disc_identity.is_empty()
-                || s.user_metadata.is_some()
-                || s.title_pick.is_some()
-                || !s.title.is_empty()
-        });
+    let keep = !verified_identity.is_empty() || old.as_ref().is_some_and(outlives_reset);
     let old = old.unwrap_or_else(|| DiscState::new(StagingState::Stopped));
     if !verified_identity.is_empty()
         && !old.disc_identity.is_empty()
@@ -2879,6 +2853,15 @@ fn reset_capture_with(
     drop(state_owner);
     after_prepare()?;
     complete_reset(dir, fresh, keep)
+}
+
+// Whether a job still says which disc it is or what the operator chose, so a Start over keeps
+// its state.
+fn outlives_reset(st: &DiscState) -> bool {
+    !st.disc_identity.is_empty()
+        || st.user_metadata.is_some()
+        || st.title_pick.is_some()
+        || !st.title.is_empty()
 }
 
 // The deletion half of a Start over whose state is already marked `reset_in_progress`.
@@ -2927,10 +2910,7 @@ fn finish_interrupted_reset_owned(dir: &Path) -> io::Result<bool> {
         StateRead::Valid(st) if st.reset_in_progress => *st,
         _ => return Ok(false),
     };
-    let keep = !st.disc_identity.is_empty()
-        || st.user_metadata.is_some()
-        || st.title_pick.is_some()
-        || !st.title.is_empty();
+    let keep = outlives_reset(&st);
     complete_reset(dir, st, keep)?;
     Ok(true)
 }
