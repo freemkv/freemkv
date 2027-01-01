@@ -1466,6 +1466,15 @@ pub enum MenuAction {
     StandardSelectAllText,
 }
 
+/// The command whose `App::blocked` greys this action. Open disc is an Open for this purpose.
+pub fn gating_cmd(a: &MenuAction) -> Option<Cmd> {
+    match a {
+        MenuAction::Cmd(c) => Some(c.clone()),
+        MenuAction::OpenDisc => Some(Cmd::Open),
+        _ => None,
+    }
+}
+
 /// Cross-platform accelerator. `primary` is Ctrl on Windows/Linux and ⌘ on
 /// macOS — each shell picks the right modifier when it renders. `key` is
 /// the base character or virtual-key name; F-keys use `"F1"`, `"F4"`, etc.

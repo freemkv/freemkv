@@ -73,53 +73,6 @@ const CANCEL_Y: f64 = 10.0;
 const RESULT_H: f64 = 200.0;
 const LOG_H_PROG: f64 = 470.0;
 
-/// Map an AppKit selector to a core command.
-fn cmd_for(a: Sel) -> Option<crate::ui::Cmd> {
-    use crate::ui::Cmd;
-    Some(if a == sel!(onOpenFiles:) {
-        Cmd::Open
-    } else if a == sel!(onOpenFolder:) {
-        Cmd::OpenFolder
-    } else if a == sel!(onOpenDisc:) {
-        // Opening a disc is an Open for menu-enable purposes (blocked mid-rip).
-        Cmd::Open
-    } else if a == sel!(onCloseDisc:) {
-        Cmd::Close
-    } else if a == sel!(onBrowseOutput:) {
-        Cmd::SetOutput
-    } else if a == sel!(onRip:) {
-        Cmd::Run
-    } else if a == sel!(onCancelRip:) {
-        Cmd::Cancel
-    } else if a == sel!(onEject:) {
-        Cmd::Eject
-    } else if a == sel!(onSelectAll:) {
-        Cmd::SelectAll
-    } else if a == sel!(onSelectNone:) {
-        Cmd::SelectNone
-    } else if a == sel!(onInvert:) {
-        Cmd::Invert
-    } else if a == sel!(onClearLog:) {
-        Cmd::ClearLog
-    } else if a == sel!(onToggleLog:) {
-        Cmd::ToggleLog
-    } else if a == sel!(onPrefs:) {
-        Cmd::Settings
-    } else if a == sel!(onAbout:) {
-        Cmd::About
-    } else if a == sel!(onDocs:) {
-        Cmd::Docs
-    } else if a == sel!(onShowLogFile:) {
-        Cmd::ShowLogFile
-    } else if a == sel!(onCheckUpdates:) {
-        Cmd::CheckUpdates
-    } else if a == sel!(onQuit:) {
-        Cmd::Quit
-    } else {
-        return None;
-    })
-}
-
 /// Development-only environment lookup. In a release build this always fails,
 /// so the shipped app has no environment switches at all.
 fn dev_env(key: &str) -> Result<String, std::env::VarError> {
@@ -148,7 +101,7 @@ fn r(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 // Row-list identity (excludes tick state) so render() can detect a real tree change vs. a
 // tick-only update. The core's, so every shell redraws on the same changes.
-use crate::ui::{LogPlan, LogShown, log_plan, rows_sig};
+use crate::ui::{LogPlan, LogShown, gating_cmd, log_plan, rows_sig};
 
 /// True when `new` shows exactly the ticks `cur` already paints.
 fn ticks_match(cur: &[crate::ui::Row], new: &[crate::ui::Row]) -> bool {
@@ -2483,39 +2436,57 @@ fn group(mtm: MainThreadMarker, title: &str, fr: NSRect) -> Retained<NSBox> {
 
 // ── menus ─────────────────────────────────────────────────────────────────
 
-/// Map a shared [`crate::ui::MenuAction`] to the AppKit selector that already
-/// dispatches its [`crate::ui::Cmd`]. Standard responder-chain commands
-/// (Cut/Copy/…) return `None` for the target — the responder chain routes
-/// them to the focused view, so Copy in the log Just Works.
-fn selector_for_action(action: &crate::ui::MenuAction) -> Option<(Sel, bool)> {
+/// Each menu action's selector, and whether the controller takes it: the standard text commands
+/// go to the responder chain, which routes them to the focused view, so Copy in the log works.
+fn menu_selectors() -> [(crate::ui::MenuAction, Sel, bool); 22] {
     use crate::ui::{Cmd, MenuAction};
-    // (selector, target_controller). target=false means responder chain (nil).
-    Some(match action {
-        MenuAction::Cmd(Cmd::Open) => (sel!(onOpenFiles:), true),
-        MenuAction::Cmd(Cmd::OpenFolder) => (sel!(onOpenFolder:), true),
-        MenuAction::OpenDisc => (sel!(onOpenDisc:), true),
-        MenuAction::Cmd(Cmd::Close) => (sel!(onCloseDisc:), true),
-        MenuAction::Cmd(Cmd::SetOutput) => (sel!(onBrowseOutput:), true),
-        MenuAction::Cmd(Cmd::Run) => (sel!(onRip:), true),
-        MenuAction::Cmd(Cmd::Eject) => (sel!(onEject:), true),
-        MenuAction::Cmd(Cmd::SelectAll) => (sel!(onSelectAll:), true),
-        MenuAction::Cmd(Cmd::SelectNone) => (sel!(onSelectNone:), true),
-        MenuAction::Cmd(Cmd::Invert) => (sel!(onInvert:), true),
-        MenuAction::Cmd(Cmd::ToggleLog) => (sel!(onToggleLog:), true),
-        MenuAction::Cmd(Cmd::ClearLog) => (sel!(onClearLog:), true),
-        MenuAction::Cmd(Cmd::Settings) => (sel!(onPrefs:), true),
-        MenuAction::Cmd(Cmd::About) => (sel!(onAbout:), true),
-        MenuAction::Cmd(Cmd::Docs) => (sel!(onDocs:), true),
-        MenuAction::Cmd(Cmd::ShowLogFile) => (sel!(onShowLogFile:), true),
-        MenuAction::Cmd(Cmd::CheckUpdates) => (sel!(onCheckUpdates:), true),
-        MenuAction::Cmd(Cmd::Quit) => (sel!(onQuit:), true),
-        MenuAction::StandardCut => (sel!(cut:), false),
-        MenuAction::StandardCopy => (sel!(copy:), false),
-        MenuAction::StandardPaste => (sel!(paste:), false),
-        MenuAction::StandardSelectAllText => (sel!(selectAll:), false),
-        // SetFormat / Cancel — not menu-driven.
-        MenuAction::Cmd(_) => return None,
-    })
+    [
+        (MenuAction::Cmd(Cmd::Open), sel!(onOpenFiles:), true),
+        (MenuAction::Cmd(Cmd::OpenFolder), sel!(onOpenFolder:), true),
+        (MenuAction::OpenDisc, sel!(onOpenDisc:), true),
+        (MenuAction::Cmd(Cmd::Close), sel!(onCloseDisc:), true),
+        (MenuAction::Cmd(Cmd::SetOutput), sel!(onBrowseOutput:), true),
+        (MenuAction::Cmd(Cmd::Run), sel!(onRip:), true),
+        (MenuAction::Cmd(Cmd::Eject), sel!(onEject:), true),
+        (MenuAction::Cmd(Cmd::SelectAll), sel!(onSelectAll:), true),
+        (MenuAction::Cmd(Cmd::SelectNone), sel!(onSelectNone:), true),
+        (MenuAction::Cmd(Cmd::Invert), sel!(onInvert:), true),
+        (MenuAction::Cmd(Cmd::ToggleLog), sel!(onToggleLog:), true),
+        (MenuAction::Cmd(Cmd::ClearLog), sel!(onClearLog:), true),
+        (MenuAction::Cmd(Cmd::Settings), sel!(onPrefs:), true),
+        (MenuAction::Cmd(Cmd::About), sel!(onAbout:), true),
+        (MenuAction::Cmd(Cmd::Docs), sel!(onDocs:), true),
+        (
+            MenuAction::Cmd(Cmd::ShowLogFile),
+            sel!(onShowLogFile:),
+            true,
+        ),
+        (
+            MenuAction::Cmd(Cmd::CheckUpdates),
+            sel!(onCheckUpdates:),
+            true,
+        ),
+        (MenuAction::Cmd(Cmd::Quit), sel!(onQuit:), true),
+        (MenuAction::StandardCut, sel!(cut:), false),
+        (MenuAction::StandardCopy, sel!(copy:), false),
+        (MenuAction::StandardPaste, sel!(paste:), false),
+        (MenuAction::StandardSelectAllText, sel!(selectAll:), false),
+    ]
+}
+
+fn selector_for_action(action: &crate::ui::MenuAction) -> Option<(Sel, bool)> {
+    let row = menu_selectors().into_iter().find(|(a, ..)| a == action);
+    row.map(|(_, sel, to_controller)| (sel, to_controller))
+}
+
+/// The core command an AppKit selector stands for, whose availability greys its menu item.
+fn cmd_for(sel: Sel) -> Option<crate::ui::Cmd> {
+    // The progress page's button: no menu item has it.
+    if sel == sel!(onCancelRip:) {
+        return Some(crate::ui::Cmd::Cancel);
+    }
+    let row = menu_selectors().into_iter().find(|(_, s, _)| *s == sel);
+    row.and_then(|(action, ..)| gating_cmd(&action))
 }
 
 /// Translate a shared [`crate::ui::Accel`] to the AppKit key-equivalent

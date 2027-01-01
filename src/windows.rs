@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use winsafe::{self as w, co, gui, msg, prelude::*};
 
-use crate::ui::{App, Check, Cmd, Effect, LogKind, LogLine, Page, Row, View};
+use crate::ui::{App, Check, Cmd, Effect, LogKind, LogLine, MenuAction, Page, Row, View};
 
 // Window geometry: rects come from `win_layout` (DPI-aware, PerMonitorV2);
 // never position from a bare constant or it'll be wrong at non-100% scaling.
@@ -100,55 +100,40 @@ const IDM_SHOW_LOG_FILE: u16 = 2020;
 // returns the chosen id directly and posts no `WM_COMMAND`.
 const IDM_LANG_BASE: u16 = 3000;
 
-/// Every menu id that maps to a core command, in menu order — so the
-/// enable/disable pass and the test harness can walk them without a second,
-/// drifting list.
-const MENU_CMD_IDS: &[u16] = &[
-    IDM_OPEN,
-    IDM_OPEN_FOLDER,
-    IDM_OPEN_DISC,
-    IDM_CLOSE,
-    IDM_SET_OUTPUT,
-    IDM_START_RIP,
-    IDM_EJECT,
-    IDM_SETTINGS,
-    IDM_EXIT,
-    IDM_SELECT_ALL,
-    IDM_SELECT_NONE,
-    IDM_INVERT,
-    IDM_TOGGLE_LOG,
-    IDM_CLEAR_LOG,
-    IDM_DOCS,
-    IDM_SHOW_LOG_FILE,
-    IDM_CHECK_UPDATES,
-    IDM_ABOUT,
+/// Every menu id and what it stands for, in menu order. Cut and Paste are not on this bar.
+const MENU: &[(u16, MenuAction)] = &[
+    (IDM_OPEN, MenuAction::Cmd(Cmd::Open)),
+    (IDM_OPEN_FOLDER, MenuAction::Cmd(Cmd::OpenFolder)),
+    (IDM_OPEN_DISC, MenuAction::OpenDisc),
+    (IDM_CLOSE, MenuAction::Cmd(Cmd::Close)),
+    (IDM_SET_OUTPUT, MenuAction::Cmd(Cmd::SetOutput)),
+    (IDM_START_RIP, MenuAction::Cmd(Cmd::Run)),
+    (IDM_EJECT, MenuAction::Cmd(Cmd::Eject)),
+    (IDM_SETTINGS, MenuAction::Cmd(Cmd::Settings)),
+    (IDM_EXIT, MenuAction::Cmd(Cmd::Quit)),
+    (IDM_COPY, MenuAction::StandardCopy),
+    (IDM_SELECT_ALL_TEXT, MenuAction::StandardSelectAllText),
+    (IDM_SELECT_ALL, MenuAction::Cmd(Cmd::SelectAll)),
+    (IDM_SELECT_NONE, MenuAction::Cmd(Cmd::SelectNone)),
+    (IDM_INVERT, MenuAction::Cmd(Cmd::Invert)),
+    (IDM_TOGGLE_LOG, MenuAction::Cmd(Cmd::ToggleLog)),
+    (IDM_CLEAR_LOG, MenuAction::Cmd(Cmd::ClearLog)),
+    (IDM_DOCS, MenuAction::Cmd(Cmd::Docs)),
+    (IDM_SHOW_LOG_FILE, MenuAction::Cmd(Cmd::ShowLogFile)),
+    (IDM_CHECK_UPDATES, MenuAction::Cmd(Cmd::CheckUpdates)),
+    (IDM_ABOUT, MenuAction::Cmd(Cmd::About)),
 ];
 
-// Map a menu id to a core command. The RULE about what is available mid-rip
-// lives in the core (`ui::blocked_while_running`); this shell only says
-// which id means which command.
+/// The ids that stand for a core command; the text commands act on the focused control.
+fn menu_cmd_ids() -> impl Iterator<Item = u16> {
+    (MENU.iter().map(|(id, _)| *id)).filter(|id| cmd_for(*id).is_some())
+}
+
+// Map a menu id to the core command that says when it is available
+// (`ui::blocked_while_running`).
 fn cmd_for(id: u16) -> Option<Cmd> {
-    Some(match id {
-        // Opening a disc is an Open for menu-enable purposes (blocked mid-rip).
-        IDM_OPEN | IDM_OPEN_DISC => Cmd::Open,
-        IDM_OPEN_FOLDER => Cmd::OpenFolder,
-        IDM_CLOSE => Cmd::Close,
-        IDM_SET_OUTPUT => Cmd::SetOutput,
-        IDM_START_RIP => Cmd::Run,
-        IDM_EJECT => Cmd::Eject,
-        IDM_SETTINGS => Cmd::Settings,
-        IDM_EXIT => Cmd::Quit,
-        IDM_SELECT_ALL => Cmd::SelectAll,
-        IDM_SELECT_NONE => Cmd::SelectNone,
-        IDM_INVERT => Cmd::Invert,
-        IDM_TOGGLE_LOG => Cmd::ToggleLog,
-        IDM_CLEAR_LOG => Cmd::ClearLog,
-        IDM_DOCS => Cmd::Docs,
-        IDM_SHOW_LOG_FILE => Cmd::ShowLogFile,
-        IDM_CHECK_UPDATES => Cmd::CheckUpdates,
-        IDM_ABOUT => Cmd::About,
-        _ => return None,
-    })
+    let (_, action) = MENU.iter().find(|(i, _)| *i == id)?;
+    gating_cmd(action)
 }
 
 /// State-image indices in the tree's state image list. Index 0 means "no state
@@ -570,7 +555,7 @@ struct Memo {
 }
 
 // One row signature: the core's, so every shell redraws on the same changes.
-use crate::ui::{LogPlan, LogShown, log_plan, rows_sig};
+use crate::ui::{LogPlan, LogShown, gating_cmd, log_plan, rows_sig};
 
 // A row's cells in the core's column order (`ui::tree_columns`): what the tree
 // paints into each column.
@@ -1255,31 +1240,7 @@ fn log_menu_text(label: &str) -> String {
 /// on the Windows menu bar" — Cut/Paste, and any [`MenuAction::Cmd`] variant
 /// the menu bar deliberately never surfaces (SetFormat, Cancel).
 fn idm_for_action(action: &crate::ui::MenuAction) -> Option<u16> {
-    use crate::ui::{Cmd, MenuAction};
-    Some(match action {
-        MenuAction::Cmd(Cmd::Open) => IDM_OPEN,
-        MenuAction::Cmd(Cmd::OpenFolder) => IDM_OPEN_FOLDER,
-        MenuAction::OpenDisc => IDM_OPEN_DISC,
-        MenuAction::Cmd(Cmd::Close) => IDM_CLOSE,
-        MenuAction::Cmd(Cmd::SetOutput) => IDM_SET_OUTPUT,
-        MenuAction::Cmd(Cmd::Run) => IDM_START_RIP,
-        MenuAction::Cmd(Cmd::Eject) => IDM_EJECT,
-        MenuAction::Cmd(Cmd::Settings) => IDM_SETTINGS,
-        MenuAction::Cmd(Cmd::Quit) => IDM_EXIT,
-        MenuAction::StandardCopy => IDM_COPY,
-        MenuAction::StandardSelectAllText => IDM_SELECT_ALL_TEXT,
-        MenuAction::Cmd(Cmd::SelectAll) => IDM_SELECT_ALL,
-        MenuAction::Cmd(Cmd::SelectNone) => IDM_SELECT_NONE,
-        MenuAction::Cmd(Cmd::Invert) => IDM_INVERT,
-        MenuAction::Cmd(Cmd::ToggleLog) => IDM_TOGGLE_LOG,
-        MenuAction::Cmd(Cmd::ClearLog) => IDM_CLEAR_LOG,
-        MenuAction::Cmd(Cmd::Docs) => IDM_DOCS,
-        MenuAction::Cmd(Cmd::ShowLogFile) => IDM_SHOW_LOG_FILE,
-        MenuAction::Cmd(Cmd::CheckUpdates) => IDM_CHECK_UPDATES,
-        MenuAction::Cmd(Cmd::About) => IDM_ABOUT,
-        MenuAction::StandardCut | MenuAction::StandardPaste => return None,
-        MenuAction::Cmd(_) => return None,
-    })
+    MENU.iter().find(|(_, a)| a == action).map(|(id, _)| *id)
 }
 
 /// The Windows menu plan for the current locale. Built once per call and fed
@@ -2398,7 +2359,7 @@ impl Shell {
             return;
         }
         self.memo.borrow_mut().menu_blocked = Some(state);
-        for &id in MENU_CMD_IDS {
+        for id in menu_cmd_ids() {
             let blocked = cmd_for(id).as_ref().is_some_and(|c| app.blocked(c));
             // EnableMenuItem searches submenus by command id.
             let _ = bar.EnableMenuItem(w::IdPos::Id(id), !blocked);
@@ -2764,7 +2725,7 @@ impl Shell {
     fn events(&self) {
         // Every menu command routes through the core, so the shell decides
         // nothing about what a command means or when it is allowed.
-        for &id in MENU_CMD_IDS {
+        for id in menu_cmd_ids() {
             let me = self.clone();
             self.wnd.on().wm_command_acc_menu(id, move || {
                 match id {
@@ -5043,17 +5004,15 @@ impl Shell {
             ),
         );
         let missing: Vec<u16> = match &bar {
-            Some(m) => MENU_CMD_IDS
-                .iter()
-                .copied()
+            Some(m) => menu_cmd_ids()
                 .filter(|id| m.GetMenuState(w::IdPos::Id(*id)).is_err())
                 .collect(),
-            None => MENU_CMD_IDS.to_vec(),
+            None => menu_cmd_ids().collect(),
         };
         check(
             "widget-every-command-id-is-on-the-menu",
             missing.is_empty(),
-            format!("ids present in MENU_CMD_IDS but absent from the bar: {missing:?}"),
+            format!("ids present in MENU but absent from the bar: {missing:?}"),
         );
 
         // ── Settings has every tab the shell builds ──
