@@ -16,6 +16,18 @@
 
 - **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)
 - **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
+- **TV discs: loss in the second and later episodes counts.** It was neither shown nor held against the limit, and an episode that could not be made was dropped and the disc image deleted. The job is now held, with everything kept, until you accept the loss or run another pass. (server only: the mux queue)
+- **"Accept & deliver" always delivers.** After a single-pass rip it left the finished file in staging and locked the disc out; after a multi-pass rip it ended with an error card. (server only: the rip queue)
+- **A disc image whose mux keeps failing** is tried again after an ever longer pause, up to 15 minutes, and no longer stops the Library's remux each time. It was muxed again every 10 seconds. (server only: the mux queue)
+- **Encrypted packs that no key opens** are blank in a finished copy, and the log and the result card say how many. The log said "All data recovered". Such a disc no longer counts as a clean rip. (server only: the CLI and the app have their own report)
+- **A track missing from a finished file** is named on the result card, not only in the log. (server only: the result card)
+- **A server restart with a finished disc still in the drive** no longer rips it again and deletes the result that waits for review or delivery. (server only: the unattended rip)
+- **After a crash, a failed write or an early end of "Run one more pass"** a drive no longer stays on "ripping", a staged image no longer stays locked, and a loss can still be accepted. (server only: the rip queue)
+- **A drive that drops off USB during a rip** is found again on every system and at any device path, and auto-eject opens that drive. A DVD with CSS is unlocked again before it is read on. (server only: the unattended rip)
+- **"On insert: nothing": a disc exchanged for another** no longer keeps the title and the keys of the last one. (server only: the unattended rip)
+- **"Copy discs without keys" with ISO output** is refused at once with the reason. It failed after the start, as an ISO is decrypted while it is copied. (server only: the setting is the server's)
+- **The disk-space check** asks only for what is copied when Keep ISO is off; it refused rips that fit. (server only: the staging folder)
+- The `rip_complete` webhook carries a title corrected during the rip, and damage in a title without chapters is shown with its time. (server only: the webhook and the result card)
 
 ## [1.8.15] — 2026-12-30
 
