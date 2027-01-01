@@ -167,6 +167,8 @@ panic = "unwind"
 libfreemkv = { version = "1.8", features = ["test-util"] }
 # The server's reachability tests plant a decode verdict offline.
 freemkv-keysources = { version = "1.8", features = ["test-hooks"] }
+# The login's own checks of a host certificate, for tests/live_host_cert.rs.
+freemkv-unlock = "1.8"
 tempfile = "3"
 
 # Resolve the freemkv crates from their GIT TAGS. They are OFF crates.io

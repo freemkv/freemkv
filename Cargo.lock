@@ -439,6 +439,7 @@ dependencies = [
  "freemkv-engine",
  "freemkv-i18n",
  "freemkv-keysources",
+ "freemkv-unlock",
  "gtk4",
  "isolang",
  "libadwaita",
