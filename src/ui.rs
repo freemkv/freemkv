@@ -6445,6 +6445,8 @@ pub fn rows_sig(rows: &[Row]) -> u64 {
 
 /// Self-test: each Title row's Item names its 1-based `-t` number, the numbers ascend (a hidden
 /// short title leaves a gap), and its description leads with that name.
+// Only the Windows self-test asks; the macOS binary's copy of this module leaves it unused.
+#[allow(dead_code)]
 pub fn titles_numbered(rows: &[Row]) -> bool {
     let mut last = 0;
     rows.iter().filter(|r| r.type_s == "Title").all(|r| {
