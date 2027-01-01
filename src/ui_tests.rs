@@ -31,7 +31,7 @@ fn free_space_is_measured_off_the_caller_for_the_latest_folder() {
         MEASURED.fetch_add(1, Ordering::SeqCst);
         format!("free at {dir}")
     }
-    let free = FreeSpace::default();
+    let free = SlowText::default();
     let held = GATE.lock().unwrap();
     // A hung filesystem never holds the caller: each ask answers at once.
     for dir in ["/a", "/b", "/c"] {
@@ -54,6 +54,55 @@ fn free_space_is_measured_off_the_caller_for_the_latest_folder() {
         "—",
         "measured afresh after forget"
     );
+}
+
+// The idle tick once repainted everything, five times a second, to show this answer at all.
+#[test]
+fn an_idle_tick_repaints_only_once_a_slow_read_answers() {
+    static GATE: Mutex<()> = Mutex::new(());
+    fn slow(path: &str) -> String {
+        let _g = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        format!("read {path}")
+    }
+    for read in [
+        |app: &mut App| app.free.get_with(&app.output_dir, slow),
+        |app: &mut App| app.keydb_status.get_with(&app.settings.keydb_path, slow),
+    ] {
+        let mut app = App::new();
+        app.output_dir = "/out".into();
+        app.settings.keydb_path = "/k/keydb.cfg".into();
+        let held = GATE.lock().unwrap_or_else(|e| e.into_inner());
+        read(&mut app);
+        assert!(app.view().needs_tick, "only the tick collects the answer");
+        assert_eq!(app.tick(), vec![], "nothing new, and the timer runs on");
+        drop(held);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let fx = loop {
+            let fx = app.tick();
+            if !fx.is_empty() {
+                break fx;
+            }
+            assert!(std::time::Instant::now() < until, "never answered");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        assert_eq!(fx, vec![Effect::Redraw, Effect::StopTicking]);
+        let v = app.view();
+        assert!(!v.needs_tick);
+        assert!(v.free_space_line.ends_with("read /out") || v.keydb_line() == "read /k/keydb.cfg");
+    }
+}
+
+#[test]
+fn a_finished_rip_drops_the_free_space_measured_before_it() {
+    let mut app = App::new();
+    app.output_dir = "/out".into();
+    app.free.0.lock().unwrap().known = Some(("/out".into(), "9 GB".into()));
+    assert!(app.view().free_space_line.ends_with("9 GB"));
+    let st = Arc::new(RunState::default());
+    st.finished.store(true, Ordering::Release);
+    app.run = Some(st);
+    app.tick();
+    assert!(app.view().free_space_line.ends_with("—"));
 }
 
 #[test]

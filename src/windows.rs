@@ -1194,7 +1194,7 @@ impl Shell {
         );
 
         let prefs = Prefs::new(&wnd, &settings);
-        let about = About::new(&wnd, &settings);
+        let about = About::new(&wnd);
         let tmdb = tmdb::SearchWindow::new(&wnd);
         let match_row = tmdb::MatchRow::new(&wnd, s);
 
@@ -1989,8 +1989,11 @@ impl Shell {
             return;
         }
         let v = self.app.borrow().view();
-        self.prefs
-            .paint_keydb(v.keydb_note.as_deref(), v.keydb_busy);
+        if v.needs_tick {
+            Self::report_timer_failure(&self.wnd, TIMER_TICK, TICK_MS);
+        }
+        self.prefs.paint_keydb(v.keydb_line(), v.keydb_busy);
+        self.about.paint_keydb(&v.keydb_status);
         let _ = self
             .lbl_empty_head
             .hwnd()
@@ -2654,10 +2657,7 @@ impl Shell {
                     }
                 }
                 Effect::ShowSettings(st) => self.prefs.show(&st),
-                Effect::ShowAbout => {
-                    let st = self.app.borrow().settings.clone();
-                    self.about.show(&st);
-                }
+                Effect::ShowAbout => self.about.show(),
                 Effect::OfferDebugLog => self.offer_debug_log(),
                 Effect::ShowTmdbSearch => {
                     let search = self.app.borrow().view().search;
@@ -2917,9 +2917,12 @@ impl Shell {
         // The poller: a rip, and the core's background work.
         let me = self.clone();
         self.wnd.on().wm_timer(TIMER_TICK, move || {
-            // Not `app_mut`: `perform` always ends in the one render a tick needs.
+            // Not `app_mut`: `perform` always ends in the one render a tick needs. A tick
+            // that found nothing new repaints nothing.
             let fx = me.app.borrow_mut().tick();
-            me.perform(fx);
+            if !fx.is_empty() {
+                me.perform(fx);
+            }
             Ok(())
         });
 
@@ -3073,7 +3076,7 @@ impl Shell {
         self.edit_out.on().en_change(move || {
             let t = me.edit_out.text().unwrap_or_default();
             if me.app.borrow().output_dir != t {
-                me.app.borrow_mut().output_dir = t;
+                me.app_mut(|a| a.output_dir = t);
             }
             Ok(())
         });
@@ -3754,7 +3757,7 @@ impl Prefs {
             r.field(&g("gui.set.keydb_url"), &st.keydb_url, 320),
         ));
         let btn_keydb = r.button(&g("gui.set.update_keydb"), 170);
-        let lbl_keydb = r.note(&st.keydb_status());
+        let lbl_keydb = r.note("—");
         r.gap();
         fields.push((
             "keyserver_url",
@@ -3899,7 +3902,6 @@ impl Prefs {
         for (k, p) in &self.langs {
             p.set(&st.get(k));
         }
-        let _ = self.lbl_keydb.hwnd().SetWindowText(&st.keydb_status());
     }
 
     /// Read every control back into `st` (no save, no close). Shared by OK and
@@ -4027,15 +4029,17 @@ impl Prefs {
         }
     }
 
-    // Keys tab from the view: the update's note (else the status `populate`
-    // wrote) and the button, disabled while one runs.
-    fn paint_keydb(&self, note: Option<&str>, busy: bool) {
-        if let Some(text) = note
-            && self.lbl_keydb.hwnd().GetWindowText().ok().as_deref() != Some(text)
-        {
-            let _ = self.lbl_keydb.hwnd().SetWindowText(text);
-        }
+    // Keys tab from the view: the keydb line and the button, disabled while an update runs.
+    fn paint_keydb(&self, line: &str, busy: bool) {
+        retext(&self.lbl_keydb, line);
         self.btn_keydb.hwnd().EnableWindow(!busy);
+    }
+}
+
+// Sets a label's text only when it changes, so a repaint does not flicker.
+fn retext(l: &gui::Label, text: &str) {
+    if l.hwnd().GetWindowText().ok().as_deref() != Some(text) {
+        let _ = l.hwnd().SetWindowText(text);
     }
 }
 
@@ -4050,15 +4054,14 @@ struct About {
     /// The row LABELS ("Version", "Licence", …) and the website caption, kept
     /// so a live language change can re-text them — see `relocalize`.
     lbl_keys: Vec<gui::Label>,
-    /// The row VALUES, kept for the same reason: the keydb status is a
-    /// localized sentence, not a constant.
+    /// The row VALUES. The last is the keydb's status, which `render` paints.
     lbl_vals: Vec<gui::Label>,
 }
 
 // The four (label, value) rows the About box shows, in the current locale.
 // A function, not an inline literal, because the window is created ONCE and
 // reused: `relocalize` needs the same rows again in the new language.
-fn about_rows(st: &crate::settings::Settings) -> [(String, String); 4] {
+fn about_rows(keydb_status: &str) -> [(String, String); 4] {
     let g = crate::strings::get;
     [
         (
@@ -4070,12 +4073,12 @@ fn about_rows(st: &crate::settings::Settings) -> [(String, String); 4] {
             format!("libfreemkv {}", libfreemkv::VERSION_LABEL),
         ),
         (g("gui.about.licence"), "MIT".to_string()),
-        (g("gui.about.keys"), st.keydb_status()),
+        (g("gui.about.keys"), keydb_status.to_string()),
     ]
 }
 
 impl About {
-    fn new(parent: &gui::WindowMain, st: &crate::settings::Settings) -> Self {
+    fn new(parent: &gui::WindowMain) -> Self {
         let g = crate::strings::get;
         // As with Settings: built before the main window exists, so the system
         // DPI is the only one on offer, and it is the DPI this form stays at.
@@ -4106,7 +4109,7 @@ impl About {
         let mut lbl_keys: Vec<gui::Label> = Vec::new();
         let mut lbl_vals: Vec<gui::Label> = Vec::new();
         let mut y = s.px(62);
-        for (k, v) in about_rows(st) {
+        for (k, v) in about_rows("—") {
             lbl_keys.push(gui::Label::new(
                 &wnd,
                 gui::LabelOpts {
@@ -4187,10 +4190,10 @@ impl About {
 
     // Re-text everything localized here, for a live language change. Needed because this shell
     // builds its About window ONCE and reuses it (unlike macOS, which drops its cache):
-    fn relocalize(&self, st: &crate::settings::Settings) {
+    fn relocalize(&self) {
         let g = crate::strings::get;
         let _ = self.wnd.hwnd().SetWindowText(&g("gui.menu.app_about"));
-        let rows = about_rows(st);
+        let rows = about_rows("—");
         for (l, (k, _)) in self.lbl_keys.iter().zip(rows.iter()) {
             let _ = l.hwnd().SetWindowText(k);
         }
@@ -4198,19 +4201,17 @@ impl About {
         if let Some(l) = self.lbl_keys.get(rows.len()) {
             let _ = l.hwnd().SetWindowText(&g("gui.about.website"));
         }
-        for (l, (_, v)) in self.lbl_vals.iter().zip(rows.iter()) {
-            let _ = l.hwnd().SetWindowText(v);
-        }
         let _ = self.btn_close.hwnd().SetWindowText(&g("gui.btn.close"));
         let _ = (self.lbl_credit.hwnd()).SetWindowText(&crate::ui::tmdb_labels().credit);
     }
 
-    fn show(&self, st: &crate::settings::Settings) {
-        // Values are re-read on every open: the keydb row changes with Update,
-        // with `keydb_path`, and with its age.
-        for (l, (_, v)) in self.lbl_vals.iter().zip(&about_rows(st)) {
-            let _ = l.hwnd().SetWindowText(v);
+    fn paint_keydb(&self, status: &str) {
+        if let Some(l) = self.lbl_vals.last() {
+            retext(l, status);
         }
+    }
+
+    fn show(&self) {
         let _ = self.wnd.hwnd().ShowWindow(co::SW::SHOW);
         self.relayout();
         self.wnd.hwnd().SetForegroundWindow();
@@ -4557,8 +4558,7 @@ impl Shell {
         self.prefs.relocalize(&form);
         // The About box too: it is built once and cached, so nothing else ever
         // re-texts it.
-        let st = self.app.borrow().settings.clone();
-        self.about.relocalize(&st);
+        self.about.relocalize();
         self.match_row.relocalize();
         self.tmdb.relocalize();
         self.render();
@@ -5268,7 +5268,7 @@ impl Shell {
             &format!("{shot_dir}/10-settings.bmp"),
         );
         self.prefs.hide();
-        self.about.show(&st);
+        self.about.show();
         pump(250);
         let _ = snapshot(self.about.wnd.hwnd(), &format!("{shot_dir}/11-about.bmp"));
         self.about.hide();
@@ -5599,7 +5599,7 @@ impl Shell {
                 }
                 unsafe { self.prefs.wnd.hwnd().raw_copy() }
             } else {
-                self.about.show(&st);
+                self.about.show();
                 unsafe { self.about.wnd.hwnd().raw_copy() }
             };
             pump(600);
@@ -6179,8 +6179,7 @@ impl Shell {
                 pump(300);
             }
         }
-        let st = self.app.borrow().settings.clone();
-        self.about.show(&st);
+        self.about.show();
         pump(600);
         tour_shot(dir, "about", self.about.wnd.hwnd(), g);
         self.about.hide();

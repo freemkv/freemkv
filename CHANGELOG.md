@@ -16,6 +16,9 @@
 
 - **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)
 - **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
+- **Free space at the output folder** is measured again after a rip, and for a folder typed on Windows or Linux. It kept its old value, or stayed at "—". (app only: the CLI and the server have no such line)
+- **Settings and About open at once** when the keydb is on a network share that does not answer; its status follows when it is read. (app only: the CLI and the server have no window)
+- The app no longer repaints its whole window five times a second while it waits for a drive, a download or a lookup. (app only: the CLI and the server have no window)
 
 ## [1.8.15] — 2026-12-30
 

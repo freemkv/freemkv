@@ -378,27 +378,21 @@ fn the_row_signature_notices_a_different_set_of_rows() {
 fn the_language_switch_re_texts_the_cached_about_box_source_inspection_only() {
     let src = include_str!("windows.rs");
     // Concatenated so these needles cannot match this test's own text.
-    let call = format!("{}{}", "self.about.relocal", "ize(&st);");
+    let call = format!("{}{}", "self.about.relocal", "ize();");
     assert!(
         src.contains(&call),
         "Shell::relocalize no longer re-texts the About box — it is built \
              once and cached, so nothing else ever will"
     );
-    // Something only About::relocalize does: re-text the VALUE column from a
-    // fresh `about_rows()`. Shell/Prefs::relocalize share the method name,
-    // so the name alone would pin nothing.
-    let vals = format!(
-        "{}{}",
-        "for (l, (_, v)) in self.lbl_vals.iter()", ".zip(rows.iter()) {"
-    );
+    // The one localized value, the keydb's status, comes from the view on every render.
+    let vals = format!("{}{}", "self.about.paint_key", "db(&v.keydb_status);");
     assert!(
         src.contains(&vals),
-        "About::relocalize is gone — the About box would keep the launch \
-             language's labels and its old keydb status line"
+        "the About box would keep the launch language's keydb status line"
     );
     let rows_fn = format!(
         "{}{}",
-        "fn about_rows(st: &crate::settings::Settings) -> ", "[(String, String); 4] {"
+        "fn about_rows(keydb_status: &str) -> ", "[(String, String); 4] {"
     );
     assert!(
         src.contains(&rows_fn),

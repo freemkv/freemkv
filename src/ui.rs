@@ -2672,8 +2672,9 @@ pub struct App {
     /// tray is empty.
     pub disc_present: Option<bool>,
     pub output_dir: String,
-    /// Free space at `output_dir`, measured off this thread.
-    pub free: FreeSpace,
+    /// Free space at `output_dir`, and the status of the saved keydb.
+    free: SlowText,
+    keydb_status: SlowText,
     pub format: String,
     pub log_hidden: bool,
     pub run: Option<Arc<RunState>>,
@@ -3320,7 +3321,8 @@ impl App {
             source: String::new(),
             disc_present: None,
             output_dir,
-            free: FreeSpace::default(),
+            free: SlowText::default(),
+            keydb_status: SlowText::default(),
             format,
             log_hidden: false,
             run: None,
@@ -3574,6 +3576,7 @@ impl App {
                 if self.keydb.is_none() {
                     self.keydb_note = None;
                 }
+                self.keydb_status.forget();
                 vec![Effect::ShowSettings(Box::new(self.settings_form.clone()))]
             }
             Cmd::CommitSettings(edited) => self.commit_form(*edited),
@@ -3581,7 +3584,10 @@ impl App {
             Cmd::TestKeyserver { url, token } => self.test_keyserver(&url, &token),
             Cmd::TestTmdb(key) => self.test_tmdb_key(&key),
             Cmd::SearchTmdb => self.open_tmdb_search(),
-            Cmd::About => vec![Effect::ShowAbout],
+            Cmd::About => {
+                self.keydb_status.forget();
+                vec![Effect::ShowAbout]
+            }
             Cmd::Docs => vec![Effect::OpenUrl("https://freemkv.org/docs".into())],
             Cmd::CheckUpdates => {
                 // Actually check. A menu item that only *says* it is checking
@@ -4372,6 +4378,7 @@ impl App {
             }
         };
         self.keydb = None;
+        self.keydb_status.forget();
         self.say(kind, &msg);
         self.keydb_note = Some(msg);
         vec![Effect::Redraw]
@@ -5255,9 +5262,7 @@ impl App {
             self.capacity_bytes,
         );
         let mut info = InfoRows::starting(&self.source, &out_file, scanned);
-        info.free_space = self.free.get(&self.output_dir);
-        // The rip uses that space up: the next ask measures it afresh.
-        self.free.forget();
+        info.free_space = self.free.get(&self.output_dir, free_space);
         self.info = Some(info);
         self.page = Page::Progress;
         self.say(
@@ -5430,6 +5435,15 @@ impl App {
         probe_fx.extend(self.poll_recheck());
         probe_fx.extend(self.poll_save());
         probe_fx.extend(self.poll_presence());
+        if let Some((dir, text)) = self.free.answered() {
+            if let Some(info) = self.info.as_mut().filter(|_| dir == self.run_dest) {
+                info.free_space = text;
+            }
+            probe_fx.push(Effect::Redraw);
+        }
+        if self.keydb_status.answered().is_some() {
+            probe_fx.push(Effect::Redraw);
+        }
         if let Some(rx) = &self.opening {
             match rx.try_recv() {
                 Ok(opened) => {
@@ -5454,13 +5468,8 @@ impl App {
             // Keep the timer alive while the probe is still out; stopping it
             // here would strand the result with nothing left to collect it.
             let mut fx = probe_fx;
-            if !self.workers_out() {
-                // A watch keeps the tick, without a redraw per tick.
-                if !self.watching() {
-                    fx.push(Effect::StopTicking);
-                }
-            } else if fx.is_empty() {
-                fx.push(Effect::Redraw);
+            if !self.workers_out() && !self.watching() {
+                fx.push(Effect::StopTicking);
             }
             return fx;
         };
@@ -5529,6 +5538,8 @@ impl App {
             }
             self.run = None;
             self.page = Page::Result;
+            // The rip used that space up.
+            self.free.forget();
             // The rip may have ejected its disc: the watch asks on the next tick.
             self.presence_at = None;
             let mut fx = vec![Effect::Redraw];
@@ -5574,6 +5585,8 @@ impl App {
             || self.tmdb.busy()
             || self.saving.is_some()
             || self.recheck.is_some()
+            || self.free.out()
+            || self.keydb_status.out()
     }
 
     pub fn dismiss_result(&mut self) -> Vec<Effect> {
@@ -5689,6 +5702,15 @@ impl App {
             .as_ref()
             .is_some_and(|st| st.cancel.load(Ordering::Relaxed));
         let planned = self.planned_files();
+        let free = self.free.get(&self.output_dir, free_space);
+        let keydb_status = (self.keydb_status).get(&self.settings.keydb_path, |path| {
+            let keydb_path = path.to_string();
+            Settings {
+                keydb_path,
+                ..Settings::default()
+            }
+            .keydb_status()
+        });
         View {
             page: self.page,
             title_notes: self.title_notes(&planned),
@@ -5762,7 +5784,7 @@ impl App {
                 },
             ),
             output_dir: self.output_dir.clone(),
-            free_space_line: free_space_line(&self.free.get(&self.output_dir)),
+            free_space_line: free_space_line(&free),
             format: self.effective_format(),
             formats: self.offered_formats(),
             can_run: !self.running() && !self.opening() && !self.source.is_empty(),
@@ -5784,7 +5806,9 @@ impl App {
                 && !self.running()
                 && self.ejecting.is_none(),
             keydb_note: self.keydb_note.clone(),
+            keydb_status,
             keydb_busy: self.keydb.is_some(),
+            needs_tick: self.workers_out(),
         }
     }
 
@@ -5850,6 +5874,13 @@ impl Drop for App {
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl View {
+    /// The Settings ▸ Keys note: an update's progress or verdict, else the keydb's status.
+    pub fn keydb_line(&self) -> &str {
+        self.keydb_note.as_deref().unwrap_or(&self.keydb_status)
     }
 }
 
@@ -6297,61 +6328,80 @@ impl PickView {
     }
 }
 
-/// Free space at a folder, measured off the UI thread: a statvfs on a stale network folder can
-/// hang for minutes. One measurement runs at a time; the latest folder asked for meanwhile is
-/// measured next. Until a folder's answer is in it reads as unknown ("—").
-#[derive(Clone, Default)]
-pub struct FreeSpace(Arc<Mutex<FreeState>>);
+/// What a path reads as (its free space, a keydb's status), read off the UI thread: a stale
+/// network folder can hang for minutes. One read runs at a time; the latest path asked for
+/// meanwhile is read next. Until a path's answer is in it reads as unknown ("—").
+#[derive(Default)]
+struct SlowText(Arc<Mutex<SlowState>>);
 
 #[derive(Default)]
-struct FreeState {
-    /// The last folder measured, and its answer.
+struct SlowState {
+    /// The last path read, and its answer.
     known: Option<(String, String)>,
     busy: bool,
+    /// `known` came in since [`SlowText::answered`] last looked.
+    fresh: bool,
     next: Option<String>,
 }
 
-impl FreeSpace {
-    /// The free space at `dir` as text, without blocking.
-    pub fn get(&self, dir: &str) -> String {
-        self.get_with(dir, free_space)
+impl SlowText {
+    /// `path`'s text by `read`, without blocking. Unit tests start no read of their own.
+    fn get(&self, path: &str, read: fn(&str) -> String) -> String {
+        if cfg!(test) {
+            let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let known = s.known.as_ref().filter(|(p, _)| p == path);
+            return known.map_or_else(|| "—".into(), |(_, text)| text.clone());
+        }
+        self.get_with(path, read)
     }
 
-    fn get_with(&self, dir: &str, measure: fn(&str) -> String) -> String {
+    fn get_with(&self, path: &str, read: fn(&str) -> String) -> String {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((d, text)) = &s.known
-            && d == dir
+            && d == path
         {
             return text.clone();
         }
         if s.busy {
-            s.next = Some(dir.to_string());
+            s.next = Some(path.to_string());
         } else {
             s.busy = true;
             let state = self.0.clone();
-            let first = dir.to_string();
+            let first = path.to_string();
             let spawned = std::thread::Builder::new()
-                .name("free-space".into())
-                .spawn(move || measure_until_current(&state, first, measure));
+                .name("slow-text".into())
+                .spawn(move || read_until_current(&state, first, read));
             s.busy = spawned.is_ok();
         }
         "—".into()
     }
 
-    /// Drop the answer, so the next ask measures afresh (a rip changes it).
-    pub fn forget(&self) {
+    /// Drop the answer, so the next ask reads afresh.
+    fn forget(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).known = None;
+    }
+
+    /// The (path, text) that came in since the last call.
+    fn answered(&self) -> Option<(String, String)> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut s.fresh).then(|| s.known.clone())?
+    }
+
+    /// A read is running, or its answer waits for [`Self::answered`].
+    fn out(&self) -> bool {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.busy || s.fresh
     }
 }
 
-// Measure `dir`, then whatever folder was asked for meanwhile, until none is waiting.
-fn measure_until_current(state: &Mutex<FreeState>, mut dir: String, measure: fn(&str) -> String) {
+// Read `path`, then whatever was asked for meanwhile, until nothing is waiting.
+fn read_until_current(state: &Mutex<SlowState>, mut path: String, read: fn(&str) -> String) {
     loop {
-        let text = measure(&dir);
+        let text = read(&path);
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        s.known = Some((dir.clone(), text));
+        (s.known, s.fresh) = (Some((path.clone(), text)), true);
         match s.next.take() {
-            Some(n) if n != dir => dir = n,
+            Some(n) if n != path => path = n,
             _ => {
                 s.busy = false;
                 return;
@@ -6507,8 +6557,12 @@ pub struct View {
     /// The Settings ▸ Keys note while it reports an update; `None` shows the
     /// keydb's status.
     pub keydb_note: Option<String>,
+    /// The saved keydb's status; "—" until read.
+    pub keydb_status: String,
     /// A keydb update is in flight: its button is disabled.
     pub keydb_busy: bool,
+    /// An answer only the tick collects is out: the shell starts its timer if it is stopped.
+    pub needs_tick: bool,
 }
 
 #[cfg(test)]

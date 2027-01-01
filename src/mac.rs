@@ -701,9 +701,8 @@ struct Ivars {
     backdrop: RefCell<Option<Retained<NSBox>>>,
     tree_scroll: RefCell<Option<Retained<NSScrollView>>>,
     grp_out: RefCell<Option<Retained<NSBox>>>,
-    // The free-space line under the output row, and the text it last showed.
+    // The free-space line under the output row.
     out_hint: RefCell<Option<Retained<NSTextField>>>,
-    hint_shown: RefCell<String>,
     on_prog: RefCell<bool>,
     win_prefs: RefCell<Option<Retained<NSWindow>>>,
     win_about: RefCell<Option<Retained<NSWindow>>>,
@@ -746,8 +745,10 @@ struct Ivars {
     bar2_row: RefCell<Vec<Retained<NSView>>>,
     pf_fields: RefCell<Vec<(String, Retained<NSTextField>)>>,
     /// Settings ▸ Keys: the keydb note and "Update keydb now", painted from
-    /// `View::keydb_note` / `View::keydb_busy`.
+    /// `View::keydb_line` / `View::keydb_busy`.
     keydb_note: RefCell<Option<Retained<NSTextField>>>,
+    /// The About window's keydb row: `View::keydb_status`.
+    about_keydb: RefCell<Option<Retained<NSTextField>>>,
     keydb_btn: RefCell<Option<Retained<NSButton>>>,
     pf_checks: RefCell<Vec<(String, Retained<NSButton>)>>,
     pf_popups: RefCell<Vec<(String, Retained<NSPopUpButton>)>>,
@@ -1136,11 +1137,11 @@ define_class!(
             let mtm = MainThreadMarker::new().unwrap();
             // Commit every field first so switching language loses no edits.
             self.commit_prefs();
-            let code = self.ivars().app.borrow().settings.language.clone();
             // Remember the visible tab so we can restore it after the rebuild.
             let tab_idx = self.ivars().tabs.borrow().as_ref().and_then(|tv| {
                 tv.selectedTabViewItem().map(|it| tv.indexOfTabViewItem(&it))
             });
+            let code = self.ivars().app.borrow().settings.language.clone();
             crate::strings::set_locale(crate::ui::locale_code(&code));
             // Close the current (old-language) Settings window; relocalize
             // clears its cache so the reopen rebuilds it fresh.
@@ -1427,7 +1428,11 @@ define_class!(
 
         #[unsafe(method(onTick:))]
         fn on_tick(&self, _s: Option<&AnyObject>) {
-            self.step(|a| a.tick());
+            let fx = self.ivars().app.borrow_mut().tick();
+            // A tick that found nothing new repaints nothing.
+            if !fx.is_empty() {
+                self.perform(fx);
+            }
         }
 
         #[unsafe(method(onCancelRip:))]
@@ -1655,16 +1660,20 @@ impl Controller {
         }
     }
 
-    // Settings ▸ Keys from the view: the update's note (else the status the
-    // form was built with) and the button, disabled while one runs.
-    fn paint_keydb(&self, note: Option<&str>, busy: bool) {
-        if let (Some(f), Some(text)) = (self.ivars().keydb_note.borrow().as_ref(), note)
-            && f.stringValue().to_string() != text
-        {
-            f.setStringValue(&NSString::from_str(text));
+    // The keydb's line in Settings ▸ Keys and its button, disabled while an update runs, and
+    // the About window's keydb row.
+    fn paint_keydb(&self, v: &crate::ui::View) {
+        let iv = self.ivars();
+        for (label, text) in [
+            (&iv.keydb_note, v.keydb_line()),
+            (&iv.about_keydb, v.keydb_status.as_str()),
+        ] {
+            if let Some(l) = label.borrow().as_ref() {
+                tmdb::set_text(l, text);
+            }
         }
-        if let Some(b) = self.ivars().keydb_btn.borrow().as_ref() {
-            b.setEnabled(!busy);
+        if let Some(b) = iv.keydb_btn.borrow().as_ref() {
+            b.setEnabled(!v.keydb_busy);
         }
     }
 
@@ -1700,11 +1709,14 @@ impl Controller {
     fn render(&self) {
         use crate::ui::Page;
         let v = self.ivars().app.borrow().view();
+        if v.needs_tick {
+            self.start_tick();
+        }
 
         // The format list depends on the source kind, so it is re-derived on
         // every render from the view rather than only at build time.
         self.sync_formats(&v.formats, &v.format);
-        self.paint_keydb(v.keydb_note.as_deref(), v.keydb_busy);
+        self.paint_keydb(&v);
 
         // pages
         let iv = self.ivars();
@@ -1834,12 +1846,8 @@ impl Controller {
             {
                 f.setStringValue(&NSString::from_str(&v.output_dir));
             }
-            // Set only when the line changes; the core measures it off this thread.
-            if *iv.hint_shown.borrow() != v.free_space_line
-                && let Some(h) = iv.out_hint.borrow().as_ref()
-            {
-                h.setStringValue(&NSString::from_str(&v.free_space_line));
-                *iv.hint_shown.borrow_mut() = v.free_space_line.clone();
+            if let Some(h) = iv.out_hint.borrow().as_ref() {
+                tmdb::set_text(h, &v.free_space_line);
             }
             if let Some(b) = iv.run_btn.borrow().as_ref() {
                 b.setEnabled(v.can_run);
@@ -4498,7 +4506,7 @@ fn build_prefs(
         160.0,
     );
     *c.ivars().keydb_btn.borrow_mut() = Some(update_btn);
-    let note = t.note(mtm, &st.keydb_status(), tw);
+    let note = t.note(mtm, "—", tw);
     *c.ivars().keydb_note.borrow_mut() = Some(note);
     t.gap();
     t.field(
@@ -4664,7 +4672,7 @@ fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
         (crate::strings::get("gui.about.licence"), "MIT".to_string()),
         (
             crate::strings::get("gui.about.keys"),
-            c.ivars().app.borrow().settings.keydb_status(),
+            c.ivars().app.borrow().view().keydb_status,
         ),
         (
             crate::strings::get("gui.about.website"),
@@ -4699,7 +4707,11 @@ fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
             }
             bd.addSubview(&lb);
         } else {
-            bd.addSubview(&text(mtm, &v, r(160.0, y, w - 175.0, 18.0), false, false));
+            let value = text(mtm, &v, r(160.0, y, w - 175.0, 18.0), false, false);
+            bd.addSubview(&value);
+            if k == crate::strings::get("gui.about.keys") {
+                *c.ivars().about_keydb.borrow_mut() = Some(value);
+            }
         }
         y -= 24.0;
     }
