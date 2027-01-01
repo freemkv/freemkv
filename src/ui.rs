@@ -2747,14 +2747,12 @@ pub struct App {
     /// The drive list Open Disc's worker asks for — a seam so tests never touch a drive.
     drives_fn: fn() -> Vec<crate::engine::OpticalDrive>,
     opening: Option<std::sync::mpsc::Receiver<OpenedSource>>,
-    /// Whether `opening` reads a drive.
-    opening_drive: bool,
-    /// A drive open the user closed, until its worker lets go of the drive.
-    ending: Option<std::sync::mpsc::Receiver<OpenedSource>>,
+    /// The last background open's source, token and worker.
+    hold: Option<Arc<ProbeState>>,
+    /// A probe or open that was dropped, until its worker lets go of the drive.
+    ending: Option<Arc<ProbeState>>,
     /// An explicit drive open waiting for the probe, or for `ending`, to let go of the drive.
     pending: Option<PendingOpen>,
-    /// The in-flight background open's token (stop design v5 §4.3).
-    open_token: Option<OpenToken>,
     /// T29's idle window for the launch probe: [`PROBE_GRACE`], shorter in tests.
     probe_window: std::time::Duration,
     /// The folder the current run writes to, fixed at Start: the setting can change mid-rip.
@@ -2987,6 +2985,11 @@ impl ProbeState {
             release: Mutex::new(None),
             window,
         }
+    }
+
+    // Whether the worker is through: it said so, or it is gone with its share of this.
+    fn ended(self: &Arc<Self>) -> bool {
+        self.done.load(Ordering::Acquire) || Arc::strong_count(self) == 1
     }
 
     // A cancelled worker that still has not let go after its release bound (a hung driver):
@@ -3351,10 +3354,9 @@ impl App {
             resolving: None,
             drives_fn: OPEN_DRIVES,
             opening: None,
-            opening_drive: false,
+            hold: None,
             ending: None,
             pending: None,
-            open_token: None,
             probe_window: PROBE_GRACE,
             run_dest: String::new(),
             scan: SCANNERS.0,
@@ -3521,11 +3523,6 @@ impl App {
                         return self.dismiss_result();
                     }
                     return vec![Effect::Redraw];
-                }
-                // A closed drive open still holds the drive until its worker ends.
-                let closed = self.opening.take();
-                if self.opening_drive {
-                    self.ending = closed.or(self.ending.take());
                 }
                 self.close_source();
                 self.say(
@@ -4007,15 +4004,12 @@ impl App {
         self.home_discovery = None;
         self.resolving = None;
         self.opening = None;
-        if let Some(tok) = self.open_token.take() {
-            tok.halt.cancel();
-        }
+        let hold = self.hold.take();
+        self.drop_open(hold);
         if let Some(fx) = self.wait_for_probe(path, false) {
             return fx;
         }
         self.stop_opens();
-        self.probe = None;
-        self.pending = None;
         let mut fx = self.open_inner(path, false);
         fx.extend(self.first_home_listing());
         // A failed open may have returned to the ready screen and its drives.
@@ -4129,7 +4123,6 @@ impl App {
             return fx;
         }
         self.stop_opens();
-        self.probe = None;
         self.spawn_open(path)
     }
 
@@ -4157,15 +4150,23 @@ impl App {
 
     // Cancel every open in flight: the source changing, the window closing, or Quit (§4.3).
     fn stop_opens(&mut self) {
-        self.resolving = None;
+        (self.resolving, self.opening, self.pending) = (None, None, None);
         if let Some((_, halt, _)) = self.recheck.take() {
             halt.cancel();
         }
-        if let Some(tok) = self.open_token.take() {
-            tok.halt.cancel();
-        }
-        if let Some(p) = &self.probe {
-            p.token.halt.cancel();
+        let hold = self.hold.take();
+        self.drop_open(hold);
+        let probe = self.probe.take();
+        self.drop_open(probe);
+    }
+
+    // Cancel an open or probe whose result no longer counts. One that reads a drive holds it
+    // until its worker ends, and the next drive open waits for that.
+    fn drop_open(&mut self, open: Option<Arc<ProbeState>>) {
+        let Some(open) = open else { return };
+        open.token.halt.cancel();
+        if crate::engine::is_disc_source(&open.path) && !open.ended() {
+            self.ending = Some(open);
         }
     }
 
@@ -4178,8 +4179,9 @@ impl App {
     }
 
     fn spawn_open(&mut self, path: &str) -> Vec<Effect> {
-        let drive = crate::engine::is_disc_source(path);
-        if drive && self.ending.is_some() {
+        let old = self.hold.take();
+        self.drop_open(old);
+        if crate::engine::is_disc_source(path) && self.ending.is_some() {
             self.say(
                 LogKind::Detail,
                 &crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…"),
@@ -4190,20 +4192,17 @@ impl App {
             });
             return vec![Effect::Redraw, Effect::StartTicking];
         }
-        self.opening_drive = drive;
+        let hold = Arc::new(ProbeState::new(path, self.probe_window));
+        let worker = hold.clone();
         let path = path.to_owned();
         let keys = KeyConfig::from_settings(&self.settings);
         let scan = self.scan;
         let settings = self.settings.clone();
-        let tok = OpenToken::default();
-        if let Some(old) = self.open_token.replace(tok.clone()) {
-            old.halt.cancel();
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("open-source".into())
             .spawn(move || {
-                let scanned = scan(&path, &keys, &tok, &open_ticks(&settings));
+                let scanned = scan(&path, &keys, &worker.token, &open_ticks(&settings));
                 // The preflight reuses Open's key set: no second key request (KU §2.5). It
                 // checks the titles the tree will tick.
                 let seed = scanned.as_ref().ok().and_then(|sc| sc.keys.as_ref());
@@ -4225,23 +4224,19 @@ impl App {
                 });
             });
         match spawned {
-            Ok(_) => self.opening = Some(rx),
+            Ok(_) => (self.opening, self.hold) = (Some(rx), Some(hold)),
             Err(e) => return self.scan_not_started(&e),
         }
         vec![Effect::Redraw, Effect::StartTicking]
     }
 
-    // A closed drive open whose worker ended let go of the drive: an open that waited for it
-    // starts now. Its result is dropped.
+    // A dropped drive open whose worker ended let go of the drive: an open that waited for it
+    // starts now. A worker that never ends is given up on, like the probe's.
     fn poll_ending(&mut self) -> Vec<Effect> {
-        let ended = self
-            .ending
-            .as_ref()
-            .is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-        if !ended {
+        let ended = self.ending.take_if(|e| e.ended() || e.abandoned());
+        if ended.is_none() {
             return Vec::new();
         }
-        self.ending = None;
         match self.pending.take_if(|_| self.probe.is_none()) {
             Some(open) => self.run_pending(open),
             None => Vec::new(),
@@ -4268,8 +4263,6 @@ impl App {
         self.stop_opens();
         // The drive Open held for Start is released now, not at its idle timeout.
         crate::engine::release_held_drive();
-        self.probe = None;
-        self.pending = None;
         self.clear_source();
     }
 

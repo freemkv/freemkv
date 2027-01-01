@@ -1846,6 +1846,26 @@ fn an_open_of_another_drive_url_waits_for_the_probe() {
     assert_eq!(app.source, OTHER, "the user's open must win over the probe");
 }
 
+// Closed, the launch probe was forgotten while its worker still read the drive.
+#[test]
+fn a_drive_open_waits_for_the_closed_probe_to_let_go_or_be_given_up() {
+    for answers in [true, false] {
+        let mut app = App::new();
+        app.scan = drive_busy;
+        let p = Arc::new(ProbeState::new(PROBE_SOURCE, T29));
+        app.probe = Some(p.clone());
+        app.dispatch(Cmd::Close);
+        assert!(app.probe.is_none() && p.token.halt.is_cancelled());
+        app.open_async("disc:///dev/freemkv-test-next");
+        assert!(app.opening.is_none() && app.pending.is_some());
+        if answers {
+            finish_probe(&p, Ok(probe_scan()));
+        }
+        tick_until_settled(&mut app);
+        assert!(app.ending.is_none() && logged(&app, "drive busy"));
+    }
+}
+
 /// A file needs no drive: it is opened at once, as before.
 #[test]
 fn a_file_open_does_not_wait_for_the_probe() {

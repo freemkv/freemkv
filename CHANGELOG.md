@@ -23,6 +23,7 @@
 - **Closing the main window quits the app** also while Settings or About is open, and closing the TMDB search window ends its search. (app only: the macOS interface)
 - **Return in the "a rip is running" question keeps ripping.** It stopped the rip and quit. (app only: the macOS interface)
 - The output format and the saved output folder in the main window follow a change in Settings; Settings stays open when the language is changed during a rip; a rip's progress and a finished scan show behind an open dialog; "Show in Finder" no longer freezes the window on a slow network share; a list of five or more drives opens at its top; an unticked episode loses its file name at once. (app only: the macOS interface)
+- **Opening a disc after Close during the scan at startup** waits until the drive is free, as after any other Close, and gives up on a drive that never answers. Two scans could read one drive at once. (app only: the CLI and the server do not scan at startup)
 
 ## [1.8.15] — 2026-12-30
 
