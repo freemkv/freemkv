@@ -176,6 +176,7 @@ fn produced() -> BTreeSet<String> {
         "deb.yml",
         "appimage.yml",
         "flatpak.yml",
+        "freebsd.yml",
         "release.yml",
         "snap.yml",
         "windows-app.yml",
@@ -450,9 +451,11 @@ fn optional() -> Vec<String> {
 }
 
 #[test]
-fn optional_assets_are_the_snap_and_stay_off_the_required_list() {
+fn optional_assets_are_the_snap_and_freebsd_and_stay_off_the_required_list() {
     let opt = optional();
-    assert_eq!(opt, ["freemkv-amd64.snap", "freemkv-amd64.snap.sha256"]);
+    let names = ["freemkv-amd64.snap", "freemkv-cli-x86_64-freebsd"];
+    let want = names.map(|n| [n.to_string(), format!("{n}.sha256")]);
+    assert_eq!(opt, want.concat());
     let e = expected();
     let made = produced();
     let doc = read("INSTALL.md");

@@ -689,6 +689,18 @@ jobs:
       tag: ${{ inputs.tag }}
       backfill: ${{ github.event_name == 'workflow_dispatch' }}
 
+  # ── FreeBSD CLI (experimental) ──────────────────────────────────────────
+  # A failure leaves the release without this file and stops nothing else: no job needs it.
+  freebsd-cli:
+    needs: verify
+    # freebsd.yml runs on every dev push itself.
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/freebsd.yml
+    with:
+      release: true
+
   # ── Homebrew tap ────────────────────────────────────────────────────────
   #
   # brew is the install path with no friction on macOS: Homebrew fetches with

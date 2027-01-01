@@ -41,6 +41,8 @@ mv freemkv-cli-x86_64-linux freemkv && chmod +x freemkv && sudo mv freemkv /usr/
 
 # Windows: download freemkv-cli-x86_64-windows.exe (freemkv-cli-aarch64-windows.exe on ARM),
 # rename to freemkv.exe, put it on PATH
+
+# FreeBSD 15 x86_64 (experimental, not yet tried on a real drive): freemkv-cli-x86_64-freebsd, see INSTALL.md
 ```
 
 See [INSTALL.md](INSTALL.md) for every asset, the `freemkv-cli` `.deb`, checksum
@@ -398,7 +400,7 @@ cargo build --release --features gui    # app (Linux: needs libgtk-4-dev libadwa
 
 ## Supported Drives
 
-Works with LG, ASUS, HP, and other MediaTek-based BD-RE drives on Linux, macOS, and Windows. Run `freemkv info disc://` to check. Supported Pioneer/Renesas drives also have runtime unlock support. Support depends on the drive and firmware; detection alone does not establish that a drive can be unlocked.
+Works with LG, ASUS, HP, and other MediaTek-based BD-RE drives on Linux, macOS, and Windows. FreeBSD is new and not yet tried on a real drive. Run `freemkv info disc://` to check. Supported Pioneer/Renesas drives also have runtime unlock support. Support depends on the drive and firmware; detection alone does not establish that a drive can be unlocked.
 
 ## Contributing
 

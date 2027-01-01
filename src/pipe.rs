@@ -260,6 +260,13 @@ fn fmt_err_str(s: &str) -> String {
             let localized = if code_part == "E7022" {
                 // E7022 names the disc by hash; keep its dedicated placeholder.
                 strings::fmt(&key, &[("hash", data), ("detail", data)])
+            } else if code_part == "E1001" && cfg!(target_os = "freebsd") {
+                // The catalog text names the Linux disk group, which does not help here.
+                strings::fmt_or(
+                    "error.E1001_freebsd",
+                    "Permission denied for {detail}. Allow /dev/pass* with a devfs rule (see INSTALL.md), or run the command as root.",
+                    &[("detail", data)],
+                )
             } else if code_part == "E6000" {
                 // E6000 (DiscRead) Display is `E6000: <sector> 0x..hex..` — the
                 // status/sense hex tail is diagnostic noise that must not reach
