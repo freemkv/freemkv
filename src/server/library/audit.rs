@@ -118,7 +118,14 @@ pub struct Audits {
     progress_generation: AtomicU64,
     // When the last detail backfill was queued.
     backfilled_at: AtomicU64,
+    // A quick verdict the file does not have yet, and when the file was last written.
+    unsaved: AtomicBool,
+    saved_at: AtomicU64,
 }
+
+// How long quick verdicts may wait to be saved while more quick audits follow: the file holds
+// every verdict, so a first audit would rewrite all of it for each film.
+const SAVE_EVERY_SECS: u64 = 5;
 
 // The share of the bar each deep stage fills: reading copies packets, decoding is the work.
 const READING_SHARE: f64 = 15.0;
@@ -147,6 +154,8 @@ impl Audits {
             generation: AtomicU64::new(0),
             progress_generation: AtomicU64::new(0),
             backfilled_at: AtomicU64::new(0),
+            unsaved: AtomicBool::new(false),
+            saved_at: AtomicU64::new(0),
         }
     }
 
@@ -160,7 +169,18 @@ impl Audits {
         self.touch();
     }
 
+    /// Save the quick verdicts that wait for it.
+    pub(crate) fn flush(&self) {
+        let st = self.lock();
+        if self.unsaved.load(Ordering::SeqCst) {
+            self.persist(&st);
+        }
+    }
+
     fn persist(&self, st: &State) {
+        self.unsaved.store(false, Ordering::SeqCst);
+        self.saved_at
+            .store(crate::server::util::epoch_secs(), Ordering::SeqCst);
         let saved = serde_json::to_vec(st)
             .map_err(std::io::Error::other)
             .and_then(|json| write_marker_durable(&self.file, &json));
@@ -276,6 +296,7 @@ impl Audits {
     }
 
     /// Queue the full decode of `path` unless it waits or runs in the deep lane already.
+    #[cfg(test)]
     pub(crate) fn enqueue_deep(&self, path: &Path) {
         let mut st = self.lock();
         if push_lane(&mut st.deep_queue, self.deep.path(), [path.to_path_buf()]) > 0 {
@@ -286,18 +307,16 @@ impl Audits {
     /// Re-audit `paths`: the full audit again, the deep decode included once the quick
     /// read is redone. Returns how many were queued (a file already waiting keeps its place).
     pub fn reaudit(&self, paths: &[PathBuf]) -> usize {
-        {
-            let mut st = self.lock();
-            for p in paths {
-                if let Some(r) = st.results.get_mut(p) {
-                    r.deep = None;
-                }
+        let mut st = self.lock();
+        for p in paths {
+            if let Some(r) = st.results.get_mut(p) {
+                r.deep = None;
             }
-            let redo: HashSet<&PathBuf> = paths.iter().collect();
-            st.deep_queue.retain(|p| !redo.contains(p));
         }
-        let n = self.enqueue(paths.iter().cloned());
-        self.changed(&self.lock());
+        let redo: HashSet<&PathBuf> = paths.iter().collect();
+        st.deep_queue.retain(|p| !redo.contains(p));
+        let n = push_lane(&mut st.queue, self.quick.path(), paths.iter().cloned());
+        self.changed(&st);
         n
     }
 
@@ -501,25 +520,47 @@ impl Audits {
         slot.cancel.store(false, Ordering::SeqCst);
     }
 
-    /// Record a quick audit; a changed file loses its deep verdict.
+    #[cfg(test)]
     pub fn record_fast(&self, path: &Path, sig: FileSig, report: AuditReport, now: u64) {
+        self.record_quick(path, sig, report, now, false);
+        self.flush();
+    }
+
+    /// Record a quick audit; a changed file loses its deep verdict. With `deep_on`, a file
+    /// it leaves owing a decode joins the deep lane. Saved at once after the last waiting
+    /// quick audit, else every `SAVE_EVERY_SECS` and by [`Self::flush`]: until then the file
+    /// still lists these paths as waiting, so a crash only reads them again.
+    pub(crate) fn record_quick(
+        &self,
+        path: &Path,
+        sig: FileSig,
+        report: AuditReport,
+        now: u64,
+        deep_on: bool,
+    ) {
         let mut st = self.lock();
         let deep = st
             .results
-            .get(path)
+            .remove(path)
             .filter(|r| r.matches(sig))
-            .and_then(|r| r.deep.clone());
-        st.results.insert(
-            path.to_path_buf(),
-            Record {
-                size: sig.size,
-                mtime_ns: sig.mtime_ns,
-                report,
-                at: now,
-                deep,
-            },
-        );
-        self.changed(&st);
+            .and_then(|r| r.deep);
+        let record = Record {
+            size: sig.size,
+            mtime_ns: sig.mtime_ns,
+            report,
+            at: now,
+            deep,
+        };
+        if deep_on && deep_due(&record, now) {
+            push_lane(&mut st.deep_queue, self.deep.path(), [path.to_path_buf()]);
+        }
+        st.results.insert(path.to_path_buf(), record);
+        self.unsaved.store(true, Ordering::SeqCst);
+        let saved_at = self.saved_at.load(Ordering::SeqCst);
+        if st.queue.is_empty() || now.abs_diff(saved_at) >= SAVE_EVERY_SECS {
+            self.persist(&st);
+        }
+        self.touch();
     }
 
     /// Whether `path` at `sig` needs a full decode now.

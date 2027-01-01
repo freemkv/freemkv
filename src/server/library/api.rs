@@ -4,7 +4,7 @@
 //! a Change match saves the identity, then queues its remux.
 //! Media scanning and muxing belong to the indexer and worker threads.
 
-use super::queue::{JobState, Untaken};
+use super::queue::{Job, JobState, Untaken};
 use super::{Library, dirs, instance};
 use crate::server::config::Config;
 use crate::server::web::{json_response, percent_decode, read_json_body};
@@ -45,18 +45,28 @@ fn err(request: tiny_http::Request, code: u16, msg: &str) {
     );
 }
 
+fn reply(request: tiny_http::Request, body: &serde_json::Value) {
+    json_response(request, 200, &body.to_string());
+}
+
+// A bulk queue before the first scan would silently queue nothing.
+fn still_scanning(request: tiny_http::Request) {
+    let why = "the library is still being scanned; try again in a moment";
+    err(request, 409, why);
+}
+
+// The paths listed under `key`.
+fn paths_of(v: &serde_json::Value, key: &str) -> Vec<PathBuf> {
+    let listed = v.get(key).and_then(|p| p.as_array());
+    (listed.into_iter().flatten())
+        .filter_map(|p| p.as_str())
+        .map(PathBuf::from)
+        .collect()
+}
+
 fn targets_of(body: &str) -> Vec<PathBuf> {
     let v: serde_json::Value = serde_json::from_str(body).unwrap_or_default();
-    let mut out: Vec<PathBuf> = v
-        .get("targets")
-        .and_then(|t| t.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|t| t.as_str())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut out = paths_of(&v, "targets");
     if let Some(t) = v.get("target").and_then(|t| t.as_str()) {
         out.push(PathBuf::from(t));
     }
@@ -86,13 +96,19 @@ pub fn handle(
     let c = snapshot(cfg);
     let lib = instance(&c);
     let d = dirs(&c);
-    // A bulk queue before the first scan would silently queue nothing.
     let not_ready = |lib: &Library| lib.snapshot().dirs.as_ref() != Some(&d);
+    // The ISO a Change match request names, when the current library has it.
+    let source = || {
+        let source = PathBuf::from(query_param(&url, "source").unwrap_or_default());
+        let snap = lib.snapshot();
+        let listed = snap.dirs.as_ref() == Some(&d) && snap.isos.iter().any(|i| i.path == source);
+        listed.then_some(source)
+    };
+    const NO_SOURCE: &str = "source ISO is not in the current library";
     let queued = |request, n: usize, eligible: usize| {
-        json_response(
+        reply(
             request,
-            200,
-            &json!({"ok": true, "queued": n, "eligible": eligible}).to_string(),
+            &json!({"ok": true, "queued": n, "eligible": eligible}),
         )
     };
     // Loading the queue file replaces the queue: a change made before it loads would be lost.
@@ -109,48 +125,31 @@ pub fn handle(
         }
         (true, _, "/api/library") => json_response(request, 200, &library_json(&lib, &c)),
         (true, _, "/api/library/match") => {
-            let source = PathBuf::from(query_param(&url, "source").unwrap_or_default());
-            if not_ready(&lib)
-                || !lib
-                    .listing(&d)
-                    .rows
-                    .iter()
-                    .any(|r| r.iso.as_ref() == Some(&source))
-            {
-                err(request, 404, "source ISO is not in the current library");
-            } else {
-                match lib.match_view(&c, &source) {
-                    Ok((saved, linked, checked)) => json_response(
-                        request,
-                        200,
-                        &json!({"source": source, "saved": saved, "linked": linked, "unchecked": !checked,
-                            "stale": saved.as_ref().is_some_and(|m| !lib.match_is_current(&source, m))}).to_string(),
-                    ),
-                    Err(error) => err(request, 409, &error.to_string()),
-                }
+            let Some(source) = source() else {
+                err(request, 404, NO_SOURCE);
+                return None;
+            };
+            match lib.match_view(&c, &source) {
+                Ok((saved, linked, checked)) => reply(
+                    request,
+                    &json!({"source": source, "saved": saved, "linked": linked, "unchecked": !checked,
+                        "stale": saved.as_ref().is_some_and(|m| !lib.match_is_current(&source, m))}),
+                ),
+                Err(error) => err(request, 409, &error.to_string()),
             }
         }
         (true, _, "/api/library/titles") => {
-            let source = PathBuf::from(query_param(&url, "source").unwrap_or_default());
-            if not_ready(&lib)
-                || !lib
-                    .listing(&d)
-                    .rows
-                    .iter()
-                    .any(|r| r.iso.as_ref() == Some(&source))
-            {
-                err(request, 404, "source ISO is not in the current library");
-            } else {
-                match super::worker::source_titles(&lib, &c, &source) {
-                    Ok(body) => json_response(request, 200, &body.to_string()),
-                    Err(error) => err(request, 409, &error.to_string()),
-                }
+            let Some(source) = source() else {
+                err(request, 404, NO_SOURCE);
+                return None;
+            };
+            match super::worker::source_titles(&lib, &c, &source) {
+                Ok(body) => reply(request, &body),
+                Err(error) => err(request, 409, &error.to_string()),
             }
         }
         (_, true, "/api/library/match/remux") => {
-            let Ok((request, body)) = read_json_body(request) else {
-                return None;
-            };
+            let (request, body) = read_json_body(request).ok()?;
             let Ok(change) = serde_json::from_str::<MatchRequest>(&body) else {
                 err(request, 400, "invalid confirmed source match request");
                 return None;
@@ -162,10 +161,9 @@ pub fn handle(
                 change.media,
                 change.title_pick.filter(|pick| !pick.is_empty()),
             ) {
-                Ok((saved, queued)) => json_response(
+                Ok((saved, queued)) => reply(
                     request,
-                    200,
-                    &json!({"ok": true, "saved": saved, "queued": queued}).to_string(),
+                    &json!({"ok": true, "saved": saved, "queued": queued}),
                 ),
                 Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
                     err(request, 400, &error.to_string())
@@ -184,17 +182,13 @@ pub fn handle(
             match health::bounded(&path, health::CHECK_TIMEOUT, move || {
                 super::media::raw(&file)
             }) {
-                health::Bounded::Done(Ok(raw)) => {
-                    json_response(request, 200, &json!({"sections": raw}).to_string())
-                }
+                health::Bounded::Done(Ok(raw)) => reply(request, &json!({"sections": raw})),
                 health::Bounded::Done(Err(e)) => err(request, 503, &e.to_string()),
                 _ => err(request, 503, "the library folder does not answer"),
             }
         }
         (true, _, "/api/library/console") => json_response(request, 200, &console_json(&lib)),
-        (true, _, "/api/library/folders") => {
-            json_response(request, 200, &folders_json(&lib, &d).to_string())
-        }
+        (true, _, "/api/library/folders") => reply(request, &folders_json(&lib, &d)),
         (true, _, "/api/library/log") => {
             let title = query_param(&url, "title").unwrap_or_default();
             if title.is_empty() {
@@ -206,11 +200,7 @@ pub fn handle(
                 text_response(request, &text);
             } else {
                 let lines = super::parse_log(&text);
-                json_response(
-                    request,
-                    200,
-                    &json!({"title": title, "lines": lines}).to_string(),
-                );
+                reply(request, &json!({"title": title, "lines": lines}));
             }
         }
         (_, true, "/api/library/rescan") => {
@@ -218,50 +208,29 @@ pub fn handle(
             json_response(request, 200, r#"{"ok":true}"#);
         }
         (_, true, "/api/library/reaudit") => {
-            let Ok((request, body)) = read_json_body(request) else {
-                return None;
-            };
+            let (request, body) = read_json_body(request).ok()?;
             let v: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
             let n = if v.get("all").and_then(|a| a.as_bool()) == Some(true) {
                 lib.reaudit(None)
             } else {
-                let paths: Vec<PathBuf> = v
-                    .get("paths")
-                    .and_then(|p| p.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|p| p.as_str())
-                            .map(PathBuf::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
+                let paths = paths_of(&v, "paths");
                 if paths.is_empty() {
                     err(request, 400, "missing paths");
                     return None;
                 }
                 lib.reaudit(Some(&paths))
             };
-            json_response(
-                request,
-                200,
-                &json!({"ok": true, "requeued": n}).to_string(),
-            );
+            reply(request, &json!({"ok": true, "requeued": n}));
         }
         (_, true, "/api/library/queue/add") => {
-            let Ok((request, body)) = read_json_body(request) else {
-                return None;
-            };
+            let (request, body) = read_json_body(request).ok()?;
             let wanted = targets_of(&body);
             if wanted.is_empty() {
                 err(request, 400, "missing target");
                 return None;
             }
             if not_ready(&lib) {
-                err(
-                    request,
-                    409,
-                    "the library is still being scanned; try again in a moment",
-                );
+                still_scanning(request);
                 return None;
             }
             let eligible = wanted.len();
@@ -290,11 +259,7 @@ pub fn handle(
         }
         (_, true, "/api/library/queue/out-of-date") | (_, true, "/api/library/queue/all") => {
             if not_ready(&lib) {
-                err(
-                    request,
-                    409,
-                    "the library is still being scanned; try again in a moment",
-                );
+                still_scanning(request);
                 return None;
             }
             if let Some(why) = lib.queue_block(&d, true) {
@@ -315,9 +280,7 @@ pub fn handle(
             }
         }
         (_, true, "/api/library/queue/remove") => {
-            let Ok((request, body)) = read_json_body(request) else {
-                return None;
-            };
+            let (request, body) = read_json_body(request).ok()?;
             let targets = targets_of(&body);
             if targets.is_empty() {
                 err(request, 400, "missing target");
@@ -327,19 +290,17 @@ pub fn handle(
                 .iter()
                 .map(|t| lib.remove_queued(&d, t))
                 .sum::<usize>();
-            json_response(request, 200, &json!({"ok": true, "removed": n}).to_string());
+            reply(request, &json!({"ok": true, "removed": n}));
         }
         (_, true, "/api/library/staged/retry") | (_, true, "/api/library/staged/discard") => {
-            let Ok((request, body)) = read_json_body(request) else {
-                return None;
-            };
+            let (request, body) = read_json_body(request).ok()?;
             let Some(target) = targets_of(&body).pop() else {
                 err(request, 400, "missing target");
                 return None;
             };
             if path.ends_with("/retry") {
                 if lib.queue.retry_staged_now(&target) {
-                    json_response(request, 200, &json!({"ok": true, "queued": 1}).to_string());
+                    reply(request, &json!({"ok": true, "queued": 1}));
                 } else {
                     err(request, 404, "no finished file is waiting for that title");
                 }
@@ -363,53 +324,46 @@ pub fn handle(
             }
             // 1.8.3 folders no disc can match again are listed for the operator, never deleted.
             let legacy = crate::server::ripper::staging::unmatchable_legacy_jobs(&root);
-            json_response(
+            reply(
                 request,
-                200,
-                &json!({"ok": true, "discarded": discarded, "failed": failed, "legacy": legacy})
-                    .to_string(),
+                &json!({"ok": true, "discarded": discarded, "failed": failed, "legacy": legacy}),
             );
         }
         (_, true, "/api/library/queue/stop-all") => {
             let (running, removed) = lib.stop_all();
-            let paused = lib.queue.snapshot().paused;
-            json_response(
+            let paused = lib.queue.read(|q| q.paused);
+            reply(
                 request,
-                200,
-                &json!({"ok": true, "stopped": running, "removed": removed, "paused": paused})
-                    .to_string(),
+                &json!({"ok": true, "stopped": running, "removed": removed, "paused": paused}),
             );
         }
         (_, true, "/api/library/queue/clear-queued") => {
             let n = lib.queue.clear_queued();
-            json_response(request, 200, &json!({"ok": true, "removed": n}).to_string());
+            reply(request, &json!({"ok": true, "removed": n}));
         }
         (_, true, "/api/library/queue/clear") => {
             let n = lib.queue.clear_finished();
-            json_response(request, 200, &json!({"ok": true, "cleared": n}).to_string());
+            reply(request, &json!({"ok": true, "cleared": n}));
         }
         (_, true, "/api/library/audit/pause") | (_, true, "/api/library/audit/resume") => {
             lib.audits.set_paused(path.ends_with("/pause"));
-            json_response(request, 200, &audit_json(&lib).to_string());
+            reply(request, &audit_json(&lib));
         }
         (_, true, "/api/library/audit/stop-all") => {
             let running = lib.audits.status().running.is_some();
             let removed = lib.audits.stop_all();
             lib.touch_index();
-            json_response(
+            reply(
                 request,
-                200,
-                &json!({"ok": true, "stopped": running, "removed": removed}).to_string(),
+                &json!({"ok": true, "stopped": running, "removed": removed}),
             );
         }
         (_, true, "/api/library/queue/pause") | (_, true, "/api/library/queue/resume") => {
             lib.queue.set_paused(path.ends_with("/pause"));
-            json_response(request, 200, &queue_json(&lib).to_string());
+            reply(request, &queue_json(&lib));
         }
         (_, true, "/api/library/debug") => {
-            let Ok((request, body)) = read_json_body(request) else {
-                return None;
-            };
+            let (request, body) = read_json_body(request).ok()?;
             let Some(on) = serde_json::from_str::<serde_json::Value>(&body)
                 .ok()
                 .and_then(|v| v.get("enabled")?.as_bool())
@@ -418,7 +372,7 @@ pub fn handle(
                 return None;
             };
             lib.queue.set_debug_log(on);
-            json_response(request, 200, &queue_json(&lib).to_string());
+            reply(request, &queue_json(&lib));
         }
         _ => return Some(request),
     }
@@ -448,14 +402,10 @@ fn clear_kept_remuxes_with(
     stage: &std::path::Path,
     picked: impl Fn(&std::path::Path),
 ) -> (usize, usize) {
-    let targets: Vec<PathBuf> = lib
-        .queue
-        .snapshot()
-        .jobs
-        .iter()
-        .filter(|j| j.staged.is_some() && matches!(j.state, JobState::Failed | JobState::Done))
-        .map(|j| j.target.clone())
-        .collect();
+    let abandoned =
+        |j: &&Job| j.staged.is_some() && matches!(j.state, JobState::Failed | JobState::Done);
+    let targets: Vec<PathBuf> =
+        (lib.queue).read(|q| (q.jobs.iter().filter(abandoned).map(|j| j.target.clone())).collect());
     let (mut discarded, mut failed) = (0, 0);
     for target in targets {
         picked(&target);
@@ -480,14 +430,11 @@ fn discard_kept(
     stage: Option<&std::path::Path>,
     abandoned: bool,
 ) -> Result<bool, (u16, String)> {
-    let kept = lib
-        .queue
-        .snapshot()
-        .jobs
-        .iter()
-        .rev()
-        .find(|j| j.owns_target(target) && j.staged.is_some())
-        .and_then(|j| j.staged.clone());
+    let kept = lib.queue.read(|q| {
+        (q.jobs.iter().rev())
+            .find(|j| j.owns_target(target) && j.staged.is_some())
+            .and_then(|j| j.staged.clone())
+    });
     let Some(kept) = kept else {
         return Err((404, "no finished file is kept for that title".into()));
     };
@@ -522,45 +469,41 @@ fn download(request: tiny_http::Request, body: &str) {
         "attachment; filename=\"freemkv-library-{}.json\"",
         crate::server::util::format_date()
     );
-    let response = tiny_http::Response::from_string(body)
-        .with_header(
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..])
-                .expect("static header"),
-        )
-        .with_header(
-            tiny_http::Header::from_bytes(&b"Content-Disposition"[..], disposition.as_bytes())
-                .expect("ascii header"),
-        )
-        .with_header(
-            tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..])
-                .expect("static header"),
-        );
-    let _ = request.respond(response);
+    respond(
+        request,
+        body,
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Disposition", disposition.as_str()),
+        ],
+    );
 }
 
 fn text_response(request: tiny_http::Request, body: &str) {
-    let response = tiny_http::Response::from_string(body)
-        .with_header(
-            tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"text/plain; charset=utf-8"[..])
-                .expect("static header"),
-        )
-        .with_header(
-            tiny_http::Header::from_bytes(&b"Cache-Control"[..], &b"no-store"[..])
-                .expect("static header"),
-        );
+    let kind = ("Content-Type", "text/plain; charset=utf-8");
+    respond(request, body, &[kind]);
+}
+
+// `body` with `headers`, never cached.
+fn respond(request: tiny_http::Request, body: &str, headers: &[(&str, &str)]) {
+    let mut response = tiny_http::Response::from_string(body);
+    for (name, value) in headers.iter().chain(&[("Cache-Control", "no-store")]) {
+        response.add_header(tiny_http::Header::from_bytes(*name, *value).expect("ascii header"));
+    }
     let _ = request.respond(response);
 }
 
 fn queue_json(lib: &Library) -> serde_json::Value {
-    let q = lib.queue.snapshot();
-    json!({
-        "paused": q.paused,
-        "debug_log": q.debug_log,
-        "queued": q.count(JobState::Queued),
-        "running": q.running(),
-        "done": q.count(JobState::Done),
-        "failed": q.count(JobState::Failed),
-        "jobs": q.jobs,
+    lib.queue.read(|q| {
+        json!({
+            "paused": q.paused,
+            "debug_log": q.debug_log,
+            "queued": q.count(JobState::Queued),
+            "running": q.running(),
+            "done": q.count(JobState::Done),
+            "failed": q.count(JobState::Failed),
+            "jobs": q.jobs,
+        })
     })
 }
 
@@ -673,7 +616,7 @@ pub fn sse_frame(cursor: &mut SseCursor, dirs: Option<&super::Dirs>) -> Option<S
     if let Some(last) = lines.last() {
         cursor.seq = last.seq;
     }
-    let snap = lib.queue.snapshot();
+    let (paused, queued) = (lib.queue).read(|q| (q.paused, q.count(JobState::Queued)));
     let body = json!({
         "queue_generation": q,
         "index_generation": generation.2,
@@ -682,8 +625,8 @@ pub fn sse_frame(cursor: &mut SseCursor, dirs: Option<&super::Dirs>) -> Option<S
         "indexing": lib.indexing(),
         "running": lib.running(),
         "job_title": lib.job_title(),
-        "paused": snap.paused,
-        "queued": snap.count(JobState::Queued),
+        "paused": paused,
+        "queued": queued,
         "lines": lines,
         "hold": lib.hold(),
         "folders": dirs.map(super::folder_views),

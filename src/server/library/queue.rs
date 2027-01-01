@@ -76,6 +76,20 @@ pub struct OutputProgress {
     pub source_unchecked: bool,
 }
 
+impl OutputProgress {
+    fn pending(id: String, target: PathBuf) -> Self {
+        Self {
+            id,
+            target,
+            state: OutputState::Pending,
+            staged: None,
+            landing: None,
+            source_unproven: false,
+            source_unchecked: false,
+        }
+    }
+}
+
 /// One queued remux.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Job {
@@ -172,21 +186,52 @@ impl Job {
             return self.outputs.iter().map(|o| o.target.clone()).collect();
         }
         match &self.plan {
-            Some(plan) => plan
-                .outputs
-                .iter()
-                .map(|o| {
-                    if plan.outputs.len() == 1 {
-                        self.target.clone()
-                    } else {
-                        self.target
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(&o.filename)
-                    }
-                })
-                .collect(),
+            Some(plan) => self.planned_targets(plan),
             None => vec![self.target.clone()],
+        }
+    }
+
+    // Where `plan` files with no targets of its own: this row's target, or its folder for
+    // several outputs.
+    fn planned_targets(&self, plan: &RemuxPlan) -> Vec<PathBuf> {
+        if plan.outputs.len() == 1 {
+            return vec![self.target.clone()];
+        }
+        let folder = self.target.parent().unwrap_or_else(|| Path::new("."));
+        plan.outputs
+            .iter()
+            .map(|o| folder.join(&o.filename))
+            .collect()
+    }
+
+    // A queued job for `item`, not planned yet.
+    fn new(id: u64, item: NewJob, now: u64) -> Self {
+        Self {
+            id,
+            title: item.title,
+            iso: item.iso,
+            target: item.target,
+            plan: None,
+            source_stamp: None,
+            title_identities: BTreeMap::new(),
+            outputs: Vec::new(),
+            owned: None,
+            retire: false,
+            replace: item.replace,
+            loss: BTreeMap::new(),
+            accept_loss: false,
+            state: JobState::Queued,
+            queued_at: now,
+            started_at: None,
+            finished_at: None,
+            note: None,
+            failure: None,
+            attempts: 0,
+            first_failed_at: None,
+            not_before: None,
+            staged: None,
+            staged_bytes: None,
+            staged_attempts: None,
         }
     }
 
@@ -347,20 +392,35 @@ impl QueueFile {
         self.jobs.iter().find(|j| j.ready(now))
     }
 
+    /// Job `id`, in any state.
+    pub(crate) fn job(&self, id: u64) -> Option<&Job> {
+        self.jobs.iter().find(|j| j.id == id)
+    }
+
+    fn job_mut(&mut self, id: u64) -> Option<&mut Job> {
+        self.jobs.iter_mut().find(|j| j.id == id)
+    }
+
+    fn output_mut(&mut self, id: u64, output_id: &str) -> Option<&mut OutputProgress> {
+        (self.job_mut(id)?.outputs.iter_mut()).find(|o| o.id == output_id)
+    }
+
+    // Move the job at `pos` to the head of the queue, changed by `change`.
+    fn queue_first(&mut self, pos: usize, change: impl FnOnce(&mut Job)) {
+        let mut job = self.jobs.remove(pos);
+        job.state = JobState::Queued;
+        job.started_at = None;
+        change(&mut job);
+        let head = self
+            .jobs
+            .iter()
+            .position(|j| j.state == JobState::Queued)
+            .unwrap_or(self.jobs.len());
+        self.jobs.insert(head, job);
+    }
+
     pub fn count(&self, state: JobState) -> usize {
         self.jobs.iter().filter(|j| j.state == state).count()
-    }
-
-    /// The queued or running job for `target`, if any.
-    pub fn active_for(&self, target: &Path) -> Option<&Job> {
-        self.jobs.iter().find(|j| {
-            j.owns_target(target) && matches!(j.state, JobState::Queued | JobState::Running)
-        })
-    }
-
-    /// The latest job for `target` in any state.
-    pub fn latest_for(&self, target: &Path) -> Option<&Job> {
-        self.jobs.iter().rev().find(|j| j.owns_target(target))
     }
 }
 
@@ -673,6 +733,17 @@ impl Queue {
         self.lock().clone()
     }
 
+    /// What `f` reads from the queue, without copying all of it. `f` runs under the state
+    /// lock: no file access and no call back into the queue.
+    pub(crate) fn read<T>(&self, f: impl FnOnce(&QueueFile) -> T) -> T {
+        f(&self.lock())
+    }
+
+    /// Job `id` as it is now.
+    pub(crate) fn job(&self, id: u64) -> Option<Job> {
+        self.read(|f| f.job(id).cloned())
+    }
+
     /// A job is running, or one waits and the queue is not paused.
     pub fn has_work(&self) -> bool {
         let f = self.lock();
@@ -797,54 +868,25 @@ impl Queue {
                         .cloned()
                         .collect()
                 });
-                Some((
-                    plan,
-                    j.source_stamp,
-                    j.title_identities.clone(),
-                    vec![OutputProgress {
-                        id: output.id.clone(),
-                        target: item.target.clone(),
-                        state: OutputState::Pending,
-                        staged: None,
-                        landing,
-                        source_unproven: output.source_unproven,
-                        source_unchecked: false,
-                    }],
-                    owned,
-                ))
+                let outputs = vec![OutputProgress {
+                    landing,
+                    source_unproven: output.source_unproven,
+                    ..OutputProgress::pending(output.id.clone(), item.target.clone())
+                }];
+                let identities = j.title_identities.clone();
+                Some((Some(plan), j.source_stamp, identities, outputs, owned))
             });
-            let (plan, source_stamp, title_identities, outputs, owned) = match prior {
-                Some((p, stamp, identities, o, owned)) => (Some(p), stamp, identities, o, owned),
-                None => (None, None, BTreeMap::new(), Vec::new(), None),
-            };
+            let (plan, source_stamp, title_identities, outputs, owned) = prior.unwrap_or_default();
             replaced.insert(item.target.clone());
             f.next_id += 1;
             let job = Job {
-                id: f.next_id,
-                title: item.title,
-                iso: item.iso,
-                target: item.target,
                 plan,
                 source_stamp,
                 title_identities,
                 outputs,
                 owned,
                 retire,
-                replace: item.replace,
-                loss: BTreeMap::new(),
-                accept_loss: false,
-                state: JobState::Queued,
-                queued_at: now,
-                started_at: None,
-                finished_at: None,
-                note: None,
-                failure: None,
-                attempts: 0,
-                first_failed_at: None,
-                not_before: None,
-                staged: None,
-                staged_bytes: None,
-                staged_attempts: None,
+                ..Job::new(f.next_id, item, now)
             };
             by_target
                 .entry(job.target.clone())
@@ -921,41 +963,21 @@ impl Queue {
         title_identities: BTreeMap<String, crate::title_identity::TitleIdentity>,
     ) -> std::io::Result<bool> {
         self.mutate_durable(|f| {
-            let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
+            let Some(job) = f.job_mut(id) else {
                 return false;
             };
             if job.plan.is_some() || job.staged.is_some() {
                 return false;
             }
-            if targets
-                .as_ref()
-                .is_some_and(|t| t.len() != plan.outputs.len())
-            {
+            let targets = targets.unwrap_or_else(|| job.planned_targets(&plan));
+            if targets.len() != plan.outputs.len() {
                 return false;
             }
-            let multi = plan.outputs.len() > 1;
             job.outputs = plan
                 .outputs
                 .iter()
-                .enumerate()
-                .map(|(index, output)| OutputProgress {
-                    id: output.id.clone(),
-                    target: if let Some(targets) = &targets {
-                        targets[index].clone()
-                    } else if multi {
-                        job.target
-                            .parent()
-                            .unwrap_or_else(|| Path::new("."))
-                            .join(&output.filename)
-                    } else {
-                        job.target.clone()
-                    },
-                    state: OutputState::Pending,
-                    staged: None,
-                    landing: None,
-                    source_unproven: false,
-                    source_unchecked: false,
-                })
+                .zip(targets)
+                .map(|(output, target)| OutputProgress::pending(output.id.clone(), target))
                 .collect();
             job.plan = Some(plan);
             job.source_stamp = source_stamp;
@@ -970,27 +992,18 @@ impl Queue {
         id: u64,
         owned: Vec<super::owned::Owned>,
     ) -> std::io::Result<()> {
-        let saved = self.mutate_durable(|f| {
-            let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
-                return false;
-            };
+        self.try_mutate_durable(|f| {
+            let job = f
+                .job_mut(id)
+                .ok_or_else(|| std::io::Error::other("remux job no longer exists"))?;
             job.owned = Some(owned);
-            true
-        })?;
-        if !saved {
-            return Err(std::io::Error::other("remux job no longer exists"));
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     pub fn begin_output(&self, id: u64, output_id: &str) -> bool {
         self.mutate_if(|f| {
-            let Some(output) = f
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == id)
-                .and_then(|j| j.outputs.iter_mut().find(|o| o.id == output_id))
-            else {
+            let Some(output) = f.output_mut(id, output_id) else {
                 return (false, false);
             };
             if output.state == OutputState::Done {
@@ -1004,12 +1017,7 @@ impl Queue {
 
     pub fn finish_output(&self, id: u64, output_id: &str, state: OutputState) {
         self.mutate_if(|f| {
-            let Some(output) = f
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == id)
-                .and_then(|j| j.outputs.iter_mut().find(|o| o.id == output_id))
-            else {
+            let Some(output) = f.output_mut(id, output_id) else {
                 return ((), false);
             };
             let landing = if state == OutputState::Done {
@@ -1033,12 +1041,7 @@ impl Queue {
         landing: crate::server::util::Stamp,
     ) -> std::io::Result<()> {
         self.mutate_durable(|f| {
-            if let Some(output) = f
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == id)
-                .and_then(|j| j.outputs.iter_mut().find(|o| o.id == output_id))
-            {
+            if let Some(output) = f.output_mut(id, output_id) {
                 output.landing = Some(landing);
             }
         })
@@ -1048,7 +1051,7 @@ impl Queue {
     pub(crate) fn set_loss(&self, id: u64, target: &Path, loss: Option<String>) {
         let key = target.to_string_lossy().into_owned();
         self.mutate_if(|f| {
-            let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
+            let Some(job) = f.job_mut(id) else {
                 return ((), false);
             };
             let changed = job.loss.get(&key) != loss.as_ref();
@@ -1098,24 +1101,16 @@ impl Queue {
         staged: StagedFile,
         unchecked: bool,
     ) -> std::io::Result<()> {
-        let saved = self.mutate_durable(|f| {
-            let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
-                return false;
-            };
-            let Some(output) = job.outputs.iter_mut().find(|o| o.id == output_id) else {
-                return false;
-            };
+        self.try_mutate_durable(|f| {
+            let gone = || std::io::Error::other("remux output no longer exists");
+            let output = f.output_mut(id, output_id).ok_or_else(gone)?;
             output.source_unchecked = unchecked;
             output.source_unproven |= !unchecked;
             output.staged = Some(staged.path.clone());
             output.state = OutputState::Failed;
-            job.set_staged(Some(staged));
-            true
-        })?;
-        if !saved {
-            return Err(std::io::Error::other("remux output no longer exists"));
-        }
-        Ok(())
+            f.job_mut(id).ok_or_else(gone)?.set_staged(Some(staged));
+            Ok(())
+        })
     }
 
     /// The ISO answers again, so an unchecked output's source is `proven` or refused for good.
@@ -1126,12 +1121,7 @@ impl Queue {
         proven: bool,
     ) -> std::io::Result<()> {
         self.mutate_durable(|f| {
-            if let Some(output) = f
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == id)
-                .and_then(|j| j.outputs.iter_mut().find(|o| o.id == output_id))
-            {
+            if let Some(output) = f.output_mut(id, output_id) {
                 output.source_unchecked = false;
                 output.source_unproven |= !proven;
             }
@@ -1140,13 +1130,7 @@ impl Queue {
 
     pub fn set_output_staged(&self, id: u64, output_id: &str, staged: Option<PathBuf>) {
         self.mutate_if(|f| {
-            let Some(output) = f
-                .jobs
-                .iter_mut()
-                .find(|j| j.id == id)
-                .and_then(|j| j.outputs.iter_mut().find(|o| o.id == output_id))
-                .filter(|o| o.staged != staged)
-            else {
+            let Some(output) = (f.output_mut(id, output_id)).filter(|o| o.staged != staged) else {
                 return ((), false);
             };
             output.staged = staged;
@@ -1158,24 +1142,24 @@ impl Queue {
     /// Record how job `id` ended.
     pub fn finish(&self, id: u64, result: JobResult) {
         self.mutate(|f| {
-            let Some(job) = f.jobs.iter_mut().find(|j| j.id == id) else {
+            let Some(job) = f.job_mut(id) else {
                 return;
             };
-            job.state = match result {
-                JobResult::Done { .. } => JobState::Done,
-                JobResult::Failed { .. } => JobState::Failed,
-            };
-            job.failure = match &result {
-                JobResult::Failed { code, message, .. } => Some(Failure {
-                    code: *code,
-                    message: message.clone(),
-                }),
-                JobResult::Done { .. } => None,
-            };
-            job.finished_at = Some(crate::server::util::epoch_secs());
-            if matches!(result, JobResult::Done { .. }) {
-                job.set_staged(None);
+            match &result {
+                JobResult::Done { .. } => {
+                    job.state = JobState::Done;
+                    job.failure = None;
+                    job.set_staged(None);
+                }
+                JobResult::Failed { code, message, .. } => {
+                    job.state = JobState::Failed;
+                    job.failure = Some(Failure {
+                        code: *code,
+                        message: message.clone(),
+                    });
+                }
             }
+            job.finished_at = Some(crate::server::util::epoch_secs());
             let key = job.target.to_string_lossy().into_owned();
             f.results.insert(key, result);
         });
@@ -1184,19 +1168,9 @@ impl Queue {
     /// Put a running job back at the head of the queue.
     pub fn requeue(&self, id: u64, note: JobNote) {
         self.mutate(|f| {
-            let Some(pos) = f.jobs.iter().position(|j| j.id == id) else {
-                return;
-            };
-            let mut job = f.jobs.remove(pos);
-            job.state = JobState::Queued;
-            job.started_at = None;
-            job.note = Some(note);
-            let head = f
-                .jobs
-                .iter()
-                .position(|j| j.state == JobState::Queued)
-                .unwrap_or(f.jobs.len());
-            f.jobs.insert(head, job);
+            if let Some(pos) = f.jobs.iter().position(|j| j.id == id) {
+                f.queue_first(pos, |job| job.note = Some(note));
+            }
         });
     }
 
@@ -1215,32 +1189,25 @@ impl Queue {
             let Some(pos) = f.jobs.iter().position(|j| j.id == id) else {
                 return;
             };
-            let mut job = f.jobs.remove(pos);
-            job.state = JobState::Queued;
-            job.started_at = None;
-            job.note = Some(if staged.is_some() {
-                JobNote::StagedWaiting
-            } else {
-                JobNote::WaitingForFolder
+            f.queue_first(pos, |job| {
+                job.note = Some(if staged.is_some() {
+                    JobNote::StagedWaiting
+                } else {
+                    JobNote::WaitingForFolder
+                });
+                job.failure = Some(failure);
+                job.attempts += 1;
+                job.first_failed_at.get_or_insert(now);
+                job.not_before = Some(not_before);
+                job.set_staged(staged);
             });
-            job.failure = Some(failure);
-            job.attempts += 1;
-            job.first_failed_at.get_or_insert(now);
-            job.not_before = Some(not_before);
-            job.set_staged(staged);
-            let head = f
-                .jobs
-                .iter()
-                .position(|j| j.state == JobState::Queued)
-                .unwrap_or(f.jobs.len());
-            f.jobs.insert(head, job);
         });
     }
 
     /// Record the finished file job `id` keeps on local staging (`None`: it has none).
     pub fn set_staged(&self, id: u64, staged: Option<StagedFile>) {
         self.mutate_if(|f| {
-            let Some(j) = f.jobs.iter_mut().find(|j| j.id == id) else {
+            let Some(j) = f.job_mut(id) else {
                 return ((), false);
             };
             let before = j.clone();
@@ -1259,21 +1226,14 @@ impl Queue {
             }) else {
                 return false;
             };
-            let mut job = f.jobs.remove(pos);
-            job.state = JobState::Queued;
-            job.note = Some(JobNote::StagedWaiting);
-            job.started_at = None;
-            job.finished_at = None;
-            job.not_before = None;
-            job.attempts = 0;
-            job.first_failed_at = None;
-            job.accept_loss |= !job.loss.is_empty();
-            let head = f
-                .jobs
-                .iter()
-                .position(|j| j.state == JobState::Queued)
-                .unwrap_or(f.jobs.len());
-            f.jobs.insert(head, job);
+            f.queue_first(pos, |job| {
+                job.note = Some(JobNote::StagedWaiting);
+                job.finished_at = None;
+                job.not_before = None;
+                job.attempts = 0;
+                job.first_failed_at = None;
+                job.accept_loss |= !job.loss.is_empty();
+            });
             true
         })
     }
@@ -1304,11 +1264,6 @@ impl Queue {
             let path = f.jobs[pos].staged.clone().ok_or(Untaken::Gone)?;
             if path != expected {
                 return Err(Untaken::Gone);
-            }
-            for output in &mut f.jobs[pos].outputs {
-                if output.staged.as_ref() == Some(&path) {
-                    output.staged = None;
-                }
             }
             if f.jobs[pos].state == JobState::Queued {
                 f.jobs.remove(pos);
@@ -1381,33 +1336,11 @@ impl Queue {
                     continue;
                 }
                 f.next_id += 1;
-                f.jobs.push(Job {
-                    id: f.next_id,
-                    title: item.title,
-                    iso: item.iso,
-                    target: item.target,
-                    plan: None,
-                    source_stamp: None,
-                    title_identities: BTreeMap::new(),
-                    outputs: Vec::new(),
-                    owned: None,
-                    retire: false,
-                    replace: item.replace,
-                    loss: BTreeMap::new(),
-                    accept_loss: false,
-                    state: JobState::Queued,
-                    queued_at: now,
-                    started_at: None,
-                    finished_at: None,
-                    note: Some(JobNote::StagedWaiting),
-                    failure: Some(failure),
-                    attempts: 0,
-                    first_failed_at: None,
-                    not_before: None,
-                    staged: Some(staged.path),
-                    staged_bytes: Some(staged.bytes),
-                    staged_attempts: Some(staged.attempts),
-                });
+                let mut job = Job::new(f.next_id, item, now);
+                job.note = Some(JobNote::StagedWaiting);
+                job.failure = Some(failure);
+                job.set_staged(Some(staged));
+                f.jobs.push(job);
                 added += 1;
             }
             added
@@ -1427,7 +1360,7 @@ impl Queue {
     /// Mark the running job (it keeps running until the engine returns).
     pub fn note_running(&self, id: u64, note: JobNote) {
         self.mutate(|f| {
-            if let Some(j) = f.jobs.iter_mut().find(|j| j.id == id) {
+            if let Some(j) = f.job_mut(id) {
                 j.note = Some(note);
             }
         });
@@ -1492,11 +1425,21 @@ impl Queue {
     // [`Self::mutate`] for a change that may turn out to be none: `f` says whether it changed
     // anything, and nothing is bumped or written when it did not.
     fn mutate_if<T: Default>(&self, f: impl FnOnce(&mut QueueFile) -> (T, bool)) -> T {
+        self.change(T::default(), f)
+    }
+
+    // Nothing changes while the file could not be loaded: loading it replaces the queue, so
+    // a change made meanwhile would be lost. `held` is the answer then.
+    fn mutate_or<T>(&self, held: T, f: impl FnOnce(&mut QueueFile) -> T) -> T {
+        self.change(held, |state| (f(state), true))
+    }
+
+    fn change<T>(&self, held: T, f: impl FnOnce(&mut QueueFile) -> (T, bool)) -> T {
         let (out, changed) = {
             let _gate = self.saved.lock().unwrap_or_else(|e| e.into_inner());
             let mut g = self.lock();
             if self.is_unreadable() {
-                return T::default();
+                return held;
             }
             let (out, changed) = f(&mut g);
             if changed {
@@ -1507,23 +1450,6 @@ impl Queue {
         if changed {
             self.persist_now();
         }
-        out
-    }
-
-    // Nothing changes while the file could not be loaded: loading it replaces the queue, so
-    // a change made meanwhile would be lost. `held` is the answer then.
-    fn mutate_or<T>(&self, held: T, f: impl FnOnce(&mut QueueFile) -> T) -> T {
-        let out = {
-            let _gate = self.saved.lock().unwrap_or_else(|e| e.into_inner());
-            let mut g = self.lock();
-            if self.is_unreadable() {
-                return held;
-            }
-            let out = f(&mut g);
-            self.generation.fetch_add(1, Ordering::SeqCst);
-            out
-        };
-        self.persist_now();
         out
     }
 
