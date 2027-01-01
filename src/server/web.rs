@@ -1923,15 +1923,14 @@ impl QueueViews {
     }
 }
 
+#[derive(Default)]
 struct QueueViewCache {
     // None only between a key's first scan starting and finishing — nothing to serve yet.
     snapshot: Option<QueueViewSnapshot>,
-    // Single-flight marker: a timestamp (not a bool, which only the setter could clear) for
-    // when the owning scan started; trusted for QUEUE_VIEW_REFRESH_DEADLINE.
-    refresh_started: Option<std::time::Instant>,
-    // Threads inside scan_queue_views for this key now; maintained by
-    // RefreshGuard and capped at QUEUE_VIEW_MAX_REFRESHERS.
-    refreshers: usize,
+    // When each scan running for this key started, oldest first. The newest is the single-flight
+    // marker, trusted for the refresh deadline; their number is capped at
+    // QUEUE_VIEW_MAX_REFRESHERS. RefreshGuard takes a scan's own entry out.
+    scans: Vec<std::time::Instant>,
 }
 
 // RAII owner of a key's single-flight marker: Drop (not the happy path)
@@ -1947,13 +1946,7 @@ impl Drop for RefreshGuard {
         {
             let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = map.get_mut(&self.key) {
-                entry.refreshers = entry.refreshers.saturating_sub(1);
-                // Only clear the marker if it is still OURS. A refresher that
-                // was presumed dead and taken over must not clear the marker
-                // of the live refresher that replaced it.
-                if entry.refresh_started == Some(self.claimed_at) {
-                    entry.refresh_started = None;
-                }
+                entry.scans.retain(|started| *started != self.claimed_at);
             }
         }
         QUEUE_VIEW_REFRESHED.notify_all();
@@ -1962,12 +1955,12 @@ impl Drop for RefreshGuard {
 
 // Keyed by staging_dir rather than a single slot, since the path can change at runtime and two
 // different staging dirs must not evict each other's cached scan.
-static QUEUE_VIEW_CACHE: Lazy<std::sync::Mutex<std::collections::HashMap<String, QueueViewCache>>> =
-    Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static QUEUE_VIEW_CACHE: std::sync::Mutex<std::collections::BTreeMap<String, QueueViewCache>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 // Signalled when an in-flight scan completes; only the cold-start case (no
 // snapshot at all) waits on it — any stale snapshot is served immediately.
-static QUEUE_VIEW_REFRESHED: Lazy<std::sync::Condvar> = Lazy::new(std::sync::Condvar::new);
+static QUEUE_VIEW_REFRESHED: std::sync::Condvar = std::sync::Condvar::new();
 
 // Safety valve for the cold-start wait: gives up after this long rather than parking forever.
 // Deliberately does NOT scan for itself (that abandons single-flight).
@@ -1977,7 +1970,7 @@ const QUEUE_VIEW_COLD_WAIT: std::time::Duration = std::time::Duration::from_secs
 // (panicked/wedged) and the next caller may take it over.
 const QUEUE_VIEW_REFRESH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
 
-// Hard ceiling on threads inside scan_queue_views for ONE key: the original
+// Hard ceiling on threads inside queue_views for ONE key: the original
 // plus one retry, so a takeover that also wedges cannot pile up unboundedly.
 const QUEUE_VIEW_MAX_REFRESHERS: usize = 2;
 
@@ -1995,39 +1988,23 @@ const QUEUE_VIEW_CACHE_RETAIN: std::time::Duration = std::time::Duration::from_s
 #[path = "web_queue_scan_probe_tests.rs"]
 pub(crate) mod queue_scan_probe;
 
-/// How long an in-flight refresh marker for `dir` is trusted.
+/// How long `dir`'s newest scan is trusted to be alive, and how long a cold caller parks for it.
 #[cfg(not(test))]
-fn queue_view_refresh_deadline(_dir: &str) -> std::time::Duration {
-    QUEUE_VIEW_REFRESH_DEADLINE
+fn queue_view_limits(_dir: &str) -> (std::time::Duration, std::time::Duration) {
+    (QUEUE_VIEW_REFRESH_DEADLINE, QUEUE_VIEW_COLD_WAIT)
 }
 
 #[cfg(test)]
-fn queue_view_refresh_deadline(dir: &str) -> std::time::Duration {
-    match queue_scan_probe::overrides(dir).0 {
-        0 => QUEUE_VIEW_REFRESH_DEADLINE,
+fn queue_view_limits(dir: &str) -> (std::time::Duration, std::time::Duration) {
+    let or = |ms, production| match ms {
+        0 => production,
         ms => std::time::Duration::from_millis(ms),
-    }
-}
-
-/// How long a cold caller parks for someone else's first scan of `dir`.
-#[cfg(not(test))]
-fn queue_view_cold_wait(_dir: &str) -> std::time::Duration {
-    QUEUE_VIEW_COLD_WAIT
-}
-
-#[cfg(test)]
-fn queue_view_cold_wait(dir: &str) -> std::time::Duration {
-    match queue_scan_probe::overrides(dir).1 {
-        0 => QUEUE_VIEW_COLD_WAIT,
-        ms => std::time::Duration::from_millis(ms),
-    }
-}
-
-/// The scan a cache miss performs, behind a test-only instrumentation seam.
-fn scan_queue_views(staging_dir: &str) -> QueueViews {
-    #[cfg(test)]
-    queue_scan_probe::enter(staging_dir);
-    queue_views(staging_dir)
+    };
+    let (deadline, cold_wait) = queue_scan_probe::overrides(dir);
+    (
+        or(deadline, QUEUE_VIEW_REFRESH_DEADLINE),
+        or(cold_wait, QUEUE_VIEW_COLD_WAIT),
+    )
 }
 
 #[cfg(test)]
@@ -2040,95 +2017,49 @@ fn build_queue_views_cached(staging_dir: &str) -> (Vec<String>, Vec<String>, usi
 // probe).
 fn queue_views_cached(staging_dir: &str) -> QueueViews {
     // Phase 1 — decide, under the lock, whether THIS caller scans. The lock
-    // is never held across `scan_queue_views`: a slow-to-enumerate staging
+    // is never held across the scan: a slow-to-enumerate staging
     // dir must not park `/api/state`, which `--healthcheck` probes.
-    enum Decision {
-        /// Serve this (possibly stale) snapshot; do not touch the disk.
-        Serve(QueueViews),
-        /// This caller owns the refresh.
-        Scan,
-        /// Cold key with a scan already in flight — wait for its result.
-        Wait,
-    }
-
-    let deadline = queue_view_refresh_deadline(staging_dir);
-    let cold_wait = queue_view_cold_wait(staging_dir);
+    let (deadline, cold_wait) = queue_view_limits(staging_dir);
     let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let waited_from = std::time::Instant::now();
     let claimed_at = loop {
-        let decision = match map.get_mut(staging_dir) {
-            // Never seen: claim the slot and scan.
-            None => Decision::Scan,
-            Some(entry) => {
-                // "A refresh is in flight" is a marker YOUNGER than the
-                // deadline. Past it the owner is presumed dead (panicked or
-                // wedged in `read_dir`), so its claim no longer justifies waiting.
-                let live_refresh = entry
-                    .refresh_started
-                    .is_some_and(|t| t.elapsed() < deadline);
-                // Serve a snapshot if fresh, OR stale with a live refresh in
-                // flight — queueing behind someone else's I/O is the stall we're
-                // avoiding, and a sub-second-stale view is invisible to a poller.
-                let serve = entry
-                    .snapshot
-                    .as_ref()
-                    .filter(|s| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_TTL || live_refresh)
-                    .map(|s| s.views.clone());
-                // The takeover a dead marker permits is itself capped: past
-                // the max threads already inside `read_dir` for this key,
-                // adding another only burns another HTTP worker.
-                let may_scan = !live_refresh && entry.refreshers < QUEUE_VIEW_MAX_REFRESHERS;
-                match serve {
-                    Some(views) => Decision::Serve(views),
-                    // Stale (or cold) with no live refresher: take the key
-                    // over, unless we are already at the refresher cap.
-                    None if may_scan => Decision::Scan,
-                    // Capped out but we have SOMETHING: never block a warm
-                    // caller — hand back the stale view.
-                    None => match entry.snapshot.as_ref().map(|s| s.views.clone()) {
-                        Some(views) => Decision::Serve(views),
-                        None => Decision::Wait,
-                    },
-                }
-            }
-        };
-        match decision {
-            Decision::Serve(views) => return views,
-            Decision::Scan => {
-                let claimed_at = std::time::Instant::now();
-                let entry = map
-                    .entry(staging_dir.to_string())
-                    .or_insert_with(|| QueueViewCache {
-                        snapshot: None,
-                        refresh_started: None,
-                        refreshers: 0,
-                    });
-                entry.refresh_started = Some(claimed_at);
-                entry.refreshers += 1;
-                break claimed_at;
-            }
-            // Cold key, live scan in flight: wait for its result instead of
-            // launching a duplicate one. The wait RELEASES the map lock, so
-            // every other staging dir and warm reader keeps running.
-            Decision::Wait => {
-                if waited_from.elapsed() >= cold_wait {
-                    // Give up on THIS call rather than start a competing scan:
-                    // scanning anyway consumes an HTTP worker every `cold_wait`
-                    // while wedged, which is how HEALTHCHECK restarts the daemon.
-                    tracing::warn!(
-                        staging_dir = %staging_dir,
-                        waited_ms = waited_from.elapsed().as_millis() as u64,
-                        "queue view still cold after waiting for an in-flight staging scan; \
-                         serving an empty queue view for this request"
-                    );
-                    return QueueViews::default();
-                }
-                let (m, _) = QUEUE_VIEW_REFRESHED
-                    .wait_timeout(map, std::time::Duration::from_millis(50))
-                    .unwrap_or_else(|e| e.into_inner());
-                map = m;
-            }
+        let entry = map.entry(staging_dir.to_string()).or_default();
+        // Past the deadline the newest scan is presumed dead (panicked or wedged in `read_dir`)
+        // and may be taken over, unless that many threads are already inside `read_dir` for this
+        // key: one more only burns another HTTP worker.
+        let live_refresh = entry.scans.last().is_some_and(|t| t.elapsed() < deadline);
+        let may_scan = !live_refresh && entry.scans.len() < QUEUE_VIEW_MAX_REFRESHERS;
+        // Serve a fresh snapshot, and a stale one to whoever may not scan: queueing behind
+        // someone else's I/O is the stall we're avoiding, and a sub-second-stale view is
+        // invisible to a poller.
+        if let Some(s) = &entry.snapshot
+            && (!may_scan || s.computed_at.elapsed() < QUEUE_VIEW_CACHE_TTL)
+        {
+            return s.views.clone();
         }
+        if may_scan {
+            let claimed_at = std::time::Instant::now();
+            entry.scans.push(claimed_at);
+            break claimed_at;
+        }
+        // Cold key with a scan in flight: wait for its result instead of
+        // launching a duplicate one. The wait RELEASES the map lock, so
+        // every other staging dir and warm reader keeps running.
+        if waited_from.elapsed() >= cold_wait {
+            // Give up on THIS call rather than start a competing scan:
+            // scanning anyway consumes an HTTP worker every `cold_wait`
+            // while wedged, which is how HEALTHCHECK restarts the daemon.
+            tracing::warn!(
+                staging_dir = %staging_dir,
+                waited_ms = waited_from.elapsed().as_millis() as u64,
+                "queue view still cold after waiting for an in-flight staging scan; \
+                 serving an empty queue view for this request"
+            );
+            return QueueViews::default();
+        }
+        (map, _) = QUEUE_VIEW_REFRESHED
+            .wait_timeout(map, std::time::Duration::from_millis(50))
+            .unwrap_or_else(|e| e.into_inner());
     };
     drop(map);
     // Marker released on EVERY exit from here on, panic included.
@@ -2138,28 +2069,21 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
     };
 
     // Phase 2 — scan with NO lock held.
-    let views = scan_queue_views(staging_dir);
+    #[cfg(test)]
+    queue_scan_probe::enter(staging_dir);
+    let views = queue_views(staging_dir);
 
     // Phase 3 — publish. The single-flight marker is released by
     // `_refresh_guard` as this function returns.
     let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     // Opportunistic prune so ever-changing staging paths (or a test suite's
-    // distinct tempdirs) can't grow this map forever. Keep this key, anything
-    // scanning, and any snapshot within RETAIN (not the serve TTL — see const).
-    map.retain(|k, v| {
-        k == staging_dir
-            || v.refreshers > 0
-            || v.snapshot
-                .as_ref()
-                .is_some_and(|s| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_RETAIN)
+    // distinct tempdirs) can't grow this map forever. Keep anything scanning (this key too),
+    // and any snapshot within RETAIN (not the serve TTL — see const).
+    map.retain(|_, v| {
+        let kept = |s: &QueueViewSnapshot| s.computed_at.elapsed() < QUEUE_VIEW_CACHE_RETAIN;
+        !v.scans.is_empty() || v.snapshot.as_ref().is_some_and(kept)
     });
-    let entry = map
-        .entry(staging_dir.to_string())
-        .or_insert_with(|| QueueViewCache {
-            snapshot: None,
-            refresh_started: None,
-            refreshers: 0,
-        });
+    let entry = map.entry(staging_dir.to_string()).or_default();
     // A presumed-dead refresher that comes back to life must not overwrite the
     // fresher snapshot its replacement already published. Anything computed
     // after we started is at least as current as what we hold.
@@ -2173,8 +2097,6 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
             views: views.clone(),
         });
     }
-    drop(map);
-    QUEUE_VIEW_REFRESHED.notify_all();
     views
 }
 
