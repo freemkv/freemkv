@@ -11,5 +11,6 @@ cd "$RUNNER_TEMP"
 curl -fsSL --retry 3 -o aws.zip "https://awscli.amazonaws.com/awscli-exe-linux-$(uname -m)-$version.zip"
 echo "$sum  aws.zip" | sha256sum -c -
 unzip -q aws.zip
-sudo ./aws/install
-aws --version
+./aws/install -i "$RUNNER_TEMP/aws-cli" -b "$RUNNER_TEMP/aws-bin"
+"$RUNNER_TEMP/aws-bin/aws" --version
+echo "$RUNNER_TEMP/aws-bin" >> "$GITHUB_PATH"
