@@ -2,7 +2,7 @@
 //! rips comes through here — no engine types leak into the AppKit shell.
 
 use crate::disc_copy_verdict::undecrypted_note;
-use crate::strings::plural;
+use crate::strings::{fmt_damage_time, fmt_dur, plural};
 use freemkv_engine as fe;
 use freemkv_engine::metadata::tmdb::{Episode as TmdbEpisode, Problem as TmdbProblem, TmdbResult};
 use libfreemkv::whole_disc::DecryptedNames;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One row of the title tree, already formatted for display.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Row {
     /// The row's kind ("Title", "Video", "Audio", "Subtitles", …): matched on, never shown.
     pub type_s: String,
@@ -318,11 +318,6 @@ fn lookup_begins(
     )
 }
 
-fn fmt_dur(secs: f64) -> String {
-    let s = secs.max(0.0) as u64;
-    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-}
-
 /// Whether the disc requires bus encryption, by its own certificate: "Unknown" when none could
 /// be read. Shared by the CLI, every GUI and the server.
 pub fn bus_encryption_word(aacs: &libfreemkv::AacsState) -> &'static str {
@@ -419,15 +414,7 @@ fn title_notes(t: &libfreemkv::DiscTitle, show_playlist: bool, episode: bool) ->
 
 /// An audio track's purpose in the active locale.
 fn purpose_label(p: libfreemkv::LabelPurpose) -> Option<String> {
-    use libfreemkv::LabelPurpose as P;
-    let key = match p {
-        P::Commentary => "stream.purpose.commentary",
-        P::Descriptive => "stream.purpose.descriptive",
-        P::Score => "stream.purpose.score",
-        P::Ime => "stream.purpose.ime",
-        P::Normal => return None,
-    };
-    Some(crate::strings::get(key))
+    crate::strings::purpose_key(p).map(crate::strings::get)
 }
 
 // Join the parts that say something; a cell with nothing to say stays empty.
@@ -550,11 +537,10 @@ fn stream_rows(t: &libfreemkv::DiscTitle, ti: usize) -> Vec<Row> {
                 title: ti,
                 info,
                 pid,
-                duration_secs: 0.0,
                 lang,
                 forced,
                 mirrors,
-                size_bytes: None,
+                ..Row::default()
             }
         })
         .collect()
@@ -570,18 +556,11 @@ fn chapter_rows(t: &libfreemkv::DiscTitle, ti: usize) -> Vec<Row> {
         type_s: type_s.into(),
         item,
         desc: notes.clone(),
-        format: String::new(),
         notes,
         depth,
-        checkable: false,
         title: ti,
-        info: String::new(),
-        pid: None,
         duration_secs,
-        lang: String::new(),
-        forced: false,
-        mirrors: None,
-        size_bytes: None,
+        ..Row::default()
     };
     let group = crate::strings::get_or("gui.item.chapter_list", "Chapters");
     let mut rows = vec![row("Chapters", group, String::new(), 2, 0.0)];
@@ -669,7 +648,6 @@ pub fn scan_stream_under(path: &str, keys: &KeyConfig, tok: &OpenToken) -> Resul
             .replace("{n}", &t.streams.len().to_string()),
         desc: name.clone(),
         depth: 0,
-        checkable: false,
         title: usize::MAX,
         info: format!(
             "File\n\nName: {}\nTracks: {}\nDuration: {}",
@@ -677,17 +655,11 @@ pub fn scan_stream_under(path: &str, keys: &KeyConfig, tok: &OpenToken) -> Resul
             t.streams.len(),
             fmt_dur(t.duration_secs)
         ),
-        pid: None,
-        duration_secs: 0.0,
-        lang: String::new(),
-        forced: false,
-        mirrors: None,
-        size_bytes: None,
+        ..Row::default()
     }];
     rows.push(Row {
         type_s: "Title".into(),
         item: title_item(0),
-        format: String::new(),
         notes: chapters_note(t.chapters.len()),
         // The running time is the row's Length cell, not part of this text.
         desc: format!(
@@ -704,12 +676,8 @@ pub fn scan_stream_under(path: &str, keys: &KeyConfig, tok: &OpenToken) -> Resul
             fmt_dur(t.duration_secs),
             t.chapters.len()
         ),
-        pid: None,
         duration_secs: t.duration_secs,
-        lang: String::new(),
-        forced: false,
-        mirrors: None,
-        size_bytes: None,
+        ..Row::default()
     });
     rows.extend(stream_rows(t, 0));
 
@@ -982,7 +950,6 @@ fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
         notes: summary.clone(),
         desc: label.clone(),
         depth: 0,
-        checkable: false,
         title: usize::MAX,
         info: format!(
             "Disc information\n\nType: {}\nLabel: {}\nProtection: {}{}\nTitles: {}",
@@ -992,12 +959,7 @@ fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
             bus,
             disc.titles.len()
         ),
-        pid: None,
-        duration_secs: 0.0,
-        lang: String::new(),
-        forced: false,
-        mirrors: None,
-        size_bytes: None,
+        ..Row::default()
     });
 
     // "Episode" marks a member of the authored roster the Episodes pick uses, only when it holds.
@@ -1020,7 +982,6 @@ fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
         rows.push(Row {
             type_s: "Title".into(),
             item: title_item(ti),
-            format: String::new(),
             desc: format!("{}  —  {notes}", title_item(ti)),
             notes,
             depth: 1,
@@ -1034,12 +995,9 @@ fn scanned_from_disc(disc: &libfreemkv::Disc, summary: String) -> Scanned {
                 fmt_gb(t.size_bytes),
                 t.streams.len()
             ),
-            pid: None,
             duration_secs: t.duration_secs,
-            lang: String::new(),
-            forced: false,
-            mirrors: None,
             size_bytes: Some(t.size_bytes),
+            ..Row::default()
         });
         rows.extend(stream_rows(t, ti));
         rows.extend(chapter_rows(t, ti));
@@ -1603,18 +1561,22 @@ pub fn key_settings(keys: &KeyConfig) -> crate::plan_core::KeySettings {
     }
 }
 
+// What `titles` asks for: the main movie when none is ticked.
+fn picked(titles: &[usize]) -> fe::Selection {
+    if titles.is_empty() {
+        fe::Selection::MainMovie
+    } else {
+        fe::Selection::Titles(titles.to_vec())
+    }
+}
+
 /// The engine plan for `req` writing `dest` (an output URL), its keys by the one rule every
 /// front end shares.
 pub fn gui_plan(req: &RipRequest, dest: &str) -> freemkv_engine::Plan {
-    let titles = if req.titles.is_empty() {
-        fe::Selection::MainMovie
-    } else {
-        fe::Selection::Titles(req.titles.clone())
-    };
     freemkv_engine::Plan {
         source: source_url(&req.source),
         dest: dest.to_string(),
-        titles,
+        titles: picked(&req.titles),
         streams: fe::StreamChoice::default(),
         raw: req.raw,
         multipass: req.multipass,
@@ -1809,16 +1771,11 @@ fn preflight_disc(
     titles: &[usize],
     seed: Option<&libfreemkv::keys::KeyRing>,
 ) -> Vec<String> {
-    let sel = if titles.is_empty() {
-        fe::Selection::MainMovie
-    } else {
-        fe::Selection::Titles(titles.to_vec())
-    };
     // Folder OR image — the scan already dispatched on it, and a preflight run
     // against `iso://<folder>` answers about a source that does not exist in
     // that form.
-    let mut job =
-        fe::Job::new(format!("{}://{path}", image_or_dir_scheme(path)), dest).with_selection(sel);
+    let mut job = fe::Job::new(format!("{}://{path}", image_or_dir_scheme(path)), dest)
+        .with_selection(picked(titles));
     job.keys = seed.cloned();
     match fe::preflight(disc, &job) {
         fe::Preflight::Ready => vec![],
@@ -3590,23 +3547,6 @@ fn mux_selected_titles(
     tally.summary(outcome, indices.len(), &req.dest_dir)
 }
 
-// Human time for a lost-playback duration, e.g. "4m" or "12.4s". A tiny
-// local copy of the CLI's pipe::fmt_damage_time — pipe.rs is CLI-only and
-// not part of this crate's lib target, so it can't be reused directly.
-fn fmt_damage_time(secs: f64) -> String {
-    if secs >= 3600.0 {
-        format!("{:.1}h", secs / 3600.0)
-    } else if secs >= 60.0 {
-        format!("{:.0}m", secs / 60.0)
-    } else if secs >= 1.0 {
-        format!("{:.0}s", secs)
-    } else if secs >= 0.01 {
-        format!("{:.2}s", secs)
-    } else {
-        format!("{:.0}ms", secs * 1000.0)
-    }
-}
-
 fn damage_note(result: &fe::MultipassResult) -> String {
     if result.unreadable_bytes == 0 && result.pending_bytes == 0 {
         // No byte count, yet short: a staged image that lacks sectors of its titles.
@@ -3676,11 +3616,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
         // one, and a re-authored image would renumber titles under a stale selection.
         let scanned: Vec<TitleIdentity> = disc.titles.iter().map(TitleIdentity::of).collect();
         verify_selection_identity(&req.titles, &req.title_ids, &scanned)?;
-        let sel = if req.titles.is_empty() {
-            fe::Selection::MainMovie
-        } else {
-            fe::Selection::Titles(req.titles.clone())
-        };
+        let sel = picked(&req.titles);
         let indices = rip_titles(disc, &sel)?;
         // A staged image holds only the titles it was staged for (checked by extents, so the
         // staging mux's re-mapped selection passes); anything else would mux zero-fill.
@@ -4739,11 +4675,7 @@ fn run_disc_scanning(
     // Which titles to rip — same Selection/resolve_selection the ISO path
     // uses, so a live-drive rip gets the same main-title default and
     // out-of-range filtering.
-    let sel = if req.titles.is_empty() {
-        fe::Selection::MainMovie
-    } else {
-        fe::Selection::Titles(req.titles.clone())
-    };
+    let sel = picked(&req.titles);
     let whole = whole_disc(kind);
     let indices = rip_titles(&disc, &sel)?;
     require_selection(whole, &indices)?;

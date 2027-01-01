@@ -844,7 +844,7 @@ fn fmt_err_non_code_string_uses_generic() {
 
 #[test]
 fn no_keydb_aacs_disc_surfaces_e7022_in_english() {
-    // The error pipe_disc returns, rendered for the user.
+    // The error drive_title returns, rendered for the user.
     let disp = libfreemkv::Error::NoDiscKey {
         disc_hash: "deadbeefcafe".to_string(),
     }
@@ -1326,7 +1326,7 @@ fn out_of_range_title_is_failure() {
     assert!(!title_in_range(3, 3), "one past the end is out of range");
     assert!(!title_in_range(99, 3), "far past the end is out of range");
     assert!(!title_in_range(0, 0), "no titles → any index out of range");
-    // `pipe_disc` applies the SAME rule through this function now; it used
+    // `drive_title` applies the SAME rule through this function now; it used
     // to spell the comparison out inline, so hardening one copy left the
     // other open, risking an index panic mid-rip if inverted.
 }
@@ -1382,7 +1382,7 @@ fn keydb_missing_value_rejected() {
 #[test]
 fn keydb_value_accepted() {
     let f = parse_flags(&v(&["--keydb", "/etc/keydb.cfg"])).unwrap();
-    assert_eq!(f.keydb_path.as_deref(), Some("/etc/keydb.cfg"));
+    assert_eq!(f.keys.keydb_path.as_deref(), Some("/etc/keydb.cfg"));
 }
 
 // ── Online key-source flags ────────────────────────────────────────────
@@ -1407,8 +1407,8 @@ fn key_url_and_auth_parse() {
         "tok123",
     ]))
     .unwrap();
-    assert_eq!(f.key_url.as_deref(), Some("https://keys.example/keys"));
-    assert_eq!(f.key_auth.as_deref(), Some("tok123"));
+    assert_eq!(f.keys.key_url.as_deref(), Some("https://keys.example/keys"));
+    assert_eq!(f.keys.key_auth.as_deref(), Some("tok123"));
 }
 
 #[test]
@@ -1475,7 +1475,7 @@ fn val2_key_url_disc_scheme_gives_bad_scheme_error() {
 fn val2_key_url_https_accepted() {
     let f = parse_flags(&v(&["--key-url", "https://keys.example/keys"])).unwrap();
     assert_eq!(
-        f.key_url.as_deref(),
+        f.keys.key_url.as_deref(),
         Some("https://keys.example/keys"),
         "https key-url must be accepted and stored verbatim"
     );
@@ -1487,7 +1487,7 @@ fn val2_key_url_https_accepted() {
 fn val2_key_url_http_accepted() {
     let f = parse_flags(&v(&["--key-url", "http://keys.example/keys"])).unwrap();
     assert_eq!(
-        f.key_url.as_deref(),
+        f.keys.key_url.as_deref(),
         Some("http://keys.example/keys"),
         "http key-url must be accepted and stored verbatim"
     );
@@ -1647,7 +1647,7 @@ fn keydb_does_not_take_the_following_flag_as_its_path() {
     );
     // The real thing still parses, and still wins over nothing.
     let f = parse_flags(&v(&["--keydb", "/tmp/k.cfg", "--raw"])).unwrap();
-    assert_eq!(f.keydb_path.as_deref(), Some("/tmp/k.cfg"));
+    assert_eq!(f.keys.keydb_path.as_deref(), Some("/tmp/k.cfg"));
     assert!(f.raw, "--raw must survive a well-formed --keydb");
 }
 
@@ -2335,7 +2335,7 @@ fn dropped_short_k_flag_is_unknown() {
     // ParsedFlags exists — but assert the long form still works to prove we
     // didn't break `--keydb` while dropping `-k`).
     let f = parse_flags(&v(&["--keydb", "keydb.cfg"])).unwrap();
-    assert_eq!(f.keydb_path.as_deref(), Some("keydb.cfg"));
+    assert_eq!(f.keys.keydb_path.as_deref(), Some("keydb.cfg"));
     // Bare `-k` (no value) is likewise unknown, not "needs a value".
     let err = parse_flags(&v(&["-k"])).unwrap_err();
     assert!(
@@ -2450,7 +2450,7 @@ fn retired_value_flags_are_rejected_by_the_parser() {
 
 // WS3 — device comes from the source URL (`disc:///dev/sgN`), not a
 // `--device` flag. Pins the exact `parse_url` shape that `info_cmd` /
-// `pipe_disc` / `dir_to_extract` depend on to read the device out.
+// `drive_title` / `dir_to_extract` depend on to read the device out.
 
 #[test]
 fn device_comes_from_disc_url() {
@@ -2861,7 +2861,7 @@ fn parsed_flags_never_print_the_key_token() {
     let args = ["--key-url", "https://keys.example", "--key-auth", "s3cret"];
     let flags = parse_flags(&args.map(String::from)).expect("valid flags");
     let keys = KeyConfig {
-        key_auth: flags.key_auth.clone(),
+        key_auth: flags.keys.key_auth.clone(),
         ..Default::default()
     };
     assert_eq!(keys.key_auth.as_deref(), Some("s3cret"));
@@ -2875,7 +2875,7 @@ fn parsed_flags_never_print_the_key_token() {
 fn parsed_flags_never_print_the_key_service_url() {
     let flags = parse_flags(&v(&["--key-url", "https://keys.example"])).expect("valid flags");
     let keys = KeyConfig {
-        key_url: flags.key_url.clone(),
+        key_url: flags.keys.key_url.clone(),
         ..Default::default()
     };
     assert_eq!(keys.key_url.as_deref(), Some("https://keys.example"));
