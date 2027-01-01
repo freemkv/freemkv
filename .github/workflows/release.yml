@@ -527,7 +527,8 @@ jobs:
         if: matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'armv7-unknown-linux-musleabihf'
         run: |
           bash .github/scripts/docker-here.sh open
-          cross build ${{ !(github.event_name == 'push' && github.ref_type == 'branch') && '--locked' || '' }} --release --target ${{ matrix.target }} --bin freemkv
+          # The container writes into the folders that cross makes now.
+          (umask 000; cross build ${{ !(github.event_name == 'push' && github.ref_type == 'branch') && '--locked' || '' }} --release --target ${{ matrix.target }} --bin freemkv)
 
       # The CLI must not pull in UI libraries: none at all on static Linux,
       # no AppKit/UserNotifications on macOS.

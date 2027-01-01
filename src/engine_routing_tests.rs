@@ -154,10 +154,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
     //     `Err(e)` arm below — the only thing that puts a per-title
     //     reason in the log pane — reducing it to "Write failed (Other)."
     assert!(
-        // Matched on the push alone, not the whole lock expression: the
-        // latter is one rustfmt decision away from wrapping across lines,
-        // which would fail this pin for an unrelated reason.
-        rescan.contains(".push(msg.clone());"),
+        rescan.contains("state.say(msg.clone());"),
         "the identity mismatch must reach the log pane: propagating it \
              through `?` alone reduces the wrong-title diagnosis to \
              \"Write failed (Other).\""
@@ -170,7 +167,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
         "        // This is a DIFFERENT scan",
     );
     assert!(
-        bringup.contains(".push(") && bringup.contains("explain(e.code())"),
+        bringup.contains("state.say(") && bringup.contains("explain(e.code())"),
         "a failed per-title drive bring-up must say why in the log pane"
     );
     assert!(
