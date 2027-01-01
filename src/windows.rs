@@ -2553,20 +2553,43 @@ impl Shell {
     /// Show the real Windows common dialog (`IFileOpenDialog`), so the open
     /// experience is the OS's own — the same dialog every other Windows program
     /// shows, not a drawn imitation.
-    fn pick(&self, folder: bool, title: &str, filter_source: bool) -> Option<String> {
+    /// `owner` is the window the dialog holds while it is open.
+    fn pick(
+        &self,
+        owner: &w::HWND,
+        folder: bool,
+        title: &str,
+        filter_source: bool,
+    ) -> Option<String> {
+        Self::pick_path(owner, folder, title, filter_source).unwrap_or_else(|e| {
+            self.notice(
+                "gui.log.pick_failed",
+                "Could not open the file chooser: {e}",
+                &[("e", &e.to_string())],
+            );
+            None
+        })
+    }
+
+    // `Ok(None)` is a cancelled dialog.
+    fn pick_path(
+        owner: &w::HWND,
+        folder: bool,
+        title: &str,
+        filter_source: bool,
+    ) -> w::HrResult<Option<String>> {
         let dlg = w::CoCreateInstance::<w::IFileOpenDialog>(
             &co::CLSID::FileOpenDialog,
             None::<&w::IUnknown>,
             co::CLSCTX::INPROC_SERVER,
-        )
-        .ok()?;
-        let mut opts = dlg.GetOptions().ok()? | co::FOS::FORCEFILESYSTEM;
+        )?;
+        let mut opts = dlg.GetOptions()? | co::FOS::FORCEFILESYSTEM;
         opts |= if folder {
             co::FOS::PICKFOLDERS
         } else {
             co::FOS::FILEMUSTEXIST
         };
-        dlg.SetOptions(opts).ok()?;
+        dlg.SetOptions(opts)?;
         let _ = dlg.SetTitle(title);
         if !folder && filter_source {
             // The sink list comes from the core, so the picker can never accept
@@ -2583,56 +2606,46 @@ impl Shell {
                 ("*.*".to_string(), "*.*".to_string()),
             ]);
         }
-        if !dlg.Show(self.wnd.hwnd()).ok()? {
-            return None;
+        if !dlg.Show(owner)? {
+            return Ok(None);
         }
-        dlg.GetResult()
-            .ok()?
-            .GetDisplayName(co::SIGDN::FILESYSPATH)
-            .ok()
+        let path = dlg.GetResult()?.GetDisplayName(co::SIGDN::FILESYSPATH)?;
+        Ok(Some(path))
+    }
+
+    // Say in the log what went wrong: a failure nobody sees is itself a bug.
+    fn notice(&self, key: &str, english: &str, args: &[(&str, &str)]) {
+        let text = crate::strings::fmt_or(key, english, args);
+        self.app_mut(|a| a.say(LogKind::Notice, &text));
     }
 
     fn perform(&self, effects: Vec<Effect>) {
         for e in effects {
             match e {
-                Effect::PickSource => {
-                    if let Some(p) =
-                        self.pick(false, &crate::strings::get("gui.panel.source_msg"), true)
-                    {
-                        let fx = self.app_mut(|a| a.open_async(&p));
-                        self.perform(fx);
-                    }
-                }
-                Effect::PickSourceFolder => {
-                    if let Some(p) =
-                        self.pick(true, &crate::strings::get("gui.panel.folder_msg"), false)
-                    {
+                Effect::PickSource | Effect::PickSourceFolder => {
+                    let folder = e == Effect::PickSourceFolder;
+                    let title = crate::strings::get(match folder {
+                        true => "gui.panel.folder_msg",
+                        false => "gui.panel.source_msg",
+                    });
+                    if let Some(p) = self.pick(self.wnd.hwnd(), folder, &title, !folder) {
                         let fx = self.app_mut(|a| a.open_async(&p));
                         self.perform(fx);
                     }
                 }
                 Effect::PickOutputDir => {
-                    if let Some(p) =
-                        self.pick(true, &crate::strings::get("gui.panel.output_msg"), false)
-                    {
+                    let title = crate::strings::get("gui.panel.output_msg");
+                    if let Some(p) = self.pick(self.wnd.hwnd(), true, &title, false) {
                         self.app_mut(|a| a.output_dir = p);
                     }
                 }
                 Effect::Reveal(p) => {
                     if let Err(e) = reveal_in_explorer(&p) {
-                        // Silent failure is itself a bug: a failed reveal used to
-                        // vanish into `let _ =`, leaving a user who clicked "show
-                        // in folder" with no clue what went wrong.
-                        self.app_mut(|a| {
-                            a.say(
-                                LogKind::Notice,
-                                &crate::strings::fmt_or(
-                                    "gui.log.reveal_failed",
-                                    "Could not open the folder in Explorer: {e}",
-                                    &[("e", &e.to_string())],
-                                ),
-                            )
-                        });
+                        self.notice(
+                            "gui.log.reveal_failed",
+                            "Could not open the folder in Explorer: {e}",
+                            &[("e", &e.to_string())],
+                        );
                     }
                 }
                 Effect::OpenUrl(u) => {
@@ -2641,16 +2654,11 @@ impl Shell {
                             .hwnd()
                             .ShellExecute("open", &u, None, None, co::SW::SHOWNORMAL)
                     {
-                        self.app_mut(|a| {
-                            a.say(
-                                LogKind::Notice,
-                                &crate::strings::fmt_or(
-                                    "gui.log.open_url_failed",
-                                    "Could not open {url}: {e}",
-                                    &[("url", &u), ("e", &e.to_string())],
-                                ),
-                            )
-                        });
+                        self.notice(
+                            "gui.log.open_url_failed",
+                            "Could not open {url}: {e}",
+                            &[("url", &u), ("e", &e.to_string())],
+                        );
                     }
                 }
                 Effect::ShowSettings(st) => self.prefs.show(&st),
@@ -2863,42 +2871,18 @@ impl Shell {
             // Swallow-and-log, never `?`: an `Err` here unwinds into `run()`'s
             // error arm, which MessageBoxes and exits, bypassing quit-confirm/
             // drain and discarding a rip in progress. Log a failed enumeration.
-            let mut names = match hdrop.DragQueryFile() {
-                Ok(n) => n,
-                Err(e) => {
-                    me.app_mut(|a| {
-                        a.say(
-                            LogKind::Notice,
-                            &crate::strings::fmt_or(
-                                "gui.log.drop_unreadable",
-                                "Could not read the dropped item: {e}",
-                                &[("e", &e.to_string())],
-                            ),
-                        )
-                    });
-                    return Ok(());
-                }
-            };
-            if let Some(path) = names.next() {
-                let path = match path {
-                    Ok(p) => p,
-                    Err(e) => {
-                        me.app_mut(|a| {
-                            a.say(
-                                LogKind::Notice,
-                                &crate::strings::fmt_or(
-                                    "gui.log.drop_unreadable",
-                                    "Could not read the dropped item: {e}",
-                                    &[("e", &e.to_string())],
-                                ),
-                            )
-                        });
-                        return Ok(());
-                    }
-                };
+            let first = hdrop
+                .DragQueryFile()
+                .and_then(|mut names| names.next().transpose());
+            match first {
                 // Whether it can be opened is the core's to find out: its share may be stalled.
-                let fx = me.app_mut(|a| a.open_dropped(&path));
-                me.perform(fx);
+                Ok(Some(path)) => me.perform(me.app_mut(|a| a.open_dropped(&path))),
+                Ok(None) => {}
+                Err(e) => me.notice(
+                    "gui.log.drop_unreadable",
+                    "Could not read the dropped item: {e}",
+                    &[("e", &e.to_string())],
+                ),
             }
             Ok(())
         });
@@ -4315,7 +4299,8 @@ impl Prefs {
         let me = self.clone();
         let sh = shell.clone();
         self.btn_browse_dest.on().bn_clicked(move || {
-            if let Some(d) = sh.pick(true, &crate::strings::get("gui.panel.output_msg"), false) {
+            let title = crate::strings::get("gui.panel.output_msg");
+            if let Some(d) = sh.pick(me.wnd.hwnd(), true, &title, false) {
                 me.set_field("dest_dir", &d);
             }
             Ok(())
@@ -4324,7 +4309,8 @@ impl Prefs {
         let sh = shell.clone();
         self.btn_browse_keydb.on().bn_clicked(move || {
             // Any file type — a keydb is not a source media type.
-            if let Some(p) = sh.pick(false, &crate::strings::get("gui.set.keydb_path"), false) {
+            let title = crate::strings::get("gui.set.keydb_path");
+            if let Some(p) = sh.pick(me.wnd.hwnd(), false, &title, false) {
                 me.set_field("keydb_path", &p);
             }
             Ok(())
