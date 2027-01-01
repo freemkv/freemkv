@@ -47,47 +47,50 @@ fn keydb_cfg(path: &std::path::Path) -> std::sync::RwLock<config::Config> {
     })
 }
 
-#[test]
-fn fetch_keydb_saves_a_good_download_in_both_wordings() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dest = tmp.path().join("keydb.cfg");
-    let cfg = keydb_cfg(&dest);
-    for boot in [true, false] {
-        let _ = std::fs::remove_file(&dest);
-        let (port, h) = serve(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n\
-              0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n",
-        );
-        fetch_keydb(&cfg, &format!("http://127.0.0.1:{port}/k"), boot);
-        h.join().unwrap();
-        assert!(dest.is_file(), "boot={boot}: keydb not saved");
-    }
+const KEYDB_OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n\
+      0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n";
+
+// One tick against a server that answers `reply`; the wait it asks for.
+fn tick(cfg: &std::sync::RwLock<config::Config>, reply: &'static [u8]) -> Duration {
+    let (port, h) = serve(reply);
+    cfg.write().unwrap().keydb_url = format!("http://127.0.0.1:{port}/k");
+    let wait = keydb_tick(cfg);
+    h.join().unwrap();
+    wait
 }
 
+// A first fetch that fails is tried again soon, not a day later; a restart goes by the
+// file's own date, so a server restarted daily still refreshes it.
 #[test]
-fn fetch_keydb_logs_each_failure_without_writing() {
+fn keydb_is_fetched_when_missing_or_a_day_old() {
     let tmp = tempfile::tempdir().unwrap();
     let dest = tmp.path().join("keydb.cfg");
     let cfg = keydb_cfg(&dest);
-    for boot in [true, false] {
-        let (port, h) = serve(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-        fetch_keydb(&cfg, &format!("http://127.0.0.1:{port}/k"), boot);
-        h.join().unwrap();
-        fetch_keydb(&cfg, "ftp://example.com/k", boot);
-    }
+    let gone = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+    assert_eq!(tick(&cfg, gone), KEYDB_RETRY);
     assert!(!dest.exists());
+    assert_eq!(tick(&cfg, KEYDB_OK), DAILY);
+    assert!(dest.is_file());
+    // An hour old: not fetched (nothing listens any more), due in the day's other 23 hours.
+    let age = |hours: u64| {
+        let file = std::fs::File::options().append(true).open(&dest).unwrap();
+        let at = std::time::SystemTime::now() - Duration::from_secs(hours * 3600);
+        file.set_modified(at).unwrap();
+    };
+    age(1);
+    let wait = keydb_tick(&cfg);
+    assert!(
+        wait <= Duration::from_secs(23 * 3600) && wait > KEYDB_RETRY,
+        "{wait:?}"
+    );
+    age(25);
+    assert_eq!(keydb_tick(&cfg), KEYDB_RETRY, "a day old and unreachable");
+    assert_eq!(tick(&cfg, KEYDB_OK), DAILY);
+    cfg.write().unwrap().keydb_url.clear();
+    assert_eq!(keydb_tick(&cfg), DAILY);
     // A save under a regular file cannot create its directory.
-    let blocker = tmp.path().join("file");
-    std::fs::write(&blocker, b"x").unwrap();
-    let cfg = keydb_cfg(&blocker.join("sub").join("keydb.cfg"));
-    for boot in [true, false] {
-        let (port, h) = serve(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 42\r\nConnection: close\r\n\r\n\
-              0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n",
-        );
-        fetch_keydb(&cfg, &format!("http://127.0.0.1:{port}/k"), boot);
-        h.join().unwrap();
-    }
+    let blocked = keydb_cfg(&dest.join("sub").join("keydb.cfg"));
+    assert_eq!(tick(&blocked, KEYDB_OK), KEYDB_RETRY);
 }
 
 #[cfg(unix)]
@@ -106,29 +109,79 @@ fn wait_bounded_returns_a_quick_exit_and_kills_a_slow_child() {
 }
 
 #[cfg(unix)]
-fn current_user() -> String {
-    let pwd = unsafe { libc::getpwuid(libc::getuid()) };
-    assert!(!pwd.is_null());
-    unsafe { std::ffi::CStr::from_ptr((*pwd).pw_name) }
-        .to_string_lossy()
-        .into_owned()
+#[test]
+fn own_tree_leaves_mounts_and_symlink_targets_alone() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("tree");
+    std::fs::create_dir_all(root.join("a/b")).unwrap();
+    std::fs::create_dir(root.join("output")).unwrap();
+    std::os::unix::fs::symlink("/", root.join("link")).unwrap();
+    let me = std::fs::metadata(&root).unwrap();
+    own_tree(&root, me.uid(), me.gid(), "").expect("already owned right: nothing to do");
+    // Only root may give files away, so for others each entry reached is a refusal.
+    let mounts = format!("nas:/x {} nfs rw 0 0\n", root.join("output").display());
+    let (uid, gid) = (me.uid() + 1, me.gid());
+    let given = own_tree(&root, uid, gid, &mounts);
+    let owner = |name: &str| std::fs::symlink_metadata(root.join(name)).unwrap().uid();
+    assert_eq!(owner("output"), me.uid());
+    assert_ne!(std::fs::metadata("/").unwrap().uid(), uid);
+    match me.uid() {
+        0 => assert_eq!((owner("a/b"), owner("link")), (uid, uid)),
+        _ => assert!(given.is_err()),
+    }
+    assert!(own_tree(&tmp.path().join("missing"), uid, gid, "").is_err());
+}
+
+// Others' ids need root, which a test run has not; the image build checks those.
+#[cfg(target_os = "linux")]
+#[test]
+fn new_files_belong_to_the_configured_owner() {
+    use std::os::unix::fs::MetadataExt as _;
+    let tmp = tempfile::tempdir().unwrap();
+    let me = std::fs::metadata(tmp.path()).unwrap();
+    let root = me.uid() == 0;
+    let (uid, gid) = if root {
+        (12345, 12346)
+    } else {
+        (me.uid(), me.gid())
+    };
+    let file = tmp.path().join("made");
+    // The ids are per thread: this one's are left as they are.
+    let made = file.clone();
+    std::thread::spawn(move || {
+        own_new_files(uid, gid).unwrap();
+        // A later thread inherits them, and still writes into another's 0700 folder.
+        std::thread::spawn(move || std::fs::write(made, b"x").unwrap()).join()
+    })
+    .join()
+    .unwrap()
+    .unwrap();
+    let made = std::fs::metadata(&file).unwrap();
+    assert_eq!((made.uid(), made.gid()), (uid, gid));
+    if !root {
+        let refused = std::thread::spawn(move || own_new_files(uid + 1, gid).is_err());
+        assert!(
+            refused.join().unwrap(),
+            "an id that was not taken is reported"
+        );
+    }
 }
 
 #[cfg(unix)]
 #[test]
-fn chown_recursive_walks_the_tree_without_following_symlinks() {
-    let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("tree");
-    std::fs::create_dir_all(root.join("a").join("b")).unwrap();
-    std::fs::write(root.join("a").join("f"), b"x").unwrap();
-    std::os::unix::fs::symlink("/nonexistent-target", root.join("dangling")).unwrap();
-    chown_recursive(&root, &current_user()).expect("chown to self succeeds");
-    let err = chown_recursive(&root, "fmkv-no-such-user-zz").unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-    let err = chown_recursive(&root, "bad\0user").unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
-    let err = chown_recursive(&tmp.path().join("missing"), &current_user()).unwrap_err();
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+fn owner_numbers_are_checked() {
+    let id = |raw: &str| env_number("PUID", Some(raw.into()), 10, u32::MAX - 1);
+    assert_eq!(
+        (id("1000"), id(" 99 "), id("0")),
+        (Some(1000), Some(99), Some(0))
+    );
+    for bad in ["", "abc", "-1", "+1", "1000:1000", "4294967295"] {
+        assert_eq!(id(bad), None, "{bad:?}");
+    }
+    let mask = |raw: &str| env_number("UMASK", Some(raw.into()), 8, 0o777);
+    assert_eq!((mask("022"), mask("0002")), (Some(0o022), Some(0o002)));
+    assert_eq!((mask("088"), mask("7777")), (None, None));
 }
 
 #[test]

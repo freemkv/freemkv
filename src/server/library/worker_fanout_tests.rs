@@ -169,9 +169,10 @@ fn tv_outputs_use_mover_names_and_tv_root_and_survive_rescan() {
     std::fs::write(queue::partial_path(&original.target), b"legacy orphan").unwrap();
     let unrelated = root.join("unrelated.mkv.partial");
     std::fs::write(&unrelated, b"unrelated").unwrap();
-    let reopened = queue::Queue::open(&t.path().join("config"));
+    let reopened = Library::open(&t.path().join("config"), &t.path().join("logs"));
+    assert_eq!(reopened.sweep_partials(&dirs), 1 + targets.len());
     assert!(!queue::partial_path(&original.target).exists());
-    assert!(unrelated.exists(), "reopen only removes persisted targets");
+    assert!(unrelated.exists(), "the sweep only removes known targets");
     for target in &targets {
         assert!(!queue::partial_path(target).exists());
     }

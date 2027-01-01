@@ -656,6 +656,20 @@ fn enter_and_leaving_a_field_save_without_closing_ok_saves_and_closes() {
 }
 
 #[test]
+fn a_new_window_stays_inside_the_work_area() {
+    let rect = |x, y, w, h| Rect { x, y, w, h };
+    // 1920x1080 at 150% with a 72 px task bar: the 1770x1140 client and its frame are too tall.
+    let work = rect(0, 0, 1920, 1008);
+    let fitted = fit_work_area(rect(64, -80, 1792, 1236), work);
+    assert_eq!(fitted, rect(64, 0, 1792, 1008));
+    // One that fits stays where it is, unless a task bar covers a part of it.
+    let fits = rect(300, 100, 1196, 819);
+    assert_eq!(fit_work_area(fits, work), fits);
+    let low = rect(300, 300, 1196, 819);
+    assert_eq!(fit_work_area(low, work), rect(300, 189, 1196, 819));
+}
+
+#[test]
 fn unpx_inverts_px() {
     for dpi in DPIS {
         let s = Scale::new(dpi);

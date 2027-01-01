@@ -536,6 +536,15 @@ fn fargo(_: &str, ask: &Ask) -> Asked {
     })
 }
 
+// TMDB has no year for it, so a typed one cannot contradict the pick.
+#[test]
+fn a_year_typed_for_a_pick_without_one_keeps_it() {
+    let mut app = keyed("DISC_1", "");
+    (app.details.name, app.details.year) = ("Lost Reel".into(), "1999".into());
+    app.tmdb.picked = Some(entry("Lost Reel", 0, MediaKind::Movie, 7));
+    assert!(app.tmdb_entry().is_some());
+}
+
 // A pick the Kind rules out does not stand in the way of the sure match of the right kind.
 #[test]
 fn a_pick_of_the_other_kind_gives_way_to_the_match() {

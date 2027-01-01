@@ -31,7 +31,7 @@ async function harness(id = 'p123') {
   const c = module.namespace.libraryConnection({ id, name: 'Library' }, () => {});
   const flush = async () => { for (let i = 0; i < 10; i++) await Promise.resolve(); };
   await flush();
-  return { module: module.namespace, c, requests, handlers, flush, stopped: () => stopped,
+  return { module: module.namespace, context, c, requests, handlers, flush, stopped: () => stopped,
     expire(ms) { now += ms; for (const [fn, at] of deadlines) if (at <= now) { deadlines.delete(fn); fn(); } },
     detailTick() { for (const [fn, ms] of timers) if (ms === 5000) fn(); },
     tick(ms) { now += ms; for (const [fn, interval] of timers) if (interval === 3000) fn(); },
@@ -187,4 +187,17 @@ test('a brief details failure keeps cached details and never flashes a warning',
   assert.equal(h.c.status().detailError, '');
   assert.equal(h.c.status().sys.debug_enabled, false);
   h.c.close();
+});
+test('a hidden tab does not ask for the details', async () => {
+  const h = await harness();
+  h.take('/api/state').resolve({});
+  h.take('/api/system').resolve({});
+  h.take('/api/review').resolve([]);
+  await h.flush();
+  h.context.document = { hidden: true };
+  h.detailTick();
+  assert.equal(h.requests.length, 0);
+  h.context.document.hidden = false;
+  h.detailTick();
+  h.take('/api/review');
 });

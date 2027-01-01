@@ -370,6 +370,8 @@ fn a_viewer_keeps_following_after_the_ring_wraps() {
     assert_eq!(new.len(), 1, "a full ring must not hide the next line");
     assert!(new[0].1.contains("after the wrap"));
     assert!(next > seq);
+    // A page open across a restart asks with a number that is not used yet.
+    assert_eq!(get_device_log_since(&dev, u64::MAX).1.len(), RING_CAP);
     let _ = std::fs::remove_dir_all(&d);
 }
 

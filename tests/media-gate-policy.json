@@ -30,6 +30,7 @@
     "lossy": "lossy-export report text; covered by cli-integration and hash-matrix",
     "messaging": "level/code messaging; covered by messaging_contract and cli-integration",
     "output": "terminal output; covered by cli-integration and hash-matrix",
+    "platform": "check_dest: refuses an output folder that would not outlive the sandbox, before the source is opened; writes no output; covered by platform_tests",
     "strings": "i18n string facade; covered by cli-integration and hash-matrix",
     "engine": "test-only (pipe_tests): checks the CLI plan equals the app's plan; the app wrapper is not on the CLI rip path"
   },

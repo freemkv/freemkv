@@ -267,16 +267,56 @@ fn a_saved_image_with_no_key_keeps_the_capture_for_a_later_mux() {
     }
 }
 
+// An episode that could not be made holds the whole job, its image kept although Keep ISO is
+// off; once the operator accepts that, the rest deliver and the image goes.
 #[test]
-fn an_episode_that_cannot_be_written_is_dropped_and_the_rest_deliver() {
+fn an_episode_that_cannot_be_written_holds_the_job_until_the_loss_is_accepted() {
     let _g = guards();
     let job = Job::new(2, Some(crate::ku_fixture::K1));
+    {
+        let mut cfg = job.cfg.write().unwrap();
+        cfg.keep_iso = false;
+        cfg.abort_on_lost_secs = 100_000;
+    }
     std::fs::create_dir(job.dir.join("Show - S01E02.mkv")).unwrap();
+    let outcome = job.run();
+    assert!(!outcome.success);
+    let reason = outcome.failure_reason.unwrap_or_default();
+    assert!(reason.contains("Not made: Show - S01E02.mkv"), "{reason}");
+    let held = staging::read_state(&job.dir).unwrap();
+    assert_eq!(held.state, staging::StagingState::AbortedLoss);
+    assert_eq!(held.outputs.len(), 2, "both stay planned");
+    assert!(job.iso.exists() && freemkv_engine::mapfile_path_for(&job.iso).exists());
+
+    staging::mutate_state_if_present(&job.dir, |s| {
+        s.state = staging::StagingState::Ripped;
+        s.accept_loss = true;
+    });
     let outcome = job.run();
     assert!(outcome.success, "{:?}", outcome.failure_reason);
     let saved = staging::read_state(&job.dir).unwrap();
     assert_eq!(saved.outputs.len(), 1, "{:?}", saved.outputs);
     assert_eq!(saved.outputs[0].filename, "Show - S01E01.mkv");
+    assert!(!job.iso.exists());
+}
+
+// Packs no key opened are blank in the image: the mux made from it says so, and the disc is
+// not a clean rip though every sector was read.
+#[test]
+fn blank_packs_of_the_image_show_on_the_finished_job() {
+    let _g = guards();
+    let job = Job::new(1, Some(crate::ku_fixture::K1));
+    let map = freemkv_engine::mapfile_path_for(&job.iso);
+    let text = std::fs::read_to_string(&map).unwrap();
+    std::fs::write(&map, format!("# freemkv-blanked: 2\n{text}")).unwrap();
+    let outcome = job.run();
+    assert!(outcome.success, "{:?}", outcome.failure_reason);
+    assert!(
+        outcome.notice.contains("2 encrypted packs"),
+        "{}",
+        outcome.notice
+    );
+    assert_eq!(outcome.errors, 6);
 }
 
 #[test]

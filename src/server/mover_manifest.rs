@@ -186,6 +186,9 @@ impl Manifest {
             if path.file_name().is_some_and(|name| name == FILE) {
                 return Err(io::Error::other("delivery manifest already exists"));
             }
+            if is_nas_index(&path) {
+                continue;
+            }
             cleanup.push(Cleanup {
                 identity: Stamp::read(&path)?,
                 path,
@@ -540,7 +543,7 @@ impl Manifest {
             if path.file_name().is_some_and(|name| name == FILE) {
                 continue;
             }
-            if is_bookkeeping(&path) {
+            if is_bookkeeping(&path) || is_nas_index(&path) {
                 continue;
             }
             let saved = self
@@ -596,7 +599,9 @@ impl Manifest {
         // arrival (an NFS silly-rename) would leave a journal-less, stranded folder.
         for entry in std::fs::read_dir(&self.directory)? {
             let path = entry?.path();
-            if path.file_name().is_none_or(|name| name != FILE) {
+            if is_nas_index(&path) {
+                std::fs::remove_dir_all(&path)?;
+            } else if path.file_name().is_none_or(|name| name != FILE) {
                 return Err(io::Error::other(format!(
                     "unplanned staging artifact retained: {}",
                     path.display()
@@ -662,6 +667,14 @@ fn sync_parent(path: &Path) -> io::Result<()> {
         path.parent()
             .ok_or_else(|| io::Error::other("delivery target has no parent"))?,
     )
+}
+
+// The folder a NAS indexer (Synology, QNAP) puts beside files for its thumbnails and
+// attributes of them: no artifact of the rip, and it goes with them.
+fn is_nas_index(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name == "@eaDir" || name == ".@__thumb")
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 // A job the ripper allocated (`disc-`, `unverified-`), or a legacy title folder holding a

@@ -449,6 +449,26 @@ fn a_keyless_multipass_rip_captures_the_image_for_a_deferred_mux() {
     assert_eq!(files_ending(&rip.job_path, ".mkv").len(), 1);
 }
 
+// An ISO output is decrypted as it is copied: without keys it is refused before the first read.
+#[test]
+fn a_keyless_iso_rip_is_refused_with_its_reason() {
+    let _guard = state_lock();
+    let rip = synthetic_rip("keyless-iso", false, false, |c| {
+        c.capture_without_keys = true;
+        c.output_format = "iso".into();
+        c.max_retries = 1;
+    });
+    assert_eq!(rip.row.status, "error");
+    assert!(
+        rip.row
+            .last_error
+            .contains("An ISO output cannot be captured"),
+        "{}",
+        rip.row.last_error
+    );
+    assert!(files_ending(&rip.job_path, ".iso").is_empty());
+}
+
 #[test]
 fn a_keyless_online_rip_with_no_key_service_set_is_refused() {
     let _guard = state_lock();

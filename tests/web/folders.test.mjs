@@ -39,6 +39,12 @@ test('no banner while every folder answers', async () => {
   assert.deepEqual(f.unhealthy([fine, { role: 'x', path: '/x', health: null }]), []);
 });
 
+test('old data is marked while the server does not answer', async () => {
+  const f = await load();
+  assert.equal(f.offlineBanner(null), '');
+  assert.match(f.offlineBanner(new Error('the server did not answer')), /role="alert".*last known state: the server did not answer/);
+});
+
 test('a banner names the folder, the reason and the fix, escaped', async () => {
   const f = await load();
   const html = f.folderBanner([stale, fine], null, true);

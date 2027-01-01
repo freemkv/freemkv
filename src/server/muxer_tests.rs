@@ -1759,12 +1759,12 @@ fn a_keydb_that_does_not_answer_leaves_a_keyless_image_waiting() {
         let stalled = crate::engine::stalled_mount::stall(&keydb);
         let unanswered = crate::server::keysource::key_snapshot(&cfg);
         for asked in [answered, unanswered] {
-            hold_for_keys(&dir, asked, now + KEY_RETRY_INTERVAL);
-            assert!(waits_for_keys(&cfg, &dir, now), "{source}");
+            hold_failed(&dir, Some(asked), "no keys", Duration::ZERO, now);
+            assert!(waits_to_retry(&cfg, &dir, now), "{source}");
         }
         drop(stalled);
         assert!(
-            !waits_for_keys(&cfg, &dir, now),
+            !waits_to_retry(&cfg, &dir, now),
             "{source}: it answers again"
         );
     }
@@ -1786,24 +1786,118 @@ fn a_keyless_image_waits_before_its_keys_are_asked_for_again() {
     let now = Instant::now();
     let hold = || {
         let asked = crate::server::keysource::key_snapshot(&cfg);
-        hold_for_keys(&dir, asked, now + KEY_RETRY_INTERVAL);
+        hold_failed(&dir, Some(asked), "no keys", Duration::ZERO, now);
     };
-    assert!(!waits_for_keys(&cfg, &dir, now), "never asked for");
+    assert!(!waits_to_retry(&cfg, &dir, now), "never asked for");
     hold();
-    assert!(waits_for_keys(&cfg, &dir, now));
-    assert!(!waits_for_keys(&cfg, &dir, now + KEY_RETRY_INTERVAL));
+    assert!(waits_to_retry(&cfg, &dir, now));
+    assert!(!waits_to_retry(&cfg, &dir, now + RETRY_MAX));
     hold();
     let online = Config {
         key_source: "online".into(),
         ..cfg.clone()
     };
-    assert!(!waits_for_keys(&online, &dir, now), "another key source");
+    assert!(!waits_to_retry(&online, &dir, now), "another key source");
     hold();
-    release_key_hold(&dir.join("Disc.iso"));
-    assert!(!waits_for_keys(&cfg, &dir, now), "a rip brought its keys");
+    release_retry_hold(&dir.join("Disc.iso"));
+    assert!(!waits_to_retry(&cfg, &dir, now), "a rip brought its keys");
     hold();
     std::fs::write(&keydb, b"; a longer keydb now\n").unwrap();
-    assert!(!waits_for_keys(&cfg, &dir, now), "the keydb changed");
+    assert!(!waits_to_retry(&cfg, &dir, now), "the keydb changed");
+}
+
+// An image that keeps failing waits ever longer, by more than its mux takes, so a Library
+// remux of that length gets through; the count ends with the job.
+#[test]
+fn a_failing_image_waits_ever_longer() {
+    let t = TempDir::new().unwrap();
+    let (cfg, dir) = (Config::default(), t.path().join("Disc"));
+    let start = Instant::now();
+    let film = Duration::from_secs(40 * 60);
+    let mut pauses = Vec::new();
+    for n in 0..8 {
+        let repeat = hold_failed(&dir, None, "bad sector", film, start);
+        assert_eq!(repeat, n > 0, "announced once");
+        let until = retry_holds()[&dir].until;
+        assert!(waits_to_retry(&cfg, &dir, until - Duration::from_secs(1)));
+        assert!(!waits_to_retry(&cfg, &dir, until));
+        pauses.push(until - start);
+    }
+    assert_eq!(pauses[0], RETRY_FIRST + film);
+    assert!(pauses.is_sorted_by(|a, b| *b >= *a + film), "{pauses:?}");
+    assert!(
+        !hold_failed(&dir, None, "other", film, start),
+        "another reason"
+    );
+    release_retry_hold(&dir);
+    hold_failed(&dir, None, "bad sector", Duration::ZERO, start);
+    assert_eq!(retry_holds()[&dir].until, start + RETRY_FIRST);
+    release_retry_hold(&dir);
+}
+
+// The worker does not repeat a failed mux at its next tick, and takes no slot from the
+// Library for a try that is refused; a moved staging folder is muxed where it is now.
+#[test]
+fn a_worker_tick_does_not_repeat_a_failed_mux() {
+    use crate::server::ripper::staging;
+    let _env = crate::server::log::env_guard();
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    // SAFETY: env access in tests, serialized by env_guard.
+    unsafe {
+        std::env::set_var("AUTORIP_DIR", tmp.path());
+    }
+    let root = tmp.path().join("staging");
+    let dir = handed_off_capture(&root, "Retry_Film", true);
+    let away = root.to_string_lossy().into_owned();
+    staging::mutate_state_if_present(&dir, |s| {
+        s.iso_path = s.iso_path.replace(&away, "/moved/away");
+        s.mapfile_path = s.mapfile_path.replace(&away, "/moved/away");
+    });
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: root.to_string_lossy().to_string(),
+        key_source: "local".into(),
+        keydb_path: Some(tmp.path().join("keydb.cfg").to_string_lossy().into_owned()),
+        output_format: "mkv".into(),
+        keep_iso: true,
+        ..Config::default()
+    }));
+    let state = || staging::read_state(&dir).unwrap().state;
+    hold_failed(&dir, None, "bad sector", Duration::ZERO, Instant::now());
+    check_and_mux(&cfg);
+    assert_eq!(state(), staging::StagingState::Ripped, "muxed at once");
+    release_stop_hold(&dir);
+    check_and_mux(&cfg);
+    assert_ne!(state(), staging::StagingState::Ripped, "{:?}", card(&dir));
+}
+
+// What a drive settled, or an outage that ended, leaves no stale card and no dismissal.
+#[test]
+fn a_tick_drops_the_cards_of_what_is_over() {
+    use crate::server::ripper::staging;
+    let _g = crate::server::mover::TEST_STATE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().to_string_lossy().into_owned();
+    let dir = tmp.path().join("Heat");
+    std::fs::create_dir_all(&dir).unwrap();
+    staging::write_state(
+        &dir,
+        &staging::DiscState::new(staging::StagingState::Review),
+    );
+    record_error(&dir.to_string_lossy(), "aborted", ABORTED_LOSS_HINT);
+    record_error(&root, "cannot read staging dir", "check the mount");
+    clear_mux_error(&root);
+    let cfg = Arc::new(RwLock::new(Config {
+        staging_dir: root.clone(),
+        ..Config::default()
+    }));
+    check_and_mux(&cfg);
+    assert!(card(&dir).is_none(), "the card of a loss already settled");
+    assert!(!MUX_DISMISSED.lock().unwrap().contains(&root));
 }
 
 // A Stop of a queued image is not a mux failure: no quarantine, no output, and the capture

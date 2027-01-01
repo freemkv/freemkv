@@ -1,11 +1,12 @@
 use super::*;
 
 fn run(rc: i32, lines: &[&str]) -> Run {
-    Run {
+    let mut run = Run {
         rc: Some(rc),
-        lines: lines.iter().map(|s| s.to_string()).collect(),
         ..Default::default()
-    }
+    };
+    lines.iter().for_each(|l| run.heard.hear(l));
+    run
 }
 
 #[test]
@@ -31,7 +32,7 @@ fn decoder_errors_are_corruption_named_by_stage() {
 #[test]
 fn a_desync_flood_is_corruption_even_at_exit_zero() {
     let mut r = run(0, &[]);
-    r.flood = 740;
+    r.heard.flood = 740;
     let v = classify(&r, "decode", 1);
     assert_eq!(
         (v.clean, v.reason.as_str(), v.errors),
@@ -88,34 +89,19 @@ fn a_run_that_never_started_is_inconclusive_not_corrupt() {
         (false, false, "not_run")
     );
     assert_eq!(v.errors, 0);
-    let t = tempfile::tempdir().unwrap();
-    let r = run_monitored(
-        &["/nonexistent/ffmpeg"],
-        &t.path().join("err"),
-        &|| false,
-        &|_| {},
-    );
-    assert!(!classify(&r, "decode", 1).completed);
-    let r = run_monitored(
-        &["true"],
-        &t.path().join("no-such-dir/err"),
-        &|| false,
-        &|_| {},
-    );
+    let r = run_monitored(&["/nonexistent/ffmpeg"], &|| false, &|_| {});
     assert!(!classify(&r, "decode", 1).completed);
 }
 
 #[cfg(unix)]
 #[test]
 fn a_stderr_flood_is_cut_off_and_judged() {
-    let t = tempfile::tempdir().unwrap();
     let r = run_capped(
         &[
             "sh",
             "-c",
             "i=0; while [ $i -lt 20000 ]; do echo 'error while decoding' >&2; i=$((i+1)); done; exec sleep 30",
         ],
-        &t.path().join("err"),
         1 << 16,
         &|| false,
         &|_| {},
@@ -128,26 +114,21 @@ fn a_stderr_flood_is_cut_off_and_judged() {
 #[cfg(unix)]
 #[test]
 fn the_runner_keeps_stderr_and_counts_floods() {
-    let t = tempfile::tempdir().unwrap();
-    let err = t.path().join("err");
     let r = run_monitored(
         &[
             "sh",
             "-c",
             "echo 'CABAC_MAX_BIN : 32' >&2; echo 'error while decoding' >&2; exit 3",
         ],
-        &err,
         &|| false,
         &|_| {},
     );
-    assert_eq!((r.rc, r.flood, r.lines.len()), (Some(3), 1, 2));
-    assert!(!err.exists());
-    let stopped = run_monitored(&["sh", "-c", "sleep 30"], &err, &|| true, &|_| {});
+    assert_eq!((r.rc, r.heard.flood, r.heard.lines.len()), (Some(3), 1, 2));
+    let stopped = run_monitored(&["sh", "-c", "sleep 30"], &|| true, &|_| {});
     assert!(stopped.cancelled);
     let seen = std::sync::Mutex::new(Vec::new());
     run_monitored(
         &["sh", "-c", "echo out_time_us=2500000; echo progress=end"],
-        &err,
         &|| false,
         &|t| seen.lock().unwrap().push(t),
     );
@@ -197,9 +178,8 @@ fn full_decode_demuxes_then_decodes_and_stops_at_the_first_bad_stage() {
     let t = tempfile::tempdir().unwrap();
     let mkv = t.path().join("A.mkv");
     std::fs::write(&mkv, b"x").unwrap();
-    let err = t.path().join("err");
     let (bin, log) = fake_ffmpeg(t.path(), "", 0);
-    let v = full_decode(&bin, &mkv, t.path(), None, &err, &|| false, &|_, _| {}).unwrap();
+    let v = full_decode(&bin, &mkv, t.path(), None, &|| false, &|_, _| {}).unwrap();
     assert!(v.clean && v.completed, "{v:?}");
     let calls = std::fs::read_to_string(&log).unwrap();
     let calls: Vec<&str> = calls.lines().collect();
@@ -209,7 +189,7 @@ fn full_decode_demuxes_then_decodes_and_stops_at_the_first_bad_stage() {
 
     std::fs::remove_file(&log).unwrap();
     let (bin, log) = fake_ffmpeg(t.path(), "error while decoding", 1);
-    let v = full_decode(&bin, &mkv, t.path(), None, &err, &|| false, &|_, _| {}).unwrap();
+    let v = full_decode(&bin, &mkv, t.path(), None, &|| false, &|_, _| {}).unwrap();
     assert_eq!(
         (v.stage.as_str(), v.reason.as_str()),
         ("demux", "demux_errors")
@@ -218,7 +198,7 @@ fn full_decode_demuxes_then_decodes_and_stops_at_the_first_bad_stage() {
 
     // Stopped while ffmpeg runs: one that has already finished gives its verdict.
     std::fs::write(&bin, "#!/bin/sh\nexec sleep 60\n").unwrap();
-    assert!(full_decode(&bin, &mkv, t.path(), None, &err, &|| true, &|_, _| {}).is_none());
+    assert!(full_decode(&bin, &mkv, t.path(), None, &|| true, &|_, _| {}).is_none());
 }
 
 #[cfg(unix)]
@@ -239,17 +219,7 @@ fn a_damaged_file_is_sampled_for_where_and_how_it_fails() {
     );
     std::fs::write(&bin, script).unwrap();
     std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let err = t.path().join("err");
-    let v = full_decode(
-        &bin,
-        &mkv,
-        t.path(),
-        Some(3600.0),
-        &err,
-        &|| false,
-        &|_, _| {},
-    )
-    .unwrap();
+    let v = full_decode(&bin, &mkv, t.path(), Some(3600.0), &|| false, &|_, _| {}).unwrap();
     assert_eq!(
         (v.reason.as_str(), v.reached_secs),
         ("decode_errors", Some(3000.0))
@@ -268,7 +238,7 @@ fn a_damaged_file_is_sampled_for_where_and_how_it_fails() {
     // A stop while sampling keeps the verdict, without the sampling.
     let n = std::sync::atomic::AtomicUsize::new(0);
     let stop = || n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 3;
-    let v = full_decode(&bin, &mkv, t.path(), Some(3600.0), &err, &stop, &|_, _| {});
+    let v = full_decode(&bin, &mkv, t.path(), Some(3600.0), &stop, &|_, _| {});
     assert!(v.is_none_or(|v| v.forensic.is_none()));
 }
 
@@ -276,14 +246,13 @@ fn a_damaged_file_is_sampled_for_where_and_how_it_fails() {
 #[test]
 fn a_failure_while_the_share_is_gone_is_inconclusive_not_corrupt() {
     let t = tempfile::tempdir().unwrap();
-    let err = t.path().join("err");
     let (bin, _) = fake_ffmpeg(t.path(), "", 1);
     let mkv = t.path().join("A.mkv");
     std::fs::write(&mkv, b"x").unwrap();
-    let v = full_decode(&bin, &mkv, t.path(), None, &err, &|| false, &|_, _| {}).unwrap();
+    let v = full_decode(&bin, &mkv, t.path(), None, &|| false, &|_, _| {}).unwrap();
     assert_eq!((v.completed, v.reason.as_str()), (true, "nonzero_exit"));
     std::fs::remove_file(&mkv).unwrap();
-    let v = full_decode(&bin, &mkv, t.path(), None, &err, &|| false, &|_, _| {}).unwrap();
+    let v = full_decode(&bin, &mkv, t.path(), None, &|| false, &|_, _| {}).unwrap();
     assert_eq!(
         (v.completed, v.reason.as_str()),
         (false, "media_unavailable")
@@ -291,6 +260,37 @@ fn a_failure_while_the_share_is_gone_is_inconclusive_not_corrupt() {
     assert_eq!(v.errors, 0);
     std::fs::write(&mkv, b"x").unwrap();
     let gone = t.path().join("no-library");
-    let v = full_decode(&bin, &mkv, &gone, None, &err, &|| false, &|_, _| {}).unwrap();
+    let v = full_decode(&bin, &mkv, &gone, None, &|| false, &|_, _| {}).unwrap();
     assert!(!v.completed);
+}
+
+#[test]
+fn a_read_fault_says_nothing_of_the_file_but_a_cut_off_file_is_damaged() {
+    for rc in [0, 1] {
+        let lines = [
+            "[matroska,webm @ 0x1] Read error at pos. 4096 (0x1000): Input/output error",
+            "[h264 @ 0x2] error while decoding MB 3 4",
+            "[in#0/matroska,webm @ 0x3] Error during demuxing: Input/output error",
+        ];
+        let v = classify(&run(rc, &lines), "demux", 1);
+        assert_eq!(
+            (v.completed, v.clean, v.reason.as_str(), v.errors),
+            (false, false, "media_unavailable", 0)
+        );
+    }
+    let lines = [
+        "[matroska,webm @ 0x1] File ended prematurely",
+        "[in#0/matroska,webm @ 0x3] Error during demuxing: Input/output error",
+    ];
+    let v = classify(&run(0, &lines), "demux", 1);
+    assert_eq!((v.completed, v.reason.as_str()), (true, "demux_errors"));
+}
+
+#[test]
+fn damage_before_a_long_tail_of_other_lines_still_counts() {
+    let mut r = run(0, &["error while decoding MB 3 4"]);
+    (0..5000).for_each(|_| r.heard.hear("non monotonically increasing dts"));
+    let v = classify(&r, "decode", 1);
+    assert_eq!((v.clean, v.errors, v.stderr_lines), (false, 1, 5001));
+    assert_eq!(v.stderr.len(), TAIL_LINES);
 }

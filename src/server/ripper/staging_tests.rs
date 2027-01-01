@@ -1642,6 +1642,56 @@ fn structural_mux_failure_quarantines_instead_of_stranding() {
     );
 }
 
+// A crash during a drive's own re-mux: no worker takes that dir up, so its lock goes at the
+// next start, and the crash is still counted.
+#[test]
+fn a_mux_lock_no_worker_will_release_is_cleared_at_startup() {
+    for state in [StagingState::Stopped, StagingState::AbortedLoss] {
+        let root = tmpdir();
+        let disc = root.join("MyDisc");
+        fs::create_dir_all(&disc).unwrap();
+        fs::write(disc.join("MyDisc.iso"), b"x").unwrap();
+        fs::write(disc.join("MyDisc.iso.mapfile"), b"x").unwrap();
+        let mut st = DiscState::new(state);
+        st.muxing = true;
+        write_state(&disc, &st);
+        resume_or_quarantine_staging(root.to_str().unwrap());
+        let after = read_state(&disc).unwrap();
+        assert!(!after.muxing, "{state:?}");
+        assert_eq!(after.state, state);
+        let counted = u64::from(state == StagingState::Stopped);
+        assert_eq!(restart_count(&disc), counted, "{state:?}");
+    }
+}
+
+// "Run one more pass" that ends early: the capture waits for the loss to be accepted, as before.
+#[test]
+fn another_pass_that_ends_early_keeps_the_held_loss() {
+    for (image, ends) in [
+        (true, StagingState::AbortedLoss),
+        (false, StagingState::Stopped),
+    ] {
+        let root = tmpdir();
+        let disc = root.join("MyDisc");
+        fs::create_dir_all(&disc).unwrap();
+        if image {
+            fs::write(disc.join("MyDisc.iso"), b"x").unwrap();
+            fs::write(disc.join("MyDisc.iso.mapfile"), b"x").unwrap();
+        } else {
+            fs::write(disc.join("MyDisc.mkv"), b"x").unwrap();
+        }
+        let mut st = DiscState::new(StagingState::AbortedLoss);
+        st.failure_reason = Some("aborted: 3.1 s lost in main movie".into());
+        write_state(&disc, &st);
+        begin_capture(&disc, 2, "").unwrap();
+        start_sweep(&disc, |_| {}).unwrap();
+        clear_sweeping_marker(&disc);
+        let after = read_state(&disc).unwrap();
+        assert_eq!(after.state, ends);
+        assert_eq!(after.failure_reason.is_some(), image);
+    }
+}
+
 // A `.muxing` lock dir is owned by the mux worker — the resume scan
 // leaves it InProgress but restart-counts it too, so a hard kill mid-mux
 // still walks toward `.failed` over RESTART_LIMIT restarts.
@@ -2570,10 +2620,29 @@ fn prune_reports_missing_and_unreadable_state_but_not_absent_captures() {
     });
 }
 
+// A capture whose loss could not be measured keeps a state that can be read back.
+#[test]
+fn an_unmeasured_loss_survives_the_state_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut st = DiscState::new(StagingState::Ripped);
+    st.rip.lost_video_secs = f64::NAN;
+    try_write_state(dir.path(), &st).unwrap();
+    let back = read_state(dir.path()).expect("the state must stay readable");
+    assert!(back.rip.lost_video_secs.is_nan());
+    assert_eq!(back.rip.sweep_main_lost_ms, 0.0);
+}
+
 // A missing or unreadable plan cannot authorize destroying the capture needed to replan.
 #[test]
 fn prune_preserves_capture_without_trusted_state() {
-    for fault in ["absent", "corrupt", "foreign", "directory", "replan"] {
+    for fault in [
+        "absent",
+        "corrupt",
+        "foreign",
+        "directory",
+        "replan",
+        "lost",
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let iso = dir.path().join("Heat.iso");
         let map = dir.path().join("Heat.iso.mapfile");
@@ -2583,12 +2652,12 @@ fn prune_preserves_capture_without_trusted_state() {
             "absent" => {}
             "corrupt" => fs::write(state_path(dir.path()), b"{ torn").unwrap(),
             "directory" => fs::create_dir(state_path(dir.path())).unwrap(),
-            "foreign" | "replan" => {
+            "foreign" | "replan" | "lost" => {
                 let mut st = DiscState::new(StagingState::Done);
-                if fault == "foreign" {
-                    st.schema = DISC_STATE_SCHEMA + 1;
-                } else {
-                    st.replan_required = true;
+                match fault {
+                    "foreign" => st.schema = DISC_STATE_SCHEMA + 1,
+                    "replan" => st.replan_required = true,
+                    _ => st.state = StagingState::AbortedLoss,
                 }
                 fs::write(state_path(dir.path()), serde_json::to_vec(&st).unwrap()).unwrap();
             }
@@ -2705,7 +2774,7 @@ fn startup_removes_an_interrupted_prunes_leftovers_from_unheld_jobs() {
     for name in ["Heat", "Held"] {
         let dir = root.join(name);
         fs::create_dir_all(&dir).unwrap();
-        try_write_state(&dir, &DiscState::new(StagingState::Stopped)).unwrap();
+        try_write_state(&dir, &DiscState::new(StagingState::Done)).unwrap();
         let iso = dir.join(format!("{name}.iso"));
         let map = dir.join(format!("{name}.iso.mapfile"));
         fs::write(&iso, b"image").unwrap();

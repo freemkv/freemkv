@@ -82,6 +82,25 @@ fn gui_open_token_cancels_inflight_key_lookup() {
     );
 }
 
+// The rip's own scan of an image ends with the Stop button, and a rip with the automatic thread
+// count (0) undoes an earlier rip's.
+#[test]
+fn a_rips_scan_stops_and_the_automatic_thread_count_comes_back() {
+    let dir = TempDir::new("scan-stop");
+    let iso = bd_image(&[Some(K1)], 1).write(dir.path(), "disc.iso");
+    let r = req(&iso, &dir.path().join("out"), vec![0]);
+    let stopped = Arc::new(RunState::default());
+    stopped.cancel.store(true, Ordering::SeqCst);
+    let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso), &stopped);
+    let code = format!("E{}", libfreemkv::Error::Halted.code());
+    assert!(scan.is_err_and(|e| e.contains(&code)));
+
+    // More threads than the automatic count ever is.
+    libfreemkv::set_decrypt_threads(64);
+    let _ = run(&req(&dir.path().join("absent.iso"), dir.path(), vec![0]));
+    assert_ne!(libfreemkv::decrypt_threads(), 64);
+}
+
 // Stop design v5 §2.5: "The lock is taken only by the freemkv CLI/GUI and the engine
 // `_with` entries"; "Deleted on success … Kept after Stop". While another process holds
 // `<final>.lock` the GUI writes nothing and Stop ends the wait. Per spec.
@@ -221,6 +240,9 @@ fn gui_rip_resolves_once_per_rip() {
         let blocked = preflight_with_keys(&path, "/tmp", &[], Some(&seed)).unwrap();
         assert!(blocked.is_empty(), "{blocked:?}");
         assert_eq!(calls.len(), 1, "preflight asks nothing");
+        // Open's own preflight judges the scan it kept, and reads no image.
+        let blocked = preflight_opened(&sc, "/nonexistent/disc.iso", &[]).unwrap();
+        assert!(blocked.is_empty(), "{blocked:?}");
         let mut r = req(&iso, &out, vec![0, 1, 2]);
         r.seed = Some(seed);
         let (done, _) = run(&r);
@@ -854,6 +876,47 @@ fn a_conversion_stopped_in_the_middle_keeps_its_partial_file() {
     }
 }
 
+// A mux that ends unfinished with no Stop is a failed title (E9078), and its file is taken back.
+#[test]
+fn a_mux_that_ends_unfinished_without_a_stop_fails_and_keeps_no_file() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for container in [false, true] {
+        let dir = TempDir::new("unfinished");
+        let (mut source, out) = (dir.path().join("clip.mpg"), dir.path().join("out"));
+        match container {
+            true => crate::lossy::mpg_source_fixture(&source),
+            false => source = fx.write(dir.path(), "disc.iso"),
+        }
+        let unfinished = |plan: &fe::Plan| {
+            std::fs::write(plan.dest.trim_start_matches("mkv://"), b"half a film")?;
+            Ok(libfreemkv::MuxOutcome {
+                completed: false,
+                halted: false,
+                output_opened: true,
+                bytes_written: 11,
+                errors: 0,
+                lost_bytes: 0,
+                streams: 1,
+                undelivered_streams: Vec::new(),
+            })
+        };
+        TEST_MUX.with(|t| *t.borrow_mut() = Some(Box::new(unfinished)));
+        let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+        let (done, _) = with_sources(f, || run(&req(&source, &out, vec![0])));
+        TEST_MUX.with(|t| *t.borrow_mut() = None);
+        let text = done.expect_err("an unfinished mux is a failure");
+        assert!(
+            text.contains(&explain(9078)) || text.contains("E9078"),
+            "{text}"
+        );
+        assert_eq!(
+            names_in(&out),
+            Vec::<String>::new(),
+            "container {container}"
+        );
+    }
+}
+
 /// FT2 (§2.5): a raw disc→ISO rip with auto_eject ejects on the scan's own handle once
 /// the read is done: the one open is the scan, and LoEj reaches that handle.
 #[test]
@@ -1069,9 +1132,9 @@ fn start_uses_the_scan_of_open_only_while_the_image_is_unchanged() {
         let titles = |scan: &fe::ImageScan| scan.disc().titles.as_ptr();
         let kept = r.scan.as_ref().expect("Open keeps its scan");
         let shown = kept.0.lock().unwrap().as_ref().map(titles);
-        let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso)).unwrap();
-        assert!(Some(titles(&scan)) == shown, "the scan shown");
         let st = Arc::new(RunState::default());
+        let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso), &st).unwrap();
+        assert!(Some(titles(&scan)) == shown, "the scan shown");
         let scope = libfreemkv::keys::KeyScope::Titles(vec![1]);
         let opened = open_rip_image(&r, scan, scope, &UiSink(st.clone()), &st).unwrap();
         assert!(opened.prescanned, "scanned again");

@@ -965,6 +965,9 @@ fn disc_damage_failed_reads_are_lost() {
         damage.contains("lost"),
         "failed-awaiting-retry must render a 'lost' string; got {damage:?}"
     );
+    // None of it is in the main title, so it is not said to be.
+    let lost = strings::fmt("rip.damage_lost_simple", &[("time", "1m")]);
+    assert_eq!(damage, lost);
     assert_ne!(damage, strings::get("rip.damage_none"));
 
     // Unreadable (gave up) alone also triggers "lost".

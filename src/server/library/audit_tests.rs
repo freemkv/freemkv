@@ -379,7 +379,18 @@ fn stored_reports_get_their_detail_a_few_at_a_time_on_an_idle_quick_lane() {
     audited(&a, &p5, s5);
     a.finish();
     assert_eq!(a.fill(&with_new, false, now + 180, true), 2, "the rest");
-    assert_eq!(a.raw(&p0).map(|r| r.is_empty()), Some(false));
+    assert!(a.knows(&p0) && !a.knows(Path::new("/nope.mkv")));
+}
+
+#[test]
+fn a_file_without_video_never_waits_for_a_decode() {
+    let t = tempfile::tempdir().unwrap();
+    let (p, sig) = file(t.path(), "A.mkv");
+    let mut report = super::super::probe::audit_fast(&p).unwrap();
+    report.video_tracks = 0;
+    let a = Audits::open(t.path());
+    a.record_fast(&p, sig, report, 1);
+    assert_eq!(a.deep_view(&p, sig, true), None);
 }
 
 #[test]

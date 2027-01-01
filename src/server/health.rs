@@ -430,8 +430,9 @@ fn statvfs(p: &Path) -> std::io::Result<Option<(u64, u64)>> {
     }
 }
 
-// Asks the filesystem (access W_OK, EROFS included) instead of writing a probe file into
-// the user's folders. The error says why not.
+// Asks the filesystem (W_OK, EROFS included) instead of writing a probe file into the user's
+// folders. The error says why not. `AT_EACCESS`: for the ids files are made with (`PUID`), not
+// for the process's own root, which a network share may answer differently.
 fn writable(p: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -439,20 +440,16 @@ fn writable(p: &Path) -> std::io::Result<()> {
         let c = std::ffi::CString::new(p.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
         // SAFETY: `c` is a valid NUL-terminated path.
-        if unsafe { libc::access(c.as_ptr(), libc::W_OK) } == 0 {
+        if unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0
+        {
             Ok(())
         } else {
             Err(std::io::Error::last_os_error())
         }
     }
+    // A Windows folder's read-only attribute only marks a customized one; it forbids no write.
     #[cfg(not(unix))]
-    {
-        if std::fs::metadata(p)?.permissions().readonly() {
-            Err(std::io::ErrorKind::PermissionDenied.into())
-        } else {
-            Ok(())
-        }
-    }
+    std::fs::metadata(p).map(|_| ())
 }
 
 // Whether `path` lies under the share at `mountpoint` while `table` (the mount table, `None`

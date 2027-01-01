@@ -71,3 +71,16 @@ fn every_layout_accelerator_names_a_real_gdk_key() {
         }
     }
 }
+
+// A changed name would make the rip write to another folder than the one picked.
+#[test]
+fn a_picked_name_that_is_not_utf8_is_refused_not_changed() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let file = |name: &[u8]| gio::File::for_path(std::ffi::OsStr::from_bytes(name));
+    assert_eq!(
+        local_path(&file("/rips/Été".as_bytes())).as_deref(),
+        Ok("/rips/Été")
+    );
+    let refused = local_path(&file(b"/rips/\xc9t\xe9")).unwrap_err();
+    assert!(refused.contains("/rips/%C9t%E9"), "{refused}");
+}

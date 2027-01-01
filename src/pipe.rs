@@ -104,6 +104,26 @@ impl freemkv_engine::Sink for CliTitleLoopSink<'_> {
     }
 }
 
+// What the engine warns of, such as loss it found or a drive that stopped answering. It ends a
+// half-drawn progress line first. An error is not shown here: the run returns it.
+fn engine_warning(out: &Output, level: freemkv_engine::Level, msg: &str) {
+    if level == freemkv_engine::Level::Warn {
+        if !out.is_quiet() {
+            eprint!("\r\x1b[K");
+        }
+        out.raw(Always, &sanitize(msg));
+    }
+}
+
+// A title run's sink: the mux itself reports through `CliMuxEvents`.
+struct CliTitleSink<'a>(&'a Output);
+
+impl freemkv_engine::Sink for CliTitleSink<'_> {
+    fn log(&self, level: freemkv_engine::Level, msg: &str) {
+        engine_warning(self.0, level, msg);
+    }
+}
+
 struct CliMuxEvents {
     out: Output,
     dest: String,
@@ -240,6 +260,13 @@ fn fmt_err_str(s: &str) -> String {
             let localized = if code_part == "E7022" {
                 // E7022 names the disc by hash; keep its dedicated placeholder.
                 strings::fmt(&key, &[("hash", data), ("detail", data)])
+            } else if code_part == "E1001" && cfg!(target_os = "freebsd") {
+                // The catalog text names the Linux disk group, which does not help here.
+                strings::fmt_or(
+                    "error.E1001_freebsd",
+                    "Permission denied for {detail}. Allow /dev/pass* with a devfs rule (see INSTALL.md), or run the command as root.",
+                    &[("detail", data)],
+                )
             } else if code_part == "E6000" {
                 // E6000 (DiscRead) Display is `E6000: <sector> 0x..hex..` — the
                 // status/sense hex tail is diagnostic noise that must not reach
@@ -777,12 +804,23 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
 pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     crate::cli_stop::install();
 
+    let parsed_source = libfreemkv::parse_url(source);
+    let parsed_dest = libfreemkv::parse_url(dest);
+
+    // When the destination is `stdio://`, stdout IS the ripped byte stream,
+    // so every human-facing line must go to stderr, or the banner and
+    // progress corrupt the piped output.
+    let output = |verbose, quiet| match parsed_dest {
+        libfreemkv::StreamUrl::Stdio => Output::new(verbose, quiet).to_stderr(),
+        _ => Output::new(verbose, quiet),
+    };
+
     let flags = match parse_flags(args) {
         Ok(f) => f,
         Err(msg) => {
             // Build a quiet-agnostic Output just to emit the error; flag parse
             // errors must surface even before we know verbose/quiet intent.
-            Output::new(false, false).raw(Normal, &msg);
+            output(false, false).raw(Normal, &msg);
             return 1;
         }
     };
@@ -828,16 +866,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
         key_auth,
     };
 
-    let parsed_source = libfreemkv::parse_url(source);
-    let parsed_dest = libfreemkv::parse_url(dest);
-
-    // When the destination is `stdio://`, stdout IS the ripped byte stream,
-    // so every human-facing line must go to stderr, or the banner and
-    // progress corrupt the piped output.
-    let mut out = Output::new(verbose, quiet);
-    if matches!(parsed_dest, libfreemkv::StreamUrl::Stdio) {
-        out = out.to_stderr();
-    }
+    let out = output(verbose, quiet);
 
     out.raw(Normal, &format!("freemkv {}", env!("CARGO_PKG_VERSION")));
     out.blank(Normal);
@@ -913,30 +942,15 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     let titles = iso_disc.as_ref().map(|(d, _)| d.titles.clone());
     let is_dir_dest = dest_is_directory(dest, &parsed_dest);
 
-    // Resolve the per-title indices to rip (None means a dir-creation error
-    // was printed; abort). `-t all` on a DISC scans once to learn the title
-    // count and carries each title's IDENTITY for `pipe_disc`'s re-scan to check.
-    let (title_nums, disc_identities) = if let (Some((d, _, _)), true) = (&disc_scan, all_titles) {
-        let ids: Vec<TitleIdentity> = d.titles.iter().map(TitleIdentity::of).collect();
-        match resolve_disc_all_titles(&title_nums, (!ids.is_empty()).then_some(ids)) {
-            Some(pair) => pair,
-            // `-t all` without a title list must fail loudly, never rip title 1 and exit 0.
-            None => {
-                out.raw(Always, &disc_scan_all_titles_failed());
-                return 1;
-            }
-        }
-    } else {
-        let identities = if automatic_title {
-            disc_scan
-                .as_ref()
-                .map(|(disc, _, _)| disc.titles.iter().map(TitleIdentity::of).collect())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        (title_nums, identities)
-    };
+    // A drive's titles are numbered by this scan: `-t all` counts them, and `pipe_disc` checks
+    // its own re-scan against the identity each number has here.
+    let disc_identities: Vec<TitleIdentity> = disc_scan
+        .iter()
+        .flat_map(|(disc, _, _)| disc.titles.iter().map(TitleIdentity::of))
+        .collect();
+    if is_disc {
+        title_nums = disc_title_nums(all_titles, &title_nums, disc_identities.len());
+    }
     // `--source-names`: each scanned title's source (`00024.mpls`), by 0-based title index,
     // the order `-t N` counts in.
     let sources: Option<Vec<String>> = scanned_titles
@@ -1147,8 +1161,19 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
                 error: std::io::Error::other(e.display),
             })
         });
-    let ok = matches!(outcome, freemkv_engine::RipOutcome::Ok { .. });
-    if ok { 0 } else { 1 }
+    titles_exit_code(&outcome, &out)
+}
+
+fn titles_exit_code(outcome: &freemkv_engine::RipOutcome, out: &Output) -> i32 {
+    match outcome {
+        // Every title was skipped as a stub: without a file it is no success.
+        freemkv_engine::RipOutcome::Ok { titles_written: 0 } => {
+            out.raw(Always, &strings::get("gui.result.nothing"));
+            1
+        }
+        freemkv_engine::RipOutcome::Ok { .. } => 0,
+        _ => 1,
+    }
 }
 
 // ── Pre-flight invocation validation (fail loud and EARLY) ──────────────────
@@ -1269,6 +1294,19 @@ fn preflight_validate(
         && same_file(url_path_of(parsed_source).as_deref(), &dest_path)
     {
         return Err(strings::get("error.dest_is_source"));
+    }
+
+    // A folder the Flatpak was not given: the output would go with the sandbox.
+    if let Some(path) = parsed_dest.path()
+        && let Err(e) = freemkv::platform::check_dest(path)
+    {
+        return Err(strings::fmt(
+            "error.dest_not_writable",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &e.to_string()),
+            ],
+        ));
     }
 
     // 5. Destination writability for a single-file output. Directory dests
@@ -1481,14 +1519,6 @@ pub(crate) fn disc_title_nums(all_titles: bool, requested: &[usize], found: usiz
     (1..=found).collect()
 }
 
-fn resolve_disc_all_titles(
-    requested: &[usize],
-    scan: Option<Vec<TitleIdentity>>,
-) -> Option<(Vec<usize>, Vec<TitleIdentity>)> {
-    let ids = scan?;
-    Some((disc_title_nums(true, requested, ids.len()), ids))
-}
-
 /// How `build_jobs` lays out the files of several titles.
 #[derive(Clone, Copy)]
 struct JobLayout<'a> {
@@ -1549,10 +1579,27 @@ fn build_jobs<'a>(
     let tag = |indices: &[usize], idx: usize| -> String {
         source_stem(layout.sources, indices, idx).unwrap_or_else(|| format!("t{}", idx + 1))
     };
+    // One `<stem>_<tag>.<ext>` per title in `dir`. When any of them is there, all of them take
+    // the first number that is free for every one, as the app's do: no earlier rip is replaced.
+    let title_files = |indices: &[usize], dir: &std::path::Path, stem: &str, ext: &str| {
+        let file = |idx: usize, n: u32| {
+            let number = if n > 1 {
+                format!(" ({n})")
+            } else {
+                String::new()
+            };
+            dir.join(format!("{stem}_{}{number}.{ext}", tag(indices, idx)))
+        };
+        let taken = |idx: usize, n: u32| std::fs::symlink_metadata(file(idx, n)).is_ok();
+        let free = |n: &u32| !indices.iter().any(|&idx| taken(idx, *n));
+        let n = (1..u32::MAX).find(free).unwrap_or(u32::MAX);
+        let url = |idx| format!("{}://{}", parsed_dest.scheme(), file(idx, n).display());
+        let jobs = indices.iter().map(|&idx| (Some(idx), url(idx)));
+        jobs.collect::<Vec<(Option<usize>, String)>>()
+    };
     // Lay out one file per selected title under a directory destination.
     // `disc_name` seeds the filename stem; falls back to "disc".
     let dir_jobs = |indices: &[usize], disc_name: &str| -> Option<Vec<(Option<usize>, String)>> {
-        let ext = parsed_dest.scheme();
         let dest_dir = std::path::Path::new(parsed_dest.path_str());
         // Fail fast with one clear message if the output directory can't be
         // created; swallowing it here makes every per-title `output()` fail
@@ -1570,16 +1617,8 @@ fn build_jobs<'a>(
             );
             return None;
         }
-        Some(
-            indices
-                .iter()
-                .map(|&idx| {
-                    let filename = format!("{}_{}.{}", disc_name, tag(indices, idx), ext);
-                    let url = format!("{}://{}", ext, dest_dir.join(filename).display());
-                    (Some(idx), url)
-                })
-                .collect(),
-        )
+        let ext = parsed_dest.scheme();
+        Some(title_files(indices, dest_dir, disc_name, ext))
     };
 
     // Several titles onto a single-file name: one `<stem>_t<N>.<ext>` per title beside it
@@ -1596,16 +1635,7 @@ fn build_jobs<'a>(
             .map(|e| e.to_string_lossy().into_owned())
             .unwrap_or_else(|| parsed_dest.scheme().to_string());
         let parent = path.parent().unwrap_or(std::path::Path::new(""));
-        indices
-            .iter()
-            .map(|&idx| {
-                let file = parent.join(format!("{stem}_{}.{ext}", tag(indices, idx)));
-                (
-                    Some(idx),
-                    format!("{}://{}", parsed_dest.scheme(), file.display()),
-                )
-            })
-            .collect()
+        title_files(indices, parent, &stem, &ext)
     };
 
     // A scheme-only sink (null://, stdio://) has no filesystem path, so it
@@ -2125,7 +2155,7 @@ fn pipe_disc(
         },
         ..cli_title_run(events.clone())
     };
-    finalize_mux(run_title(&plan, with), out, &events)
+    finalize_mux(run_title(&plan, with, out), out, &events)
 }
 
 // A CLI title run's context: the process Ctrl-C token as its halt and the CLI's renderer
@@ -2163,8 +2193,9 @@ fn title_plan(
 fn run_title(
     plan: &freemkv_engine::Plan,
     with: freemkv_engine::RunWith<'_>,
+    out: &Output,
 ) -> std::io::Result<libfreemkv::MuxOutcome> {
-    match freemkv_engine::run_with(plan, with, &freemkv_engine::NoopSink) {
+    match freemkv_engine::run_with(plan, with, &CliTitleSink(out)) {
         Ok(freemkv_engine::Report::Title { outcome }) => Ok(outcome),
         Ok(_) => Err(libfreemkv::Error::StreamUrlInvalid {
             url: plan.dest.clone(),
@@ -2276,7 +2307,7 @@ fn pipe(
         },
         ..cli_title_run(events.clone())
     };
-    finalize_mux(run_title(&plan, with), out, &events)
+    finalize_mux(run_title(&plan, with, out), out, &events)
 }
 
 // ── Disc → ISO (raw sector copy, not a stream) ────────────────────────────
@@ -2390,6 +2421,10 @@ struct WholeDiscSink<'a> {
 }
 
 impl freemkv_engine::Sink for WholeDiscSink<'_> {
+    fn log(&self, level: freemkv_engine::Level, msg: &str) {
+        engine_warning(self.out, level, msg);
+    }
+
     fn should_cancel(&self) -> bool {
         self.halt.is_cancelled() || !copy_should_continue(INTERRUPTED.load(Ordering::SeqCst))
     }
@@ -2528,7 +2563,9 @@ pub(crate) fn whole_disc(
             names,
             ..
         }) => {
-            let code = render_copy(&copy, disc.as_deref(), &path, names.as_ref(), start, out);
+            let mapped = drive_image(&plan.source, &output);
+            let disc_ref = disc.as_deref();
+            let code = render_copy(&copy, disc_ref, &path, names.as_ref(), start, mapped, out);
             if layer_break_file_wanted(&copy, &plan.source, &output)
                 && let Some(d) = disc.as_deref()
             {
@@ -2575,11 +2612,14 @@ fn layer_break_file_wanted(
         copy_verdict(copy),
         CopyVerdict::Interrupted | CopyVerdict::NoData
     );
-    let live = matches!(
-        libfreemkv::parse_url(source),
-        libfreemkv::StreamUrl::Disc { .. }
-    );
-    kept && live && matches!(output, freemkv_engine::Output::Image { null: false, .. })
+    kept && drive_image(source, output)
+}
+
+// A copy from a live drive into an image: the one that has a mapfile to resume from.
+fn drive_image(source: &str, output: &freemkv_engine::Output) -> bool {
+    let source = libfreemkv::parse_url(source);
+    matches!(source, libfreemkv::StreamUrl::Disc { .. })
+        && matches!(output, freemkv_engine::Output::Image { null: false, .. })
 }
 
 /// ImgBurn's layer-break side file for a disc -> ISO copy: `<stem>.dvd` beside the
@@ -2640,13 +2680,15 @@ fn halted_text(output: &freemkv_engine::Output, target: &std::path::Path) -> Str
     }
 }
 
-// A finished image copy's verdict, as the CLI has always printed it.
+// A finished image copy's verdict, as the CLI has always printed it. `resumable`: another run
+// with --multipass goes on from this copy's mapfile.
 fn render_copy(
     r: &freemkv_engine::CopyResult,
     disc: Option<&libfreemkv::Disc>,
     iso_path: &std::path::Path,
     names: Option<&libfreemkv::whole_disc::DecryptedNames>,
     start: std::time::Instant,
+    resumable: bool,
     out: &Output,
 ) -> i32 {
     match copy_verdict(r) {
@@ -2700,6 +2742,12 @@ fn render_copy(
                         ],
                     ),
                 );
+                let (lost, pending) = (r.bytes_unreadable, r.bytes_pending);
+                if let Some(blank) =
+                    crate::disc_copy_verdict::undecrypted_note(r.complete, lost, pending)
+                {
+                    out.raw(Always, &blank);
+                }
                 if main_lost_secs > 0.0 {
                     let main_str = fmt_damage_time(main_lost_secs);
                     out.raw(
@@ -2707,11 +2755,14 @@ fn render_copy(
                         &strings::fmt("rip.damage_lost_movie", &[("time", &main_str)]),
                     );
                 }
-                // Always shown, even after `--multipass`: residual damage is never hidden.
-                out.raw(
-                    Always,
-                    &crate::disc_copy_verdict::retry_with_multipass_hint(),
-                );
+                // Also after `--multipass`, while there is anything left to read: a unit that was
+                // read but could not be decrypted does not come back with another pass.
+                if resumable && (lost > 0 || pending > 0) {
+                    out.raw(
+                        Always,
+                        &crate::disc_copy_verdict::retry_with_multipass_hint(),
+                    );
+                }
             }
             if let Some(note) = crate::disc_copy_verdict::names_note(names, true) {
                 out.raw(Always, &note);
@@ -2866,7 +2917,8 @@ fn fmt_disc_damage(p: &libfreemkv::progress::PassProgress) -> String {
                 "rip.damage_lost",
                 &[("time", &disc_str), ("movie_time", &fmt_damage_time(ms))],
             ),
-            Some(_) | None => strings::fmt("rip.damage_lost_movie", &[("time", &disc_str)]),
+            Some(_) => strings::fmt("rip.damage_lost_movie", &[("time", &disc_str)]),
+            None => strings::fmt("rip.damage_lost_simple", &[("time", &disc_str)]),
         }
     } else {
         strings::get("rip.damage_none")

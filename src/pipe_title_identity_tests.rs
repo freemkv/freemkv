@@ -1,27 +1,6 @@
 use super::{
-    TitleIdentity, disc_title_nums, job_identity, resolve_disc_all_titles, resolve_scanned_title,
-    title_changed_message,
+    TitleIdentity, disc_title_nums, job_identity, resolve_scanned_title, title_changed_message,
 };
-
-#[test]
-fn a_failed_all_titles_scan_aborts_instead_of_ripping_title_one() {
-    let scan = first_scan();
-    let ids: Vec<TitleIdentity> = scan.iter().map(TitleIdentity::of).collect();
-
-    // Scan succeeded: `-t all` expands to every scanned title, identities
-    // carried through so each job can verify against its own title.
-    let (nums, got_ids) =
-        resolve_disc_all_titles(&[], Some(ids.clone())).expect("a good scan proceeds");
-    assert_eq!(nums, vec![1, 2, 3, 4]);
-    assert_eq!(got_ids, ids);
-
-    // Scan FAILED: the resolver returns None so the caller aborts loudly.
-    // Anything other than None here is the resurrected rc-0-over-title-1 bug.
-    assert!(
-        resolve_disc_all_titles(&[], None).is_none(),
-        "a failed -t all scan must abort, not silently rip one title"
-    );
-}
 
 fn title(playlist_id: u16, start_lba: u32) -> libfreemkv::DiscTitle {
     libfreemkv::DiscTitle {

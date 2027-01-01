@@ -149,6 +149,19 @@ fn a_missing_leaf_probes_its_existing_ancestor() {
     assert!(super::free_space_bytes(leaf.to_str().unwrap()).is_some_and(|b| b > 0));
 }
 
+/// Inside the Flatpak, an output path on the volume of `/` is in memory: it is refused, also
+/// when its last folders do not exist yet.
+#[cfg(unix)]
+#[test]
+fn an_output_path_is_placed_on_the_volume_of_its_nearest_folder() {
+    use std::path::Path;
+    let dir = crate::ku_fixtures::TempDir::new("dest-volume");
+    let leaf = dir.path().join("not/yet/made");
+    assert!(super::imp::same_volume(&leaf, dir.path()));
+    assert!(!super::imp::same_volume(&leaf, Path::new("/dev")));
+    assert!(super::check_dest(&leaf).is_ok(), "not in a Flatpak");
+}
+
 /// A relative destination that does not exist yet is measured on the current directory's
 /// volume, never the root's.
 #[cfg(unix)]

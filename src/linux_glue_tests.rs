@@ -22,11 +22,23 @@ fn every_menu_row_the_layout_names_has_an_action_or_is_standard_text() {
 #[test]
 fn action_names_are_unique() {
     let mut names: Vec<&str> = ACTIONS.iter().map(|(n, _)| *n).collect();
-    names.push(REVEAL_ACTION);
+    names.extend([REVEAL_ACTION, OPEN_ACTION]);
     let n = names.len();
     names.sort_unstable();
     names.dedup();
     assert_eq!(names.len(), n);
+}
+
+#[test]
+fn a_second_launch_hands_over_a_source_the_first_can_find() {
+    let args = |source| launch_args("freemkv".into(), source);
+    assert_eq!(args(None), ["freemkv"]);
+    assert_eq!(
+        args(Some("disc:///dev/sr0")),
+        ["freemkv", "disc:///dev/sr0"]
+    );
+    let here = std::env::current_dir().unwrap().join("movie.iso");
+    assert_eq!(args(Some("movie.iso")), ["freemkv", here.to_str().unwrap()]);
 }
 
 #[test]
@@ -150,25 +162,6 @@ fn the_row_signature_sees_every_identity_field_and_the_row_count() {
         change(&mut b);
         assert_ne!(rows_sig(&a), rows_sig(&b), "change #{i} went unnoticed");
     }
-}
-
-#[test]
-fn the_menu_gate_matches_the_core_dispatch_rule() {
-    for (_, ma) in ACTIONS {
-        let gate = gating_cmd(ma);
-        assert!(
-            action_enabled(gate, false, false),
-            "{ma:?} greyed while idle"
-        );
-    }
-    let open = Some(Cmd::Open);
-    assert!(!action_enabled(open.clone(), true, false));
-    // A drop or Open Disc mid-scan would be silently refused by the core.
-    assert!(!action_enabled(open, false, true));
-    assert!(action_enabled(Some(Cmd::Close), false, true));
-    assert!(!action_enabled(Some(Cmd::Close), true, false));
-    assert!(action_enabled(Some(Cmd::ToggleLog), true, true));
-    assert!(action_enabled(None, true, true));
 }
 
 #[test]

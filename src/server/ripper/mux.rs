@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::session::device_halt;
 use super::state::{RipState, update_state};
@@ -58,65 +58,6 @@ impl StallClock {
 // "idle", or a finished rip), which wins over a late watchdog tick.
 fn watchdog_may_mark_stalled(status: &str) -> bool {
     !matches!(status, "idle" | "done" | "complete" | "failed" | "error")
-}
-
-/// Deadline for the hard watchdog's pre-exit `.restart_count` bump.
-pub const WATCHDOG_BUMP_DEADLINE: Duration = Duration::from_secs(5);
-
-// The counter write can block. A reboot or completed mux during that wait
-// supersedes escalation, so decide again after the write before exiting.
-fn watchdog_exit_after_counter(
-    active: &AtomicBool,
-    shutdown: &AtomicBool,
-    bump: impl FnOnce(),
-) -> bool {
-    if !active.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
-        return false;
-    }
-    bump();
-    active.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire)
-}
-
-/// Run `op` on a named helper thread and wait at most `deadline` for it.
-/// Returns `true` if it finished in time; `false` on timeout or spawn failure.
-pub fn bounded_call(name: &str, deadline: Duration, op: impl FnOnce() + Send + 'static) -> bool {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
-    let _ = std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            op();
-            let _ = tx.send(());
-        });
-    rx.recv_timeout(deadline).is_ok()
-}
-
-/// The hard watchdog's `.restart_count` bump, bounded by `WATCHDOG_BUMP_DEADLINE`
-/// so a wedged NFS syscall can't block the `exit(1)` that follows.
-pub fn watchdog_bump_restart_count(device: &str, staging_disc_dir: &std::path::Path) -> bool {
-    let bump_dir = staging_disc_dir.to_path_buf();
-    let done = bounded_call(
-        "autorip-watchdog-counter-bump",
-        WATCHDOG_BUMP_DEADLINE,
-        move || {
-            if let Err(e) = crate::server::ripper::staging::increment_restart_count(&bump_dir) {
-                // Unpersisted, RESTART_LIMIT can't engage for this dir: say so before exit.
-                eprintln!("watchdog: .restart_count bump failed for {bump_dir:?}: {e}");
-                tracing::error!(target: "mux", staging = %bump_dir.display(), error = %e, "watchdog: restart-count bump failed");
-            }
-        },
-    );
-    if !done {
-        eprintln!(
-            "[mux/{}] watchdog: counter bump timed out; proceeding to exit anyway",
-            device
-        );
-        tracing::error!(
-            target: "mux",
-            device = %device,
-            "watchdog: counter bump timed out; proceeding to exit anyway"
-        );
-    }
-    done
 }
 
 // Total Progress % during mux: same byte-weighted formula `state.rs` uses for sweep/patch, so
@@ -198,9 +139,7 @@ pub(crate) struct MuxInputs<'a> {
     /// the UI keeps showing it through the mux phase.
     pub(crate) batch: u16,
     /// Per-disc staging directory (e.g. `/staging/MyDisc/`). Used by
-    /// the hard watchdog to bump `.restart_count` before
-    /// `std::process::exit(1)` so the post-restart resume logic can
-    /// promote the disc to `.failed` once `RESTART_LIMIT` is reached.
+    /// the hard watchdog's exit message.
     pub(crate) staging_disc_dir: PathBuf,
     /// Damage fields snapshotted from the final sweep/patch pass.
     /// Carried into every per-frame `push_state` so /api/state preserves
@@ -213,6 +152,7 @@ pub(crate) struct MuxInputs<'a> {
 
 // Outcome of a mux driver, used by the orchestrator to drive the post-mux history record +
 // final state push.
+#[derive(Default)]
 pub(crate) struct MuxOutcome {
     /// True iff the read loop drained `frame_rx` to EOF AND the post-loop
     /// `pipe.finish_with_halt(...)` returned `Ok`. This is the orchestrator's gate for writing
@@ -257,6 +197,8 @@ pub(crate) struct MuxOutcome {
     /// orchestrator reports `status="error"` with a clear `last_error`
     /// instead of the silent "stopped → idle" path an operator halt takes.
     pub(crate) read_error: Option<String>,
+    /// What the finished file lacks, for the user; empty when it is whole.
+    pub(crate) notice: String,
 }
 
 /// Per-frame UI state that the consumer needs to fill in the
@@ -502,7 +444,8 @@ fn spawn_mux_watchdog_with(
 
             // Hard escalation: the thread is stuck in an un-returning syscall
             // (hung NFS, wedged decrypt, frozen ioctl), so graceful cleanup is
-            // impossible — bump `.restart_count` and `exit(1)` for Docker to recover.
+            // impossible — `exit(1)` for Docker to recover. The startup scan
+            // counts the restart, from the dir's own `muxing` / `Sweeping` state.
             if stall_secs >= HARD_WATCHDOG_STALL_SECS {
                 let bytes_good = wbytes.load(Ordering::Relaxed);
                 let msg = format!(
@@ -522,12 +465,10 @@ fn spawn_mux_watchdog_with(
                     staging = %wd_staging_disc_dir.display(),
                     "hard watchdog escalating; exiting process for container restart"
                 );
-                // Best-effort: bump the restart counter (errors ignored, exiting
-                // anyway) so RESTART_LIMIT can engage, bounded so a wedged NFS
-                // mount still lets us `exit(1)`.
-                if !watchdog_exit_after_counter(&active, &crate::server::SHUTDOWN, || {
-                    watchdog_bump_restart_count(&wd_device, &wd_staging_disc_dir);
-                }) {
+                // A reboot or a mux that just finished supersedes the escalation.
+                if !active.load(Ordering::Acquire)
+                    || crate::server::SHUTDOWN.load(Ordering::Acquire)
+                {
                     break;
                 }
                 // No `drop(_wd_guard)` — that's the producer's
@@ -1039,46 +980,40 @@ fn map_iso_mux_outcome(
             0.0
         }
     };
+    // A mux that ended in an error after its output was opened.
+    let partial = MuxOutcome {
+        bytes_done: partial_bytes,
+        elapsed_secs,
+        speed_mbs: speed_of(partial_bytes),
+        errors: input_errors,
+        output_opened: true,
+        ..Default::default()
+    };
     match result {
-        Ok(o) if o.completed => {
-            // Non-empty `undelivered_streams` means a lossy-but-successful
-            // export despite `completed == true`. Dormant today (only the
-            // `mp4://` sink populates it), but log loudly the moment it's not.
-            if !o.undelivered_streams.is_empty() {
+        Ok(o) => {
+            let mut notice = String::new();
+            if !o.completed {
+                // A clean operator stop (halt) or a join-timeout wedge: resumable,
+                // no error marker — the orchestrator's "stopped" path handles it.
                 crate::server::log::device_log(
                     device,
-                    &undelivered_streams_note(&o.undelivered_streams),
+                    "Mux did not complete (operator stop or wedge) — staging preserved for resume",
                 );
+            } else if !o.undelivered_streams.is_empty() {
+                // A file without all its tracks: told in the log and on the done card.
+                notice = undelivered_streams_note(&o.undelivered_streams);
+                crate::server::log::device_log(device, &notice);
             }
             Ok(MuxOutcome {
-                completed: true,
+                completed: o.completed,
                 bytes_done: o.bytes_written,
                 elapsed_secs,
                 speed_mbs: speed_of(o.bytes_written),
                 errors: u32::try_from(o.errors).unwrap_or(u32::MAX),
                 lost_video_secs: lost_secs(o.lost_bytes),
-                output_opened: true,
-                finalize_error: None,
-                read_error: None,
-            })
-        }
-        Ok(o) => {
-            // A clean operator stop (halt) or a join-timeout wedge: resumable,
-            // no error marker — the orchestrator's "stopped" path handles it.
-            crate::server::log::device_log(
-                device,
-                "Mux did not complete (operator stop or wedge) — staging preserved for resume",
-            );
-            Ok(MuxOutcome {
-                completed: false,
-                bytes_done: o.bytes_written,
-                elapsed_secs,
-                speed_mbs: speed_of(o.bytes_written),
-                errors: u32::try_from(o.errors).unwrap_or(u32::MAX),
-                lost_video_secs: lost_secs(o.lost_bytes),
-                output_opened: o.output_opened,
-                finalize_error: None,
-                read_error: None,
+                output_opened: o.completed || o.output_opened,
+                notice,
+                ..Default::default()
             })
         }
         Err(e) => {
@@ -1094,38 +1029,25 @@ fn map_iso_mux_outcome(
                     format!("Header resolution or mux setup failed before output opened ({e})");
                 crate::server::log::device_log(device, &format!("Mux failed: {msg}"));
                 return Ok(MuxOutcome {
-                    completed: false,
-                    bytes_done: 0,
                     elapsed_secs,
-                    speed_mbs: 0.0,
                     errors: input_errors,
-                    lost_video_secs: 0.0,
-                    output_opened: false,
                     finalize_error: Some(msg),
-                    read_error: None,
+                    ..Default::default()
                 });
             }
-            let code = freemkv_engine::error_code(&e);
-            if code == Some(libfreemkv::error::E_NO_STREAMS) {
-                // Empty / undecryptable output — structural, quarantine.
-                let msg = "mux produced no frames (empty/undecryptable output)".to_string();
-                crate::server::log::device_log(
-                    device,
-                    "Mux produced no frames/bytes — refusing to mark complete (empty/undecryptable output)",
-                );
-                return Ok(MuxOutcome {
-                    completed: false,
-                    bytes_done: partial_bytes,
-                    elapsed_secs,
-                    speed_mbs: speed_of(partial_bytes),
-                    errors: input_errors,
-                    lost_video_secs: 0.0,
-                    output_opened: true,
-                    finalize_error: Some(msg),
-                    read_error: None,
-                });
-            }
-            match code {
+            match freemkv_engine::error_code(&e) {
+                Some(libfreemkv::error::E_NO_STREAMS) => {
+                    // Empty / undecryptable output — structural, quarantine.
+                    let msg = "mux produced no frames (empty/undecryptable output)".to_string();
+                    crate::server::log::device_log(
+                        device,
+                        "Mux produced no frames/bytes — refusing to mark complete (empty/undecryptable output)",
+                    );
+                    Ok(MuxOutcome {
+                        finalize_error: Some(msg),
+                        ..partial
+                    })
+                }
                 Some(c)
                     if c != libfreemkv::error::E_IO_ERROR
                         && c != libfreemkv::error::E_MKV_INVALID =>
@@ -1139,15 +1061,8 @@ fn map_iso_mux_outcome(
                         &format!("Mux incomplete: read error mid-stream — {cause} (MKV truncated)"),
                     );
                     Ok(MuxOutcome {
-                        completed: false,
-                        bytes_done: partial_bytes,
-                        elapsed_secs,
-                        speed_mbs: speed_of(partial_bytes),
-                        errors: input_errors,
-                        lost_video_secs: 0.0,
-                        output_opened: true,
-                        finalize_error: None,
                         read_error: Some(cause),
+                        ..partial
                     })
                 }
                 _ => {
@@ -1156,15 +1071,8 @@ fn map_iso_mux_outcome(
                     let msg = format!("{e}");
                     crate::server::log::device_log(device, &format!("Mux pipeline failed: {msg}"));
                     Ok(MuxOutcome {
-                        completed: false,
-                        bytes_done: partial_bytes,
-                        elapsed_secs,
-                        speed_mbs: speed_of(partial_bytes),
-                        errors: input_errors,
-                        lost_video_secs: 0.0,
-                        output_opened: true,
                         finalize_error: Some(msg),
-                        read_error: None,
+                        ..partial
                     })
                 }
             }

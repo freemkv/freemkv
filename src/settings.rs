@@ -483,13 +483,10 @@ impl Settings {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return (Settings::default(), LoadOutcome::Missing);
             }
-            // A file that cannot be READ (permissions, a directory in its place) has
-            // nothing to preserve and a rename would likely fail too; but one that is not
-            // UTF-8 (an ANSI or UTF-16 hand edit) was read, so it is moved aside.
+            // Whatever keeps it from being read (permissions, a fault, text that is not
+            // UTF-8), it holds the user's settings: the next `save()` would replace it.
             Err(e) => {
-                let preserved = (e.kind() == std::io::ErrorKind::InvalidData)
-                    .then(|| preserve_unreadable(path))
-                    .flatten();
+                let preserved = preserve_unreadable(path);
                 let outcome = LoadOutcome::Unreadable {
                     path: path.to_path_buf(),
                     error: format!("{e}"),

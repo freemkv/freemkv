@@ -9,7 +9,7 @@ import { chipFilter } from './chips.js';
 import { muxedHtml, openDetails, noteText, queueOne, outdated } from './details.js';
 import { dotHtml } from './library.js';
 import { openConsole, openTitleLog } from './console.js';
-import { folderBanner, queuedNote, stagedPill, stagedActions } from './folders.js';
+import { folderBanner, offlineBanner, queuedNote, stagedPill, stagedActions } from './folders.js';
 import { openTitlesDialog } from './titles.js';
 
 const can = r => r.kind === 'remux' || r.kind === 'iso_only';
@@ -32,7 +32,7 @@ function statePills(r, hold) {
     return outputs + '<span class="pill warn" data-keep="1"' + tip + '>Queued' + (why ? ' · ' + esc(why) : '') + '</span>' + log;
   }
   if (res && res.outcome === 'done') {
-    return outputs + '<span class="pill ok" data-keep="1" title="Remuxed in ' + esc(runtime(res.secs) || res.secs + 's') + ', ' + esc(when(res.finished_at)) + '">✓ Done · ' + bytes(res.size_bytes) + '</span>' + log;
+    return outputs + '<span class="pill ' + (res.loss ? 'warn' : 'ok') + '" data-keep="1" title="Remuxed in ' + esc(runtime(res.secs) || res.secs + 's') + ', ' + esc(when(res.finished_at)) + (res.loss ? '\n' + esc(res.loss) : '') + '">' + (res.loss ? '! Done with loss' : '✓ Done') + ' · ' + bytes(res.size_bytes) + '</span>' + log;
   }
   if (res && res.outcome === 'failed') {
     const f = (j && j.failure) || res;
@@ -68,10 +68,12 @@ function actHtml(r) {
   if (active(r)) return '';
   if (!can(r)) return r.iso ? '<button class="btn btn-ghost btn-sm" data-match>Change match</button>' : '';
   const failed = r.result && r.result.outcome === 'failed';
-  const label = failed ? 'Retry' : r.kind === 'iso_only' ? 'Create' : 'Remux';
+  // The new file had loss and the old MKV was kept: this Retry is the say to replace it.
+  const lossy = failed && r.mkv && r.job && r.job.loss && r.job.loss[r.target];
+  const label = lossy ? 'Retry anyway' : failed ? 'Retry' : r.kind === 'iso_only' ? 'Create' : 'Remux';
   const tone = failed || r.needs_remux ? 'btn-primary' : 'btn-ghost';
   if (needsEpisodes(r)) return '<button class="btn btn-ghost btn-sm" data-match>Change match</button><button class="btn btn-sm btn-primary" data-episodes>Confirm episodes</button>';
-  return '<button class="btn btn-ghost btn-sm" data-match>Change match</button><button class="btn btn-sm ' + tone + '" data-remux>' + label + '</button>';
+  return '<button class="btn btn-ghost btn-sm" data-match>Change match</button><button class="btn btn-sm ' + tone + '" data-remux' + (lossy ? ' data-lossy title="' + esc(lossy) + '"' : '') + '>' + label + '</button>';
 }
 
 // Confirm a remux's episodes: the ticks save on its match (with the numbers shown) and requeue.
@@ -307,7 +309,7 @@ export default {
       const sr = e.target.closest('button[data-staged-retry]');
       if (sr) {
         e.stopPropagation();
-        const res = await act(sr, () => api('POST', '/api/library/staged/retry', { target: r.target }), 'Retry now');
+        const res = await act(sr, () => api('POST', '/api/library/staged/retry', { target: r.job.target }), 'Retry now');
         if (res) { toast('Copying ' + r.title + ' in next', 'ok'); refreshNow(); }
         return;
       }
@@ -323,7 +325,7 @@ export default {
           action: 'Discard',
         });
         if (!ok) return;
-        const res = await act(sd, () => api('POST', '/api/library/staged/discard', { target: r.target }), 'Discard');
+        const res = await act(sd, () => api('POST', '/api/library/staged/discard', { target: r.job.target }), 'Discard');
         if (res) { toast('Discarded the finished file of ' + r.title, 'info'); refreshNow(); }
         return;
       }
@@ -503,12 +505,14 @@ export default {
       if (txt && txt.firstChild && txt.firstChild.nodeType === 3) txt.firstChild.nodeValue = liveText(p);
     }
 
+    let offline = '';
     ctx.cleanup.push(watch((d, err, liveOnly) => {
       if (err && !d) { put($('#lede', view), '<span style="color:var(--bad)">Could not load the library: ' + esc(err.message) + '</span>'); return; }
+      if (!liveOnly) offline = offlineBanner(err);
       const held = !!(last && last.hold) !== !!d.hold;
       last = d;
       if (liveOnly && !held) paintLive(d.live); else paint();
-      put($('#folders', view), folderBanner(d.folders, d.hold, true));
+      put($('#folders', view), offline + folderBanner(d.folders, d.hold, true));
     }));
   },
 };

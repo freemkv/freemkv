@@ -26,6 +26,8 @@ pub struct Node {
     /// re-matching the display string here.
     checkable: bool,
     pub checked: RefCell<bool>,
+    /// Whether ticking the row's title ticks it too: the language preferences keep it.
+    kept: bool,
     pub children: Vec<usize>,
     pub info: String,
     /// Transport PID for audio/subtitle rows; `None` elsewhere.
@@ -399,6 +401,8 @@ pub struct Tree {
     episode_order: Vec<usize>,
     /// Why the title choice could not tick a proven selection by itself, if it could not.
     pub review: Option<TreeReview>,
+    /// The rows as last drawn ([`Tree::rows`]).
+    drawn: RefCell<Arc<Vec<Row>>>,
 }
 
 /// A title choice the disc does not prove: the reason, and (for a TV disc's episodes) the
@@ -623,25 +627,18 @@ impl Tree {
             .filter(|i| visible.contains(i))
             .collect();
 
-        // Which stream PIDs the language preferences keep, per canonical title index.
-        // Computed only for titles that start checked (unchecked ones have no ticked
-        // streams to narrow) and only when a preference exists, to avoid extra work.
-        let keep: std::collections::HashMap<usize, std::collections::HashSet<u16>> =
-            if prefs.is_empty() {
-                Default::default()
-            } else {
-                selected
-                    .iter()
-                    .map(|&ti| {
-                        let rows: Vec<&crate::engine::Row> = sc
-                            .rows
-                            .iter()
-                            .filter(|r| r.depth >= 2 && r.title == ti)
-                            .collect();
-                        (ti, preferred_pids(&rows, prefs))
-                    })
-                    .collect()
-            };
+        // Which stream PIDs the language preferences keep, per canonical title index; empty
+        // without a preference. For unticked titles too: a hand tick keeps the same tracks.
+        let mut streams: std::collections::HashMap<usize, Vec<&crate::engine::Row>> =
+            Default::default();
+        let narrowed = |r: &&crate::engine::Row| r.depth >= 2 && visible.contains(&r.title);
+        for r in sc.rows.iter().filter(|r| !prefs.is_empty() && narrowed(r)) {
+            streams.entry(r.title).or_default().push(r);
+        }
+        let keep: std::collections::HashMap<usize, std::collections::HashSet<u16>> = streams
+            .iter()
+            .map(|(ti, rows)| (*ti, preferred_pids(rows, prefs)))
+            .collect();
 
         let mut arena: Vec<Node> = Vec::new();
         let mut roots = Vec::new();
@@ -678,6 +675,7 @@ impl Tree {
                 desc: cell(&r.desc),
                 checkable: r.checkable,
                 checked: RefCell::new(r.depth == 1 && selected.contains(&r.title)),
+                kept: true,
                 children: vec![],
                 info: r.info.clone(),
                 pid: r.pid,
@@ -719,11 +717,11 @@ impl Tree {
                         // A stream row starts checked when its TITLE does, narrowed by
                         // language preferences if the PID isn't one they keep. A row
                         // with no PID (video) is never narrowed: it's always retained.
-                        let on = *arena[t].checked.borrow()
-                            && match (r.pid, keep.get(&r.title)) {
-                                (Some(pid), Some(set)) => set.contains(&pid),
-                                _ => true,
-                            };
+                        arena[idx].kept = match (r.pid, keep.get(&r.title)) {
+                            (Some(pid), Some(set)) => set.contains(&pid),
+                            _ => true,
+                        };
+                        let on = *arena[t].checked.borrow() && arena[idx].kept;
                         *arena[idx].checked.borrow_mut() = on;
                     }
                 }
@@ -734,7 +732,44 @@ impl Tree {
             roots,
             episode_order,
             review,
+            drawn: Default::default(),
         }
+    }
+
+    // The rows as the shells draw them. Their text is fixed once the tree is built, so a
+    // redraw only looks at the ticks again.
+    fn rows(&self) -> Arc<Vec<Row>> {
+        let mut drawn = self.drawn.borrow_mut();
+        if drawn.len() != self.arena.len() {
+            let row = |(index, n): (usize, &Node)| Row {
+                index,
+                depth: match n.type_s.as_str() {
+                    _ if self.roots.contains(&index) => 0,
+                    "Title" => 1,
+                    "Chapter" => 3,
+                    _ => 2,
+                },
+                type_s: n.type_s.clone(),
+                desc: n.desc.clone(),
+                length: n.length.clone(),
+                size: n.size.clone(),
+                lang: n.lang.clone(),
+                item: n.item.clone(),
+                format: n.format.clone(),
+                notes: n.notes.clone(),
+                check: None,
+                check_enabled: n.checkable(),
+            };
+            *drawn = Arc::new(self.arena.iter().enumerate().map(row).collect());
+        }
+        for (i, n) in self.arena.iter().enumerate() {
+            let shows = if n.checkable() { Some(i) } else { n.mirrors() };
+            let check = shows.map(|i| self.check_state(i));
+            if drawn[i].check != check {
+                Arc::make_mut(&mut drawn)[i].check = check;
+            }
+        }
+        Arc::clone(&drawn)
     }
 
     /// Tick state for a row: the row's OWN flag decides `Off`, its checkable
@@ -763,17 +798,22 @@ impl Tree {
     /// What a CLICK on row `i`'s tick box does.
     ///
     /// This is a decision, so it lives here and not in a shell — both shells previously
-    /// computed their own answer and disagreed on what a mixed state means. A partly-ticked
-    /// title becomes fully ticked; clicking again clears it, the only reading that makes a
-    /// second click undo the first.
+    /// computed their own answer and disagreed on what a mixed state means. An unticked title
+    /// gets the preferred tracks, a partly-ticked one all of them; a fully ticked one is cleared.
     pub fn toggle(&self, i: usize) {
         // A mirror row's box is drawn disabled; a click that reaches the model anyway
         // (a shell whose widget cannot be disabled per row) changes nothing.
         if self.arena[i].mirror.is_some() {
             return;
         }
-        let on = matches!(self.check_state(i), Check::Off | Check::Mixed);
+        let was = self.check_state(i);
+        let on = was != Check::On;
         self.set_checked(i, on);
+        if was == Check::Mixed {
+            for &c in &self.arena[i].children {
+                *self.arena[c].checked.borrow_mut() = true;
+            }
+        }
         // A track ticked under an unticked title would show as selected while its title,
         // which is what is ripped, stays out. Ticking the track picks the title up.
         if on
@@ -787,11 +827,11 @@ impl Tree {
         }
     }
 
-    /// Tick a row and cascade to its streams.
+    /// Tick a row and, of its streams, those the language preferences keep; or untick them all.
     pub fn set_checked(&self, i: usize, on: bool) {
         *self.arena[i].checked.borrow_mut() = on;
         for &c in &self.arena[i].children {
-            *self.arena[c].checked.borrow_mut() = on;
+            *self.arena[c].checked.borrow_mut() = on && self.arena[c].kept;
         }
     }
 
@@ -803,11 +843,18 @@ impl Tree {
         }
     }
 
+    /// Swap the ticked and the unticked titles, each with its tracks; in a file, which has no
+    /// titles, the tracks.
     pub fn invert(&self) {
-        for n in &self.arena {
-            if n.checkable() {
-                let cur = *n.checked.borrow();
-                *n.checked.borrow_mut() = !cur;
+        let titles = self.title_count() > 0;
+        let is_choice = |n: &&Node| n.checkable() && (n.type_s == "Title" || !titles);
+        for n in self.arena.iter().filter(is_choice) {
+            let on = !*n.checked.borrow();
+            *n.checked.borrow_mut() = on;
+            for c in n.children.iter().map(|&c| &self.arena[c]) {
+                if c.checkable() {
+                    *c.checked.borrow_mut() = on && c.kept;
+                }
             }
         }
     }
@@ -2672,8 +2719,9 @@ pub struct App {
     /// tray is empty.
     pub disc_present: Option<bool>,
     pub output_dir: String,
-    /// Free space at `output_dir`, measured off this thread.
-    pub free: FreeSpace,
+    /// Free space at `output_dir`, and the status of the saved keydb.
+    free: SlowText,
+    keydb_status: SlowText,
     pub format: String,
     pub log_hidden: bool,
     pub run: Option<Arc<RunState>>,
@@ -2746,14 +2794,12 @@ pub struct App {
     /// The drive list Open Disc's worker asks for — a seam so tests never touch a drive.
     drives_fn: fn() -> Vec<crate::engine::OpticalDrive>,
     opening: Option<std::sync::mpsc::Receiver<OpenedSource>>,
-    /// Whether `opening` reads a drive.
-    opening_drive: bool,
-    /// A drive open the user closed, until its worker lets go of the drive.
-    ending: Option<std::sync::mpsc::Receiver<OpenedSource>>,
+    /// The last background open's source, token and worker.
+    hold: Option<Arc<ProbeState>>,
+    /// A probe or open that was dropped, until its worker lets go of the drive.
+    ending: Option<Arc<ProbeState>>,
     /// An explicit drive open waiting for the probe, or for `ending`, to let go of the drive.
     pending: Option<PendingOpen>,
-    /// The in-flight background open's token (stop design v5 §4.3).
-    open_token: Option<OpenToken>,
     /// T29's idle window for the launch probe: [`PROBE_GRACE`], shorter in tests.
     probe_window: std::time::Duration,
     /// The folder the current run writes to, fixed at Start: the setting can change mid-rip.
@@ -2986,6 +3032,11 @@ impl ProbeState {
             release: Mutex::new(None),
             window,
         }
+    }
+
+    // Whether the worker is through: it said so, or it is gone with its share of this.
+    fn ended(self: &Arc<Self>) -> bool {
+        self.done.load(Ordering::Acquire) || Arc::strong_count(self) == 1
     }
 
     // A cancelled worker that still has not let go after its release bound (a hung driver):
@@ -3320,7 +3371,8 @@ impl App {
             source: String::new(),
             disc_present: None,
             output_dir,
-            free: FreeSpace::default(),
+            free: SlowText::default(),
+            keydb_status: SlowText::default(),
             format,
             log_hidden: false,
             run: None,
@@ -3349,10 +3401,9 @@ impl App {
             resolving: None,
             drives_fn: OPEN_DRIVES,
             opening: None,
-            opening_drive: false,
+            hold: None,
             ending: None,
             pending: None,
-            open_token: None,
             probe_window: PROBE_GRACE,
             run_dest: String::new(),
             scan: SCANNERS.0,
@@ -3520,11 +3571,6 @@ impl App {
                     }
                     return vec![Effect::Redraw];
                 }
-                // A closed drive open still holds the drive until its worker ends.
-                let closed = self.opening.take();
-                if self.opening_drive {
-                    self.ending = closed.or(self.ending.take());
-                }
                 self.close_source();
                 self.say(
                     LogKind::Result,
@@ -3570,10 +3616,7 @@ impl App {
             Cmd::ShowLogFile => self.show_log_file(),
             Cmd::Settings => {
                 self.settings_form = self.settings.clone();
-                // A fresh form shows the keydb's own status unless an update is running.
-                if self.keydb.is_none() {
-                    self.keydb_note = None;
-                }
+                self.fresh_keydb_line();
                 vec![Effect::ShowSettings(Box::new(self.settings_form.clone()))]
             }
             Cmd::CommitSettings(edited) => self.commit_form(*edited),
@@ -3581,7 +3624,10 @@ impl App {
             Cmd::TestKeyserver { url, token } => self.test_keyserver(&url, &token),
             Cmd::TestTmdb(key) => self.test_tmdb_key(&key),
             Cmd::SearchTmdb => self.open_tmdb_search(),
-            Cmd::About => vec![Effect::ShowAbout],
+            Cmd::About => {
+                self.keydb_status.forget();
+                vec![Effect::ShowAbout]
+            }
             Cmd::Docs => vec![Effect::OpenUrl("https://freemkv.org/docs".into())],
             Cmd::CheckUpdates => {
                 // Actually check. A menu item that only *says* it is checking
@@ -4005,15 +4051,12 @@ impl App {
         self.home_discovery = None;
         self.resolving = None;
         self.opening = None;
-        if let Some(tok) = self.open_token.take() {
-            tok.halt.cancel();
-        }
+        let hold = self.hold.take();
+        self.drop_open(hold);
         if let Some(fx) = self.wait_for_probe(path, false) {
             return fx;
         }
         self.stop_opens();
-        self.probe = None;
-        self.pending = None;
         let mut fx = self.open_inner(path, false);
         fx.extend(self.first_home_listing());
         // A failed open may have returned to the ready screen and its drives.
@@ -4127,7 +4170,6 @@ impl App {
             return fx;
         }
         self.stop_opens();
-        self.probe = None;
         self.spawn_open(path)
     }
 
@@ -4155,15 +4197,23 @@ impl App {
 
     // Cancel every open in flight: the source changing, the window closing, or Quit (§4.3).
     fn stop_opens(&mut self) {
-        self.resolving = None;
+        (self.resolving, self.opening, self.pending) = (None, None, None);
         if let Some((_, halt, _)) = self.recheck.take() {
             halt.cancel();
         }
-        if let Some(tok) = self.open_token.take() {
-            tok.halt.cancel();
-        }
-        if let Some(p) = &self.probe {
-            p.token.halt.cancel();
+        let hold = self.hold.take();
+        self.drop_open(hold);
+        let probe = self.probe.take();
+        self.drop_open(probe);
+    }
+
+    // Cancel an open or probe whose result no longer counts. One that reads a drive holds it
+    // until its worker ends, and the next drive open waits for that.
+    fn drop_open(&mut self, open: Option<Arc<ProbeState>>) {
+        let Some(open) = open else { return };
+        open.token.halt.cancel();
+        if crate::engine::is_disc_source(&open.path) && !open.ended() {
+            self.ending = Some(open);
         }
     }
 
@@ -4176,8 +4226,9 @@ impl App {
     }
 
     fn spawn_open(&mut self, path: &str) -> Vec<Effect> {
-        let drive = crate::engine::is_disc_source(path);
-        if drive && self.ending.is_some() {
+        let old = self.hold.take();
+        self.drop_open(old);
+        if crate::engine::is_disc_source(path) && self.ending.is_some() {
             self.say(
                 LogKind::Detail,
                 &crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…"),
@@ -4188,32 +4239,22 @@ impl App {
             });
             return vec![Effect::Redraw, Effect::StartTicking];
         }
-        self.opening_drive = drive;
+        let hold = Arc::new(ProbeState::new(path, self.probe_window));
+        let worker = hold.clone();
         let path = path.to_owned();
         let keys = KeyConfig::from_settings(&self.settings);
         let scan = self.scan;
         let settings = self.settings.clone();
-        let tok = OpenToken::default();
-        if let Some(old) = self.open_token.replace(tok.clone()) {
-            old.halt.cancel();
-        }
         let (tx, rx) = std::sync::mpsc::channel();
         let spawned = std::thread::Builder::new()
             .name("open-source".into())
             .spawn(move || {
-                let scanned = scan(&path, &keys, &tok, &open_ticks(&settings));
-                // The preflight reuses Open's key set: no second key request (KU §2.5). It
-                // checks the titles the tree will tick.
-                let seed = scanned.as_ref().ok().and_then(|sc| sc.keys.as_ref());
-                let ticked = scanned
-                    .as_ref()
-                    .map(|sc| open_preflight_titles(sc, &settings))
-                    .unwrap_or_default();
-                let preflight = (scanned.is_ok()
-                    && !is_container(&path)
-                    && !crate::engine::is_disc_source(&path))
-                .then(|| {
-                    let verdict = crate::engine::preflight_with_keys(&path, "/tmp", &ticked, seed);
+                let scanned = scan(&path, &keys, &worker.token, &open_ticks(&settings));
+                let image = !is_container(&path) && !crate::engine::is_disc_source(&path);
+                // The preflight checks the titles the tree will tick.
+                let preflight = scanned.as_ref().ok().filter(|_| image).map(|sc| {
+                    let ticked = open_preflight_titles(sc, &settings);
+                    let verdict = crate::engine::preflight_opened(sc, &path, &ticked);
                     (ticked, verdict)
                 });
                 let _ = tx.send(OpenedSource {
@@ -4223,23 +4264,19 @@ impl App {
                 });
             });
         match spawned {
-            Ok(_) => self.opening = Some(rx),
+            Ok(_) => (self.opening, self.hold) = (Some(rx), Some(hold)),
             Err(e) => return self.scan_not_started(&e),
         }
         vec![Effect::Redraw, Effect::StartTicking]
     }
 
-    // A closed drive open whose worker ended let go of the drive: an open that waited for it
-    // starts now. Its result is dropped.
+    // A dropped drive open whose worker ended let go of the drive: an open that waited for it
+    // starts now. A worker that never ends is given up on, like the probe's.
     fn poll_ending(&mut self) -> Vec<Effect> {
-        let ended = self
-            .ending
-            .as_ref()
-            .is_some_and(|rx| !matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
-        if !ended {
+        let ended = self.ending.take_if(|e| e.ended() || e.abandoned());
+        if ended.is_none() {
             return Vec::new();
         }
-        self.ending = None;
         match self.pending.take_if(|_| self.probe.is_none()) {
             Some(open) => self.run_pending(open),
             None => Vec::new(),
@@ -4266,8 +4303,6 @@ impl App {
         self.stop_opens();
         // The drive Open held for Start is released now, not at its idle timeout.
         crate::engine::release_held_drive();
-        self.probe = None;
-        self.pending = None;
         self.clear_source();
     }
 
@@ -4277,6 +4312,11 @@ impl App {
         self.details = DiscDetails::default();
         self.tmdb.forget_source();
         self.source.clear();
+        self.pick_scan = None;
+        self.title_ids.clear();
+        self.title_sizes.clear();
+        self.video_codecs.clear();
+        self.capacity_bytes = 0;
         self.disc_present = None;
         self.disc_label.clear();
         // The key set lives in memory for this source only (KU §2.1 invariant 5).
@@ -4372,6 +4412,7 @@ impl App {
             }
         };
         self.keydb = None;
+        self.keydb_status.forget();
         self.say(kind, &msg);
         self.keydb_note = Some(msg);
         vec![Effect::Redraw]
@@ -4948,12 +4989,9 @@ impl App {
                     match preflight {
                         Some((titles, v)) if titles == ticked => self.say_preflight(v),
                         Some(_) => return self.recheck_preflight(path, ticked, sc.keys),
-                        None => self.say_preflight(crate::engine::preflight_with_keys(
-                            path,
-                            "/tmp",
-                            &ticked,
-                            sc.keys.as_ref(),
-                        )),
+                        None => {
+                            self.say_preflight(crate::engine::preflight_opened(&sc, path, &ticked))
+                        }
                     }
                 }
             }
@@ -5150,10 +5188,11 @@ impl App {
             return vec![Effect::Redraw];
         }
         let titles = self.tree.ticked_titles();
+        let whole = self.effective_format().starts_with("Whole disc");
         // A disc/ISO scan has title rows; if all are unchecked, refuse rather than
-        // silently ripping the main title (the engine maps empty to main movie).
-        // A container source has no title rows, so this guard never fires there.
-        if self.tree.title_count() > 0 && titles.is_empty() {
+        // silently ripping the main title (the engine maps empty to main movie). A
+        // container has no title rows, and a whole-disc output takes every title anyway.
+        if !whole && self.tree.title_count() > 0 && titles.is_empty() {
             self.say(
                 LogKind::Notice,
                 &crate::strings::get("gui.log.select_title_first"),
@@ -5170,10 +5209,16 @@ impl App {
         }
         let (audio_pids, sub_pids, explicit_streams) = self.tree.ticked_streams();
         let title_pids = self.tree.ticked_streams_by_title();
-        // The user narrowed the tracks down to nothing (every audio AND subtitle
-        // unchecked): allowed — some want a video-only extract — but never
-        // silently. Surface it so an accidental result is caught before the rip.
-        if is_video_only_selection(explicit_streams, &audio_pids, &sub_pids) {
+        // A title whose every audio AND subtitle track is unchecked: allowed — some
+        // want a video-only extract — but never silently. Surface it so an accidental
+        // result is caught before the rip.
+        let bare = match &title_pids {
+            TitleStreams::PerTitle(per) if !per.is_empty() => per
+                .iter()
+                .any(|(t, a, s)| titles.contains(t) && a.is_empty() && s.is_empty()),
+            _ => is_video_only_selection(explicit_streams, &audio_pids, &sub_pids),
+        };
+        if bare && !whole {
             self.say(
                 LogKind::Notice,
                 &crate::strings::get("gui.log.video_only_warning"),
@@ -5208,7 +5253,6 @@ impl App {
         // The Retry after E7034 reads the disc's Volume ID from a drive (KU §4.2 Q4): the rip's
         // worker finds the one with a disc, as listing them here sends each a command. Where that
         // E7034 no longer answers, the sources are asked first, without the disc.
-        let whole = self.effective_format().starts_with("Whole disc");
         let vid_asked = self.vid_asked.as_ref();
         let vid_stands = self.vid_retry && vid_asked.is_none_or(|a| a.stands(&now, &titles, whole));
         let vid_from = (vid_stands && !drive_source).then(|| PROBE_SOURCE.to_string());
@@ -5255,9 +5299,7 @@ impl App {
             self.capacity_bytes,
         );
         let mut info = InfoRows::starting(&self.source, &out_file, scanned);
-        info.free_space = self.free.get(&self.output_dir);
-        // The rip uses that space up: the next ask measures it afresh.
-        self.free.forget();
+        info.free_space = self.free.get(&self.output_dir, free_space);
         self.info = Some(info);
         self.page = Page::Progress;
         self.say(
@@ -5412,7 +5454,11 @@ impl App {
         if !self.source.is_empty() || self.run.is_some() {
             return Vec::new();
         }
-        self.apply_scan(&p.path.clone(), scanned, true)
+        // An empty tray is no news, but a disc the drive list showed and that did not open is.
+        let shown = (self.home_drives.iter())
+            .any(|d| d.present == Some(true) && p.path == format!("disc://{}", d.device));
+        let quiet = !shown || scanned.as_ref().is_err_and(String::is_empty);
+        self.apply_scan(&p.path, scanned, quiet)
     }
 
     /// Poll a running job. Called on the shell's timer; returns the effects to
@@ -5430,6 +5476,15 @@ impl App {
         probe_fx.extend(self.poll_recheck());
         probe_fx.extend(self.poll_save());
         probe_fx.extend(self.poll_presence());
+        if let Some((dir, text)) = self.free.answered() {
+            if let Some(info) = self.info.as_mut().filter(|_| dir == self.run_dest) {
+                info.free_space = text;
+            }
+            probe_fx.push(Effect::Redraw);
+        }
+        if self.keydb_status.answered().is_some() {
+            probe_fx.push(Effect::Redraw);
+        }
         if let Some(rx) = &self.opening {
             match rx.try_recv() {
                 Ok(opened) => {
@@ -5454,16 +5509,15 @@ impl App {
             // Keep the timer alive while the probe is still out; stopping it
             // here would strand the result with nothing left to collect it.
             let mut fx = probe_fx;
-            if !self.workers_out() {
-                // A watch keeps the tick, without a redraw per tick.
-                if !self.watching() {
-                    fx.push(Effect::StopTicking);
-                }
-            } else if fx.is_empty() {
-                fx.push(Effect::Redraw);
+            if !self.workers_out() && !self.watching() {
+                fx.push(Effect::StopTicking);
             }
             return fx;
         };
+        // Asked before the log is drained: the last lines came in before it was set. `Acquire`
+        // pairs with the worker's `Release` store in `SignalDone::drop`, so `true` guarantees
+        // the `summary`/`outcome` writes are visible below too.
+        let finished = st.finished.load(std::sync::atomic::Ordering::Acquire);
         // Poison-recovering, like the verdict/summary below: a panicked worker
         // poisons the log buffer, and `unwrap_or_default()` would throw away the
         // WHOLE diagnostic, including the lines explaining the panic.
@@ -5510,18 +5564,19 @@ impl App {
                 }
             });
         }
-        // `Acquire`, pairing with the worker's `Release` store in
-        // `SignalDone::drop`: seeing `true` guarantees the `summary`/`outcome`
-        // writes are visible below, without relying on lock semantics alone.
-        if st.finished.load(std::sync::atomic::Ordering::Acquire) {
+        if finished {
             // Poison-recovering: a worker that PANICKED is exactly when the
             // verdict matters, and `unwrap_or_default()` turned that into
             // `RunOutcome::Completed` plus an empty summary.
             let sum = st.summary_now();
             self.vid_retry = st.needs_disc.load(std::sync::atomic::Ordering::SeqCst);
-            self.say(LogKind::Result, &sum);
-            self.result_summary = sum;
             self.result_outcome = st.outcome_now();
+            let kind = match self.result_outcome {
+                crate::engine::RunOutcome::Failed => LogKind::Notice,
+                _ => LogKind::Result,
+            };
+            self.say(kind, &sum);
+            self.result_summary = sum;
             // A Stop is no answer, whatever the lookup it ended said.
             let refusal = (st.refusal.lock().unwrap_or_else(|e| e.into_inner())).take();
             if refusal.is_some() && self.result_outcome == crate::engine::RunOutcome::Failed {
@@ -5529,6 +5584,8 @@ impl App {
             }
             self.run = None;
             self.page = Page::Result;
+            // The rip used that space up.
+            self.free.forget();
             // The rip may have ejected its disc: the watch asks on the next tick.
             self.presence_at = None;
             let mut fx = vec![Effect::Redraw];
@@ -5574,6 +5631,8 @@ impl App {
             || self.tmdb.busy()
             || self.saving.is_some()
             || self.recheck.is_some()
+            || self.free.out()
+            || self.keydb_status.out()
     }
 
     pub fn dismiss_result(&mut self) -> Vec<Effect> {
@@ -5592,12 +5651,33 @@ impl App {
         fx
     }
 
+    /// Speak the saved language from here on; "Auto" is the platform's own (`system_locale`),
+    /// or what the environment names.
+    pub fn switch_language(&mut self, system_locale: impl FnOnce() -> Option<String>) {
+        let tag = crate::app_entry::resolved_locale(&self.settings.language, system_locale);
+        crate::strings::set_locale(tag.as_deref().unwrap_or("auto"));
+        self.fresh_keydb_line();
+    }
+
+    // A fresh form shows the keydb's own status unless an update is running.
+    fn fresh_keydb_line(&mut self) {
+        if self.keydb.is_none() {
+            self.keydb_note = None;
+        }
+        self.keydb_status.forget();
+    }
+
     /// Everything a shell needs to draw the current state.
     fn pick_view(&self) -> Option<PickView> {
         let sc = self.pick_scan.as_ref()?;
         let langs = |kind: &str| {
-            let mut out: Vec<String> = Vec::new();
+            let (mut tags, mut out) = (Vec::<&str>::new(), Vec::<String>::new());
             for r in sc.rows.iter().filter(|r| r.type_s == kind) {
+                // A tag is looked up once, not once for each of a disc's many tracks.
+                if tags.contains(&r.lang.as_str()) {
+                    continue;
+                }
+                tags.push(&r.lang);
                 let code = stream_language(&r.lang);
                 if !code.is_empty() && !out.contains(&code) {
                     out.push(code);
@@ -5628,10 +5708,16 @@ impl App {
         let all = crate::strings::get_or("gui.pick.all", "All");
         let none = crate::strings::get_or("gui.pick.none", "None");
         let forced = crate::strings::get_or("gui.pick.forced", "Forced only");
-        let audio_all = p.audio.is_empty();
+        // A preferred language the disc does not have narrows nothing (`class_or_fallback`).
+        let any = |v: &[(String, bool)]| v.iter().any(|(_, on)| *on);
+        let audio_all = !any(&audio);
         let subs_none = p.no_subtitles && p.no_forced;
         let subs_forced = p.no_subtitles && !p.no_forced;
-        let subs_all = !p.no_subtitles && p.subtitles.is_empty() && !p.no_forced;
+        // Forced subtitles have no such fallback: theirs can be missing beside all others.
+        let all_normal = !p.no_subtitles && !any(&subtitles);
+        let forced_out = !p.forced.is_empty()
+            && (sc.rows.iter()).any(|r| r.forced && !ticked(&p.forced, &r.lang));
+        let subs_all = all_normal && !forced_out;
         let picked = |v: &[(String, bool)]| {
             v.iter()
                 .filter(|(_, on)| *on)
@@ -5654,6 +5740,9 @@ impl App {
                 forced
             } else if subs_all {
                 all
+            } else if all_normal {
+                let forced = crate::strings::get_or("gui.item.forced", "Forced");
+                format!("{all}, {forced}: {}", p.forced.join(", "))
             } else {
                 picked(&subtitles)
             },
@@ -5689,6 +5778,15 @@ impl App {
             .as_ref()
             .is_some_and(|st| st.cancel.load(Ordering::Relaxed));
         let planned = self.planned_files();
+        let free = self.free.get(&self.output_dir, free_space);
+        let keydb_status = (self.keydb_status).get(&self.settings.keydb_path, |path| {
+            let keydb_path = path.to_string();
+            Settings {
+                keydb_path,
+                ..Settings::default()
+            }
+            .keydb_status()
+        });
         View {
             page: self.page,
             title_notes: self.title_notes(&planned),
@@ -5706,7 +5804,7 @@ impl App {
             },
             preferred_drive: self.settings.preferred_drive.clone(),
             startup_mode: self.settings.startup_mode.clone(),
-            title_rows: self.rows(),
+            title_rows: self.tree.rows(),
             pick: self.pick_view(),
             details: self.details_view(&planned.files),
             info: self
@@ -5762,7 +5860,7 @@ impl App {
                 },
             ),
             output_dir: self.output_dir.clone(),
-            free_space_line: free_space_line(&self.free.get(&self.output_dir)),
+            free_space_line: free_space_line(&free),
             format: self.effective_format(),
             formats: self.offered_formats(),
             can_run: !self.running() && !self.opening() && !self.source.is_empty(),
@@ -5784,7 +5882,9 @@ impl App {
                 && !self.running()
                 && self.ejecting.is_none(),
             keydb_note: self.keydb_note.clone(),
+            keydb_status,
             keydb_busy: self.keydb.is_some(),
+            needs_tick: self.workers_out(),
         }
     }
 
@@ -5804,40 +5904,6 @@ impl App {
             })
             .collect()
     }
-
-    fn rows(&self) -> Vec<Row> {
-        let mut out = Vec::new();
-        for (i, n) in self.tree.arena.iter().enumerate() {
-            let depth = if self.tree.roots.contains(&i) {
-                0
-            } else if n.type_s == "Title" {
-                1
-            } else if n.type_s == "Chapter" {
-                3
-            } else {
-                2
-            };
-            out.push(Row {
-                index: i,
-                depth,
-                type_s: n.type_s.clone(),
-                desc: n.desc.clone(),
-                length: n.length.clone(),
-                size: n.size.clone(),
-                lang: n.lang.clone(),
-                item: n.item.clone(),
-                format: n.format.clone(),
-                notes: n.notes.clone(),
-                check: if n.checkable() {
-                    Some(self.tree.check_state(i))
-                } else {
-                    n.mirrors().map(|base| self.tree.check_state(base))
-                },
-                check_enabled: n.checkable(),
-            });
-        }
-        out
-    }
 }
 
 // The window closing cancels every open in flight (stop design v5 §4.3).
@@ -5850,6 +5916,13 @@ impl Drop for App {
 impl Default for App {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl View {
+    /// The Settings ▸ Keys note: an update's progress or verdict, else the keydb's status.
+    pub fn keydb_line(&self) -> &str {
+        self.keydb_note.as_deref().unwrap_or(&self.keydb_status)
     }
 }
 
@@ -6297,61 +6370,80 @@ impl PickView {
     }
 }
 
-/// Free space at a folder, measured off the UI thread: a statvfs on a stale network folder can
-/// hang for minutes. One measurement runs at a time; the latest folder asked for meanwhile is
-/// measured next. Until a folder's answer is in it reads as unknown ("—").
-#[derive(Clone, Default)]
-pub struct FreeSpace(Arc<Mutex<FreeState>>);
+/// What a path reads as (its free space, a keydb's status), read off the UI thread: a stale
+/// network folder can hang for minutes. One read runs at a time; the latest path asked for
+/// meanwhile is read next. Until a path's answer is in it reads as unknown ("—").
+#[derive(Default)]
+struct SlowText(Arc<Mutex<SlowState>>);
 
 #[derive(Default)]
-struct FreeState {
-    /// The last folder measured, and its answer.
+struct SlowState {
+    /// The last path read, and its answer.
     known: Option<(String, String)>,
     busy: bool,
+    /// `known` came in since [`SlowText::answered`] last looked.
+    fresh: bool,
     next: Option<String>,
 }
 
-impl FreeSpace {
-    /// The free space at `dir` as text, without blocking.
-    pub fn get(&self, dir: &str) -> String {
-        self.get_with(dir, free_space)
+impl SlowText {
+    /// `path`'s text by `read`, without blocking. Unit tests start no read of their own.
+    fn get(&self, path: &str, read: fn(&str) -> String) -> String {
+        if cfg!(test) {
+            let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+            let known = s.known.as_ref().filter(|(p, _)| p == path);
+            return known.map_or_else(|| "—".into(), |(_, text)| text.clone());
+        }
+        self.get_with(path, read)
     }
 
-    fn get_with(&self, dir: &str, measure: fn(&str) -> String) -> String {
+    fn get_with(&self, path: &str, read: fn(&str) -> String) -> String {
         let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((d, text)) = &s.known
-            && d == dir
+            && d == path
         {
             return text.clone();
         }
         if s.busy {
-            s.next = Some(dir.to_string());
+            s.next = Some(path.to_string());
         } else {
             s.busy = true;
             let state = self.0.clone();
-            let first = dir.to_string();
+            let first = path.to_string();
             let spawned = std::thread::Builder::new()
-                .name("free-space".into())
-                .spawn(move || measure_until_current(&state, first, measure));
+                .name("slow-text".into())
+                .spawn(move || read_until_current(&state, first, read));
             s.busy = spawned.is_ok();
         }
         "—".into()
     }
 
-    /// Drop the answer, so the next ask measures afresh (a rip changes it).
-    pub fn forget(&self) {
+    /// Drop the answer, so the next ask reads afresh.
+    fn forget(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).known = None;
+    }
+
+    /// The (path, text) that came in since the last call.
+    fn answered(&self) -> Option<(String, String)> {
+        let mut s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        std::mem::take(&mut s.fresh).then(|| s.known.clone())?
+    }
+
+    /// A read is running, or its answer waits for [`Self::answered`].
+    fn out(&self) -> bool {
+        let s = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        s.busy || s.fresh
     }
 }
 
-// Measure `dir`, then whatever folder was asked for meanwhile, until none is waiting.
-fn measure_until_current(state: &Mutex<FreeState>, mut dir: String, measure: fn(&str) -> String) {
+// Read `path`, then whatever was asked for meanwhile, until nothing is waiting.
+fn read_until_current(state: &Mutex<SlowState>, mut path: String, read: fn(&str) -> String) {
     loop {
-        let text = measure(&dir);
+        let text = read(&path);
         let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        s.known = Some((dir.clone(), text));
+        (s.known, s.fresh) = (Some((path.clone(), text)), true);
         match s.next.take() {
-            Some(n) if n != dir => dir = n,
+            Some(n) if n != path => path = n,
             _ => {
                 s.busy = false;
                 return;
@@ -6463,7 +6555,7 @@ pub struct View {
     /// Whether a live optical source is currently known to contain media.
     /// `None` means the launch probe has not answered yet.
     pub disc_present: Option<bool>,
-    pub title_rows: Vec<Row>,
+    pub title_rows: Arc<Vec<Row>>,
     /// The Notes cells that differ from `title_rows`, by row index: a title that will be
     /// saved as an episode leads with it ("S01E05 · Name"). Apart from the rows because it
     /// follows typing and ticks, which must not rebuild the tree.
@@ -6507,8 +6599,12 @@ pub struct View {
     /// The Settings ▸ Keys note while it reports an update; `None` shows the
     /// keydb's status.
     pub keydb_note: Option<String>,
+    /// The saved keydb's status; "—" until read.
+    pub keydb_status: String,
     /// A keydb update is in flight: its button is disabled.
     pub keydb_busy: bool,
+    /// An answer only the tick collects is out: the shell starts its timer if it is stopped.
+    pub needs_tick: bool,
 }
 
 #[cfg(test)]

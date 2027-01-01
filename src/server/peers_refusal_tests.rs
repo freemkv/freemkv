@@ -35,7 +35,10 @@ fn upstream(reply: &'static [u8]) -> String {
 #[test]
 fn connect_refuses_bad_names_silent_hosts_and_non_libraries() {
     let (_d, cfg) = cfg();
-    let long = "x".repeat(101);
+    // Characters count, not bytes: 100 of these are 300 bytes.
+    let fits = serde_json::json!({"url": closed_origin(), "name": "館".repeat(100)}).to_string();
+    assert_eq!(connect(&cfg, &fits).unwrap_err(), "Library did not answer");
+    let long = "館".repeat(101);
     let body = serde_json::json!({"url": closed_origin(), "name": long}).to_string();
     assert!(connect(&cfg, &body).unwrap_err().contains("100"));
     let body = serde_json::json!({"url": closed_origin()}).to_string();
@@ -126,4 +129,15 @@ fn the_proxy_refuses_unknown_routes_libraries_and_streams() {
         through_handle(&cfg, "GET", "/api/peers/pplain/api/state"),
         200
     );
+}
+
+// A list cut short by a power loss must not lock the connections up, nor be lost.
+#[test]
+fn a_damaged_list_is_kept_and_the_connections_start_over() {
+    let (d, cfg) = cfg();
+    std::fs::write(file(&cfg), b"[{\"id\":").unwrap();
+    assert!(read(&cfg).unwrap().is_empty());
+    let kept = std::fs::read(d.path().join("libraries.json.unreadable")).unwrap();
+    assert_eq!(kept, b"[{\"id\":");
+    assert!(!file(&cfg).exists());
 }

@@ -6,8 +6,9 @@
 #
 #   server-image.sh build <platform> <tag> [sibling-ref] [push]
 #       Build docker/Dockerfile for <platform> (linux/amd64, linux/arm64,
-#       linux/arm/v7). With `push`, push it by digest (untagged) to
-#       freemkv-library and record the digest as an empty file in $DIGEST_DIR.
+#       linux/arm/v7) and check who owns a file it makes. With `push`, push it instead, by
+#       digest (untagged), to freemkv-library and record the digest as an empty file in
+#       $DIGEST_DIR.
 #   server-image.sh merge <tag> <latest|''> <digest-dir>
 #       Tag the pushed digests as one manifest list: <tag> (and :latest with
 #       `latest`) on both names, so the two names always resolve identically.
@@ -24,10 +25,22 @@ login() {
   echo "$GH_TOKEN" | docker login ghcr.io -u "${GITHUB_ACTOR:?}" --password-stdin
 }
 
+# PUID, PGID and UMASK need root, so the image is where they are tested.
+check_owner() {
+  local c got=""
+  c=$(docker run -d -e PUID=12345 -e PGID=12346 -e UMASK=027 freemkv-library:check)
+  for _ in $(seq 20); do
+    got=$(docker exec "$c" busybox stat -c '%u:%g %a' /config/logs/autorip.jsonl 2>/dev/null) && break
+    sleep 1
+  done
+  [ "$got" = "12345:12346 640" ] || { docker logs "$c" >&2; docker rm -f "$c" >/dev/null; echo "::error::a new file is '$got', not '12345:12346 640'" >&2; exit 1; }
+  docker rm -f "$c" >/dev/null
+}
+
 build() {
   local platform=$1 tag=$2 sibling=${3:-} push=${4:-} label="" meta out digest
   if [ -n "$sibling" ]; then label="${tag#v}"; fi
-  out=(--output type=cacheonly)
+  out=(--output type=docker,name=freemkv-library:check)
   if [ "$push" = push ]; then
     login
     out=(--output "type=image,name=$lib,push-by-digest=true,name-canonical=true,push=true")
@@ -44,6 +57,8 @@ build() {
     mkdir -p "${DIGEST_DIR:?DIGEST_DIR unset}"
     touch "$DIGEST_DIR/${digest#sha256:}"
     echo "$platform -> $lib@$digest"
+  elif [ "$platform" != linux/arm/v7 ]; then
+    check_owner # arm/v7 does not run on the machine that builds it
   fi
 }
 

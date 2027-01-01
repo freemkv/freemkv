@@ -372,6 +372,14 @@ fn a_disc_is_bus_encrypted_only_where_its_drive_removes_that() {
     let mut disc = host_key_disc();
     disc.aacs.as_mut().unwrap().volume_id = [0; 16];
     assert!(!wants(&disc), "no handshake: another route, or none");
+    // A DVD's scrambled sectors are read only after a scan's handshake, too.
+    let mut dvd = crate::ku_fixture::bd_image().scan();
+    assert!(!DriveSetup::of(&dvd, &drive, &opts, never_lost()).needs_scan);
+    dvd.css = Some(libfreemkv::css::CssState {
+        title_key: [0; 5],
+        crack_span: None,
+    });
+    assert!(DriveSetup::of(&dvd, &drive, &opts, never_lost()).needs_scan);
 }
 
 #[test]

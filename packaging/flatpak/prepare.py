@@ -47,7 +47,7 @@ def manifest(checksum):
         "sdk-extensions": ["org.freedesktop.Sdk.Extension.rust-stable"],
         "command": "freemkv",
         "finish-args": ["--socket=wayland", "--socket=fallback-x11", "--share=ipc",
-                        "--device=all", "--filesystem=xdg-videos", "--filesystem=xdg-download",
+                        "--device=all", "--filesystem=xdg-videos:create", "--filesystem=xdg-download",
                         "--share=network"],
         "build-options": {"append-path": "/usr/lib/sdk/rust-stable/bin",
                           "env": {"CARGO_HOME": "/run/build/freemkv/cargo"}},

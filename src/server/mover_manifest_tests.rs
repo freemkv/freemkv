@@ -814,6 +814,8 @@ fn ripper_bookkeeping_rewritten_after_freeze_does_not_block_cleanup() {
     )
     .unwrap();
     std::fs::write(dir.join("state.json"), b"{}").unwrap();
+    // A NAS indexer's folder is no artifact of the rip either.
+    std::fs::create_dir_all(dir.join("@eaDir/film.mkv")).unwrap();
     let manifest = Manifest::load(&dir).unwrap().unwrap();
     manifest.cleanup_with(&|| {}).unwrap();
     assert!(

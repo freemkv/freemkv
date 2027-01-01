@@ -15,6 +15,16 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+// Every module below prints through `output::stdout`: std's own panic when the reader has gone
+// (`freemkv --help | head -1`).
+macro_rules! print {
+    ($($arg:tt)*) => { crate::output::stdout(format_args!($($arg)*), false) };
+}
+macro_rules! println {
+    () => { crate::output::stdout(format_args!(""), true) };
+    ($($arg:tt)*) => { crate::output::stdout(format_args!($($arg)*), true) };
+}
+
 #[cfg(test)]
 mod selection_test_fixtures;
 
@@ -84,7 +94,8 @@ fn invoked_as_autorip(args: &[String]) -> bool {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Result<Vec<String>, _> = std::env::args_os().map(|a| a.into_string()).collect();
+    let args = args.unwrap_or_else(|arg| cli_entry::refuse_argument(&arg));
 
     // Server build only: `freemkv server ...` runs the daemon; its arguments are
     // the daemon's own (`--bootstrap`, `--healthcheck`, ...), not the CLI's.
@@ -205,7 +216,7 @@ fn display_available() -> bool {
 fn dev_harness() -> bool {
     // FMKV_FMTS=disc|file lists the output options offered for that source kind.
     if let Ok(k) = std::env::var("FMKV_FMTS") {
-        println!("(checked in the UI; see popup_fmt_for) kind={k}");
+        println!("(checked in the UI; see popup_fmt) kind={k}");
         return true;
     }
 

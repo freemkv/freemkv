@@ -2,7 +2,7 @@
 // page modules, the theme toggle, and the header chip that follows the
 // running remux and opens the Console.
 
-import { $, $$, api, ICON } from './ui.js';
+import { $, $$, api, lossText, ICON } from './ui.js';
 import { live, connect, subscribe, publishState } from './bus.js';
 import { startConnections, subscribeConnections, driveState, busyDriveCount } from './connection.js';
 
@@ -19,6 +19,7 @@ const DEFAULT_ROUTE = '/library';
 
 let current = null;
 let renderToken = 0;
+let shownRoute = '';
 
 // Old bookmarks: the Drives page was called Ripper.
 const RENAMED = { '/ripper': '/drives' };
@@ -31,6 +32,7 @@ function routeOf(path) {
 async function render(path) {
   const token = ++renderToken;
   const route = routeOf(path);
+  shownRoute = route;
   if (location.pathname !== route) history.replaceState(null, '', route + location.search + location.hash);
   if (current && current.cleanup) current.cleanup.forEach(f => { try { f(); } catch (e) { /* next */ } });
   // Remux is reached from the Library page and has no tab of its own.
@@ -72,7 +74,8 @@ document.addEventListener('click', (e) => {
   e.preventDefault();
   navigate(a.getAttribute('href'));
 });
-window.addEventListener('popstate', () => render(location.pathname));
+// A #section link on the same page fires this too: it must not redraw a half-filled form.
+window.addEventListener('popstate', () => { if (routeOf(location.pathname) !== shownRoute) render(location.pathname); });
 
 // ── Theme: remembered, defaulting to the OS ───────────────────────────────
 
@@ -124,7 +127,7 @@ function notifyRips(state) {
     if (!prev || prev === s.status || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     const name = s.tmdb_title || s.disc_name || dev;
     try {
-      if (s.status === 'done') new Notification('freemkv', { body: name + ' — rip complete', icon: s.tmdb_poster || '/favicon.svg' });
+      if (s.status === 'done') new Notification('freemkv', { body: [name + ' — rip complete', lossText(s)].filter(Boolean).join('. '), icon: s.tmdb_poster || '/favicon.svg' });
       if (s.status === 'error') new Notification('freemkv', { body: name + ' — ' + (s.last_error || 'rip failed'), icon: s.tmdb_poster || '/favicon.svg' });
     } catch (e) { /* notifications unavailable */ }
   });

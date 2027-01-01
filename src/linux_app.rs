@@ -12,10 +12,10 @@ pub fn run() -> i32 {
     // detection, the one the CLI uses; Flatpak forwards the locale variables.
     crate::app_entry::apply_locale(&cfg.language, || None);
 
-    crate::app_entry::init_gui_logging(&cfg.log_level);
-    // Any settings-file warning was queued before the tracing subscriber was
-    // installed; emit it now so it lands in the same log the shell writes to.
-    loaded.warn();
-
-    crate::linux::run()
+    crate::linux::run(move || {
+        crate::app_entry::init_gui_logging(&cfg.log_level);
+        // Any settings-file warning was queued before the tracing subscriber was
+        // installed; emit it now so it lands in the same log the shell writes to.
+        loaded.warn();
+    })
 }

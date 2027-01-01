@@ -94,7 +94,7 @@ fn stamps_of_vanished_files_are_forgotten() {
     };
     cache.record_at(&a, sig, None);
     cache.record_at(&b, sig, None);
-    cache.retain(&[(a.clone(), sig)]);
+    cache.retain(&|p| p == a);
     assert!(cache.cached_stamp(&a, sig).is_some());
     assert_eq!(cache.cached_stamp(&b, sig), None);
 }
@@ -161,6 +161,15 @@ fn the_fast_audit_checks_structure() {
 
     let no_duration = audit(mkv("x", None, Some(58), true));
     assert_eq!(no_duration.issues, [AuditIssue::NoDuration]);
+
+    let mut cut = mkv("x", Some(60.0), Some(58), true);
+    cut.pop();
+    let cut = audit(cut);
+    assert_eq!(
+        (cut.ok, &cut.issues[..]),
+        (false, &[AuditIssue::CutShort][..])
+    );
+    assert_eq!((cut.video_tracks, cut.detail.unwrap().video.len()), (1, 1));
 
     assert_eq!(audit(vec![0x47; 4096]).issues, [AuditIssue::NotMkv]);
     let mut torn = mkv("x", Some(60.0), Some(58), true);

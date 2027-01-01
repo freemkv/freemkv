@@ -37,6 +37,7 @@ const ISSUE_TEXT = {
   unreadable: "The file's header can't be read",
   no_video: 'No video track',
   no_duration: "The file doesn't say how long it is",
+  cut_short: 'The file is cut short: its end is missing',
   no_cues: 'No index for skipping through the video',
   runtime_mismatch: 'The video stops before the length the file claims (cut short?)',
 };
@@ -182,7 +183,7 @@ export function detailsBody(r) {
   if (res) {
     body += '<h3>Last remux</h3><p class="small" style="margin:0">'
       + (res.outcome === 'done'
-        ? '✓ ' + bytes(res.size_bytes) + ' in ' + runtime(res.secs) + ', ' + esc(when(res.finished_at))
+        ? (res.loss ? '<span style="color:var(--bad)">' + esc(res.loss) + '</span><br>' : '✓ ') + bytes(res.size_bytes) + ' in ' + runtime(res.secs) + ', ' + esc(when(res.finished_at))
         : '<span style="color:var(--bad)">✗ ' + esc(res.message) + '</span>, ' + esc(when(res.finished_at)))
       + '</p>';
   }
@@ -233,7 +234,9 @@ export function noteText(r) {
 
 /** Queue one row; toasts the outcome. Resolves true when it was queued. */
 export async function queueOne(r, btn) {
-  const res = await act(btn, () => api('POST', '/api/library/queue/add', { target: r.target }), 'Remux');
+  const body = { target: r.target };
+  if (btn.hasAttribute('data-lossy')) body.accept_loss = true;
+  const res = await act(btn, () => api('POST', '/api/library/queue/add', body), 'Remux');
   if (!res) return false;
   if (res.queued) toast('Queued ' + r.title, 'ok');
   else toast(r.title + ' is already queued', 'info');

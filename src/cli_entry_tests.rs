@@ -63,7 +63,7 @@ fn an_unopenable_log_file_is_none_instead_of_a_panic() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-use super::{SUBCOMMANDS, collect_urls, stream_info_lines, update_keys_dest};
+use super::{SUBCOMMANDS, collect_urls, stream_info_lines, update_keys_args};
 
 // A missing source reads as the OS reports it, not as E5000 and its destination advice.
 #[test]
@@ -378,7 +378,7 @@ fn every_command_named_in_a_locale_exists() {
 
 /// Regression: `update-keys --keydb <path>` must save the download to that
 /// path. The flag used to be ignored (the keydb always went to the default
-/// location); `update_keys_dest` now honors it.
+/// location); `update_keys_args` now honors it.
 #[test]
 fn update_keys_honors_keydb_flag() {
     let args: Vec<String> = [
@@ -391,7 +391,7 @@ fn update_keys_honors_keydb_flag() {
     .map(|s| s.to_string())
     .collect();
     assert_eq!(
-        update_keys_dest(&args),
+        update_keys_args(&args).unwrap().1,
         std::path::PathBuf::from("/custom/path/keydb.cfg"),
         "--keydb must be the download destination"
     );
@@ -406,11 +406,11 @@ fn update_keys_without_keydb_flag_uses_standard_location() {
         .map(|s| s.to_string())
         .collect();
     assert_ne!(
-        update_keys_dest(&args),
+        update_keys_args(&args).unwrap().1,
         std::path::PathBuf::from("/custom/path/keydb.cfg")
     );
     assert_eq!(
-        update_keys_dest(&args),
+        update_keys_args(&args).unwrap().1,
         crate::pipe::resolved_keydb_path(&None)
     );
 }
@@ -420,14 +420,23 @@ fn update_keys_without_keydb_flag_uses_standard_location() {
 fn update_keys_keydb_does_not_swallow_the_following_flag() {
     let args = v(&["--keydb", "--url", "https://h/keydb.zip"]);
     assert_eq!(
-        update_keys_dest(&args),
+        update_keys_args(&args).unwrap().1,
         crate::pipe::resolved_keydb_path(&None)
     );
     let args = v(&["--keydb", "/tmp/k.cfg", "--url", "https://h/keydb.zip"]);
     assert_eq!(
-        update_keys_dest(&args),
+        update_keys_args(&args).unwrap().1,
         std::path::PathBuf::from("/tmp/k.cfg")
     );
+}
+
+// A mistyped `--keydb` must not replace the default keydb.
+#[test]
+fn update_keys_refuses_an_argument_it_does_not_know() {
+    let args = v(&["--url", "https://h/k.zip", "--kaydb", "/tmp/k.cfg"]);
+    assert_eq!(update_keys_args(&args), Err("--kaydb"));
+    let args = v(&["-q", "--log-level", "3", "-u", "https://h/k.zip"]);
+    assert_eq!(update_keys_args(&args).unwrap().0, Some("https://h/k.zip"));
 }
 
 fn v(args: &[&str]) -> Vec<String> {

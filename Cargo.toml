@@ -50,11 +50,6 @@ name = "server_spawn_registration"
 path = "tests/server/spawn_registration.rs"
 required-features = ["server"]
 
-[[test]]
-name = "server_watchdog"
-path = "tests/server/watchdog.rs"
-required-features = ["server"]
-
 # The desktop app (`gui`) and the unattended rip server (`server`). Without
 # either the build is the CLI, with no UI and no server dependencies.
 [features]
@@ -79,7 +74,7 @@ isolang = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
-zip = { version = "9", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 libc = "0.2"
 mimalloc = "0.1"
 

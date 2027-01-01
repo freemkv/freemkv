@@ -150,32 +150,27 @@ const PAGES: &[&str] = &[
     "/system",
 ];
 
-pub fn run(cfg: &Arc<RwLock<Config>>) {
+/// Take the web port; `None`, logged, when that fails: without a UI the daemon is no use, and the
+/// restart policy tries again.
+pub fn bind(cfg: &RwLock<Config>) -> Option<Server> {
     let port = cfg.read().unwrap_or_else(|e| e.into_inner()).port;
     let addr = format!("0.0.0.0:{}", port);
-    let server = match Server::http(&addr) {
-        Ok(s) => Arc::new(s),
-        Err(e) => {
-            // Bind failure is unrecoverable — without a UI we have a dead
-            // daemon. Signal SHUTDOWN so main exits non-zero and the
-            // container restart policy recovers us.
-            crate::server::log::syslog(&format!(
-                "FATAL: web server bind failed on {}: {} — signalling shutdown",
-                addr, e
-            ));
-            tracing::error!(
-                address = %addr,
-                error = %e,
-                "web bind failed; signalling shutdown so the container restart policy recovers us"
-            );
-            crate::server::WEB_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
-            crate::server::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
-            return;
+    match Server::http(&addr) {
+        Ok(server) => {
+            crate::server::log::syslog(&format!("Web server listening on {addr}"));
+            tracing::info!(address = %addr, "web server listening");
+            Some(server)
         }
-    };
+        Err(e) => {
+            crate::server::log::syslog(&format!("FATAL: web server bind failed on {addr}: {e}"));
+            tracing::error!(address = %addr, error = %e, "web bind failed");
+            None
+        }
+    }
+}
+
+pub fn run(cfg: &Arc<RwLock<Config>>, server: &Server) {
     let _ = STARTED.set(std::time::Instant::now());
-    crate::server::log::syslog(&format!("Web server listening on {}", addr));
-    tracing::info!(address = %addr, "web server listening");
     serve(cfg, |timeout| server.recv_timeout(timeout));
     tracing::info!("web server stopping");
 }
@@ -723,7 +718,7 @@ fn exact_name_match(
         .unwrap_or_else(|e| e.into_inner())
         .tmdb_api_key
         .clone();
-    let results = crate::server::tmdb::search(name, &key, 8);
+    let results = crate::server::tmdb::search(name, &key, 8).unwrap_or_default();
     crate::server::tmdb::exact_match(&results, name, kind, year).cloned()
 }
 
@@ -1202,7 +1197,14 @@ fn handle_review_resolve(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>)
                 episode_start,
                 season,
                 disc,
-                tmdb_id: v["tmdb_id"].as_u64().unwrap_or(saved.tmdb_id),
+                // Movie and TV entries are numbered apart: the same number names another title.
+                tmdb_id: v["tmdb_id"]
+                    .as_u64()
+                    .unwrap_or(if media_type == saved.media_type {
+                        saved.tmdb_id
+                    } else {
+                        0
+                    }),
                 poster_url,
                 overview,
             };
@@ -1287,12 +1289,23 @@ fn handle_tmdb_search(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, ur
         }
         *last = Some(now);
     }
-    let results = crate::server::tmdb::search(q, &key, 8);
-    json_response(
-        request,
-        200,
-        &serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()),
-    );
+    let (status, body) = tmdb_answer(crate::server::tmdb::search(q, &key, 8));
+    json_response(request, status, &body);
+}
+
+// A search that failed is an error, not "no matches".
+fn tmdb_answer(
+    found: Result<Vec<crate::server::tmdb::TmdbResult>, crate::server::tmdb::Problem>,
+) -> (u16, String) {
+    use crate::server::tmdb::Problem;
+    let error = match found {
+        Ok(results) => return (200, serde_json::json!(results).to_string()),
+        Err(Problem::BadKey) => "TMDB rejected the API key. Settings needs the short API key",
+        Err(Problem::Busy) => "TMDB is getting too many requests. Try again in a moment",
+        Err(Problem::Offline) => "could not reach TMDB",
+        Err(Problem::Http(_) | Problem::Unreadable) => "TMDB answered with an error",
+    };
+    (502, serde_json::json!({ "error": error }).to_string())
 }
 
 // ---------- Helpers ----------
@@ -1420,6 +1433,7 @@ pub(crate) fn resolve_webhook_entries(
     incoming: &[IncomingWebhook],
     existing: &[WebhookEntry],
 ) -> Result<Vec<WebhookEntry>, String> {
+    let ambiguous = || "ambiguous masked webhook entry; re-enter the full webhook URL".to_string();
     let mut resolved: Vec<WebhookEntry> = Vec::with_capacity(incoming.len());
     for hook in incoming {
         let s = hook.url.as_str();
@@ -1437,7 +1451,7 @@ pub(crate) fn resolve_webhook_entries(
                     }
                     // Index stale (row deleted/reordered) — reject rather
                     // than guess.
-                    _ => return Err(s.to_string()),
+                    _ => return Err(ambiguous()),
                 }
             } else {
                 // Fallback: no embedded index (older client). Match by origin;
@@ -1448,7 +1462,7 @@ pub(crate) fn resolve_webhook_entries(
                     .collect();
                 match matches.as_slice() {
                     [one] => one.url.clone(),
-                    _ => return Err(s.to_string()),
+                    _ => return Err(ambiguous()),
                 }
             }
         } else {
@@ -1503,7 +1517,9 @@ pub(crate) fn resolve_webhook_entries(
 // no route is authenticated and the server binds 0.0.0.0, so cleartext
 // keyserver_secret/tmdb_api_key would hand any LAN client the operator's key.
 fn settings_json_redacted(c: &Config) -> String {
-    crate::server::settings_schema::redacted(c).to_string()
+    let mut shown = crate::server::settings_schema::redacted(c);
+    shown["load_problem"] = config::load_problem(c).into();
+    shown.to_string()
 }
 
 // Cap on a request body read fully into memory. POST bodies are small JSON
@@ -2003,7 +2019,7 @@ fn carries_body(request: &tiny_http::Request) -> bool {
 // lifetime, so this is the tighter bound.
 const MAX_SSE_CLIENTS: usize = 8;
 
-static INFLIGHT_HANDLERS: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static INFLIGHT_HANDLERS: AtomicUsize = AtomicUsize::new(0);
 // Open /events streams, oldest first, each with a stop flag. A client that
 // vanished can leave its stream blocked, so a new one over the cap evicts the
 // oldest, and every stream ends after SSE_MAX_LIFETIME (the browser reconnects).
@@ -2060,17 +2076,13 @@ impl Drop for ConnGuard {
     }
 }
 
-/// Wait up to `timeout` for every in-flight HTTP handler (a settings save, the
-/// reboot response itself) to finish; whether they all did.
-pub(crate) fn wait_idle(timeout: std::time::Duration) -> bool {
-    wait_for_zero(&INFLIGHT_HANDLERS, timeout)
-}
-
-fn wait_for_zero(counter: &AtomicUsize, timeout: std::time::Duration) -> bool {
+/// Wait up to `timeout` for every request `counter` counts (an HTTP handler, the reboot response
+/// itself included, or a webhook) to finish; whether they all did.
+pub(crate) fn wait_for_zero(counter: &AtomicUsize, timeout: std::time::Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     while counter.load(Ordering::SeqCst) != 0 {
         if std::time::Instant::now() >= deadline {
-            tracing::warn!("HTTP handlers still running at shutdown; stopping without them");
+            tracing::warn!("HTTP requests still running at shutdown; stopping without them");
             return false;
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
@@ -2859,13 +2871,7 @@ fn filter_debug_log(url: &str, content: &str) -> String {
         .get("device")
         .filter(|d| is_valid_device_name(d))
         .cloned();
-    // Restrict the free-text grep filter to printable ASCII (0x20..=0x7E):
-    // the JSONL we grep is ASCII-only, so this keeps an attacker from
-    // smuggling control bytes or arbitrary Unicode into the line filter.
-    let q = params
-        .get("q")
-        .filter(|s| s.bytes().all(|b| (0x20..=0x7E).contains(&b)))
-        .cloned();
+    let q = params.get("q");
 
     let levels_at_or_above = |min: &str| -> &'static [&'static str] {
         match min {
@@ -2900,8 +2906,8 @@ fn filter_debug_log(url: &str, content: &str) -> String {
         {
             continue;
         }
-        if let Some(ref needle) = q
-            && !line.contains(needle)
+        if let Some(needle) = q
+            && !line.contains(needle.as_str())
         {
             continue;
         }
@@ -3047,7 +3053,9 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
     // Mutate inside the write guard, then snapshot+drop it BEFORE the save
     // (fs I/O can hang on NFS). `save_gen` is taken under the guard so save
     // order follows mutation order.
+    // `current` is what a failed save puts back, so it is taken under the guard too.
     let save_gen: u64;
+    let current: Config;
     let snapshot: Config = {
         let mut c = match cfg.write() {
             Ok(c) => c,
@@ -3059,6 +3067,7 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
                 );
             }
         };
+        current = c.clone();
         crate::server::settings_schema::apply(&mut c, &parsed);
         save_gen = config::next_save_generation();
         c.clone()
@@ -3457,12 +3466,15 @@ fn handle_sse(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
 }
 
 /// How long one write to an SSE client may block before the stream is dropped.
-const SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 // tiny_http hides the socket: find the connection to `peer` among this process's
 // descriptors and set its write timeout. Unix only; elsewhere TCP's own timers apply.
 #[cfg(unix)]
-fn set_write_timeout_for_peer(peer: std::net::SocketAddr, timeout: std::time::Duration) -> bool {
+pub(crate) fn set_write_timeout_for_peer(
+    peer: std::net::SocketAddr,
+    timeout: std::time::Duration,
+) -> bool {
     let Ok(dir) = std::fs::read_dir("/dev/fd").or_else(|_| std::fs::read_dir("/proc/self/fd"))
     else {
         return false;
@@ -3536,7 +3548,7 @@ fn socket_peer(fd: i32) -> Option<std::net::SocketAddr> {
 }
 
 #[cfg(not(unix))]
-fn set_write_timeout_for_peer(_: std::net::SocketAddr, _: std::time::Duration) -> bool {
+pub(crate) fn set_write_timeout_for_peer(_: std::net::SocketAddr, _: std::time::Duration) -> bool {
     false
 }
 
@@ -3669,20 +3681,6 @@ fn handle_rip(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &s
         return;
     };
     ripper::release_stopped_disc(device);
-    let _ = spawn_rip_after_claim(request, cfg, device, resume_mode, claim_gen);
-}
-
-// Spawn the rip worker for `device`, assuming the caller ALREADY won the
-// claim. Shared by handle_rip and handle_accept_loss. Returns true if
-// spawned, so accept_loss can disarm its pre-written marker if unused.
-#[must_use]
-fn spawn_rip_after_claim(
-    request: tiny_http::Request,
-    cfg: &Arc<RwLock<Config>>,
-    device: &str,
-    resume_mode: ResumeMode,
-    claim_gen: u64,
-) -> bool {
     let dev = device.to_string();
     let dev_path = device_path(device);
     let cfg = Arc::clone(cfg);
@@ -3717,11 +3715,10 @@ fn spawn_rip_after_claim(
             500,
             r#"{"ok":false,"error":"thread spawn failed"}"#,
         );
-        return false;
+        return;
     }
 
     json_response(request, 200, r#"{"ok":true}"#);
-    true
 }
 
 // Entry verdict for handle_accept_loss's ownership gates, factored out so
@@ -3768,8 +3765,8 @@ fn accept_loss_entry_verdict(dir_exists: bool, is_muxing: bool) -> AcceptLossEnt
 }
 
 // POST /api/accept-loss/{device}: accept a recorded over-threshold loss and
-// deliver the existing rip. Writes .accept-loss, clears terminal/abort
-// markers, then re-muxes the EXISTING ISO — fixing the exhaust->.failed loop.
+// deliver the existing rip. `staging::accept_loss` hands it to the mux worker or the mover;
+// nothing is read from the drive, so its tile is free again at once.
 fn handle_accept_loss(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
     // The scan's staging job, never the title: a boxset sibling shares it.
     let staging = {
@@ -3824,49 +3821,22 @@ fn handle_accept_loss(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, de
     // Claim the device BEFORE touching any on-disk marker: a rejected 409
     // must leave the staging dir untouched, or the next legitimate rip
     // would silently mux a loss that was never actually accepted.
-    let Some(claim_gen) = ripper::try_claim_active_checked(device, false) else {
+    if ripper::try_claim_active_checked(device, false).is_none() {
         json_response(request, 409, r#"{"ok":false,"error":"already ripping"}"#);
         return;
-    };
-    // Arm the one-shot override and move the dir off its terminal/abort
-    // state to the re-muxable hand-off state, so resume re-mux proceeds
-    // instead of being refused as failed.
-    ripper::staging::write_accept_loss_marker(dir);
-    // The write is best-effort and only logs; a rip spawned without the armed
-    // override would refuse the same loss again, so refuse the Accept instead.
-    if !ripper::staging::accept_loss_requested(dir) {
-        ripper::rollback_failed_spawn(device, claim_gen);
-        crate::server::log::device_log(
-            device,
-            "Accept-damage failed: the override could not be saved to the staging dir.",
-        );
-        return json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"could not save the accept-damage override (check staging permissions)"}"#,
-        );
     }
-    ripper::staging::mutate_state_if_present(dir, ripper::staging::apply_accept_loss_reopen);
-    // Legacy pre-migration dirs: strip the marker files the same way.
-    let _ = std::fs::remove_file(dir.join(ripper::staging::FAILED_MARKER));
-    ripper::staging::clear_aborted_loss_marker(dir);
-    ripper::staging::clear_restart_count(dir);
-    crate::server::log::device_log(
-        device,
-        "Accept-damage requested — re-muxing the existing ISO with the loss override.",
-    );
-    // Delegate to the already-claimed spawn path (resume_remux consumes
-    // `.accept-loss`); do NOT go through handle_rip, which would try to
-    // claim a second time and always lose against the claim just above.
-    if !spawn_rip_after_claim(request, cfg, device, ResumeMode::Require, claim_gen) {
-        // The OS refused the thread, so NOTHING will consume the override
-        // just armed — the same stale-override hazard the claim-before-write
-        // ordering above prevents, reached by the other door. Disarm.
-        ripper::staging::clear_accept_loss_marker(dir);
-        crate::server::log::device_log(
-            device,
-            "Accept-damage override disarmed: the rip thread could not be spawned, so no run will consume it.",
-        );
+    let accepted = ripper::staging::accept_loss(dir);
+    ripper::stand_down_idle(device, accepted.is_err());
+    match accepted {
+        Ok(()) => {
+            crate::server::log::device_log(device, "Loss accepted — delivering the staged rip.");
+            json_response(request, 200, r#"{"ok":true}"#);
+        }
+        Err(e) => {
+            crate::server::log::device_log(device, &format!("Accept-damage failed: {e}."));
+            let body = serde_json::json!({ "ok": false, "error": e.to_string() });
+            json_response(request, 500, &body.to_string());
+        }
     }
 }
 
@@ -3913,10 +3883,6 @@ mod stop_report_tests;
 #[cfg(test)]
 #[path = "web_worker_panic_tests.rs"]
 mod worker_panic_tests;
-
-#[cfg(test)]
-#[path = "web_accept_loss_spawn_failure_tests.rs"]
-mod accept_loss_spawn_failure_tests;
 
 #[cfg(test)]
 #[path = "web_dashboard_button_tests.rs"]

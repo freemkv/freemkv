@@ -183,9 +183,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
-            git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/freemkv/$repo.git" "siblings/$repo"
-          done
+          bash .github/scripts/clone-siblings.sh siblings "$GITHUB_REF_NAME"
           # Windows runners have `python`, not always `python3`.
           py=$(command -v python3 || command -v python)
           "$py" - <<'PY'
@@ -453,9 +451,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
-            git clone --depth 1 --branch "$GITHUB_REF_NAME" "https://github.com/freemkv/$repo.git" "siblings/$repo"
-          done
+          bash .github/scripts/clone-siblings.sh siblings "$GITHUB_REF_NAME"
           # Windows runners have `python`, not always `python3`.
           py=$(command -v python3 || command -v python)
           "$py" - <<'PY'
@@ -689,6 +685,18 @@ jobs:
       release: true
       tag: ${{ inputs.tag }}
       backfill: ${{ github.event_name == 'workflow_dispatch' }}
+
+  # ── FreeBSD CLI (experimental) ──────────────────────────────────────────
+  # A failure leaves the release without this file and stops nothing else: no job needs it.
+  freebsd-cli:
+    needs: verify
+    # freebsd.yml runs on every dev push itself.
+    if: github.ref_type == 'tag'
+    permissions:
+      contents: write
+    uses: ./.github/workflows/freebsd.yml
+    with:
+      release: true
 
   # ── Homebrew tap ────────────────────────────────────────────────────────
   #

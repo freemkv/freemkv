@@ -205,7 +205,7 @@ pub(super) fn build(shell: &Rc<Shell>) -> Rc<MainView> {
         }
         let t = e.text().to_string();
         if me.app.borrow().output_dir != t {
-            me.app.borrow_mut().output_dir = t;
+            me.app_mut(|a| a.output_dir = t);
         }
     });
     let browse = gtk::Button::with_label(&g("gui.btn.browse"));
@@ -586,10 +586,7 @@ impl MainView {
         let shell = self.shell.clone();
         open.connect_clicked(move |_| {
             if let Some(shell) = shell.upgrade() {
-                let source = shell.app.borrow().home_drive_source(index);
-                if let Some(source) = source {
-                    shell.open_path(&source);
-                }
+                shell.apply(|a| a.open_home_drive(index));
             }
         });
         row.add_suffix(&open);

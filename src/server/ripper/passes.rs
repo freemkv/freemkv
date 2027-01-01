@@ -46,6 +46,8 @@ pub(super) struct DriveSetup<'a> {
     disc: &'a libfreemkv::Disc,
     /// An unlock or a session of the drive removes this disc's bus encryption.
     bus_encrypted: bool,
+    /// The drive reads the disc only after a scan's handshake: bus encryption, or a DVD's CSS.
+    needs_scan: bool,
     /// The options the rip scans with.
     opts: &'a dyn Fn() -> libfreemkv::ScanOptions,
     /// The last patch pass ended on a transport fault (set by the sink).
@@ -73,9 +75,12 @@ impl<'a> DriveSetup<'a> {
     ) -> Self {
         use libfreemkv::BusRoute::{Firmware, HostCert};
         let removed_by_drive = matches!(disc.bus_route(drive), Some(Firmware(_) | HostCert));
+        let bus_encrypted =
+            removed_by_drive && disc.aacs.as_ref().is_some_and(|a| a.bus_encryption);
         Self {
             disc,
-            bus_encrypted: removed_by_drive && disc.aacs.as_ref().is_some_and(|a| a.bus_encryption),
+            bus_encrypted,
+            needs_scan: bus_encrypted || disc.css.is_some(),
             opts,
             lost,
             refused: None,
@@ -289,7 +294,7 @@ impl ServerPassHost<'_> {
         let drive = &mut self.session.drive;
         // E1000 is libfreemkv's answer for a drive that came back without its setup. Sector 256,
         // the UDF anchor, is one the scan has read.
-        let needed = (lost && self.setup.bus_encrypted)
+        let needed = (lost && self.setup.needs_scan)
             || matches!(
                 drive.read(256, 1, &mut [0u8; 2048], false),
                 Err(libfreemkv::Error::DeviceNotFound { .. })
@@ -365,7 +370,7 @@ impl ServerPassHost<'_> {
             crate::server::log::device_log(
                 self.device,
                 &format!(
-                    "STRATEGY_FAILURE: usb_re_enumeration FAILED — no valid drive path found from {current} (an sgN path is also probed at its neighbouring sg numbers)"
+                    "STRATEGY_FAILURE: usb_re_enumeration FAILED — no valid drive path found from {current} or among the other drives"
                 ),
             );
             return false;
@@ -445,11 +450,11 @@ impl ServerPassHost<'_> {
             tracing::warn!(device = %self.device, error = %e, "drive probe_disc failed (continuing)");
         }
 
-        if self.setup.bus_encrypted {
+        if self.setup.needs_scan {
             crate::server::log::device_log(
                 self.device,
                 &format!(
-                    "Pass 1 attempt {attempt}: scanning the disc again, to check it and to have its bus encryption removed"
+                    "Pass 1 attempt {attempt}: scanning the disc again, to check it and to have the drive read it"
                 ),
             );
             match self.setup.rescan(&mut drive, &recovery_halt) {
@@ -476,6 +481,7 @@ impl ServerPassHost<'_> {
 
         self.session.drive = drive;
         self.session.device_path = p.to_string();
+        session::note_drive_path(self.device, Some(p));
 
         crate::server::log::device_log(
             self.device,

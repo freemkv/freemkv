@@ -13,7 +13,7 @@ use std::io::{self, BufReader, Read, Seek};
 use std::path::Path;
 
 /// Bumped when the reader learns something new, so stored reports are read again.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The media facts of one MKV.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -37,9 +37,6 @@ pub struct MediaDetail {
     /// Radar entries this read could not settle.
     pub radar_unknown: Vec<String>,
     pub timeline: Option<Timeline>,
-    /// Every header field, per section; dropped from the listing, served on its own.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub raw: Vec<RawSection>,
 }
 
 /// The HDR of the main video, with Dolby Vision from any video track.
@@ -137,8 +134,7 @@ pub struct Timeline {
 }
 
 /// One block of the raw report: a title and its fields in file order.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RawSection {
     pub title: String,
     pub fields: Vec<(String, String)>,
@@ -177,7 +173,8 @@ const MAX_BLOCKS: u32 = 200_000;
 // The old auditor's tolerance between the declared end and the last frame.
 const TIMELINE_TOLERANCE_SECS: f64 = 1.0;
 
-fn read_file(path: &Path) -> io::Result<MediaDetail> {
+// The file's layout and its parsed headers; no cluster is read.
+fn headers(path: &Path) -> io::Result<(BufReader<std::fs::File>, Layout, Info, Vec<Track>)> {
     let mut r = BufReader::new(std::fs::File::open(path)?);
     let lay = layout(&mut r)?;
     let info = Info::parse(lay.info.as_deref().unwrap_or_default());
@@ -191,6 +188,25 @@ fn read_file(path: &Path) -> io::Result<MediaDetail> {
                 .collect()
         })
         .unwrap_or_default();
+    Ok((r, lay, info, tracks))
+}
+
+/// Every header field of `path`, per section, read from the file now.
+pub fn raw(path: &Path) -> io::Result<Vec<RawSection>> {
+    let (_, _, info, tracks) = headers(path)?;
+    let segment = RawSection {
+        title: "Segment".into(),
+        fields: info.raw,
+    };
+    let tracks = tracks.into_iter().map(|t| RawSection {
+        title: format!("Track {} ({})", t.number, kind_name(t.kind)),
+        fields: t.raw,
+    });
+    Ok(std::iter::once(segment).chain(tracks).collect())
+}
+
+fn read_file(path: &Path) -> io::Result<MediaDetail> {
+    let (mut r, lay, info, tracks) = headers(path)?;
     let frames = match lay.first_cluster {
         Some(at) => soft(sniff(&mut r, at, lay.seg_end, &tracks))?,
         None => HashMap::new(),
@@ -211,15 +227,6 @@ fn read_file(path: &Path) -> io::Result<MediaDetail> {
         cue.map(|(t, _)| secs(t)),
         last_ticks.map(secs),
     ));
-    d.raw = std::iter::once(RawSection {
-        title: "Segment".into(),
-        fields: info.raw,
-    })
-    .chain(tracks.into_iter().map(|t| RawSection {
-        title: format!("Track {} ({})", t.number, kind_name(t.kind)),
-        fields: t.raw,
-    }))
-    .collect();
     Ok(d)
 }
 
@@ -290,7 +297,7 @@ fn tier(v: &VideoTrack) -> Option<String> {
     let (w, h) = (v.width.unwrap_or(0), v.height.unwrap_or(0));
     let t = if h >= 2160 || w >= 3840 {
         "uhd"
-    } else if h >= 1080 || w >= 1920 {
+    } else if h >= 720 || w >= 1280 {
         "bluray"
     } else if h > 0 {
         "sd"
@@ -395,12 +402,27 @@ fn timeline(declared: Option<f64>, last_cue: Option<f64>, last_frame: Option<f64
     }
 }
 
+const VFW: &str = "V_MS/VFW/FOURCC";
+
+// A VFW track names its codec by the four characters in its BITMAPINFOHEADER.
+fn vfw_codec(private: &[u8]) -> String {
+    match private.get(16..20) {
+        Some(b"WVC1" | b"WMV3") => "VC-1".into(),
+        Some(cc) if cc.iter().all(u8::is_ascii_graphic) => String::from_utf8_lossy(cc).into(),
+        _ => VFW.into(),
+    }
+}
+
 fn video_track(t: &Track, first: Option<&[u8]>) -> VideoTrack {
     let c = t.colour.unwrap_or_default();
     let hevc = t.codec_id.starts_with("V_MPEGH/ISO/HEVC");
     VideoTrack {
         number: t.number,
-        codec: super::probe::codec_name(&t.codec_id),
+        codec: if t.codec_id.starts_with(VFW) {
+            vfw_codec(&t.codec_private)
+        } else {
+            super::probe::codec_name(&t.codec_id)
+        },
         width: t.width.and_then(|w| u32::try_from(w).ok()),
         height: t.height.and_then(|h| u32::try_from(h).ok()),
         fps: t
@@ -492,7 +514,8 @@ fn audio_track(t: &Track, first: Option<&[u8]>) -> AudioTrack {
     AudioTrack {
         number: t.number,
         format,
-        channels: t.channels.and_then(|c| u8::try_from(c).ok()),
+        // Matroska's default: one channel.
+        channels: u8::try_from(t.channels.unwrap_or(1)).ok(),
         sample_rate: t.sample_rate.map(|r| r.round() as u32).filter(|r| *r > 0),
         bit_depth: t.bit_depth.and_then(|b| u8::try_from(b).ok()),
         lossless,
@@ -867,9 +890,10 @@ fn read_body(r: &mut impl Read, size: u64, cap: u64) -> io::Result<Option<Vec<u8
 
 fn goto<R: Read + Seek>(r: &mut BufReader<R>, pos: u64) -> io::Result<()> {
     let here = r.stream_position()?;
-    match i64::try_from(pos.wrapping_sub(here)) {
-        Ok(d) if pos >= here => r.seek_relative(d),
-        _ => r.seek(io::SeekFrom::Start(pos)).map(|_| ()),
+    // Relative both ways: a move inside the buffer, as back to a block's data, keeps it.
+    match i64::try_from(i128::from(pos) - i128::from(here)) {
+        Ok(d) => r.seek_relative(d),
+        Err(_) => r.seek(io::SeekFrom::Start(pos)).map(|_| ()),
     }
 }
 
@@ -915,7 +939,7 @@ fn layout<R: Read + Seek>(r: &mut BufReader<R>) -> io::Result<Layout> {
         match id {
             INFO => lay.info = read_body(r, size, 1 << 20)?,
             TRACKS => lay.tracks = read_body(r, size, 16 << 20)?,
-            CUES => lay.cues = read_body(r, size, 64 << 20)?,
+            CUES => lay.cues = soft(read_body(r, size, 64 << 20))?,
             SEEK_HEAD => {
                 let body = read_body(r, size, 1 << 20)?.unwrap_or_default();
                 for (_, seek) in children(&body).filter(|(i, _)| *i == SEEK) {
@@ -952,10 +976,10 @@ fn layout<R: Read + Seek>(r: &mut BufReader<R>) -> io::Result<Layout> {
             continue;
         }
         let Some(rel) = seeks.get(&id) else { continue };
-        goto(r, seg_start.saturating_add(*rel))?;
-        let (got, size, _) = read_head(r)?;
-        if got == id {
-            *slot = read_body(r, size, cap)?;
+        // Past the end of a cut-off file there is nothing; what stands before it still counts.
+        let found = goto(r, seg_start.saturating_add(*rel)).and_then(|()| read_head(r));
+        if let Some((_, size, _)) = soft(found.map(Some))?.filter(|(got, ..)| *got == id) {
+            *slot = soft(read_body(r, size, cap))?;
         }
     }
     Ok(lay)
@@ -1269,6 +1293,9 @@ impl Default for Track {
     }
 }
 
+// Real headers nest three deep; a crafted file must not use up the stack.
+const NESTING_MAX: u8 = 8;
+
 impl Track {
     // Matroska's default language is English.
     fn language(&self) -> String {
@@ -1300,13 +1327,16 @@ impl Track {
     fn parse(b: &[u8]) -> Self {
         let mut t = Track::default();
         let mut raw = Vec::new();
-        t.walk(b, "", &mut raw);
+        t.walk(b, "", NESTING_MAX, &mut raw);
         t.raw = raw;
         t
     }
 
     // Read one master body, recording every field (nested ones under their parent's name).
-    fn walk(&mut self, b: &[u8], parent: &str, raw: &mut Vec<(String, String)>) {
+    fn walk(&mut self, b: &[u8], parent: &str, depth: u8, raw: &mut Vec<(String, String)>) {
+        let Some(depth) = depth.checked_sub(1) else {
+            return;
+        };
         for (id, body) in children(b) {
             let u = || uint(body);
             let f = || float(body).unwrap_or(0.0);
@@ -1464,7 +1494,7 @@ impl Track {
                         self.compression(body);
                     }
                     let path = join(parent, name);
-                    self.walk(body, &path, raw);
+                    self.walk(body, &path, depth, raw);
                     continue;
                 }
                 0x41E4 => {
@@ -1478,7 +1508,7 @@ impl Track {
                     }
                     self.mappings.push(m);
                     let path = join(parent, "BlockAdditionMapping");
-                    self.walk(body, &path, raw);
+                    self.walk(body, &path, depth, raw);
                     continue;
                 }
                 _ => {
