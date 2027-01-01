@@ -1777,6 +1777,16 @@ fn the_gui_raw_disc_to_iso_scan_requests_raw_copy() {
 #[test]
 fn an_iso_copy_takes_the_cli_copy_verdict() {
     assert!(iso_recovery_result(&clean_result(), "/x.iso", None).is_ok());
+    // Nothing unread, yet not whole: said, without the advice to read again.
+    let undecrypted = fe::MultipassResult {
+        complete: false,
+        ..clean_result()
+    };
+    let msg = iso_recovery_result(&undecrypted, "/x.iso", None).expect("kept");
+    assert!(
+        msg.contains("incomplete") && !msg.contains("--multipass"),
+        "{msg}"
+    );
     let no_data = fe::MultipassResult {
         good_bytes: 0,
         unreadable_bytes: 1_048_576,

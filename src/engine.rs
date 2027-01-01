@@ -2451,34 +2451,32 @@ pub(crate) fn key_summary(
     }
 }
 
-// Map a recovery sweep's terminal flags to the run's result before the ISO
-// is muxed, or None to proceed. Twin of the CLI's pipe::copy_verdict:
-// aborted_for_loss returns Err — Ok here once hid a loss as a completed rip.
+// A recovery that ended the run before its image is muxed or called done, or None to proceed.
+// A loss abort and a drive that stopped answering are errors: Ok here once hid a loss as a
+// completed rip. The image and its mapfile are kept either way.
 fn recovery_terminal_result(
-    halted: bool,
-    aborted_for_loss: bool,
+    result: &fe::MultipassResult,
     want_iso: bool,
     iso_path: &str,
 ) -> Option<Result<String, String>> {
-    if halted {
-        Some(Ok(if want_iso {
-            format!("Cancelled — partial ISO kept: {iso_path}")
-        } else {
-            format!("Cancelled — nothing muxed; partial ISO kept: {iso_path}")
-        }))
-    } else if aborted_for_loss {
-        Some(Err(if want_iso {
-            format!("Recovery aborted — too much unreadable data; partial ISO kept: {iso_path}")
-        } else {
-            format!(
-                "Recovery aborted — too much unreadable data to mux a complete title \
-                 (raise the lost-seconds tolerance to accept it, or re-run recovery). \
-                 Partial ISO kept: {iso_path}"
-            )
-        }))
-    } else {
-        None
+    if result.halted {
+        let muxed = if want_iso { "" } else { "nothing muxed; " };
+        return Some(Ok(format!(
+            "Cancelled — {muxed}partial ISO kept: {iso_path}"
+        )));
     }
+    let why = if result.wedged {
+        "Recovery stopped — the drive no longer answers. Power-cycle it and run again to resume"
+    } else if !result.aborted_for_loss {
+        return None;
+    } else if want_iso {
+        "Recovery aborted — too much unreadable data"
+    } else {
+        "Recovery aborted — too much unreadable data to mux a complete title (raise the \
+         lost-seconds tolerance to accept it, or re-run recovery)"
+    };
+    let note = damage_note(result);
+    Some(Err(format!("{why}. Partial ISO kept: {iso_path}{note}")))
 }
 
 /// Turn a library error code into something a person can act on.
@@ -2677,7 +2675,6 @@ pub fn summarize_image_decrypt(
 
 fn image_decrypt_line(result: &fe::CopyResult, dest: &std::path::Path) -> String {
     let gib = result.bytes_good as f64 / 1_073_741_824.0;
-    let mib = |b: u64| b as f64 / 1_048_576.0;
     if result.halted {
         return format!(
             "Cancelled — partial image kept: {} ({:.2} GiB recovered)",
@@ -2685,35 +2682,32 @@ fn image_decrypt_line(result: &fe::CopyResult, dest: &std::path::Path) -> String
             gib
         );
     }
-    if result.complete {
-        return format!(
-            "Decrypted image written: {} ({:.2} GiB)",
-            dest.display(),
-            gib
-        );
-    }
-    let mut shortfall: Vec<String> = Vec::new();
-    if result.bytes_unreadable > 0 {
-        shortfall.push(format!(
-            "{:.1} MiB unreadable",
-            mib(result.bytes_unreadable)
-        ));
-    }
-    if result.bytes_pending > 0 {
-        shortfall.push(format!("{:.1} MiB not read", mib(result.bytes_pending)));
-    }
-    // `complete` was false with neither byte count set — the flag is the
-    // authority, so say the image is incomplete rather than print a clean
-    // success line we cannot justify.
-    if shortfall.is_empty() {
-        shortfall.push("incomplete".to_string());
-    }
     format!(
-        "Decrypted image written: {} ({:.2} GiB, {})",
+        "Decrypted image written: {} ({gib:.2} GiB{})",
         dest.display(),
-        gib,
-        shortfall.join(", ")
+        shortfall(
+            result.complete,
+            result.bytes_unreadable,
+            result.bytes_pending
+        )
     )
+}
+
+// What an output lacks, as the tail of its summary; empty when it is whole. `complete` is the
+// authority: without a byte count (units that could not be decrypted) it is still incomplete.
+fn shortfall(complete: bool, unreadable: u64, pending: u64) -> String {
+    let mib = |b: u64| b as f64 / 1_048_576.0;
+    let mut lacks = String::new();
+    if unreadable > 0 {
+        lacks += &format!(", {:.1} MiB unreadable", mib(unreadable));
+    }
+    if pending > 0 {
+        lacks += &format!(", {:.1} MiB not read", mib(pending));
+    }
+    if lacks.is_empty() && !complete {
+        lacks += ", incomplete";
+    }
+    lacks
 }
 
 /// Render a finished decrypted-folder extraction (`run_extract_folder`) as
@@ -2744,20 +2738,12 @@ fn extract_line(res: &libfreemkv::ExtractResult, dest: &std::path::Path) -> Stri
             plural(n, "file", "files"),
             dest.display()
         )
-    } else if res.bytes_unreadable > 0 {
-        format!(
-            "Decrypted file tree written to {} — {} {}, {:.1} MiB unreadable",
-            dest.display(),
-            n,
-            plural(n, "file", "files"),
-            res.bytes_unreadable as f64 / 1_048_576.0
-        )
     } else {
         format!(
-            "Decrypted file tree written to {} — {} {}",
+            "Decrypted file tree written to {} — {n} {}{}",
             dest.display(),
-            n,
-            plural(n, "file", "files")
+            plural(n, "file", "files"),
+            shortfall(res.complete, res.bytes_unreadable, 0)
         )
     }
 }
@@ -3600,7 +3586,11 @@ fn fmt_damage_time(secs: f64) -> String {
 
 fn damage_note(result: &fe::MultipassResult) -> String {
     if result.unreadable_bytes == 0 && result.pending_bytes == 0 {
-        return String::new();
+        // Every sector was read, yet units that could not be decrypted leave it short.
+        return match result.complete {
+            true => String::new(),
+            false => "\nThe image is incomplete; see the log.".to_string(),
+        };
     }
     let mut note = format!(
         "\n{}",
@@ -4882,12 +4872,7 @@ fn run_disc_scanning(
             // Recovery verdicts are checked for BOTH output kinds, before the
             // want_iso split — the recovered image is kept in every case, so an
             // abort never throws away the read. See `recovery_terminal_result`.
-            if let Some(terminal) = recovery_terminal_result(
-                result.halted,
-                result.aborted_for_loss,
-                want_iso,
-                &iso_path,
-            ) {
+            if let Some(terminal) = recovery_terminal_result(&result, want_iso, &iso_path) {
                 return terminal;
             }
 

@@ -402,6 +402,17 @@ fn a_lossy_extraction_reports_the_unreadable_span_in_mib() {
     );
 }
 
+// Units that could not be decrypted leave no unreadable byte, only `complete` false.
+#[test]
+fn an_output_short_without_a_byte_count_is_called_incomplete() {
+    let tree = libfreemkv::ExtractResult {
+        complete: false,
+        ..extract_result(false, 3, 0)
+    };
+    let msg = summarize_extract(&tree, std::path::Path::new("/out/Disc"));
+    assert!(msg.ends_with("3 files, incomplete"), "{msg}");
+}
+
 #[test]
 fn a_completed_extraction_reports_written() {
     let res = extract_result(false, 3, 0);
