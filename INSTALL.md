@@ -262,7 +262,7 @@ and USB enclosures are untested there. Please report how your drive does.
 ASSET=freemkv-cli-x86_64-freebsd
 fetch "https://github.com/freemkv/freemkv/releases/latest/download/${ASSET}"
 fetch "https://github.com/freemkv/freemkv/releases/latest/download/${ASSET}.sha256"
-sha256sum -c "${ASSET}.sha256"
+sha256sum -c freemkv-cli-x86_64-freebsd.sha256
 su root -c "install -m 755 ${ASSET} /usr/local/bin/freemkv"
 freemkv --version
 ```
