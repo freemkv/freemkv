@@ -422,18 +422,6 @@ impl QueueFile {
     pub fn count(&self, state: JobState) -> usize {
         self.jobs.iter().filter(|j| j.state == state).count()
     }
-
-    /// The queued or running job for `target`, if any.
-    pub fn active_for(&self, target: &Path) -> Option<&Job> {
-        self.jobs.iter().find(|j| {
-            j.owns_target(target) && matches!(j.state, JobState::Queued | JobState::Running)
-        })
-    }
-
-    /// The latest job for `target` in any state.
-    pub fn latest_for(&self, target: &Path) -> Option<&Job> {
-        self.jobs.iter().rev().find(|j| j.owns_target(target))
-    }
 }
 
 /// Why [`Queue::take_staged`] took no kept file.
