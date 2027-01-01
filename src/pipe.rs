@@ -12,7 +12,7 @@ use crate::output::{
     Level::{Always, Normal},
     Output,
 };
-use crate::strings;
+use crate::strings::{self, fmt_damage_time};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -2443,20 +2443,6 @@ fn fmt_eta(secs: f64) -> String {
     }
 }
 
-fn fmt_damage_time(secs: f64) -> String {
-    if secs >= 3600.0 {
-        format!("{:.1}h", secs / 3600.0)
-    } else if secs >= 60.0 {
-        format!("{:.0}m", secs / 60.0)
-    } else if secs >= 1.0 {
-        format!("{:.0}s", secs)
-    } else if secs >= 0.01 {
-        format!("{:.2}s", secs)
-    } else {
-        format!("{:.0}ms", secs * 1000.0)
-    }
-}
-
 fn fmt_disc_damage(p: &libfreemkv::progress::PassProgress) -> String {
     let bytes_disc = p.bytes_total_disc;
     if bytes_disc == 0 {
@@ -2629,72 +2615,14 @@ fn print_stream_info(out: &Output, meta: &libfreemkv::DiscTitle) {
         Normal,
         &format!("  {}: {}", strings::get("disc.streams"), meta.streams.len()),
     );
-    let (mut audio_index, mut subtitle_index) = (0, 0);
-    for s in &meta.streams {
-        match s {
-            libfreemkv::Stream::Video(v) => {
-                let label = if v.label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", sanitize(&v.label))
-                };
-                out.raw(
-                    Normal,
-                    &format!("    {} {}{}", v.codec, v.resolution, label),
-                );
-            }
-            libfreemkv::Stream::Audio(a) => {
-                audio_index += 1;
-                let mut tags: Vec<String> = Vec::new();
-                if let Some(key) = audio_purpose_key(a.purpose) {
-                    tags.push(strings::get(key));
-                }
-                if a.secondary {
-                    tags.push(strings::get("stream.secondary"));
-                }
-                if !a.label.is_empty() {
-                    tags.push(sanitize(&a.label));
-                }
-                let label = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", tags.join(", "))
-                };
-                out.raw(
-                    Normal,
-                    &format!(
-                        "    {audio_index}. {} {} {}{}",
-                        a.codec,
-                        a.channels,
-                        sanitize(&a.language),
-                        label
-                    ),
-                );
-            }
-            libfreemkv::Stream::Subtitle(s) => {
-                subtitle_index += 1;
-                out.raw(
-                    Normal,
-                    &format!(
-                        "    {subtitle_index}. {} {}",
-                        s.codec,
-                        sanitize(&s.language)
-                    ),
-                );
-            }
-        }
+    for line in strings::stream_info_lines(&meta.streams, "    ") {
+        out.raw(Normal, &line);
     }
     if meta.duration_secs > 0.0 {
-        let d = meta.duration_secs;
+        let duration = strings::fmt_dur(meta.duration_secs);
         out.raw(
             Normal,
-            &format!(
-                "  {}: {}:{:02}:{:02}",
-                strings::get("disc.duration"),
-                d as u64 / 3600,
-                (d as u64 % 3600) / 60,
-                d as u64 % 60
-            ),
+            &format!("  {}: {duration}", strings::get("disc.duration")),
         );
     }
 }
@@ -2828,17 +2756,6 @@ fn sanitize_name(name: &str) -> String {
         .trim()
         .replace(' ', "_");
     if s.is_empty() { "disc".to_string() } else { s }
-}
-
-/// Map `LabelPurpose` to its locale string key. `Normal` → no tag.
-fn audio_purpose_key(p: libfreemkv::LabelPurpose) -> Option<&'static str> {
-    match p {
-        libfreemkv::LabelPurpose::Commentary => Some("stream.purpose.commentary"),
-        libfreemkv::LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
-        libfreemkv::LabelPurpose::Score => Some("stream.purpose.score"),
-        libfreemkv::LabelPurpose::Ime => Some("stream.purpose.ime"),
-        libfreemkv::LabelPurpose::Normal => None,
-    }
 }
 
 #[cfg(test)]

@@ -63,7 +63,8 @@ fn an_unopenable_log_file_is_none_instead_of_a_panic() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-use super::{SUBCOMMANDS, collect_urls, stream_info_lines, update_keys_args};
+use super::{SUBCOMMANDS, collect_urls, update_keys_args};
+use crate::strings::stream_info_lines;
 
 // A missing source reads as the OS reports it, not as E5000 and its destination advice.
 #[test]
@@ -125,7 +126,7 @@ fn mp2_extension_pair() -> Vec<libfreemkv::Stream> {
 #[test]
 fn info_lists_an_mp2_extension_track_with_its_label() {
     crate::strings::set_locale("en");
-    let lines = stream_info_lines(&mp2_extension_pair());
+    let lines = stream_info_lines(&mp2_extension_pair(), "  ");
     assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(!lines[0].contains(libfreemkv::disc::MP2_EXTENSION_LABEL));
     assert!(
@@ -182,7 +183,7 @@ fn stream_info_lines_render_purpose_secondary_and_label_tags() {
             purpose,
             label: Default::default(),
         });
-        let line = stream_info_lines(&[a]).join("\n");
+        let line = stream_info_lines(&[a], "  ").join("\n");
         assert!(line.contains(needle), "{purpose:?} → {line:?}");
     }
 
@@ -198,7 +199,7 @@ fn stream_info_lines_render_purpose_secondary_and_label_tags() {
         purpose: LabelPurpose::Commentary,
         label: "Atmos".into(),
     });
-    let line = stream_info_lines(&[tagged]).join("\n");
+    let line = stream_info_lines(&[tagged], "  ").join("\n");
     assert!(
         line.contains("Commentary") && line.contains("Secondary") && line.contains("Atmos"),
         "all three tags present: {line:?}"
@@ -226,7 +227,7 @@ fn stream_info_lines_render_purpose_secondary_and_label_tags() {
         qualifier: LabelQualifier::None,
         codec_data: None,
     });
-    let lines = stream_info_lines(&[video, sub]);
+    let lines = stream_info_lines(&[video, sub], "  ");
     let joined = lines.join("\n");
     assert!(
         joined.contains("Feature"),
@@ -284,7 +285,7 @@ fn stream_info_lines_strip_terminal_escapes_from_every_disc_controlled_field() {
         codec_data: None,
     });
 
-    let lines = stream_info_lines(&[video, audio, subtitle]);
+    let lines = stream_info_lines(&[video, audio, subtitle], "  ");
     let joined = lines.join("\n");
     assert!(
         !joined.contains('\x1b') && !joined.contains('\x07'),

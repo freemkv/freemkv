@@ -113,6 +113,83 @@ pub fn is_unsafe_display_char(c: char) -> bool {
             | '\u{FEFF}')
 }
 
+/// The catalog key of an audio track's purpose; `None` for a normal track, which shows no tag.
+pub fn purpose_key(p: libfreemkv::LabelPurpose) -> Option<&'static str> {
+    use libfreemkv::LabelPurpose as P;
+    match p {
+        P::Commentary => Some("stream.purpose.commentary"),
+        P::Descriptive => Some("stream.purpose.descriptive"),
+        P::Score => Some("stream.purpose.score"),
+        P::Ime => Some("stream.purpose.ime"),
+        P::Normal => None,
+    }
+}
+
+/// What sets an audio track apart: its purpose, "secondary" and the library's label (codec or
+/// variant, no English in it).
+pub fn audio_tags(a: &libfreemkv::AudioStream) -> Vec<String> {
+    let purpose = purpose_key(a.purpose).map(get);
+    let secondary = a.secondary.then(|| get("stream.secondary"));
+    let label = (!a.label.is_empty()).then(|| sanitize_display(&a.label));
+    [purpose, secondary, label].into_iter().flatten().collect()
+}
+
+/// One line per stream: `info` of a stream file, and the note before a mux. Labels and
+/// languages come from the disc, so each is sanitized.
+pub fn stream_info_lines(streams: &[libfreemkv::Stream], indent: &str) -> Vec<String> {
+    use libfreemkv::Stream;
+    let tagged = |tags: Vec<String>| match tags.is_empty() {
+        true => String::new(),
+        false => format!(" — {}", tags.join(", ")),
+    };
+    let (mut audio, mut subtitle) = (0, 0);
+    let line = |s: &Stream| match s {
+        Stream::Video(v) => {
+            let label = (!v.label.is_empty()).then(|| sanitize_display(&v.label));
+            let label = tagged(label.into_iter().collect());
+            format!("{indent}{} {}{label}", v.codec, v.resolution)
+        }
+        Stream::Audio(a) => {
+            audio += 1;
+            let (language, tags) = (sanitize_display(&a.language), tagged(audio_tags(a)));
+            format!(
+                "{indent}{audio}. {} {} {language}{tags}",
+                a.codec, a.channels
+            )
+        }
+        Stream::Subtitle(s) => {
+            subtitle += 1;
+            format!(
+                "{indent}{subtitle}. {} {}",
+                s.codec,
+                sanitize_display(&s.language)
+            )
+        }
+    };
+    streams.iter().map(line).collect()
+}
+
+/// A running time as `H:MM:SS`.
+pub fn fmt_dur(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+}
+
+/// How much playing time a loss amounts to.
+pub fn fmt_damage_time(secs: f64) -> String {
+    if secs >= 3600.0 {
+        format!("{:.1}h", secs / 3600.0)
+    } else if secs >= 60.0 {
+        format!("{:.0}m", secs / 60.0)
+    } else if secs >= 1.0 {
+        format!("{:.0}s", secs)
+    } else if secs >= 0.01 {
+        format!("{:.2}s", secs)
+    } else {
+        format!("{:.0}ms", secs * 1000.0)
+    }
+}
+
 /// Whether a typed presentation language is usable: blank (no preference) or a language tag
 /// title selection understands. `all` and `none` are audio/subtitle words; as ISO 639-3 `all`
 /// is "Allar", so both are refused here.

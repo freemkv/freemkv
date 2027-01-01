@@ -2,7 +2,7 @@
 //! rips comes through here — no engine types leak into the AppKit shell.
 
 use crate::disc_copy_verdict::undecrypted_note;
-use crate::strings::plural;
+use crate::strings::{fmt_damage_time, fmt_dur, plural};
 use freemkv_engine as fe;
 use freemkv_engine::metadata::tmdb::{Episode as TmdbEpisode, Problem as TmdbProblem, TmdbResult};
 use libfreemkv::whole_disc::DecryptedNames;
@@ -318,11 +318,6 @@ fn lookup_begins(
     )
 }
 
-fn fmt_dur(secs: f64) -> String {
-    let s = secs.max(0.0) as u64;
-    format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
-}
-
 /// Whether the disc requires bus encryption, by its own certificate: "Unknown" when none could
 /// be read. Shared by the CLI, every GUI and the server.
 pub fn bus_encryption_word(aacs: &libfreemkv::AacsState) -> &'static str {
@@ -419,15 +414,7 @@ fn title_notes(t: &libfreemkv::DiscTitle, show_playlist: bool, episode: bool) ->
 
 /// An audio track's purpose in the active locale.
 fn purpose_label(p: libfreemkv::LabelPurpose) -> Option<String> {
-    use libfreemkv::LabelPurpose as P;
-    let key = match p {
-        P::Commentary => "stream.purpose.commentary",
-        P::Descriptive => "stream.purpose.descriptive",
-        P::Score => "stream.purpose.score",
-        P::Ime => "stream.purpose.ime",
-        P::Normal => return None,
-    };
-    Some(crate::strings::get(key))
+    crate::strings::purpose_key(p).map(crate::strings::get)
 }
 
 // Join the parts that say something; a cell with nothing to say stays empty.
@@ -3588,23 +3575,6 @@ fn mux_selected_titles(
     });
 
     tally.summary(outcome, indices.len(), &req.dest_dir)
-}
-
-// Human time for a lost-playback duration, e.g. "4m" or "12.4s". A tiny
-// local copy of the CLI's pipe::fmt_damage_time — pipe.rs is CLI-only and
-// not part of this crate's lib target, so it can't be reused directly.
-fn fmt_damage_time(secs: f64) -> String {
-    if secs >= 3600.0 {
-        format!("{:.1}h", secs / 3600.0)
-    } else if secs >= 60.0 {
-        format!("{:.0}m", secs / 60.0)
-    } else if secs >= 1.0 {
-        format!("{:.0}s", secs)
-    } else if secs >= 0.01 {
-        format!("{:.2}s", secs)
-    } else {
-        format!("{:.0}ms", secs * 1000.0)
-    }
 }
 
 fn damage_note(result: &fe::MultipassResult) -> String {

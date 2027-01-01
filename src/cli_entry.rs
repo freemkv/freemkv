@@ -506,67 +506,6 @@ fn collect_urls(args: &[String]) -> Vec<String> {
     urls
 }
 
-// Format the per-stream summary lines for `info mkv://` / `info m2ts://`.
-// v.label/a.label/a.language/s.language are disc-derived strings, so each is sanitized before
-// printing.
-fn stream_info_lines(streams: &[libfreemkv::Stream]) -> Vec<String> {
-    let mut lines = Vec::with_capacity(streams.len());
-    let (mut audio_index, mut subtitle_index) = (0, 0);
-    for s in streams {
-        match s {
-            libfreemkv::Stream::Video(v) => {
-                let label = if v.label.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", crate::disc_info::sanitize(&v.label))
-                };
-                lines.push(format!("  {} {}{}", v.codec, v.resolution, label));
-            }
-            libfreemkv::Stream::Audio(a) => {
-                audio_index += 1;
-                let mut tags: Vec<String> = Vec::new();
-                let purpose_key = match a.purpose {
-                    libfreemkv::LabelPurpose::Commentary => Some("stream.purpose.commentary"),
-                    libfreemkv::LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
-                    libfreemkv::LabelPurpose::Score => Some("stream.purpose.score"),
-                    libfreemkv::LabelPurpose::Ime => Some("stream.purpose.ime"),
-                    libfreemkv::LabelPurpose::Normal => None,
-                };
-                if let Some(k) = purpose_key {
-                    tags.push(crate::strings::get(k));
-                }
-                if a.secondary {
-                    tags.push(crate::strings::get("stream.secondary"));
-                }
-                if !a.label.is_empty() {
-                    tags.push(crate::disc_info::sanitize(&a.label));
-                }
-                let label = if tags.is_empty() {
-                    String::new()
-                } else {
-                    format!(" — {}", tags.join(", "))
-                };
-                lines.push(format!(
-                    "  {audio_index}. {} {} {}{}",
-                    a.codec,
-                    a.channels,
-                    crate::disc_info::sanitize(&a.language),
-                    label
-                ));
-            }
-            libfreemkv::Stream::Subtitle(s) => {
-                subtitle_index += 1;
-                lines.push(format!(
-                    "  {subtitle_index}. {} {}",
-                    s.codec,
-                    crate::disc_info::sanitize(&s.language)
-                ));
-            }
-        }
-    }
-    lines
-}
-
 /// Whether `info` reads `url` as a stream container and lists its streams (G10): every
 /// stream container, mp4:// and mpg:// included.
 fn info_lists_streams(url: &libfreemkv::StreamUrl) -> bool {
@@ -606,10 +545,13 @@ fn info_cmd(args: &[String]) {
             // A folder needs scan_dir (which additionally decides the
             // encryption verdict from CONTENT rather than from whether an
             // AACS/ directory survived the copy); an image needs scan_iso.
-            let scan = if matches!(parsed, libfreemkv::StreamUrl::Dir { .. }) {
-                libfreemkv::scan_dir
-            } else {
-                libfreemkv::scan_iso
+            let scan = || {
+                let scan = match parsed {
+                    libfreemkv::StreamUrl::Dir { .. } => libfreemkv::scan_dir,
+                    _ => libfreemkv::scan_iso,
+                };
+                scan(path, libfreemkv::ScanOptions::default())
+                    .unwrap_or_else(|e| fatal("error.op_info", &info_failure_cause(&e)))
             };
 
             if share {
@@ -621,17 +563,8 @@ fn info_cmd(args: &[String]) {
                         crate::disc_info::reject_unknown_option(&opt)
                     }
                 };
-                let (disc, mut reader) = match scan(
-                    std::path::Path::new(path),
-                    libfreemkv::ScanOptions::default(),
-                ) {
-                    Ok(pair) => pair,
-                    Err(e) => fatal("error.op_info", &info_failure_cause(&e)),
-                };
-                let label = std::path::Path::new(path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("disc");
+                let (disc, mut reader) = scan();
+                let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("disc");
                 crate::disc_capture::run(&disc, reader.as_mut(), label, flags.quiet);
                 return;
             }
@@ -639,23 +572,10 @@ fn info_cmd(args: &[String]) {
             // Listing titles needs NO AACS key — scan keylessly and reuse disc_info's
             // full title list; the key-gated `input()` would hit E7022 on an encrypted
             // disc. Flags use the SAME parser as `disc://`, so an unknown one exits 1.
-            let flags = match crate::disc_info::parse_info_flags(&args[1..]) {
-                crate::disc_info::InfoParse::Ok(f) => f,
-                crate::disc_info::InfoParse::Help => {
-                    println!("{}", crate::strings::get("disc.usage"));
-                    return;
-                }
-                crate::disc_info::InfoParse::Unknown(opt) => {
-                    crate::disc_info::reject_unknown_option(&opt)
-                }
+            let Some(flags) = crate::disc_info::info_flags(&args[1..]) else {
+                return;
             };
-            let (disc, _reader) = match scan(
-                std::path::Path::new(path),
-                libfreemkv::ScanOptions::default(),
-            ) {
-                Ok(pair) => pair,
-                Err(e) => fatal("error.op_info", &info_failure_cause(&e)),
-            };
+            let (disc, _reader) = scan();
             if !flags.quiet {
                 println!("freemkv {}", env!("CARGO_PKG_VERSION"));
                 println!();
@@ -664,15 +584,8 @@ fn info_cmd(args: &[String]) {
         }
         u if info_lists_streams(u) => {
             // Same parser as the iso/dir/disc arms: the key flags count, an unknown flag exits 1.
-            let flags = match crate::disc_info::parse_info_flags(&args[1..]) {
-                crate::disc_info::InfoParse::Ok(f) => f,
-                crate::disc_info::InfoParse::Help => {
-                    println!("{}", crate::strings::get("disc.usage"));
-                    return;
-                }
-                crate::disc_info::InfoParse::Unknown(opt) => {
-                    crate::disc_info::reject_unknown_option(&opt)
-                }
+            let Some(flags) = crate::disc_info::info_flags(&args[1..]) else {
+                return;
             };
             let Ok(keys) = crate::pipe::info_clip_keys(url, &flags.keys) else {
                 exit(1);
@@ -688,13 +601,10 @@ fn info_cmd(args: &[String]) {
                         parsed.path_str()
                     );
                     if meta.duration_secs > 0.0 {
-                        let d = meta.duration_secs;
                         println!(
-                            "{}: {}:{:02}:{:02}",
+                            "{}: {}",
                             crate::strings::get("disc.duration"),
-                            d as u64 / 3600,
-                            (d as u64 % 3600) / 60,
-                            d as u64 % 60
+                            crate::strings::fmt_dur(meta.duration_secs)
                         );
                     }
                     println!(
@@ -702,7 +612,7 @@ fn info_cmd(args: &[String]) {
                         crate::strings::get("disc.streams"),
                         meta.streams.len()
                     );
-                    for line in stream_info_lines(&meta.streams) {
+                    for line in crate::strings::stream_info_lines(&meta.streams, "  ") {
                         println!("{line}");
                     }
                 }
