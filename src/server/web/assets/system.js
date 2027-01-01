@@ -106,6 +106,11 @@ export default {
       <section class="card" style="margin-top:1.25rem"><div class="toolbar"><b>Staging</b><button class="btn btn-ghost btn-sm" id="clear-staging">Clear staging</button></div><p class="small muted" id="staged-kept" style="margin:.6rem 0 0"></p><p class="small muted" style="margin:.4rem 0 0">${esc(CLEAR_STAGING_NOTE)}</p></section>`;
     let sys = null;
     let restarting = false;
+    const paintDebug = (on) => {
+      const dbg = $('#debug', view);
+      dbg.checked = !!on;
+      dbg.nextElementSibling.textContent = on ? 'On' : 'Off';
+    };
     const paint = () => {
       const d = sys;
       if (!d || ctx.stale()) return;
@@ -116,8 +121,7 @@ export default {
         + '<dt>Debug logging</dt><dd>' + (d.debug_enabled ? 'on' : 'off') + '</dd>');
       put($('#mounts', view), (d.mounts || []).map(storageFolderRow).join('') || '<tr><td colspan="6" class="muted">Checking the folders…</td></tr>');
       put($('#staged-kept', view), stagedLine(d.staged_kept));
-      const dbg = $('#debug', view);
-      if (document.activeElement !== dbg) { dbg.checked = !!d.debug_enabled; dbg.nextElementSibling.textContent = d.debug_enabled ? 'On' : 'Off'; }
+      if (document.activeElement !== $('#debug', view)) paintDebug(d.debug_enabled);
       put($('#logdir', view), 'Logs live in <span class="mono">' + esc(d.log_dir) + '</span>. The download bundles every one of them.');
     };
     const load = () => restarting ? Promise.resolve() : api('GET', '/api/system').then(d => { sys = d; paint(); }).catch(e => ctx.stale() || restarting || put($('#lede', view), '<span style="color:var(--bad)">Could not load: ' + esc(e.message) + '</span>'));
@@ -127,7 +131,11 @@ export default {
     $('#debug', view).addEventListener('change', async (e) => {
       const on = e.target.checked;
       const r = await act(null, () => api('POST', '/api/debug', { enabled: on }), 'Debug logging');
-      if (r) { toast(r.enabled ? 'Debug logging on' : 'Debug logging off', 'info'); load(); } else e.target.checked = !on;
+      if (!ctx.stale()) paintDebug(r ? r.enabled : !on);
+      if (!r) return;
+      if (r.filter_swapped === false) toast('The log keeps its level: AUTORIP_LOG_LEVEL sets it.', 'warn');
+      else toast(r.enabled ? 'Debug logging on' : 'Debug logging off', 'info');
+      load();
     });
     $('#syslog', view).addEventListener('click', () => openDeviceTerminal('system', false));
     $('#bundle', view).addEventListener('click', () => toast('Preparing the log bundle…', 'info'));

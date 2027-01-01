@@ -23,6 +23,10 @@
 - **A settings.json that is damaged or cannot be read is no longer lost.** The server started with the default settings and the next save replaced the file. A damaged file is now kept as `settings.json.unreadable`; one that cannot be read at all is left alone, and saving is refused until it can. The Settings page and the log say so. A file saved by Notepad with a byte order mark is read. (server only: the app has its own settings file)
 - **Search TMDB says why it found nothing** when TMDB was not reached, was busy or rejected the API key. It said "No matches". (server only: its dashboard; the app already did)
 - Keeping the name of a held rip while changing it from movie to TV, or back, no longer gives it the number of another title. (server only: its review list)
+- **Rip asks before it deletes a finished rip** of the same disc that is not in the library yet: one held for review, or waiting for its mux or its move. One click was enough. (server only: its dashboard)
+- **Library and Remux say when the server does not answer,** and that what they show is the last known state. (server only: its web pages)
+- **The open log of a remux** shows its last lines without reopening it, and no longer jumps to the end while you read back. An open drive or system log shows the lines written after a restart of the server. (server only: its web pages)
+- A Retry that is not available stays greyed out, the Debug logging switch shows its new state at once and says when `AUTORIP_LOG_LEVEL` sets the level, and a tab in the background no longer makes the server list the staging folder every five seconds. (server only: its web pages)
 
 ## [1.8.15] — 2026-12-30
 
