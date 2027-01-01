@@ -24,6 +24,8 @@
 - **Return in the "a rip is running" question keeps ripping.** It stopped the rip and quit. (app only: the macOS interface)
 - The output format and the saved output folder in the main window follow a change in Settings; Settings stays open when the language is changed during a rip; a rip's progress and a finished scan show behind an open dialog; "Show in Finder" no longer freezes the window on a slow network share; a list of five or more drives opens at its top; an unticked episode loses its file name at once. (app only: the macOS interface)
 - **Opening a disc after Close during the scan at startup** waits until the drive is free, as after any other Close, and gives up on a drive that never answers. Two scans could read one drive at once. (app only: the CLI and the server do not scan at startup)
+- **A disc found at startup that does not open** says why in the log. The app went back to its start screen without a word. (app only: the CLI and the server do not scan at startup)
+- **A disc image is scanned once when it is opened,** not twice, and a closed source no longer keeps its scan and keys in memory. (app only: the CLI and the server do not show a disc before the rip)
 
 ## [1.8.15] — 2026-12-30
 

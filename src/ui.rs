@@ -4203,18 +4203,11 @@ impl App {
             .name("open-source".into())
             .spawn(move || {
                 let scanned = scan(&path, &keys, &worker.token, &open_ticks(&settings));
-                // The preflight reuses Open's key set: no second key request (KU §2.5). It
-                // checks the titles the tree will tick.
-                let seed = scanned.as_ref().ok().and_then(|sc| sc.keys.as_ref());
-                let ticked = scanned
-                    .as_ref()
-                    .map(|sc| open_preflight_titles(sc, &settings))
-                    .unwrap_or_default();
-                let preflight = (scanned.is_ok()
-                    && !is_container(&path)
-                    && !crate::engine::is_disc_source(&path))
-                .then(|| {
-                    let verdict = crate::engine::preflight_with_keys(&path, "/tmp", &ticked, seed);
+                let image = !is_container(&path) && !crate::engine::is_disc_source(&path);
+                // The preflight checks the titles the tree will tick.
+                let preflight = scanned.as_ref().ok().filter(|_| image).map(|sc| {
+                    let ticked = open_preflight_titles(sc, &settings);
+                    let verdict = crate::engine::preflight_opened(sc, &path, &ticked);
                     (ticked, verdict)
                 });
                 let _ = tx.send(OpenedSource {
@@ -4272,6 +4265,11 @@ impl App {
         self.details = DiscDetails::default();
         self.tmdb.forget_source();
         self.source.clear();
+        self.pick_scan = None;
+        self.title_ids.clear();
+        self.title_sizes.clear();
+        self.video_codecs.clear();
+        self.capacity_bytes = 0;
         self.disc_present = None;
         self.disc_label.clear();
         // The key set lives in memory for this source only (KU §2.1 invariant 5).
@@ -4944,12 +4942,9 @@ impl App {
                     match preflight {
                         Some((titles, v)) if titles == ticked => self.say_preflight(v),
                         Some(_) => return self.recheck_preflight(path, ticked, sc.keys),
-                        None => self.say_preflight(crate::engine::preflight_with_keys(
-                            path,
-                            "/tmp",
-                            &ticked,
-                            sc.keys.as_ref(),
-                        )),
+                        None => {
+                            self.say_preflight(crate::engine::preflight_opened(&sc, path, &ticked))
+                        }
                     }
                 }
             }
@@ -5406,7 +5401,11 @@ impl App {
         if !self.source.is_empty() || self.run.is_some() {
             return Vec::new();
         }
-        self.apply_scan(&p.path.clone(), scanned, true)
+        // An empty tray is no news, but a disc the drive list showed and that did not open is.
+        let shown = (self.home_drives.iter())
+            .any(|d| d.present == Some(true) && p.path == format!("disc://{}", d.device));
+        let quiet = !shown || scanned.as_ref().is_err_and(String::is_empty);
+        self.apply_scan(&p.path, scanned, quiet)
     }
 
     /// Poll a running job. Called on the shell's timer; returns the effects to

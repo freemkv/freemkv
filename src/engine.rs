@@ -1788,6 +1788,18 @@ pub fn preflight_with_keys(
     Ok(preflight_disc(&disc, path, dest, titles, seed))
 }
 
+/// The open preflight of `titles`: on the scan Open kept, else on a new one of `path`.
+pub fn preflight_opened(sc: &Scanned, path: &str, titles: &[usize]) -> Result<Vec<String>, String> {
+    let kept = (sc.scan.as_ref()).map(|k| k.0.lock().unwrap_or_else(|e| e.into_inner()));
+    match kept.as_deref() {
+        Some(Some(scan)) => {
+            let disc = scan.disc();
+            Ok(preflight_disc(disc, path, "/tmp", titles, sc.keys.as_ref()))
+        }
+        _ => preflight_with_keys(path, "/tmp", titles, sc.keys.as_ref()),
+    }
+}
+
 // `preflight_with_keys` over a disc already scanned from `path`.
 fn preflight_disc(
     disc: &libfreemkv::Disc,

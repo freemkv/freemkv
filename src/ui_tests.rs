@@ -1355,6 +1355,33 @@ fn a_failed_launch_probe_proves_the_tray_is_empty() {
     assert_eq!(app.view().disc_present, Some(false));
 }
 
+// The ready screen showed its disc, so silence and "No disc" would both be wrong.
+#[test]
+fn a_listed_disc_that_does_not_open_at_startup_says_why() {
+    let mut app = App::new();
+    app.home_drives = vec![HomeDrive {
+        device: "/dev/sr0".into(),
+        display: "Drive E".into(),
+        legacy_label: "Drive E".into(),
+        present: Some(true),
+    }];
+    let p = ProbeState::new("disc:///dev/sr0", PROBE_GRACE);
+    finish_probe(&p, Err("E6000 unreadable".into()));
+    app.probe = Some(Arc::new(p));
+    app.tick();
+    assert!(logged(&app, "E6000 unreadable"), "{:?}", app.log);
+    assert_eq!(app.view().disc_present, Some(true));
+}
+
+#[test]
+fn a_closed_source_leaves_nothing_of_its_scan() {
+    let mut app = App::new();
+    app.apply_scan("iso:///nonexistent.iso", Ok(probe_scan()), false);
+    assert!(app.pick_scan.is_some());
+    app.dispatch(Cmd::Close);
+    assert!(app.pick_scan.is_none() && app.title_sizes.is_empty() && app.title_ids.is_empty());
+}
+
 // ── An explicit open while the launch probe holds the drive ─────────────
 
 fn probe_state(result: Option<Result<Scanned, String>>, done: bool) -> ProbeState {
