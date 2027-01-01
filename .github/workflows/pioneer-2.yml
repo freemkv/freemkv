@@ -1,0 +1,32 @@
+name: pioneer-2
+# Temporary: a macOS CLI with pioneer-optical 2.0.0, to try it on a real Pioneer drive.
+on:
+  push:
+    branches: ['test/pioneer-2']
+permissions:
+  contents: read
+jobs:
+  cli:
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: bash .github/scripts/exact-toolchain.sh install Cargo.toml
+      - run: |
+          set -euo pipefail
+          OR_DEV=1 bash .github/scripts/clone-siblings.sh siblings "$GITHUB_REF_NAME"
+          mkdir -p .cargo
+          {
+            echo '[patch.crates-io]'
+            for repo in libfreemkv freemkv-engine freemkv-keysources freemkv-i18n freemkv-unlock; do
+              echo "$repo = { path = \"siblings/$repo\" }"
+            done
+            echo '[patch."https://github.com/freemkv/freemkv-unlock"]'
+            echo 'freemkv-unlock = { path = "siblings/freemkv-unlock" }'
+          } > .cargo/config.toml
+          cargo build --release --bin freemkv
+          grep -A1 'name = "pioneer-optical"' Cargo.lock | tee /dev/stderr | grep -q 'version = "2.0.0"'
+          ./target/release/freemkv --version
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: freemkv-pioneer-2, path: target/release/freemkv, if-no-files-found: error }
