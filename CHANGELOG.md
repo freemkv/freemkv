@@ -31,6 +31,8 @@
 - With `stdio://`, a message about a wrong option goes to stderr, not into the stream. (CLI only: the app and the server have no such output)
 - **A copy with parts that no key could decrypt says at its end that they are blank,** and that only a fresh copy can change that. The folder summary counts them with the unreadable data. (CLI, app only: the server has its own messages)
 - A rip stopped for too much unreadable data says how much was lost. (app only: the CLI and the server have their own summaries)
+- **`freemkv --help | head -1` and a file name that is not valid UTF-8 no longer end in a crash message:** the first just stops, the second is a normal error. (CLI only: the app and the server take no such arguments)
+- **`update-keys` refuses an argument it does not know.** A mistyped `--keydb` was ignored, and the download replaced the default keydb. (CLI only: the app and the server have their own key settings)
 
 ## [1.8.15] — 2026-12-30
 
