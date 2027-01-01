@@ -63,30 +63,24 @@ FROM build-${TARGETARCH} AS builder
 # Harvest stage — pull mount.nfs4 + its deps + busybox-static + applet
 # symlinks from an alpine image so the FROM scratch final has a working
 # shell for operator triage and a working in-container NFS mount.
-# Maintenance: verify via `ldd /sbin/mount.nfs4` after any alpine bump.
 FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS harvest
+# Every library mount.nfs4 links, wherever this Alpine keeps it: 3.24 moved some from /lib to /usr/lib.
 RUN apk add --no-cache nfs-utils busybox-static \
- && mkdir -p /out/sbin /out/lib /out/usr/lib /out/bin /out/etc \
+ && mkdir -p /out/sbin /out/lib /out/usr/lib /out/bin /out/etc /out/usr/local/bin \
  && cp /sbin/mount.nfs4              /out/sbin/ \
  && cp /sbin/mount.nfs               /out/sbin/ \
  && cp /lib/ld-musl-*.so.1           /out/lib/ \
- && cp /lib/libmount.so.1            /out/lib/ \
- && cp /lib/libblkid.so.1            /out/lib/ \
- && cp /lib/libcom_err.so.2          /out/lib/ \
- && cp /usr/lib/libtirpc.so.3        /out/usr/lib/ \
- && cp /usr/lib/libkeyutils.so.1     /out/usr/lib/ \
- && cp /usr/lib/libgssapi_krb5.so.2  /out/usr/lib/ \
- && cp /usr/lib/libkrb5.so.3         /out/usr/lib/ \
- && cp /usr/lib/libk5crypto.so.3     /out/usr/lib/ \
- && cp /usr/lib/libkrb5support.so.0  /out/usr/lib/ \
- && cp /usr/lib/libeconf.so.0        /out/usr/lib/ \
- && cp /bin/busybox.static           /out/bin/busybox \
+ && ldd /sbin/mount.nfs4 | awk '/=>/ {print $3}' | while read -r lib; do \
+        mkdir -p "/out$(dirname "$lib")" && cp -L "$lib" "/out$lib" || exit 1; \
+    done \
+ && ls /out/usr/lib/libtirpc.so.3 \
+ && cp "$(command -v busybox.static)" /out/bin/busybox \
  && for app in sh mount umount mountpoint ls cat env wget mkdir chown ln rm id ps grep less head tail; do \
         ln -sf /bin/busybox /out/bin/$app; \
     done \
- && mkdir -p /out/usr/local/bin && ln -s freemkv /out/usr/local/bin/autorip \
- && cp -r /etc/services              /out/etc/services 2>/dev/null || true \
- && cp -r /etc/nsswitch.conf         /out/etc/nsswitch.conf 2>/dev/null || true
+ && ln -s freemkv /out/usr/local/bin/autorip \
+ && { cp /etc/services /out/etc/services || true; } \
+ && { cp /etc/nsswitch.conf /out/etc/nsswitch.conf || true; }
 # ffmpeg for the Library's deep audit (off by default), with every library it links.
 RUN apk add --no-cache ffmpeg \
  && cp /usr/bin/ffmpeg /out/usr/local/bin/ffmpeg \

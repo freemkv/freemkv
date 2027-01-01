@@ -56,7 +56,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.tag }}
@@ -490,6 +490,9 @@ jobs:
             done
             echo "::error::no clang.exe found for the ARM64 build"; exit 1
           fi
+      - name: Docker for cross
+        if: matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'armv7-unknown-linux-musleabihf'
+        run: bash .github/scripts/docker-here.sh
       - name: Exact toolchain (rust-version)
         shell: bash
         run: bash .github/scripts/exact-toolchain.sh install Cargo.toml "${{ matrix.target }}"
@@ -498,7 +501,7 @@ jobs:
           key: ${{ matrix.target }}
       - name: Install musl tools
         if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        run: bash .github/scripts/install-linux-deps.sh build-essential musl-tools
       # arm64 and armv7 musl go through `cross`: mimalloc-sys and ring compile C,
       # which a plain x86 `cargo build --target` cannot link.
       # Pinned + hash-checked like linuxdeploy in appimage.yml; the build images by digest.
@@ -509,11 +512,11 @@ jobs:
           curl -fsSL --connect-timeout 20 --max-time 180 --retry 3 --retry-all-errors -o cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
           echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
           tar xzf cross.tar.gz cross
-          sudo mv cross /usr/local/bin/
+          # QEMU user emulation, so the cross-built binary can be run below.
+          bash .github/scripts/install-linux-deps.sh build-essential qemu-user
+          mkdir -p "$RUNNER_TEMP/cross" && mv cross "$RUNNER_TEMP/cross/" && echo "$RUNNER_TEMP/cross" >> "$GITHUB_PATH"
           echo 'CROSS_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_IMAGE=ghcr.io/cross-rs/aarch64-unknown-linux-musl:0.2.5@sha256:702154f52b2d8091671aa2c84d5582d849f949977228c735ff8462f93cc0e1e4' >> "$GITHUB_ENV"
           echo 'CROSS_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_IMAGE=ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:0.2.5@sha256:b4f481f30ceca34730a5723f717396d762d94f6eddd7e1cf7c7862d1377ff98c' >> "$GITHUB_ENV"
-          # QEMU user emulation, so the cross-built binary can be run below.
-          sudo apt-get update && sudo apt-get install -y qemu-user-static
       - name: Clean build environment and C toolchain
         shell: bash
         run: bash .github/scripts/exact-toolchain.sh assert-env "${{ matrix.target }}"
@@ -522,7 +525,10 @@ jobs:
         run: cargo build ${{ !(github.event_name == 'push' && github.ref_type == 'branch') && '--locked' || '' }} --release --target ${{ matrix.target }} --bin freemkv
       - name: Build CLI (cross)
         if: matrix.target == 'aarch64-unknown-linux-musl' || matrix.target == 'armv7-unknown-linux-musleabihf'
-        run: cross build ${{ !(github.event_name == 'push' && github.ref_type == 'branch') && '--locked' || '' }} --release --target ${{ matrix.target }} --bin freemkv
+        run: |
+          bash .github/scripts/docker-here.sh open
+          # The container writes into the folders that cross makes now.
+          (umask 000; cross build ${{ !(github.event_name == 'push' && github.ref_type == 'branch') && '--locked' || '' }} --release --target ${{ matrix.target }} --bin freemkv)
 
       # The CLI must not pull in UI libraries: none at all on static Linux,
       # no AppKit/UserNotifications on macOS.
@@ -544,7 +550,7 @@ jobs:
           fi
 
       # Every binary must run and report this version: natively, or for the
-      # cross-built Linux legs under QEMU (binfmt), on the CPU it ships for.
+      # cross-built Linux legs under QEMU, on the CPU it ships for.
       - name: Run the CLI
         shell: bash
         env:
@@ -558,7 +564,12 @@ jobs:
              && [ "${{ matrix.target }}" = x86_64-apple-darwin ]; then
             echo "::warning::no Rosetta on this runner; $BIN not run"; exit 0
           fi
-          out=$("$BIN" --version)
+          qemu=()
+          case "${{ matrix.target }}" in
+            aarch64-unknown-linux-musl) qemu=(qemu-aarch64) ;;
+            armv7-unknown-linux-musleabihf) qemu=(qemu-arm) ;;
+          esac
+          out=$(${qemu[@]+"${qemu[@]}"} "$BIN" --version)
           echo "$out"
           grep -qF "${TAG#v}" <<<"$out" || { echo "::error::--version does not report ${TAG#v}"; exit 1; }
 
@@ -637,7 +648,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: 'release-${{ matrix.asset }}' }
       - name: Upload
@@ -697,7 +708,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - name: Update the tap to this release
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}

@@ -216,6 +216,8 @@ fn full_decode_demuxes_then_decodes_and_stops_at_the_first_bad_stage() {
     );
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
 
+    // Stopped while ffmpeg runs: one that has already finished gives its verdict.
+    std::fs::write(&bin, "#!/bin/sh\nexec sleep 60\n").unwrap();
     assert!(full_decode(&bin, &mkv, t.path(), None, &err, &|| true, &|_, _| {}).is_none());
 }
 

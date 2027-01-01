@@ -64,6 +64,7 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.legs) }}
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',appimage-x86,') && matrix.runner == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',appimage-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.runner)) }}
+    defaults: { run: { shell: 'in-image.sh {0}' } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -74,6 +75,7 @@ jobs:
       # The tag's source with this workflow's toolchain checks.
       - name: Overlay this workflow's build scripts
         if: inputs.backfill
+        shell: bash
         working-directory: freemkv
         env:
           SHA: ${{ github.sha }}
@@ -88,8 +90,13 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      # The distro floor above: a machine with a newer Ubuntu builds in 24.04 too.
+      - name: Ubuntu 24.04
+        timeout-minutes: 10
+        shell: bash
+        run: bash freemkv/.github/scripts/in-image.sh setup ubuntu:24.04 runner
       - name: Install GTK4 + libadwaita and AppImage tooling
-        timeout-minutes: 5
+        timeout-minutes: 15
         env:
           ARCH: ${{ matrix.arch }}
           LINUXDEPLOY_SHA256: ${{ matrix.linuxdeploy }}
@@ -109,11 +116,12 @@ jobs:
             | sha256sum -c -
           chmod +x "linuxdeploy-$ARCH.AppImage" linuxdeploy-plugin-gtk.sh
       - name: Exact toolchain (freemkv rust-version)
+        shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
-          key: appimage-${{ matrix.arch }}
+          key: appimage-24.04-${{ matrix.arch }}
       - name: Clean build environment and C toolchain
         run: bash freemkv/.github/scripts/exact-toolchain.sh assert-env ${{ matrix.arch }}-unknown-linux-gnu freemkv
       - name: Build release binary
@@ -188,7 +196,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: freemkv-appimage-release-*

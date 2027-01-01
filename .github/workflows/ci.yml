@@ -137,6 +137,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -165,6 +167,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -194,6 +198,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -257,6 +263,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -292,6 +300,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -310,6 +320,7 @@ jobs:
   cli-linux:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',cli-linux,') && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
+    defaults: { run: { shell: 'in-image.sh {0}' } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -319,8 +330,16 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      # Steps below run in Ubuntu 24.04 as a normal user, whichever machine takes the job: see in-image.sh.
+      - name: Ubuntu 24.04
+        timeout-minutes: 10
+        shell: bash
+        run: bash freemkv/.github/scripts/in-image.sh setup ubuntu:24.04 runner
+      # A dashboard test runs its script in Node.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '24' }
       - name: Install GTK4 + libadwaita development headers
-        timeout-minutes: 5
+        timeout-minutes: 15
         run: |
           bash freemkv/.github/scripts/install-linux-deps.sh \
             libgtk-4-dev \
@@ -333,6 +352,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
+          key: ubuntu-24.04
       # The only rustfmt gate on dev and on pull requests.
       - run: cargo fmt --check
         working-directory: freemkv
@@ -367,6 +387,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -402,6 +424,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -451,6 +475,8 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -666,6 +692,7 @@ jobs:
   # crash on the way. A debug build, the only one with the FMKV_* hooks. Then it captures
   # every screen and state for the ui-screenshots gallery (ui-gallery).
   gui-gate:
+    name: gui-gate (${{ matrix.os }}, ${{ matrix.runner }}, ${{ matrix.bin }})
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     strategy:
       fail-fast: false
@@ -674,11 +701,14 @@ jobs:
           - os: linux
             runner: ubuntu-24.04
             bin: freemkv
+            shell: in-image.sh {0}
           - os: windows
             runner: windows-latest
             bin: freemkv-gui
+            shell: bash
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',gui-gate,') && matrix.os == 'linux' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.runner)) }}
     timeout-minutes: 60
+    defaults: { run: { shell: '${{ matrix.shell }}' } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -689,13 +719,21 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      # Steps below run in Ubuntu 24.04 as a normal user, whichever machine takes the job: see in-image.sh.
+      - name: Ubuntu 24.04
+        if: matrix.os == 'linux'
+        timeout-minutes: 10
+        shell: bash
+        run: bash freemkv/.github/scripts/in-image.sh setup ubuntu:24.04 runner
+      # Ubuntu 24.04 has this Python itself.
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.os == 'windows'
         with: { python-version: '3.12' }
       - name: Exact toolchain (freemkv rust-version)
         shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
       - name: Install GTK4, libadwaita and a virtual display (Linux)
-        timeout-minutes: 5
+        timeout-minutes: 15
         if: matrix.os == 'linux'
         run: |
           bash freemkv/.github/scripts/install-linux-deps.sh libgtk-4-dev libadwaita-1-dev build-essential xvfb xauth dbus locales adwaita-icon-theme hicolor-icon-theme
@@ -703,13 +741,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
-          key: gui-gate
+          key: gui-gate-24.04
       - name: Build the app with its gate hooks
-        shell: bash
         working-directory: freemkv
         run: cargo build --features gui --bin "${{ matrix.bin }}"
       - name: GUI gate
-        shell: bash
         working-directory: freemkv
         run: |
           set -euo pipefail
@@ -739,6 +775,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - if: runner.environment == 'self-hosted'
+        run: bash .github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -848,7 +886,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
-          sparse-checkout: src
+          sparse-checkout: |
+            src
+            .github/scripts
       # The same-named branch, so paired changes test together; else dev.
       - name: Check out freemkv-i18n and freemkv-engine
         shell: bash
@@ -863,6 +903,8 @@ jobs:
             echo "$r ref: $ref"
             git clone --depth 1 --branch "$ref" "https://github.com/freemkv/$r.git" "$r"
           done
+      - if: runner.environment == 'self-hosted'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh rustup
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
@@ -894,6 +936,7 @@ jobs:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     # 12 GB is what it uses. No other job asks for that, so GitHub cannot give it a machine made for a smaller one.
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=12G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
+    defaults: { run: { shell: 'in-image.sh {0}' } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -903,8 +946,16 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      # Steps below run in Ubuntu 24.04 as a normal user, whichever machine takes the job: see in-image.sh.
+      - name: Ubuntu 24.04
+        timeout-minutes: 10
+        shell: bash
+        run: bash freemkv/.github/scripts/in-image.sh setup ubuntu:24.04 runner
+      # A dashboard test runs its script in Node.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with: { node-version: '24' }
       - name: Install GTK4 + libadwaita development headers
-        timeout-minutes: 5
+        timeout-minutes: 15
         run: |
           bash freemkv/.github/scripts/install-linux-deps.sh libgtk-4-dev libadwaita-1-dev build-essential xvfb xauth dbus locales adwaita-icon-theme hicolor-icon-theme
           sudo locale-gen en_US.UTF-8 de_DE.UTF-8 ar_SA.UTF-8
@@ -915,11 +966,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
+          key: ubuntu-24.04
       - uses: taiki-e/install-action@4ce04ff71051d1d43b3c1166c70c1e8a958d8dc9 # v2
         with:
           tool: cargo-llvm-cov
       - name: Cover unit tests, server integration and desktop widgets
-        shell: bash
         working-directory: freemkv
         env:
           # Coverage needs no debug info, and linking with it took over 8 GB.

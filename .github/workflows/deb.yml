@@ -75,6 +75,8 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.legs) }}
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-x86,') && matrix.runner == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deb-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4"]' || toJSON(matrix.runner)) }}
+    # `cross` starts a container of its own, so that leg runs on the machine itself.
+    defaults: { run: { shell: "${{ matrix.cross && 'bash' || 'in-image.sh {0}' }}" } }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -84,6 +86,7 @@ jobs:
       # Backfill: the tag's source with this workflow's packaging scripts.
       - name: Overlay this workflow's packaging
         if: inputs.tag
+        shell: bash
         working-directory: freemkv
         env:
           SHA: ${{ github.sha }}
@@ -94,6 +97,7 @@ jobs:
       # Siblings live inside freemkv/ so `cross` (which mounts only the crate)
       # sees them too.
       - name: Pin matching sibling sources
+        shell: bash
         env:
           BUILD_REF: ${{ inputs.tag || github.ref_name }}
           BUILD_REF_TYPE: ${{ inputs.tag && 'tag' || github.ref_type }}
@@ -123,8 +127,17 @@ jobs:
           config.write_text(module.patches().replace('"../', '"siblings/'))
           pathlib.Path('revisions.json').write_text(json.dumps(revisions, indent=2) + '\n')
           PY
+      # The packages depend on the libraries they were built with, so a machine with a newer Ubuntu builds in 24.04 too.
+      - name: Ubuntu 24.04
+        if: ${{ !matrix.cross }}
+        timeout-minutes: 10
+        shell: bash
+        run: bash freemkv/.github/scripts/in-image.sh setup ubuntu:24.04 runner
+      - name: Docker for cross
+        if: matrix.cross
+        run: bash freemkv/.github/scripts/docker-here.sh
       - name: Install Ubuntu 24.04 build and package tools
-        timeout-minutes: 5
+        timeout-minutes: 15
         env:
           APP: ${{ matrix.app }}
           CROSS: ${{ matrix.cross }}
@@ -149,14 +162,15 @@ jobs:
           curl -fsSL --connect-timeout 20 --max-time 180 --retry 3 --retry-all-errors -o cross.tar.gz https://github.com/cross-rs/cross/releases/download/v0.2.5/cross-x86_64-unknown-linux-musl.tar.gz
           echo 'a486cefa6cb486971b97be321ea9dfc2e90c1979550295314a368f53fab6d588  cross.tar.gz' | sha256sum -c -
           tar xzf cross.tar.gz cross
-          sudo mv cross /usr/local/bin/
+          mkdir -p "$RUNNER_TEMP/cross" && mv cross "$RUNNER_TEMP/cross/" && echo "$RUNNER_TEMP/cross" >> "$GITHUB_PATH"
           echo 'CROSS_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_IMAGE=ghcr.io/cross-rs/armv7-unknown-linux-musleabihf:0.2.5@sha256:b4f481f30ceca34730a5723f717396d762d94f6eddd7e1cf7c7862d1377ff98c' >> "$GITHUB_ENV"
       - name: Exact toolchain (freemkv rust-version)
+        shell: bash
         run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml ${{ matrix.cli }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: freemkv
-          key: deb-${{ matrix.arch }}
+          key: deb-24.04-${{ matrix.arch }}
       - name: Clean build environment and C toolchain
         run: |
           set -euo pipefail
@@ -173,7 +187,9 @@ jobs:
             python3 packaging/deb/build.py --package freemkv --output ../deb-package
           fi
           if [ "${{ matrix.cross }}" = true ]; then
-            cross build --release --target ${{ matrix.cli }} --bin freemkv
+            bash .github/scripts/docker-here.sh open
+            # The container writes into the folders that cross makes now.
+            (umask 000; cross build --release --target ${{ matrix.cli }} --bin freemkv)
           else
             cargo build --release --target ${{ matrix.cli }} --bin freemkv
           fi
@@ -203,12 +219,16 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.apps) }}
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-install-x86,') && matrix.runner == 'ubuntu-24.04' && '["self-hosted","linux-x86","dispatch:ram=2G"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deb-install-arm64,') && matrix.runner == 'ubuntu-24.04-arm' && '["self-hosted","linux-arm","dispatch:ram=2G"]' || toJSON(matrix.runner)) }}
-    container: ubuntu:24.04
+    defaults: { run: { shell: 'in-image.sh {0}' } }
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: A clean Ubuntu 24.04
+        timeout-minutes: 10
+        shell: bash
+        run: bash .github/scripts/in-image.sh setup ubuntu:24.04
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: 'deb-package-${{ matrix.arch }}', path: deb-package }
       - name: Install app into a clean Ubuntu 24.04 runtime
-        shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -223,18 +243,16 @@ jobs:
           freemkv --version | tee version.log
           awk -v expected="$expected" '$1 == expected { found=1 } END { exit !found }' version.log
       - name: Launch installed GUI without a terminal
-        shell: bash
         run: |
           set -euo pipefail
           useradd --create-home tester
-          chmod 755 "$GITHUB_WORKSPACE"
+          runuser -u tester -- test -x "$GITHUB_WORKSPACE" || chmod 755 "$GITHUB_WORKSPACE"
           status=0
           runuser -u tester -- xvfb-run --auto-servernum dbus-run-session -- \
             timeout 15s env GDK_BACKEND=x11 /usr/bin/freemkv > gui-launch.log 2>&1 || status=$?
           cat gui-launch.log
           test "$status" -eq 124
       - name: CLI package replaces the app and is static
-        shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -256,7 +274,6 @@ jobs:
           cat cli-usage.log
           test "$status" -eq 2
       - name: App package replaces the CLI
-        shell: bash
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
@@ -285,21 +302,31 @@ jobs:
     if: contains(needs.plan.outputs.legs, '"armhf"')
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_X86), ',deb-install-armhf,') && '["self-hosted","linux-x86","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { name: deb-package-armhf, path: deb-package }
+      - name: Docker
+        run: bash .github/scripts/docker-here.sh
+      # Its BuildKit brings the emulator, so the machine needs none.
+      - name: A buildx builder
+        run: bash .github/scripts/docker-here.sh builder
       - name: Install and run the armhf CLI package
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y qemu-user-static
-          expected=$(python3 -c 'import json; print(json.load(open("deb-package/freemkv-cli-armhf.json"))["version"])')
-          docker run --rm --platform linux/arm/v7 -v "$PWD/deb-package:/deb:ro" ubuntu:24.04 sh -euc '
-            dpkg -i /deb/freemkv-cli-armhf.deb
-            dpkg-query -W -f="\${Status}\n" freemkv-cli | grep -Fx "install ok installed"
-            /usr/bin/freemkv --version
-            status=0; /usr/bin/freemkv > /dev/null 2>&1 || status=$?
-            test "$status" -eq 2' | tee cli-armhf.log
-          awk -v expected="$expected" '$1 == expected { found=1 } END { exit !found }' cli-armhf.log
+          expected=$(jq -er .version deb-package/freemkv-cli-armhf.json)
+          cat > deb-package/Dockerfile <<'IMAGE'
+          FROM ubuntu:24.04 AS installed
+          COPY freemkv-cli-armhf.deb /deb/
+          RUN dpkg -i /deb/freemkv-cli-armhf.deb
+          RUN dpkg-query -W -f='${Status}\n' freemkv-cli | grep -Fx 'install ok installed'
+          RUN /usr/bin/freemkv --version > /cli-armhf.log
+          RUN status=0; /usr/bin/freemkv > /dev/null 2>&1 || status=$?; test "$status" -eq 2
+          FROM scratch
+          COPY --from=installed /cli-armhf.log /
+          IMAGE
+          docker buildx build --platform linux/arm/v7 --progress plain --output type=local,dest=armhf deb-package
+          cat armhf/cli-armhf.log
+          awk -v expected="$expected" '$1 == expected { found=1 } END { exit !found }' armhf/cli-armhf.log
 
   publish:
     needs: [install, install-armhf]
@@ -310,7 +337,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with: { pattern: 'deb-package-*', path: deb-package, merge-multiple: true }
       - name: Attach installed and validated packages to the release
@@ -364,7 +391,7 @@ jobs:
     steps:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq gh && gh --version | head -1
+        run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
       - name: Refresh the freemkv.org APT repository
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
