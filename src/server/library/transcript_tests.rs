@@ -59,7 +59,7 @@ fn an_empty_title_prints_only_its_stream_count() {
                 sample_rate: libfreemkv::SampleRate::S48,
                 secondary: false,
                 purpose: libfreemkv::LabelPurpose::Normal,
-                label: String::new().into(),
+                label: "".into(),
             }));
     }
     let lines = stream_lines(&t);
