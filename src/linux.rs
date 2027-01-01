@@ -72,6 +72,8 @@ pub(crate) struct Shell {
     /// writes emit are not mistaken for the user.
     painting: Cell<bool>,
     prefs: RefCell<Option<Rc<prefs::Prefs>>>,
+    /// The lock on suspend held for the running rip; 0 where the desktop gave none.
+    awake: Cell<Option<u32>>,
     /// The TMDB search window while it is open.
     tmdb: RefCell<Option<Rc<tmdb_search::TmdbSearch>>>,
 }
@@ -210,6 +212,7 @@ impl Shell {
             let a = self.app.borrow();
             (a.view(), a.running(), a.opening())
         };
+        self.hold_awake(running);
         self.window
             .set_cursor_from_name(opening.then_some("progress"));
         let main = self.main.borrow().clone();
@@ -240,6 +243,24 @@ impl Shell {
         }
         for (action, gate) in self.actions.borrow().iter() {
             action.set_enabled(glue::action_enabled(gate.clone(), running, opening));
+        }
+    }
+
+    // The engine asks logind, out of reach in the Flatpak and the Snap: GTK asks the portal.
+    fn hold_awake(&self, running: bool) {
+        match (running, self.awake.get()) {
+            (true, None) => self.awake.set(Some(self.gapp.inhibit(
+                Some(&self.window),
+                gtk::ApplicationInhibitFlags::SUSPEND,
+                Some(&crate::strings::get("gui.alert.rip_title")),
+            ))),
+            (false, Some(lock)) => {
+                if lock != 0 {
+                    self.gapp.uninhibit(lock);
+                }
+                self.awake.set(None);
+            }
+            _ => {}
         }
     }
 
