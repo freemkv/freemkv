@@ -81,10 +81,7 @@ fn resume_incomplete_mux_surfaces_read_error_not_silent_idle() {
     // Guard against regressing to the silent idle/None verdict that
     // discarded the cause and looked like a clean /api/stop.
     assert!(
-        !region.contains(
-            "reset_status_after_ripping(device, \"idle\", &display_name, \
-                 &disc_format, &duration, None)"
-        ),
+        !region.contains("end.end(\"idle\", None)"),
         "resume mux-incomplete branch must not hardcode idle/None, hiding the \
              read-error cause and aliasing a failure to a clean stop"
     );

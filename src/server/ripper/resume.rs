@@ -370,6 +370,61 @@ fn defer_status_after_ripping(
     super::update_state_with(device, |s| s.failure_deferred = true);
 }
 
+// How a resume ends short of a hand-off: what its row names. Until the image is keyed its
+// format and duration are unknown, and stay empty.
+#[derive(Clone, Copy)]
+struct Ending<'a> {
+    device: &'a str,
+    display_name: &'a str,
+    disc_format: &'a str,
+    duration: &'a str,
+}
+
+impl Ending<'_> {
+    fn end(&self, status: &str, reason: Option<String>) {
+        reset_status_after_ripping(
+            self.device,
+            status,
+            self.display_name,
+            self.disc_format,
+            self.duration,
+            reason,
+        );
+    }
+
+    // `end`, with the reason in the device log too.
+    fn abort(&self, status: &str, reason: String) {
+        crate::server::log::device_log(self.device, &format!("Auto-resume aborted: {reason}"));
+        self.end(status, Some(reason));
+    }
+
+    // The durability gate failed: `what` did not reach stable storage (`counted_as` in the
+    // quarantine reason once the attempts run out).
+    fn not_durable(&self, staging_dir: &Path, what: &str, counted_as: &str) {
+        let fate = if handle_resume_fsync_failure(self.device, staging_dir, counted_as) {
+            "(fsync failed repeatedly); quarantined (.failed)"
+        } else {
+            "(fsync failed); preserved for retry"
+        };
+        let detail = format!("{what} not durable {fate}");
+        crate::server::log::device_log(
+            self.device,
+            &format!("Auto-resume: durability gate failed (could not fsync {what}); {detail}."),
+        );
+        self.end("error", Some(detail));
+    }
+
+    fn defer(&self, reason: String) {
+        defer_status_after_ripping(
+            self.device,
+            self.display_name,
+            self.disc_format,
+            self.duration,
+            reason,
+        );
+    }
+}
+
 // Every identity-proved title this resume muxes, in image-scan coordinates.
 // Missing proof never authorizes title zero, even for legacy single outputs.
 pub(super) fn resume_titles(
@@ -1229,6 +1284,12 @@ fn resume_remux_within<S>(
         return;
     };
 
+    let end = Ending {
+        device,
+        display_name: &display_name,
+        disc_format: "",
+        duration: "",
+    };
     let _keys_release = ReleaseKeysWhenSettled(&iso_path);
     // The one Stop token of this resume, for its job wait, image scan, key resolve and every
     // mux (those look it up by device). A Stop that already landed on it counts.
@@ -1249,7 +1310,7 @@ fn resume_remux_within<S>(
             crate::server::log::device_log(device, "Auto-resume aborted: config lock poisoned");
             let msg =
                 "internal error: the settings lock is poisoned — restart the server".to_string();
-            reset_status_after_ripping(device, "idle", &display_name, "", "", Some(msg));
+            end.end("idle", Some(msg));
             return;
         }
     };
@@ -1265,8 +1326,7 @@ fn resume_remux_within<S>(
         LeaseWait::Acquired { guard, waited } => {
             if waited && changed_while_waiting(&before, &fingerprint()) {
                 let msg = "this rip changed while another drive or the mux worker finished with it; nothing was re-muxed".to_string();
-                crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
-                reset_status_after_ripping(device, "idle", &display_name, "", "", Some(msg));
+                end.abort("idle", msg);
                 return;
             }
             guard
@@ -1276,34 +1336,38 @@ fn resume_remux_within<S>(
                 device,
                 "Auto-resume stopped while waiting for this disc's staging job; staging preserved.",
             );
-            reset_status_after_ripping(device, "idle", &display_name, "", "", None);
+            end.end("idle", None);
             return;
         }
         LeaseWait::Busy => {
             let msg = lease_busy_message(device);
             crate::server::log::device_log(device, &msg);
-            reset_status_after_ripping(device, "error", &display_name, "", "", Some(msg));
+            end.end("error", Some(msg));
             return;
+        }
+    };
+
+    // This job's saved state; `None` once its refusal is on the row.
+    let read_saved = || match staging::read_state_checked(&staging_dir) {
+        staging::StateRead::Valid(saved) => match check_resume_state(&saved) {
+            Ok(()) => Some(Some(*saved)),
+            Err(reason) => {
+                end.end("error", Some(reason));
+                None
+            }
+        },
+        staging::StateRead::Absent => Some(None),
+        staging::StateRead::Unreadable(why) => {
+            hold_unreadable_plan(device, &staging_dir, &display_name, &why);
+            None
         }
     };
 
     // The deliverable plan the rip recorded in `state.json` (movie = 1 output;
     // TV = one per episode). Absent = legacy/movie; present-but-unreadable is
     // held, else a TV fanout would deliver as one movie and prune the ISO.
-    let mut plan_outputs: Vec<staging::Output> = match staging::read_state_checked(&staging_dir) {
-        staging::StateRead::Valid(s) => {
-            if let Err(reason) = check_resume_state(&s) {
-                reset_status_after_ripping(device, "error", &display_name, "", "", Some(reason));
-                return;
-            }
-            s.outputs
-        }
-        staging::StateRead::Absent => Vec::new(),
-        staging::StateRead::Unreadable(u) => {
-            hold_unreadable_plan(device, &staging_dir, &display_name, &u);
-            return;
-        }
-    };
+    let Some(planned) = read_saved() else { return };
+    let mut plan_outputs = planned.map(|s| s.outputs).unwrap_or_default();
     crate::server::muxer::clear_error_with_prefix(
         &staging_dir.to_string_lossy(),
         staging::STATE_HELD_PREFIX,
@@ -1315,8 +1379,7 @@ fn resume_remux_within<S>(
             "this disc's saved plan names an output outside its staging folder ({:?}) — not re-muxing; start a fresh rip",
             bad.filename
         );
-        crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
-        reset_status_after_ripping(device, "error", &display_name, "", "", Some(msg));
+        end.abort("error", msg);
         return;
     }
 
@@ -1354,37 +1417,24 @@ fn resume_remux_within<S>(
         }
         Err(e) => {
             let msg = super::format_lib_error("reading the saved disc image", &e);
-            crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
             // scan_disc already moved this device to status="scanning"; bailing
             // without the reset below would strand that row. The reason is the
             // worker hand-off's failure card.
-            reset_status_after_ripping(device, "idle", &display_name, "", "", Some(msg));
+            end.abort("idle", msg);
             return;
         }
     };
 
     if !disc.titles.iter().any(|title| title.duration_secs > 0.0) {
         let reason = "the saved disc image has no usable title (it may be truncated) — start a fresh rip to rebuild it".to_string();
-        crate::server::log::device_log(device, &format!("Auto-resume aborted: {reason}"));
-        reset_status_after_ripping(device, "idle", &display_name, "", "", Some(reason));
+        end.abort("idle", reason);
         return;
     }
 
     // Re-read after the structure scan: metadata can be corrected while it runs.
     // Refuse before deleting partial output, opening keys or committing a plan.
-    let saved_state = match staging::read_state_checked(&staging_dir) {
-        staging::StateRead::Valid(saved) => {
-            if let Err(reason) = check_resume_state(&saved) {
-                reset_status_after_ripping(device, "error", &display_name, "", "", Some(reason));
-                return;
-            }
-            Some(*saved)
-        }
-        staging::StateRead::Absent => None,
-        staging::StateRead::Unreadable(why) => {
-            hold_unreadable_plan(device, &staging_dir, &display_name, &why);
-            return;
-        }
+    let Some(saved_state) = read_saved() else {
+        return;
     };
     let cfg_read = match resume_config(cfg_read, saved_state.as_ref()) {
         Ok(cfg) => cfg,
@@ -1505,7 +1555,7 @@ fn resume_remux_within<S>(
                 Ok(()) => {}
                 Err(ReplanRefusal::NeedsDisc(e)) => {
                     staging::mutate_state_if_present(&staging_dir, |s| s.needs_disc = true);
-                    reset_status_after_ripping(device, "idle", &display_name, "", "", Some(e));
+                    end.end("idle", Some(e));
                     return;
                 }
                 Err(ReplanRefusal::Unusable(e)) => {
@@ -1515,7 +1565,7 @@ fn resume_remux_within<S>(
                         &e,
                         "The saved ISO, recovery map and outputs are retained; repair staging storage, then retry.",
                     );
-                    reset_status_after_ripping(device, "error", &display_name, "", "", Some(e));
+                    end.end("error", Some(e));
                     return;
                 }
             }
@@ -1524,7 +1574,7 @@ fn resume_remux_within<S>(
         if let Err(e) =
             staging::save_replanned_outputs(&staging_dir, saved.metadata_revision, outputs.clone())
         {
-            reset_status_after_ripping(device, "idle", &display_name, "", "", Some(e.to_string()));
+            end.end("idle", Some(e.to_string()));
             return;
         }
         if !whole_iso_plan {
@@ -1554,14 +1604,14 @@ fn resume_remux_within<S>(
                     "The saved ISO and outputs are unchanged. Confirm the match in the Review queue to replan without rereading the disc.",
                 );
                 let status = review_status(&reason, &held);
-                reset_status_after_ripping(device, "error", &display_name, "", "", Some(status));
+                end.end("error", Some(status));
                 return;
             }
         };
     }
     let is_fanout = plan_outputs.len() > 1;
     if let Err(reason) = validate_resume_outputs(&disc.titles, &plan_outputs) {
-        reset_status_after_ripping(device, "error", &display_name, "", "", Some(reason));
+        end.end("error", Some(reason));
         return;
     }
 
@@ -1573,7 +1623,7 @@ fn resume_remux_within<S>(
         let reason =
             "the saved disc image has no usable selected title; start a fresh rip to rebuild it"
                 .to_string();
-        reset_status_after_ripping(device, "error", &display_name, "", "", Some(reason));
+        end.end("error", Some(reason));
         return;
     }
 
@@ -1598,8 +1648,7 @@ fn resume_remux_within<S>(
     // Space preflight before the key round-trip: a full staging volume must not cost a
     // key-service call per worker try.
     if let Some(msg) = remux_space_refusal(&cfg_read, &staging_dir, &disc.titles, &plan_outputs) {
-        crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
-        reset_status_after_ripping(device, "error", &display_name, "", "", Some(msg));
+        end.abort("error", msg);
         super::update_state_with(device, |s| s.failure_space = true);
         return;
     }
@@ -1613,7 +1662,7 @@ fn resume_remux_within<S>(
         match resume_titles(&disc, &plan_outputs) {
             Ok(titles) => titles,
             Err(reason) => {
-                reset_status_after_ripping(device, "error", &display_name, "", "", Some(reason));
+                end.end("error", Some(reason));
                 return;
             }
         }
@@ -1646,18 +1695,7 @@ fn resume_remux_within<S>(
     let title = match disc.titles.get(primary_index) {
         Some(t) => t.clone(),
         None => {
-            crate::server::log::device_log(
-                device,
-                "Auto-resume aborted: no title after key resolution",
-            );
-            reset_status_after_ripping(
-                device,
-                "idle",
-                &display_name,
-                "",
-                "",
-                Some("no title after key resolution".to_string()),
-            );
+            end.abort("idle", "no title after key resolution".to_string());
             return;
         }
     };
@@ -1667,6 +1705,11 @@ fn resume_remux_within<S>(
     // only available after the mux-build block).
     let disc_format = disc.format.id().to_string();
     let duration = crate::server::util::format_duration_hm(title.duration_secs);
+    let end = Ending {
+        disc_format: &disc_format,
+        duration: &duration,
+        ..end
+    };
     let map = match freemkv_engine::Mapfile::load(&mapfile_path) {
         Ok(m) => m,
         Err(e) => {
@@ -1676,15 +1719,7 @@ fn resume_remux_within<S>(
             let msg = format!(
                 "Could not read this disc's saved recovery map, so remaining data loss cannot be re-checked — start a fresh rip to rebuild it ({e})."
             );
-            crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
-            reset_status_after_ripping(
-                device,
-                "idle",
-                &display_name,
-                &disc_format,
-                &duration,
-                Some(msg),
-            );
+            end.abort("idle", msg);
             return;
         }
     };
@@ -1742,7 +1777,7 @@ fn resume_remux_within<S>(
         crate::server::log::device_log(device, &log_line);
         // status="ripping" is not set yet (the update_state further below); record
         // the deferral reason without flagging a hard failure.
-        defer_status_after_ripping(device, &display_name, &disc_format, &duration, reason);
+        end.defer(reason);
         return;
     }
 
@@ -1785,17 +1820,9 @@ fn resume_remux_within<S>(
             let msg = format!(
                 "Could not re-open the saved disc image to finish muxing — the staging file may have been moved or the staging volume is unavailable ({e})."
             );
-            crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
             // Reset from "ripping" (set above) → "error" so the next
             // /api/rip isn't blocked by the "already ripping" gate.
-            reset_status_after_ripping(
-                device,
-                "error",
-                &display_name,
-                &disc_format,
-                &duration,
-                Some(msg),
-            );
+            end.abort("error", msg);
             return;
         }
     };
@@ -1907,26 +1934,7 @@ fn resume_remux_within<S>(
     // prune below retains it for ISO output.
     if super::output_is_iso_image(&output_format) {
         if !staging::durability_gate_passes(false, || staging::fsync_output_file(&iso_path)) {
-            let quarantined = handle_resume_fsync_failure(device, &staging_dir, "ISO image output");
-            let detail = if quarantined {
-                "ISO image not durable (fsync failed repeatedly); quarantined (.failed)"
-            } else {
-                "ISO image not durable (fsync failed); preserved for retry"
-            };
-            crate::server::log::device_log(
-                device,
-                &format!(
-                    "Auto-resume: durability gate failed (could not fsync ISO image); {detail}."
-                ),
-            );
-            reset_status_after_ripping(
-                device,
-                "error",
-                &display_name,
-                &disc_format,
-                &duration,
-                Some(detail.to_string()),
-            );
+            end.not_durable(&staging_dir, "ISO image", "ISO image output");
             return;
         }
         let marker_name = staging::handoff_label(title_confident);
@@ -1958,12 +1966,8 @@ fn resume_remux_within<S>(
                     marker_name, e
                 ),
             );
-            reset_status_after_ripping(
-                device,
+            end.end(
                 "error",
-                &display_name,
-                &disc_format,
-                &duration,
                 Some(format!("{} marker write failed: {}", marker_name, e)),
             );
             return;
@@ -2065,14 +2069,7 @@ fn resume_remux_within<S>(
                     device,
                     &format!("Auto-resume waiting for the disc: {msg}"),
                 );
-                reset_status_after_ripping(
-                    device,
-                    "error",
-                    &display_name,
-                    &disc_format,
-                    &duration,
-                    Some(msg),
-                );
+                end.end("error", Some(msg));
                 return;
             }
             // FMTS forensic-key deferral: base keys resolved but the online-only
@@ -2084,13 +2081,7 @@ fn resume_remux_within<S>(
                     "Auto-resume: FMTS forensic keys unavailable — mux deferred. Staging \
                      preserved; will mux automatically once keys are available.",
                 );
-                defer_status_after_ripping(
-                    device,
-                    &display_name,
-                    &disc_format,
-                    &duration,
-                    "Ripped to ISO — forensic keys unavailable, mux deferred.".to_string(),
-                );
+                end.defer("Ripped to ISO — forensic keys unavailable, mux deferred.".to_string());
                 return;
             }
             // Any other key refusal: a keyless deferral, as a refused open is.
@@ -2099,7 +2090,7 @@ fn resume_remux_within<S>(
                 let (log_line, reason) =
                     super::deferred_keyless_texts(&cfg_read, disc, reach, is_queued(&staging_dir));
                 crate::server::log::device_log(device, &log_line);
-                defer_status_after_ripping(device, &display_name, &disc_format, &duration, reason);
+                end.defer(reason);
                 return;
             }
             // Any other setup failure is structural — surface as "error" (staging
@@ -2108,15 +2099,7 @@ fn resume_remux_within<S>(
             let msg = format!(
                 "Mux setup failed — the disc's title or stream layout could not be prepared for muxing. The source may be damaged or use an unsupported format ({e})."
             );
-            crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
-            reset_status_after_ripping(
-                device,
-                "error",
-                &display_name,
-                &disc_format,
-                &duration,
-                Some(msg),
-            );
+            end.abort("error", msg);
             return;
         }
     };
@@ -2170,14 +2153,7 @@ fn resume_remux_within<S>(
         // Reset from "ripping" → the verdict status so the next /api/rip isn't
         // blocked by the "already ripping" gate. On a read_error / halt staging
         // stays resumable; a finalize error was just quarantined above.
-        reset_status_after_ripping(
-            device,
-            &ui_status,
-            &display_name,
-            &disc_format,
-            &duration,
-            ui_failure_reason,
-        );
+        end.end(&ui_status, ui_failure_reason);
         // Record the structural-finalize distinction on the (just-reset) `_mux`
         // state AFTER the reset wipes it (mirroring `defer_status_after_ripping`):
         // a later tick may re-surface the row, so set the bit here to survive it.
@@ -2191,24 +2167,7 @@ fn resume_remux_within<S>(
     if !staging::durability_gate_passes(is_network, || {
         staging::fsync_output_file(std::path::Path::new(&output_path))
     }) {
-        let quarantined = handle_resume_fsync_failure(device, &staging_dir, "mux output");
-        let detail = if quarantined {
-            "mux output not durable (fsync failed repeatedly); quarantined (.failed)"
-        } else {
-            "mux output not durable (fsync failed); preserved for retry"
-        };
-        crate::server::log::device_log(
-            device,
-            &format!("Auto-resume: durability gate failed (could not fsync mux output); {detail}."),
-        );
-        reset_status_after_ripping(
-            device,
-            "error",
-            &display_name,
-            &disc_format,
-            &duration,
-            Some(detail.to_string()),
-        );
+        end.not_durable(&staging_dir, "mux output", "mux output");
         return;
     }
     // TV fan-out: the primary episode is muxed + durable above and seeds the
@@ -2430,12 +2389,8 @@ fn resume_remux_within<S>(
                 marker_name, e
             ),
         );
-        reset_status_after_ripping(
-            device,
+        end.end(
             "error",
-            &display_name,
-            &disc_format,
-            &duration,
             Some(format!("{} marker write failed: {}", marker_name, e)),
         );
         return;
