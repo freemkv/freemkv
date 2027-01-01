@@ -6443,6 +6443,46 @@ pub fn rows_sig(rows: &[Row]) -> u64 {
     h.finish()
 }
 
+/// How the log pane must change to show `log`, given what it last showed.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LogPlan {
+    /// It shows `log` already.
+    Keep,
+    /// Append `log[n..]`; everything before it is already on screen.
+    Append(usize),
+    /// Delete the first `drop` shown lines, then append `log[from..]`.
+    Trim { drop: usize, from: usize },
+    /// Clear it and write all of `log`.
+    Rebuild,
+}
+
+/// What the log pane last showed: the sequence number of its first line
+/// (`View::log_first`, which moves on every clear or front trim) and how many
+/// lines it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogShown {
+    pub first: u64,
+    pub len: usize,
+}
+
+/// What brings a pane last seen as `shown` up to a log of `len` lines from `first` on. `None`
+/// means the pane's content is unknown (fresh view): rebuild.
+pub fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
+    match shown {
+        Some(s) if s.first == first && s.len == len => LogPlan::Keep,
+        Some(s) if s.first == first && s.len < len => LogPlan::Append(s.len),
+        // A front trim: some shown lines survive and nothing else changed.
+        Some(s) if first > s.first => {
+            let drop = usize::try_from(first - s.first).unwrap_or(usize::MAX);
+            match s.len.checked_sub(drop) {
+                Some(kept) if kept > 0 && kept <= len => LogPlan::Trim { drop, from: kept },
+                _ => LogPlan::Rebuild,
+            }
+        }
+        _ => LogPlan::Rebuild,
+    }
+}
+
 /// Self-test: each Title row's Item names its 1-based `-t` number, the numbers ascend (a hidden
 /// short title leaves a gap), and its description leads with that name.
 // Only the Windows self-test asks; the macOS binary's copy of this module leaves it unused.

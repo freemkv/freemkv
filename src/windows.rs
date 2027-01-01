@@ -570,41 +570,7 @@ struct Memo {
 }
 
 // One row signature: the core's, so every shell redraws on the same changes.
-use crate::ui::rows_sig;
-
-/// How the log pane must change to show `log`, given what it last showed.
-#[derive(Debug, PartialEq, Eq)]
-enum LogPlan {
-    Keep,
-    /// Append `log[n..]`; everything before it is already on screen.
-    Append(usize),
-    /// Cut the lines dropped from the front, which leaves `log[..n]`, then append `log[n..]`.
-    Trim(usize),
-    Rebuild,
-}
-
-/// What the log pane last showed: the sequence number of its first line
-/// (`View::log_first`, which moves on every clear or front trim) and how many
-/// lines it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LogShown {
-    first: u64,
-    len: usize,
-}
-
-// `None` means the pane's content is unknown (fresh view): rebuild.
-fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
-    let Some(s) = shown else {
-        return LogPlan::Rebuild;
-    };
-    // How many of the shown lines are still in the log.
-    match (s.first + s.len as u64).saturating_sub(first) as usize {
-        kept if s.first == first && kept == len => LogPlan::Keep,
-        kept if s.first == first && kept < len => LogPlan::Append(kept),
-        kept if s.first < first && 0 < kept && kept < len => LogPlan::Trim(kept),
-        _ => LogPlan::Rebuild,
-    }
-}
+use crate::ui::{LogPlan, LogShown, log_plan, rows_sig};
 
 // A row's cells in the core's column order (`ui::tree_columns`): what the tree
 // paints into each column.
@@ -2234,7 +2200,11 @@ impl Shell {
 
         // ── log ──
         // Only new lines are appended, so selection survives an ordinary tick.
-        let plan = log_plan(self.memo.borrow().log, v.log_first, v.log.len());
+        let plan = match log_plan(self.memo.borrow().log, v.log_first, v.log.len()) {
+            // Nothing to append after the cut: that would leave the caret at the top.
+            LogPlan::Trim { from, .. } if from == v.log.len() => LogPlan::Rebuild,
+            plan => plan,
+        };
         // `(changed, scroll)`: a restored selection is not scrolled away from on every append.
         let (changed, scroll) = match plan {
             LogPlan::Keep => (false, false),
@@ -2246,7 +2216,7 @@ impl Shell {
                 self.log.set_selection(n, n);
                 (true, true)
             }
-            LogPlan::Append(from) | LogPlan::Trim(from) => {
+            LogPlan::Append(from) | LogPlan::Trim { from, .. } => {
                 // Appending moves the selection to the end, so text the user is selecting or
                 // copying is selected again after, as the macOS and GTK logs keep theirs.
                 let (mut start, mut end) = self.log_selection();
@@ -2260,7 +2230,7 @@ impl Shell {
                     };
                 };
                 let mut n = self.log.hwnd().GetWindowTextLength().unwrap_or(0);
-                if matches!(plan, LogPlan::Trim(_)) {
+                if matches!(plan, LogPlan::Trim { .. }) {
                     let kept = log_text(&v.log[..from]).encode_utf16().count() as i32;
                     let cut = (n - kept).max(0);
                     // An allocated empty string: `from_str("")` would pass a null pointer.

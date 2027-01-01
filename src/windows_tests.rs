@@ -260,7 +260,10 @@ fn a_clear_rebuilds_a_trim_cuts_and_a_fresh_pane_rebuilds() {
     );
     assert_eq!(
         log_plan(full, 1_000, 5_200),
-        LogPlan::Trim(4_000),
+        LogPlan::Trim {
+            drop: 1_000,
+            from: 4_000
+        },
         "front-trimmed at the cap yet longer than what was shown"
     );
 }

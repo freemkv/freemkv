@@ -148,51 +148,11 @@ fn r(x: f64, y: f64, w: f64, h: f64) -> NSRect {
 
 // Row-list identity (excludes tick state) so render() can detect a real tree change vs. a
 // tick-only update. The core's, so every shell redraws on the same changes.
-use crate::ui::rows_sig;
+use crate::ui::{LogPlan, LogShown, log_plan, rows_sig};
 
 /// True when `new` shows exactly the ticks `cur` already paints.
 fn ticks_match(cur: &[crate::ui::Row], new: &[crate::ui::Row]) -> bool {
     cur.len() == new.len() && cur.iter().zip(new).all(|(a, b)| a.check == b.check)
-}
-
-/// How the log pane must change to show `log`, given what it last showed.
-#[derive(Debug, PartialEq, Eq)]
-enum LogPlan {
-    Keep,
-    /// Append `log[n..]`; everything before it is already on screen.
-    Append(usize),
-    /// Delete the first `drop` shown lines, then append `log[from..]`.
-    Trim {
-        drop: usize,
-        from: usize,
-    },
-    Rebuild,
-}
-
-/// What the log pane last showed: the sequence number of its first line
-/// (`View::log_first`, which moves on every clear or front trim) and how many
-/// lines it holds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct LogShown {
-    first: u64,
-    len: usize,
-}
-
-// `None` means the pane's content is unknown (fresh view): rebuild.
-fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
-    match shown {
-        Some(s) if s.first == first && s.len == len => LogPlan::Keep,
-        Some(s) if s.first == first && s.len < len => LogPlan::Append(s.len),
-        // A front trim: some shown lines survive and nothing else changed.
-        Some(s) if first > s.first => {
-            let drop = usize::try_from(first - s.first).unwrap_or(usize::MAX);
-            match s.len.checked_sub(drop) {
-                Some(kept) if kept > 0 && kept <= len => LogPlan::Trim { drop, from: kept },
-                _ => LogPlan::Rebuild,
-            }
-        }
-        _ => LogPlan::Rebuild,
-    }
 }
 
 /// Characters to delete for a front trim of `drop` lines, or `None` (rebuild)
