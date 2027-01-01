@@ -1217,8 +1217,7 @@ impl Library {
                     .mkv
                     .as_deref()
                     .zip(sig)
-                    .and_then(|(m, s)| self.audits.report(m, s))
-                    .map(without_raw);
+                    .and_then(|(m, s)| self.audits.report(m, s));
                 let deep = r
                     .mkv
                     .as_deref()
@@ -1743,14 +1742,6 @@ fn fold_landed(next: &mut Snapshot, target: &Path, sig: FileSig) {
 }
 
 // A file a scan did not list is gone only when a stat says NotFound.
-// The raw header report is served on its own (`/api/library/raw`), not in every listing.
-fn without_raw(mut a: AuditReport) -> AuditReport {
-    if let Some(d) = a.detail.as_mut() {
-        d.raw.clear();
-    }
-    a
-}
-
 /// How long all recorded targets together may take to stat in one scan.
 const INJECT_STAT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
 

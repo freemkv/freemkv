@@ -15,6 +15,8 @@ pub fn stream_lines(t: &libfreemkv::DiscTitle) -> Vec<String> {
         strings::get("disc.streams"),
         t.streams.len()
     )];
+    // Numbered as the CLI's `-a` and `-s` count them.
+    let (mut audio, mut subtitle) = (0, 0);
     for s in &t.streams {
         out.push(match s {
             libfreemkv::Stream::Video(v) => {
@@ -26,6 +28,7 @@ pub fn stream_lines(t: &libfreemkv::DiscTitle) -> Vec<String> {
                 format!("    {} {}{}", v.codec, v.resolution, label)
             }
             libfreemkv::Stream::Audio(a) => {
+                audio += 1;
                 let mut tags: Vec<String> = Vec::new();
                 if let Some(key) = purpose_key(a.purpose) {
                     tags.push(strings::get(key));
@@ -42,14 +45,17 @@ pub fn stream_lines(t: &libfreemkv::DiscTitle) -> Vec<String> {
                     format!(" — {}", tags.join(", "))
                 };
                 format!(
-                    "    {} {} {}{}",
+                    "    {audio}. {} {} {}{}",
                     a.codec,
                     a.channels,
                     clean(&a.language),
                     label
                 )
             }
-            libfreemkv::Stream::Subtitle(s) => format!("    {} {}", s.codec, clean(&s.language)),
+            libfreemkv::Stream::Subtitle(s) => {
+                subtitle += 1;
+                format!("    {subtitle}. {} {}", s.codec, clean(&s.language))
+            }
         });
     }
     if t.duration_secs > 0.0 {

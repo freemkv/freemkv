@@ -37,6 +37,7 @@ const ISSUE_TEXT = {
   unreadable: "The file's header can't be read",
   no_video: 'No video track',
   no_duration: "The file doesn't say how long it is",
+  cut_short: 'The file is cut short: its end is missing',
   no_cues: 'No index for skipping through the video',
   runtime_mismatch: 'The video stops before the length the file claims (cut short?)',
 };

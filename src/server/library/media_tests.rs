@@ -295,6 +295,7 @@ fn the_tier_follows_the_frame_size() {
     assert_eq!(t(3840, 1600).as_deref(), Some("uhd"), "a cropped scope UHD");
     assert_eq!(t(1920, 800).as_deref(), Some("bluray"));
     assert_eq!(t(1920, 1080).as_deref(), Some("bluray"));
+    assert_eq!(t(1280, 720).as_deref(), Some("bluray"));
     assert_eq!(t(720, 480).as_deref(), Some("sd"));
     assert_eq!(t(0, 0), None);
 }
@@ -480,15 +481,18 @@ fn the_timeline_compares_the_last_frame_with_the_declared_length() {
 
 #[test]
 fn the_raw_report_lists_every_field() {
-    let d = detail(mkv(&[uhd(&pq(), &[dv(8, 1)])], &[], 1000.0));
-    assert_eq!(d.raw[0].title, "Segment");
+    let t = tempfile::tempdir().unwrap();
+    let p = t.path().join("a.mkv");
+    std::fs::write(&p, mkv(&[uhd(&pq(), &[dv(8, 1)])], &[], 1000.0)).unwrap();
+    let raw = raw(&p).unwrap();
+    assert_eq!(raw[0].title, "Segment");
     assert!(
-        d.raw[0]
+        raw[0]
             .fields
             .contains(&("WritingApp".into(), "freemkv 1.7.7".into()))
     );
-    assert_eq!(d.raw[1].title, "Track 1 (video)");
-    let f = &d.raw[1].fields;
+    assert_eq!(raw[1].title, "Track 1 (video)");
+    let f = &raw[1].fields;
     assert!(f.contains(&(
         "Video › Colour › TransferCharacteristics".into(),
         "16".into()
@@ -527,4 +531,22 @@ fn a_file_that_is_not_matroska_has_an_empty_detail_and_storage_errors_none() {
     let dir = t.path().join("dir.mkv");
     std::fs::create_dir(&dir).unwrap();
     assert_eq!(read(&dir), None);
+}
+
+#[test]
+fn defaults_vfw_names_and_nesting_are_read_safely() {
+    let vfw = |cc: &[u8]| {
+        let mut header = vec![0u8; 40];
+        header[16..20].copy_from_slice(cc);
+        entry(1, 1, VFW, &[el(0x63A2, &header)])
+    };
+    // A crafted track nests Video in Video; reading it must return.
+    let nested = (0..2000).fold(Vec::new(), |inner, _| el(0xE0, &inner));
+    let d = detail(mkv(
+        &[vfw(b"XVID"), vfw(b"WVC1"), entry(3, 2, "A_AC3", &[nested])],
+        &[],
+        1000.0,
+    ));
+    assert_eq!((&*d.video[0].codec, &*d.video[1].codec), ("XVID", "VC-1"));
+    assert_eq!(d.audio[0].channels, Some(1), "Matroska's default");
 }

@@ -162,6 +162,15 @@ fn the_fast_audit_checks_structure() {
     let no_duration = audit(mkv("x", None, Some(58), true));
     assert_eq!(no_duration.issues, [AuditIssue::NoDuration]);
 
+    let mut cut = mkv("x", Some(60.0), Some(58), true);
+    cut.pop();
+    let cut = audit(cut);
+    assert_eq!(
+        (cut.ok, &cut.issues[..]),
+        (false, &[AuditIssue::CutShort][..])
+    );
+    assert_eq!((cut.video_tracks, cut.detail.unwrap().video.len()), (1, 1));
+
     assert_eq!(audit(vec![0x47; 4096]).issues, [AuditIssue::NotMkv]);
     let mut torn = mkv("x", Some(60.0), Some(58), true);
     torn.truncate(20);

@@ -8,6 +8,7 @@
 
 use super::deep::Verdict;
 use super::probe::{AuditReport, FileSig};
+use crate::server::ripper::staging::write_marker_durable;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -160,11 +161,9 @@ impl Audits {
     }
 
     fn persist(&self, st: &State) {
-        let tmp = self.file.with_extension("json.tmp");
         let saved = serde_json::to_vec(st)
             .map_err(std::io::Error::other)
-            .and_then(|json| std::fs::write(&tmp, json))
-            .and_then(|()| std::fs::rename(&tmp, &self.file));
+            .and_then(|json| write_marker_durable(&self.file, &json));
         if let Err(e) = saved {
             tracing::warn!(path = %self.file.display(), error = %e, "audit state write failed");
         }
@@ -193,15 +192,13 @@ impl Audits {
             .map(|r| r.report.clone())
     }
 
-    /// Every header field of `path` as its last quick audit read them.
-    pub fn raw(&self, path: &Path) -> Option<Vec<super::media::RawSection>> {
-        let st = self.lock();
-        let d = st.results.get(path)?.report.detail.as_ref()?;
-        Some(d.raw.clone())
+    /// Whether `path` is a library file with a stored report.
+    pub fn knows(&self, path: &Path) -> bool {
+        self.lock().results.contains_key(path)
     }
 
-    /// The full-decode state of `path` at `sig`; `None` while deep audit is off and no
-    /// verdict exists.
+    /// The full-decode state of `path` at `sig`; `None` when no verdict exists and none will
+    /// come: deep audit is off, or the file has no video to decode.
     pub fn deep_view(&self, path: &Path, sig: FileSig, deep_on: bool) -> Option<DeepView> {
         let st = self.lock();
         let rec = st.results.get(path).filter(|r| r.matches(sig));
@@ -211,6 +208,7 @@ impl Audits {
                 verdict: Some(d.verdict.clone()),
             }),
             _ if !deep_on => None,
+            None if rec.is_some_and(|r| r.report.video_tracks == 0) => None,
             Some(d) => Some(DeepView {
                 state: "aborted",
                 verdict: Some(d.verdict.clone()),

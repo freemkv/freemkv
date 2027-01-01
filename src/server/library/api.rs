@@ -174,10 +174,21 @@ pub fn handle(
             }
         }
         (true, _, "/api/library/raw") => {
-            let path = query_param(&url, "path").unwrap_or_default();
-            match lib.audits.raw(std::path::Path::new(&path)) {
-                Some(raw) => json_response(request, 200, &json!({"sections": raw}).to_string()),
-                None => err(request, 404, "no stored report for that file"),
+            let path = PathBuf::from(query_param(&url, "path").unwrap_or_default());
+            if !lib.audits.knows(&path) {
+                err(request, 404, "no stored report for that file");
+                return None;
+            }
+            let file = path.clone();
+            use crate::server::health;
+            match health::bounded(&path, health::CHECK_TIMEOUT, move || {
+                super::media::raw(&file)
+            }) {
+                health::Bounded::Done(Ok(raw)) => {
+                    json_response(request, 200, &json!({"sections": raw}).to_string())
+                }
+                health::Bounded::Done(Err(e)) => err(request, 503, &e.to_string()),
+                _ => err(request, 503, "the library folder does not answer"),
             }
         }
         (true, _, "/api/library/console") => json_response(request, 200, &console_json(&lib)),

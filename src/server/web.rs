@@ -723,7 +723,7 @@ fn exact_name_match(
         .unwrap_or_else(|e| e.into_inner())
         .tmdb_api_key
         .clone();
-    let results = crate::server::tmdb::search(name, &key, 8);
+    let results = crate::server::tmdb::search(name, &key, 8).ok()?;
     crate::server::tmdb::exact_match(&results, name, kind, year).cloned()
 }
 
@@ -1287,12 +1287,21 @@ fn handle_tmdb_search(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, ur
         }
         *last = Some(now);
     }
-    let results = crate::server::tmdb::search(q, &key, 8);
-    json_response(
-        request,
-        200,
-        &serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()),
-    );
+    match crate::server::tmdb::search(q, &key, 8) {
+        Ok(results) => json_response(
+            request,
+            200,
+            &serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()),
+        ),
+        Err(problem) => {
+            let why = crate::ui::problem_text(problem);
+            json_response(
+                request,
+                502,
+                &serde_json::json!({ "error": why }).to_string(),
+            )
+        }
+    }
 }
 
 // ---------- Helpers ----------

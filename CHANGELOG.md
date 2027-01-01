@@ -21,6 +21,9 @@
 - **A library remux that loses data says so, and no longer replaces the MKV you have.** Lost bytes and left-out streams show on the row, in the last result and in the log. When an MKV is already there it stays until you choose Retry; a file finished on local staging is kept for that. A Change match keeps the old files in the same case. (server only: the library page)
 - **A finished remux the share cannot put in place safely is named in the failure,** with where it is kept. (server only: the library page)
 - **The deep audit no longer calls a file clean after a read error.** When the disk or share fails a read, the file is tried again later. Damage early in a long log, or while the config folder is full, is no longer missed, and a file that is cut off counts as damaged. (server only: the library page)
+- **A failed TMDB search is shown as one,** with the cause (no connection, a rejected key, too many requests), in place of "No matches". (server only: the app said so already)
+- **Library audit: a cut-off MKV is called cut short,** and its tracks are shown; its header was said to be unreadable. A file without a video track no longer waits for a deep audit that never comes, 720p counts as high definition, a mono track shows its channel, and an XviD or DivX file is no longer listed as VC-1. (server only: the library page)
+- **Library audit: `audit.json` is smaller and survives a power cut.** The full header report is read from the file when it is opened. (server only: the library page)
 
 ## [1.8.15] — 2026-12-30
 

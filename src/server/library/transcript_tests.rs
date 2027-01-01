@@ -49,6 +49,22 @@ fn an_empty_title_prints_only_its_stream_count() {
         stream_lines(&t),
         [format!("  {}: 0", strings::get("disc.streams"))]
     );
+    for pid in [1, 2] {
+        t.streams
+            .push(libfreemkv::Stream::Audio(libfreemkv::AudioStream {
+                pid,
+                codec: libfreemkv::Codec::Ac3,
+                channels: libfreemkv::AudioChannels::Stereo,
+                language: "eng".into(),
+                sample_rate: libfreemkv::SampleRate::S48,
+                secondary: false,
+                purpose: libfreemkv::LabelPurpose::Normal,
+                label: String::new(),
+            }));
+    }
+    let lines = stream_lines(&t);
+    assert!(lines[1].starts_with("    1. ") && lines[2].starts_with("    2. "));
+    t.streams.clear();
     t.duration_secs = 3725.0;
     let lines = stream_lines(&t);
     assert_eq!(lines.len(), 2);
