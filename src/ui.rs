@@ -26,6 +26,8 @@ pub struct Node {
     /// re-matching the display string here.
     checkable: bool,
     pub checked: RefCell<bool>,
+    /// Whether ticking the row's title ticks it too: the language preferences keep it.
+    kept: bool,
     pub children: Vec<usize>,
     pub info: String,
     /// Transport PID for audio/subtitle rows; `None` elsewhere.
@@ -623,25 +625,18 @@ impl Tree {
             .filter(|i| visible.contains(i))
             .collect();
 
-        // Which stream PIDs the language preferences keep, per canonical title index.
-        // Computed only for titles that start checked (unchecked ones have no ticked
-        // streams to narrow) and only when a preference exists, to avoid extra work.
-        let keep: std::collections::HashMap<usize, std::collections::HashSet<u16>> =
-            if prefs.is_empty() {
-                Default::default()
-            } else {
-                selected
-                    .iter()
-                    .map(|&ti| {
-                        let rows: Vec<&crate::engine::Row> = sc
-                            .rows
-                            .iter()
-                            .filter(|r| r.depth >= 2 && r.title == ti)
-                            .collect();
-                        (ti, preferred_pids(&rows, prefs))
-                    })
-                    .collect()
-            };
+        // Which stream PIDs the language preferences keep, per canonical title index; empty
+        // without a preference. For unticked titles too: a hand tick keeps the same tracks.
+        let mut streams: std::collections::HashMap<usize, Vec<&crate::engine::Row>> =
+            Default::default();
+        let narrowed = |r: &&crate::engine::Row| r.depth >= 2 && visible.contains(&r.title);
+        for r in sc.rows.iter().filter(|r| !prefs.is_empty() && narrowed(r)) {
+            streams.entry(r.title).or_default().push(r);
+        }
+        let keep: std::collections::HashMap<usize, std::collections::HashSet<u16>> = streams
+            .iter()
+            .map(|(ti, rows)| (*ti, preferred_pids(rows, prefs)))
+            .collect();
 
         let mut arena: Vec<Node> = Vec::new();
         let mut roots = Vec::new();
@@ -678,6 +673,7 @@ impl Tree {
                 desc: cell(&r.desc),
                 checkable: r.checkable,
                 checked: RefCell::new(r.depth == 1 && selected.contains(&r.title)),
+                kept: true,
                 children: vec![],
                 info: r.info.clone(),
                 pid: r.pid,
@@ -719,11 +715,11 @@ impl Tree {
                         // A stream row starts checked when its TITLE does, narrowed by
                         // language preferences if the PID isn't one they keep. A row
                         // with no PID (video) is never narrowed: it's always retained.
-                        let on = *arena[t].checked.borrow()
-                            && match (r.pid, keep.get(&r.title)) {
-                                (Some(pid), Some(set)) => set.contains(&pid),
-                                _ => true,
-                            };
+                        arena[idx].kept = match (r.pid, keep.get(&r.title)) {
+                            (Some(pid), Some(set)) => set.contains(&pid),
+                            _ => true,
+                        };
+                        let on = *arena[t].checked.borrow() && arena[idx].kept;
                         *arena[idx].checked.borrow_mut() = on;
                     }
                 }
@@ -763,17 +759,24 @@ impl Tree {
     /// What a CLICK on row `i`'s tick box does.
     ///
     /// This is a decision, so it lives here and not in a shell — both shells previously
-    /// computed their own answer and disagreed on what a mixed state means. A partly-ticked
-    /// title becomes fully ticked; clicking again clears it, the only reading that makes a
-    /// second click undo the first.
+    /// computed their own answer and disagreed on what a mixed state means. An unticked title
+    /// gets the preferred tracks, a partly-ticked one all of them; a fully ticked one is cleared.
     pub fn toggle(&self, i: usize) {
         // A mirror row's box is drawn disabled; a click that reaches the model anyway
         // (a shell whose widget cannot be disabled per row) changes nothing.
         if self.arena[i].mirror.is_some() {
             return;
         }
-        let on = matches!(self.check_state(i), Check::Off | Check::Mixed);
+        let was = self.check_state(i);
+        let on = was != Check::On;
         self.set_checked(i, on);
+        if was == Check::Mixed {
+            for c in self.arena[i].children.iter().map(|&c| &self.arena[c]) {
+                if c.checkable() {
+                    *c.checked.borrow_mut() = true;
+                }
+            }
+        }
         // A track ticked under an unticked title would show as selected while its title,
         // which is what is ripped, stays out. Ticking the track picks the title up.
         if on
@@ -787,11 +790,13 @@ impl Tree {
         }
     }
 
-    /// Tick a row and cascade to its streams.
+    /// Tick a row and, of its streams, those the language preferences keep; or untick them all.
     pub fn set_checked(&self, i: usize, on: bool) {
         *self.arena[i].checked.borrow_mut() = on;
-        for &c in &self.arena[i].children {
-            *self.arena[c].checked.borrow_mut() = on;
+        for c in self.arena[i].children.iter().map(|&c| &self.arena[c]) {
+            if c.checkable() {
+                *c.checked.borrow_mut() = on && c.kept;
+            }
         }
     }
 
@@ -803,11 +808,12 @@ impl Tree {
         }
     }
 
+    /// Swap the ticked and the unticked titles, each with its tracks.
     pub fn invert(&self) {
-        for n in &self.arena {
-            if n.checkable() {
-                let cur = *n.checked.borrow();
-                *n.checked.borrow_mut() = !cur;
+        for (i, n) in self.arena.iter().enumerate() {
+            if n.checkable() && n.type_s == "Title" {
+                let on = !*n.checked.borrow();
+                self.set_checked(i, on);
             }
         }
     }
@@ -5624,8 +5630,13 @@ impl App {
     fn pick_view(&self) -> Option<PickView> {
         let sc = self.pick_scan.as_ref()?;
         let langs = |kind: &str| {
-            let mut out: Vec<String> = Vec::new();
+            let (mut tags, mut out) = (Vec::<&str>::new(), Vec::<String>::new());
             for r in sc.rows.iter().filter(|r| r.type_s == kind) {
+                // A tag is looked up once, not once for each of a disc's many tracks.
+                if tags.contains(&r.lang.as_str()) {
+                    continue;
+                }
+                tags.push(&r.lang);
                 let code = stream_language(&r.lang);
                 if !code.is_empty() && !out.contains(&code) {
                     out.push(code);
@@ -5656,10 +5667,16 @@ impl App {
         let all = crate::strings::get_or("gui.pick.all", "All");
         let none = crate::strings::get_or("gui.pick.none", "None");
         let forced = crate::strings::get_or("gui.pick.forced", "Forced only");
-        let audio_all = p.audio.is_empty();
+        // A preferred language the disc does not have narrows nothing (`class_or_fallback`).
+        let any = |v: &[(String, bool)]| v.iter().any(|(_, on)| *on);
+        let audio_all = !any(&audio);
         let subs_none = p.no_subtitles && p.no_forced;
         let subs_forced = p.no_subtitles && !p.no_forced;
-        let subs_all = !p.no_subtitles && p.subtitles.is_empty() && !p.no_forced;
+        // Forced subtitles have no such fallback: theirs can be missing beside all others.
+        let all_normal = !p.no_subtitles && !any(&subtitles);
+        let forced_out = !p.forced.is_empty()
+            && (sc.rows.iter()).any(|r| r.forced && !ticked(&p.forced, &r.lang));
+        let subs_all = all_normal && !forced_out;
         let picked = |v: &[(String, bool)]| {
             v.iter()
                 .filter(|(_, on)| *on)
@@ -5682,6 +5699,9 @@ impl App {
                 forced
             } else if subs_all {
                 all
+            } else if all_normal {
+                let forced = crate::strings::get_or("gui.item.forced", "Forced");
+                format!("{all}, {forced}: {}", p.forced.join(", "))
             } else {
                 picked(&subtitles)
             },

@@ -100,6 +100,7 @@ fn a_failed_rip_is_logged_as_a_problem_and_measures_the_free_space_again() {
     assert!(app.view().free_space_line.ends_with("9 GB"));
     let st = Arc::new(RunState::default());
     *st.outcome.lock().unwrap() = crate::engine::RunOutcome::Failed;
+    *st.summary.lock().unwrap() = "nothing written".into();
     st.lines.lock().unwrap().push("the reason".into());
     st.finished.store(true, Ordering::Release);
     app.run = Some(st);
@@ -732,6 +733,39 @@ fn the_subtitle_choices_step_through_their_states() {
     assert!(app.pick_prefs.subtitles.is_empty() && app.pick_prefs.forced.is_empty());
     assert!(app.settings.sub_langs.is_empty() && app.settings.forced_sub_langs.is_empty());
     assert!(pick(&app).subs_all);
+}
+
+// A title ticked by hand took every language, whatever the preferences; Invert left tracks
+// ticked under titles it unticked.
+#[test]
+fn a_hand_tick_takes_the_preferred_tracks_and_a_second_one_all() {
+    let prefs = LangPrefs::parse("", "fra", "fra");
+    let tree = Tree::from_scan_as(&pick_disc(), "No titles", 0.0, &prefs, None);
+    let title = tree.arena.iter().position(|n| n.type_s == "Title").unwrap();
+    for want in [vec![0x80, 0x40], vec![0x80, 0x20, 0x40, 0x60], vec![]] {
+        tree.toggle(title);
+        assert_eq!(ticked_pids(&tree, 0), want);
+    }
+    for want in [vec![0x80, 0x40], vec![]] {
+        tree.invert();
+        assert_eq!(ticked_pids(&tree, 0), want);
+    }
+}
+
+#[test]
+fn the_choosers_say_what_a_missing_language_and_a_forced_list_do() {
+    let mut app = picking(pick_disc());
+    app.pick_prefs = LangPrefs::parse("jpn", "jpn", "");
+    let v = app.view().pick.unwrap();
+    assert!(v.audio_all && v.subs_all, "not on the disc: every track");
+    assert_eq!(
+        (v.audio_summary.as_str(), v.subs_summary.as_str()),
+        ("All", "All")
+    );
+    app.pick_prefs = LangPrefs::parse("", "", "fra");
+    let v = app.view().pick.unwrap();
+    assert!(!v.subs_all, "the English forced subtitles are left out");
+    assert_eq!(v.subs_summary, "All, Forced: fra");
 }
 
 #[test]
@@ -1981,6 +2015,7 @@ fn node(type_s: &str, pid: Option<u16>, title_idx: usize) -> Node {
         desc: String::new(),
         checkable: pid.is_some(),
         checked: RefCell::new(true),
+        kept: true,
         children: Vec::new(),
         info: String::new(),
         pid,

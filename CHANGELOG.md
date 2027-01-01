@@ -30,6 +30,9 @@
 - **The warning about a rip without audio and subtitles** also comes when only one of several titles has lost all its tracks. (app only: the CLI and the server have no track boxes)
 - The result of a failed rip is marked as a problem in the log, and the rip's last lines are no longer lost. (app only: the CLI and the server have their own logs)
 - A TMDB result without a year stays chosen when a year is typed. (app only: the CLI and the server have no such choice)
+- **A title ticked by hand takes the tracks in the preferred languages,** as the titles ticked for you do; it took every track. A second click ticks them all. (app only: the CLI and the server have no track boxes)
+- **Invert unticks the tracks of a title it unticks.** They stayed ticked. (app only: the CLI and the server have no track boxes)
+- The Audio and Subtitles choosers say "All" when the disc has none of the preferred languages, which keeps every track; they were blank. Subtitles also says so when only some forced subtitles are kept. (app only: the CLI and the server have no choosers)
 
 ## [1.8.15] — 2026-12-30
 
