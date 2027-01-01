@@ -2511,6 +2511,16 @@ fn multipass_headline_counts_demux_loss_once_when_the_sweep_lost_nothing() {
     assert!((extra - 400.0).abs() < 1e-9);
 }
 
+// A read loss that cannot be timed (NaN) is said to be unknown, never "0 ms".
+#[test]
+fn a_loss_that_cannot_be_timed_is_not_reported_as_zero() {
+    let shown =
+        |main_ms, mux_secs| super::fmt_loss(super::swept_lost_secs(main_ms, mux_secs) * 1000.0);
+    assert_eq!(shown(f64::NAN, 0.0), "an unknown amount");
+    assert_eq!(shown(1500.0, 0.0), "1.50s");
+    assert_eq!(shown(0.0, 0.4), "400 ms");
+}
+
 // ── loss-threshold decision (should_abort_for_loss) ────────────── Pins
 // loss-from-skip-count → threshold math: lost_secs = skip_sectors*2048/bps.
 fn single_pass_lost_secs(skip_sectors: u64, title_bytes_per_sec: f64) -> f64 {
