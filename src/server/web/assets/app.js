@@ -2,7 +2,7 @@
 // page modules, the theme toggle, and the header chip that follows the
 // running remux and opens the Console.
 
-import { $, $$, api, ICON } from './ui.js';
+import { $, $$, api, lossText, ICON } from './ui.js';
 import { live, connect, subscribe, publishState } from './bus.js';
 import { startConnections, subscribeConnections, driveState, busyDriveCount } from './connection.js';
 
@@ -124,7 +124,7 @@ function notifyRips(state) {
     if (!prev || prev === s.status || typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
     const name = s.tmdb_title || s.disc_name || dev;
     try {
-      if (s.status === 'done') new Notification('freemkv', { body: name + ' — rip complete', icon: s.tmdb_poster || '/favicon.svg' });
+      if (s.status === 'done') new Notification('freemkv', { body: [name + ' — rip complete', lossText(s)].filter(Boolean).join('. '), icon: s.tmdb_poster || '/favicon.svg' });
       if (s.status === 'error') new Notification('freemkv', { body: name + ' — ' + (s.last_error || 'rip failed'), icon: s.tmdb_poster || '/favicon.svg' });
     } catch (e) { /* notifications unavailable */ }
   });

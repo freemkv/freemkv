@@ -5,7 +5,7 @@
 // Every device action goes through `api()` via `driveAction`, which reports
 // a refusal (a 409 while a worker unwinds) instead of reading it as success.
 
-import { esc, escLinks, $, put, fill, api, act, toast, twoStep, terminal, modal, bytes, plural, ICON } from './ui.js';
+import { esc, escLinks, $, put, fill, api, act, toast, twoStep, terminal, modal, bytes, plural, fmtMs, lossText, ICON } from './ui.js';
 import { subscribe } from './bus.js';
 import { connections, subscribeConnections, driveState, busyDriveCount } from './connection.js';
 import { openTitlesDialog, driveTitles } from './titles.js';
@@ -25,15 +25,6 @@ function fmtSpeed(mbs) {
 }
 function fmtBytes(b) {
   return b >= 1073741824 ? (b / 1073741824).toFixed(2) + ' GB' : b >= 1048576 ? (b / 1048576).toFixed(1) + ' MB' : b >= 1024 ? (b / 1024).toFixed(1) + ' KB' : b + ' B';
-}
-function fmtMs(ms) {
-  if (ms == null || !isFinite(ms)) return '';
-  if (ms < 1) return '<1 ms';
-  if (ms < 1000) return ms.toFixed(0) + ' ms';
-  const t = ms / 1000;
-  if (t < 60) return t.toFixed(2) + ' s';
-  const h = Math.floor(t / 3600), m = Math.floor(t % 3600 / 60), s = Math.floor(t % 60);
-  return h ? h + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0') : m + ':' + String(s).padStart(2, '0');
 }
 function fmtElapsed(s) {
   if (!s || s < 0) return '';
@@ -58,7 +49,7 @@ function stateLabel(s) {
   if (s.status === 'scanning') return 'Scanning';
   if (s.status === 'detecting') return 'Detecting';
   if (s.status === 'error') return 'Error';
-  if (s.status === 'done') return 'Done';
+  if (s.status === 'done') return lossText(s) ? 'Done · with damage' : 'Done';
   if (s.status === 'moving') return 'Finishing up';
   if (!discIn(s)) return 'No disc';
   if (!(s.tmdb_title || s.disc_name)) return 'Disc inserted';
@@ -67,7 +58,7 @@ function stateLabel(s) {
 function dotClass(s) {
   if (ACTIVE.includes(s.status)) return 'dot-teal';
   if (s.status === 'error') return 'dot-bad';
-  if (s.status === 'done') return 'dot-ok';
+  if (s.status === 'done') return lossText(s) ? 'dot-warn' : 'dot-ok';
   return discIn(s) ? 'dot-warn' : 'dot-idle';
 }
 
@@ -179,6 +170,8 @@ function bannersHtml(s) {
   if (s.last_error && (s.errors > 0 || s.status === 'error' || lossAborted(s))) {
     h += '<div class="banner bad">⚠ <span>' + escLinks(s.last_error) + '</span></div>';
   }
+  const loss = s.status === 'done' && lossText(s);
+  if (loss) h += '<div class="banner warn">⚠ <span>' + esc(loss) + '</span></div>';
   if (s.notice) h += '<div class="banner warn">ⓘ <span>' + esc(s.notice) + '</span></div>';
   // An episode set the disc does not prove: the operator confirms it before the rip runs.
   if (s.confirm && s.job_id && !ACTIVE.includes(s.status)) {
