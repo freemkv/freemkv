@@ -58,6 +58,8 @@ freemkv update-keys --url <keydb-url>
 
 Without `--keydb PATH`, `update-keys` also writes next to the program. Where you cannot write there (a `.deb`, the snap, a macOS app bundle), give `--keydb PATH` to `update-keys` and to every rip. The app reads the path shown in **Settings** instead: by default `keydb.cfg` in `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows) or `$XDG_DATA_HOME/freemkv` (Linux).
 
+If freemkv cannot unlock a drive's firmware, an AACS disc in it also needs a host certificate. It comes from the same place as the keys: the keydb, the online key service, or both in that order.
+
 ### 3. Rip
 
 ```bash
@@ -345,8 +347,9 @@ Labels are kept in the output: MKV track names and M2TS metadata headers carry t
 -m, --mask          Mask serial numbers (with --share)
 ```
 
-`freemkv help` prints the same list. Exit codes: 0 success, 1 failure, 2 usage
-error, 3 a damaged but usable `disc://` to `iso://` copy, 130 a second Ctrl-C.
+`freemkv help` prints the same list. `freemkv info -v` also takes `--keydb`,
+`--key-url` and `--key-auth`. Exit codes: 0 success, 1 failure, 2 usage error,
+3 a damaged but usable `disc://` to `iso://` copy, 130 a second Ctrl-C.
 
 ## Getting a debug log (for bug reports)
 

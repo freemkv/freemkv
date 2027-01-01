@@ -2,6 +2,15 @@
 
 ## [1.8.16] — UNRELEASED
 
+### Added
+
+- **The online key service can supply the host certificate** that a drive needs to open a Blu-ray or UHD when its firmware is not unlocked. It is asked only when the keydb has no certificate that works, or is not used. A key service without certificates changes nothing. (CLI, app, server)
+- `freemkv info -v` takes `--key-url` and `--key-auth`, as a rip does. (CLI only: the app and the server have their own settings)
+
+### Changed
+
+- **Host certificates come from the same key sources as the keys, in the same order.** With only the online key service chosen, the certificates of a keydb on the disk are no longer used; choose "Local keydb, then online" in the app, or give `--keydb` together with `--key-url`, to use both. The server uses the one key source picked in its settings. (CLI, app, server)
+
 ### Fixed
 
 - **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)

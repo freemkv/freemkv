@@ -36,7 +36,9 @@ behind each claim:
   - **Key service** (`--key-url`, or the service set in Settings): used when a
     disc needs a key. It is sent the disc's key files, its label, samples of
     its encrypted content and, when it is known, its Volume ID, with your token
-    if you set one. Only `https://` addresses are accepted.
+    if you set one. When the drive needs a host certificate and the keydb, if
+    it is used, has none that works, the service is asked for one with the
+    token alone. Only `https://` addresses are accepted.
   - **TMDB:** only with an API key set. The disc label or the name you typed
     goes to `api.themoviedb.org` with that key, and posters come from
     `image.tmdb.org`. The app looks a disc up by itself when it opens, unless
