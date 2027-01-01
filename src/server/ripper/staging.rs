@@ -1430,11 +1430,7 @@ pub fn read_failed_reason(staging_disc_dir: &Path) -> Option<String> {
     if let Some(st) = read_state(staging_disc_dir) {
         return st.failure_reason;
     }
-    // Legacy fallback.
-    let p = staging_disc_dir.join(FAILED_MARKER);
-    let body = std::fs::read_to_string(&p).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    v.get("reason")?.as_str().map(|s| s.to_string())
+    read_legacy_failed_reason(staging_disc_dir)
 }
 
 /// Write (or rewrite) the `.aborted-loss` resumable-failure marker with a
@@ -1526,17 +1522,7 @@ pub fn read_aborted_loss(staging_disc_dir: &Path) -> Option<(String, u64)> {
             .unwrap_or_else(|| "aborted on loss".to_string());
         return Some((reason, st.aborted_loss_attempt));
     }
-    // Legacy fallback.
-    let p = staging_disc_dir.join(ABORTED_LOSS_MARKER);
-    let body = std::fs::read_to_string(&p).ok()?;
-    let v: serde_json::Value = serde_json::from_str(&body).ok()?;
-    let reason = v
-        .get("reason")
-        .and_then(|r| r.as_str())
-        .unwrap_or("aborted on loss")
-        .to_string();
-    let attempt = v.get("attempt").and_then(|a| a.as_u64()).unwrap_or(0);
-    Some((reason, attempt))
+    read_legacy_aborted_loss(staging_disc_dir)
 }
 
 /// Abort-on-loss outcomes recorded so far. Read from `state.json` whatever the
@@ -1881,7 +1867,7 @@ pub fn fsync_output_file(output_path: &Path) -> bool {
 
 /// Snapshot of what's in a per-disc staging directory at startup. Used
 /// by the resume-on-startup decision tree.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct StagingSnapshot {
     pub dir: PathBuf,
     pub completed: bool,
@@ -1971,20 +1957,15 @@ impl StagingSnapshot {
 // Raw, untrusted observations from scanning a staging dir's entries.
 // Separated from `classify_observations` so it's unit-testable without
 // provoking real per-entry NFS I/O errors from the filesystem.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct ScanObservations {
     /// A `state.json` (unified store) was seen in the primed listing. When set,
-    /// the lifecycle observations below are IGNORED and re-derived from the
-    /// parsed state — the legacy marker names are only a migration fallback.
+    /// the legacy markers below are IGNORED and the lifecycle is re-derived from
+    /// the parsed state — the marker names are only a migration fallback.
     has_state_file: bool,
-    has_done: bool,
-    has_review: bool,
-    has_ripped: bool,
-    has_sweeping: bool,
-    has_muxing: bool,
-    has_completed: bool,
-    has_failed: bool,
-    has_aborted_loss: bool,
+    /// The [`LIFECYCLE_MARKERS`] files seen. Any one makes a dir without `state.json` a
+    /// pre-migration dir to upgrade.
+    markers: Vec<&'static str>,
     has_iso: bool,
     has_mapfile: bool,
     has_mkv: bool,
@@ -2001,14 +1982,7 @@ impl ScanObservations {
     /// act on.
     fn observed_nothing(&self) -> bool {
         !self.has_state_file
-            && !self.has_done
-            && !self.has_review
-            && !self.has_ripped
-            && !self.has_sweeping
-            && !self.has_muxing
-            && !self.has_completed
-            && !self.has_failed
-            && !self.has_aborted_loss
+            && self.markers.is_empty()
             && !self.has_iso
             && !self.has_mapfile
             && !self.has_mkv
@@ -2021,64 +1995,52 @@ impl ScanObservations {
         !self.saw_read_ok || (self.had_entry_error && self.observed_nothing())
     }
 
-    /// True iff any LEGACY lifecycle marker file was observed (used to decide
-    /// whether to upgrade a pre-migration dir to `state.json`). Excludes the
-    /// artifact files and the `state.json` itself.
-    fn has_any_lifecycle_marker(&self) -> bool {
-        self.has_done
-            || self.has_review
-            || self.has_ripped
-            || self.has_sweeping
-            || self.has_muxing
-            || self.has_completed
-            || self.has_failed
-            || self.has_aborted_loss
+    fn saw(&self, marker: &str) -> bool {
+        self.markers.contains(&marker)
+    }
+
+    /// The single lifecycle [`StagingState`] a legacy dir maps to, by strongest
+    /// signal. `None` when no marker names one (pure partial state — represented by
+    /// the ABSENCE of `state.json`, so it is NOT upgraded).
+    fn legacy_state(&self) -> Option<StagingState> {
+        LIFECYCLE_MARKERS
+            .iter()
+            .find(|(marker, state)| state.is_some() && self.saw(marker))
+            .and_then(|(_, state)| *state)
     }
 }
 
-// The lifecycle projection that fills a StagingSnapshot's marker bits.
-// Sourced from state.json when present, else derived from legacy marker
-// files; artifact bits are NOT here (always from the directory scan).
-#[derive(Default)]
-struct Lifecycle {
-    completed: bool,
-    has_failed: bool,
-    failed_reason: Option<String>,
-    has_aborted_loss: bool,
-    aborted_loss_reason: Option<String>,
-    aborted_loss_attempt: u64,
-    has_done: bool,
-    has_review: bool,
-    has_ripped: bool,
-    has_sweeping: bool,
-    has_muxing: bool,
-    needs_disc: bool,
-}
+// The legacy lifecycle marker files, strongest signal first, with the state each stands for.
+// `.muxing` is a lock on top of a state, not one.
+static LIFECYCLE_MARKERS: [(&str, Option<StagingState>); 8] = [
+    (FAILED_MARKER, Some(StagingState::Failed)),
+    (DONE_MARKER, Some(StagingState::Done)),
+    (REVIEW_MARKER, Some(StagingState::Review)),
+    (ABORTED_LOSS_MARKER, Some(StagingState::AbortedLoss)),
+    (RIPPED_MARKER, Some(StagingState::Ripped)),
+    (SWEEPING_MARKER, Some(StagingState::Sweeping)),
+    (COMPLETED_MARKER, Some(StagingState::Completed)),
+    (MUXING_MARKER, None),
+];
 
-impl Lifecycle {
-    /// Derive the projection from a parsed unified [`DiscState`].
-    fn from_state(st: &DiscState) -> Lifecycle {
+// The lifecycle half of a snapshot, from state.json when present, else from the legacy marker
+// files; the artifact bits always come from the directory scan.
+impl StagingSnapshot {
+    /// From a parsed unified [`DiscState`].
+    fn from_state(st: &DiscState) -> Self {
         use StagingState::*;
-        let is_failed = st.state == Failed;
-        let is_aborted = st.state == AbortedLoss;
-        Lifecycle {
+        let reason_in =
+            |state: StagingState| st.failure_reason.clone().filter(|_| st.state == state);
+        StagingSnapshot {
             // A finished rip (`Done`/`Review`) is "completed" for the resume /
             // already-completed checks, exactly as the legacy `.completed`
             // coexisted with `.done`/`.review`.
             completed: matches!(st.state, Done | Review | Completed),
-            has_failed: is_failed,
-            failed_reason: if is_failed {
-                st.failure_reason.clone()
-            } else {
-                None
-            },
-            has_aborted_loss: is_aborted,
-            aborted_loss_reason: if is_aborted {
-                st.failure_reason.clone()
-            } else {
-                None
-            },
-            aborted_loss_attempt: if is_aborted {
+            has_failed: st.state == Failed,
+            failed_reason: reason_in(Failed),
+            has_aborted_loss: st.state == AbortedLoss,
+            aborted_loss_reason: reason_in(AbortedLoss),
+            aborted_loss_attempt: if st.state == AbortedLoss {
                 st.aborted_loss_attempt
             } else {
                 0
@@ -2089,63 +2051,31 @@ impl Lifecycle {
             has_sweeping: st.state == Sweeping,
             has_muxing: st.muxing,
             needs_disc: st.state == Ripped && st.needs_disc,
+            ..Default::default()
         }
     }
 
-    /// Derive the projection from the observed legacy marker files, reading the
-    /// `.failed`/`.aborted-loss` bodies only when their marker was seen (the
-    /// same consistency rule the reader always used).
-    fn from_legacy(dir: &Path, obs: &ScanObservations) -> Lifecycle {
-        let failed_reason = if obs.has_failed {
-            read_legacy_failed_reason(dir)
-        } else {
-            None
-        };
-        let (aborted_loss_reason, aborted_loss_attempt) = if obs.has_aborted_loss {
-            match read_legacy_aborted_loss(dir) {
-                Some((reason, attempt)) => (Some(reason), attempt),
-                None => (None, 0),
-            }
-        } else {
-            (None, 0)
-        };
-        Lifecycle {
-            completed: obs.has_completed,
-            has_failed: obs.has_failed,
-            failed_reason,
-            has_aborted_loss: obs.has_aborted_loss,
+    /// From the observed legacy marker files, reading the `.failed`/`.aborted-loss`
+    /// bodies only when their marker was seen (the same consistency rule the reader
+    /// always used).
+    fn from_legacy(dir: &Path, obs: &ScanObservations) -> Self {
+        let has_failed = obs.saw(FAILED_MARKER);
+        let has_aborted_loss = obs.saw(ABORTED_LOSS_MARKER);
+        let loss = has_aborted_loss.then(|| read_legacy_aborted_loss(dir));
+        let (aborted_loss_reason, aborted_loss_attempt) = loss.flatten().unzip();
+        StagingSnapshot {
+            completed: obs.saw(COMPLETED_MARKER),
+            has_failed,
+            failed_reason: has_failed.then(|| read_legacy_failed_reason(dir)).flatten(),
+            has_aborted_loss,
             aborted_loss_reason,
-            aborted_loss_attempt,
-            has_done: obs.has_done,
-            has_review: obs.has_review,
-            has_ripped: obs.has_ripped,
-            has_sweeping: obs.has_sweeping,
-            has_muxing: obs.has_muxing,
-            needs_disc: false,
-        }
-    }
-
-    /// The single lifecycle [`StagingState`] a legacy dir maps to, by strongest
-    /// signal. `None` when no lifecycle marker is present (pure partial state —
-    /// represented by the ABSENCE of `state.json`, so it is NOT upgraded).
-    fn legacy_state(obs: &ScanObservations) -> Option<StagingState> {
-        use StagingState::*;
-        if obs.has_failed {
-            Some(Failed)
-        } else if obs.has_done {
-            Some(Done)
-        } else if obs.has_review {
-            Some(Review)
-        } else if obs.has_aborted_loss {
-            Some(AbortedLoss)
-        } else if obs.has_ripped {
-            Some(Ripped)
-        } else if obs.has_sweeping {
-            Some(Sweeping)
-        } else if obs.has_completed {
-            Some(Completed)
-        } else {
-            None
+            aborted_loss_attempt: aborted_loss_attempt.unwrap_or(0),
+            has_done: obs.saw(DONE_MARKER),
+            has_review: obs.saw(REVIEW_MARKER),
+            has_ripped: obs.saw(RIPPED_MARKER),
+            has_sweeping: obs.saw(SWEEPING_MARKER),
+            has_muxing: obs.saw(MUXING_MARKER),
+            ..Default::default()
         }
     }
 }
@@ -2175,11 +2105,11 @@ fn read_legacy_aborted_loss(dir: &Path) -> Option<(String, u64)> {
 // then remove them; skipped with no lifecycle marker. A failed write keeps the
 // legacy files, so the next scan retries.
 fn upgrade_legacy_to_state(dir: &Path, obs: &ScanObservations) {
-    let Some(state) = Lifecycle::legacy_state(obs) else {
+    let Some(state) = obs.legacy_state() else {
         return;
     };
     let mut st = DiscState::new(state);
-    st.muxing = obs.has_muxing;
+    st.muxing = obs.saw(MUXING_MARKER);
     st.accept_loss = dir.join(ACCEPT_LOSS_MARKER).exists();
     // Restart count from the legacy file (state.json doesn't exist yet).
     st.restart_count = match std::fs::read_to_string(dir.join(RESTART_COUNT_FILE)) {
@@ -2317,22 +2247,10 @@ pub fn snapshot_staging_disc(dir: &Path) -> Option<StagingSnapshot> {
                 let name = name.to_string_lossy();
                 if name == STATE_FILE {
                     obs.has_state_file = true;
-                } else if name == DONE_MARKER {
-                    obs.has_done = true;
-                } else if name == REVIEW_MARKER {
-                    obs.has_review = true;
-                } else if name == RIPPED_MARKER {
-                    obs.has_ripped = true;
-                } else if name == SWEEPING_MARKER {
-                    obs.has_sweeping = true;
-                } else if name == MUXING_MARKER {
-                    obs.has_muxing = true;
-                } else if name == COMPLETED_MARKER {
-                    obs.has_completed = true;
-                } else if name == FAILED_MARKER {
-                    obs.has_failed = true;
-                } else if name == ABORTED_LOSS_MARKER {
-                    obs.has_aborted_loss = true;
+                } else if let Some((marker, _)) =
+                    LIFECYCLE_MARKERS.iter().find(|(marker, _)| name == *marker)
+                {
+                    obs.markers.push(marker);
                 } else if name.ends_with(".iso") {
                     obs.has_iso = true;
                 } else if name.ends_with(".mapfile") {
@@ -2373,7 +2291,6 @@ pub fn snapshot_staging_disc(dir: &Path) -> Option<StagingSnapshot> {
     // Lifecycle projection: unified `state.json` wins; legacy markers are a
     // one-time migration fallback. It was read from the same primed listing,
     // so a cold-cache miss can't race it to "absent".
-    let mut state_unreadable = None;
     let life = if obs.has_state_file {
         // A corrupt/torn `state.json` falls back to the legacy view rather than
         // crashing, and is flagged so the mux worker holds instead of guessing.
@@ -2382,44 +2299,32 @@ pub fn snapshot_staging_disc(dir: &Path) -> Option<StagingSnapshot> {
                 tracing::warn!(path = %dir.display(), "capture reset incomplete; Start over must finish cleanup before reuse");
                 return None;
             }
-            StateRead::Valid(st) => Lifecycle::from_state(&st),
-            StateRead::Absent => Lifecycle::from_legacy(dir, &obs),
-            StateRead::Unreadable(u) => {
-                state_unreadable = Some(u);
-                Lifecycle::from_legacy(dir, &obs)
-            }
+            StateRead::Valid(st) => StagingSnapshot::from_state(&st),
+            StateRead::Absent => StagingSnapshot::from_legacy(dir, &obs),
+            StateRead::Unreadable(u) => StagingSnapshot {
+                state_unreadable: Some(u),
+                ..StagingSnapshot::from_legacy(dir, &obs)
+            },
         }
-    } else if obs.has_any_lifecycle_marker() {
+    } else if !obs.markers.is_empty() {
         // Legacy dir: derive the view now, then upgrade it in place so every
         // subsequent writer/reader uses `state.json`.
-        let life = Lifecycle::from_legacy(dir, &obs);
+        let life = StagingSnapshot::from_legacy(dir, &obs);
         upgrade_legacy_to_state(dir, &obs);
         life
     } else {
         // No unified store and no lifecycle marker — pure partial/empty state.
-        Lifecycle::default()
+        StagingSnapshot::default()
     };
 
     Some(StagingSnapshot {
         dir: dir.to_path_buf(),
-        completed: life.completed,
-        has_failed: life.has_failed,
-        failed_reason: life.failed_reason,
-        has_aborted_loss: life.has_aborted_loss,
-        aborted_loss_reason: life.aborted_loss_reason,
-        aborted_loss_attempt: life.aborted_loss_attempt,
-        has_done: life.has_done,
-        has_review: life.has_review,
-        has_ripped: life.has_ripped,
-        has_sweeping: life.has_sweeping,
-        has_muxing: life.has_muxing,
-        needs_disc: life.needs_disc,
         has_iso: obs.has_iso,
         has_mapfile: obs.has_mapfile,
         has_mkv: obs.has_mkv,
         had_entry_error: obs.had_entry_error,
         saw_no_entries: !obs.saw_any_entries,
-        state_unreadable,
+        ..life
     })
 }
 
@@ -2457,209 +2362,179 @@ pub fn resume_or_quarantine_staging(staging_dir: &str) -> Vec<StagingResumeHint>
         let Some(snap) = snapshot_staging_disc(&path) else {
             continue;
         };
-
-        // No mux runs at startup. Only the worker takes a `Ripped` dir up again; any other
-        // dir left `muxing` would stay locked (this start is still counted below).
-        if snap.has_muxing && !snap.has_ripped {
-            clear_muxing_marker(&path);
-        }
-
-        if !snap.has_iso && read_state(&path).is_some_and(|s| s.state == StagingState::Stopped) {
-            continue;
-        }
-
-        if snap.completed {
-            tracing::info!(path = %path.display(), "staging entry has .completed — leaving for mover/ack");
+        if let Some(action) = startup_action(&path, &snap) {
             hints.push(StagingResumeHint {
                 dir: snap.dir,
-                action: ResumeAction::AlreadyCompleted,
-            });
-            continue;
-        }
-        // Terminal `.failed` — keyed on marker PRESENCE, not a parseable
-        // reason (a non-JSON body like an operator-cancel string is still
-        // terminal). Fall back to a generic reason string when unparsed.
-        if snap.has_failed {
-            let reason = snap
-                .failed_reason
-                .clone()
-                .unwrap_or_else(|| "failed (no machine-readable reason recorded)".to_string());
-            tracing::warn!(path = %path.display(), reason = %reason, "staging entry has .failed — leaving for operator");
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::AlreadyFailed { reason },
-            });
-            continue;
-        }
-        // `.aborted-loss` — a RESUMABLE failure (loss exceeded threshold) with
-        // ISO+mapfile intact. Checked after terminal `.failed`, before the
-        // partial-state branch; always re-enters via `ResumeAbortedLoss`.
-        if snap.has_aborted_loss {
-            let reason = snap
-                .aborted_loss_reason
-                .clone()
-                .unwrap_or_else(|| "aborted: loss exceeded threshold".to_string());
-            // Deterministic media damage: stays resumable indefinitely, never
-            // promoted to `.failed` by attempt count. Operator resolves it
-            // (Accept or run another pass); loss is re-checked on each resume.
-            tracing::info!(
-                path = %path.display(),
-                attempt = snap.aborted_loss_attempt,
-                reason = %reason,
-                "staging entry has .aborted-loss — resumable (operator-resolved: Accept or run another pass)"
-            );
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::ResumeAbortedLoss {
-                    attempt: snap.aborted_loss_attempt,
-                    reason,
-                    has_iso: snap.has_iso,
-                    has_mapfile: snap.has_mapfile,
-                    has_mkv: snap.has_mkv,
-                },
-            });
-            continue;
-        }
-        // `.done` carve-out, checked before the partial-state branch: a crash
-        // between `.done` and `.completed` leaves the ISO/mapfile on disk, so
-        // this finished-but-unpruned dir must not fall into restart-counting.
-        if snap.has_done {
-            tracing::info!(path = %path.display(), "staging entry has .done — completed rip awaiting mover, leaving alone");
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::AlreadyCompleted,
-            });
-            continue;
-        }
-        // `.review` carve-out — same crash-window reasoning as `.done` above,
-        // for the low-confidence-title path: finished, held for operator
-        // confirmation, not partial state to be restart-counted.
-        if snap.has_review {
-            tracing::info!(path = %path.display(), "staging entry has .review — completed rip held for operator review, leaving alone");
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::AlreadyCompleted,
-            });
-            continue;
-        }
-        // Unreadable state.json: hold for the operator — never wipe (G5) or
-        // restart-loop-quarantine over it (G6). The mux worker keeps the card.
-        if let Some(u) = &snap.state_unreadable {
-            tracing::error!(path = %path.display(), reason = %u.log_text(), "staging entry has an unreadable state.json — held for operator");
-            crate::server::muxer::record_error(&path.to_string_lossy(), &u.held_reason(), u.hint());
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::HeldUnreadableState {
-                    reason: u.held_reason(),
-                },
-            });
-            continue;
-        }
-        // `.sweeping`/`.muxing` means the dir is actively owned, not orphaned;
-        // still bump `.restart_count` on the skip and promote to `.failed`
-        // at RESTART_LIMIT so a wedging sweep/mux doesn't spin forever.
-        if snap.has_sweeping || snap.has_muxing {
-            let rc = restart_count(&path);
-            if rc >= RESTART_LIMIT {
-                let reason = format!(
-                    "restart loop detected ({} attempts) on owned/in-progress dir ({}); state preserved at {}",
-                    rc,
-                    if snap.has_muxing {
-                        ".muxing"
-                    } else {
-                        ".sweeping"
-                    },
-                    path.display()
-                );
-                tracing::error!(
-                    path = %path.display(),
-                    restart_count = rc,
-                    has_sweeping = snap.has_sweeping,
-                    has_muxing = snap.has_muxing,
-                    "owned/in-progress staging entry exceeded restart limit — marking .failed"
-                );
-                // write_failed_marker already clears BOTH the .sweeping and
-                // .muxing markers unconditionally, so no explicit clear is
-                // needed here for the owned/in-progress dir.
-                quarantine_restart_loop(&path, &reason);
-                hints.push(StagingResumeHint {
-                    dir: snap.dir,
-                    action: ResumeAction::RestartLoopFailed { reason },
-                });
-            } else {
-                // Bump on every InProgress skip so a wedging owned sweep/mux
-                // still walks toward `.failed`. Best-effort: a bump failure
-                // just leaves the count where it was.
-                let attempt = increment_restart_count(&path).unwrap_or(rc);
-                tracing::info!(
-                    path = %path.display(),
-                    has_sweeping = snap.has_sweeping,
-                    has_muxing = snap.has_muxing,
-                    restart_count = attempt,
-                    limit = RESTART_LIMIT,
-                    "staging entry is owned/in-progress (.sweeping/.muxing) — leaving alone, restart-counted"
-                );
-                hints.push(StagingResumeHint {
-                    dir: snap.dir,
-                    action: ResumeAction::InProgress,
-                });
-            }
-            continue;
-        }
-        if !snap.has_partial_state() {
-            // No artifacts and no live state. Wipe only when nothing but the
-            // ripper's own bookkeeping is in it: anything else isn't ours.
-            if !holds_only_ripper_bookkeeping(&path) {
-                tracing::warn!(path = %path.display(), "staging entry holds files the ripper did not write — leaving it alone");
-                continue;
-            }
-            match remove_bookkeeping_dir(&path) {
-                Ok(_) => tracing::info!(path = %path.display(), "wiped empty staging entry"),
-                Err(e) => {
-                    tracing::warn!(path = %path.display(), error = %e, "empty staging wipe skipped")
-                }
-            }
-            continue;
-        }
-
-        // Partial state, no terminal marker.
-        let rc = restart_count(&path);
-        if rc >= RESTART_LIMIT {
-            let reason = format!(
-                "restart loop detected ({} attempts); partial state preserved at {}",
-                rc,
-                path.display()
-            );
-            tracing::error!(path = %path.display(), restart_count = rc, "marking staging entry .failed");
-            quarantine_restart_loop(&path, &reason);
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::RestartLoopFailed { reason },
-            });
-        } else {
-            // A cleanly-stopped resumable dir (ISO+mapfile, no marker) is NOT a
-            // crash loop, so do not bump `.restart_count` — that previously
-            // walked a healthy resumable rip to `.failed` on every restart.
-            tracing::info!(
-                path = %path.display(),
-                restart_count = rc,
-                has_iso = snap.has_iso,
-                has_mapfile = snap.has_mapfile,
-                has_mkv = snap.has_mkv,
-                "partial staging state preserved (cleanly-stopped, resumable — not restart-counted)"
-            );
-            hints.push(StagingResumeHint {
-                dir: snap.dir,
-                action: ResumeAction::ResumePreserved {
-                    attempt: rc,
-                    has_iso: snap.has_iso,
-                    has_mapfile: snap.has_mapfile,
-                    has_mkv: snap.has_mkv,
-                },
+                action,
             });
         }
     }
     hints
+}
+
+// What a start makes of one per-disc dir, acting on it; `None` leaves no hint.
+fn startup_action(path: &Path, snap: &StagingSnapshot) -> Option<ResumeAction> {
+    // No mux runs at startup. Only the worker takes a `Ripped` dir up again; any other
+    // dir left `muxing` would stay locked (this start is still counted below).
+    if snap.has_muxing && !snap.has_ripped {
+        clear_muxing_marker(path);
+    }
+
+    if !snap.has_iso && read_state(path).is_some_and(|s| s.state == StagingState::Stopped) {
+        return None;
+    }
+
+    if snap.completed {
+        tracing::info!(path = %path.display(), "staging entry has .completed — leaving for mover/ack");
+        return Some(ResumeAction::AlreadyCompleted);
+    }
+    // Terminal `.failed` — keyed on marker PRESENCE, not a parseable
+    // reason (a non-JSON body like an operator-cancel string is still
+    // terminal). Fall back to a generic reason string when unparsed.
+    if snap.has_failed {
+        let reason = snap
+            .failed_reason
+            .clone()
+            .unwrap_or_else(|| "failed (no machine-readable reason recorded)".to_string());
+        tracing::warn!(path = %path.display(), reason = %reason, "staging entry has .failed — leaving for operator");
+        return Some(ResumeAction::AlreadyFailed { reason });
+    }
+    // `.aborted-loss` — a RESUMABLE failure (loss exceeded threshold) with
+    // ISO+mapfile intact. Checked after terminal `.failed`, before the
+    // partial-state branch; always re-enters via `ResumeAbortedLoss`.
+    if snap.has_aborted_loss {
+        let reason = snap
+            .aborted_loss_reason
+            .clone()
+            .unwrap_or_else(|| "aborted: loss exceeded threshold".to_string());
+        // Deterministic media damage: stays resumable indefinitely, never
+        // promoted to `.failed` by attempt count. Operator resolves it
+        // (Accept or run another pass); loss is re-checked on each resume.
+        tracing::info!(
+            path = %path.display(),
+            attempt = snap.aborted_loss_attempt,
+            reason = %reason,
+            "staging entry has .aborted-loss — resumable (operator-resolved: Accept or run another pass)"
+        );
+        return Some(ResumeAction::ResumeAbortedLoss {
+            attempt: snap.aborted_loss_attempt,
+            reason,
+            has_iso: snap.has_iso,
+            has_mapfile: snap.has_mapfile,
+            has_mkv: snap.has_mkv,
+        });
+    }
+    // `.done` carve-out, checked before the partial-state branch: a crash
+    // between `.done` and `.completed` leaves the ISO/mapfile on disk, so
+    // this finished-but-unpruned dir must not fall into restart-counting.
+    if snap.has_done {
+        tracing::info!(path = %path.display(), "staging entry has .done — completed rip awaiting mover, leaving alone");
+        return Some(ResumeAction::AlreadyCompleted);
+    }
+    // `.review` carve-out — same crash-window reasoning as `.done` above,
+    // for the low-confidence-title path: finished, held for operator
+    // confirmation, not partial state to be restart-counted.
+    if snap.has_review {
+        tracing::info!(path = %path.display(), "staging entry has .review — completed rip held for operator review, leaving alone");
+        return Some(ResumeAction::AlreadyCompleted);
+    }
+    // Unreadable state.json: hold for the operator — never wipe (G5) or
+    // restart-loop-quarantine over it (G6). The mux worker keeps the card.
+    if let Some(u) = &snap.state_unreadable {
+        tracing::error!(path = %path.display(), reason = %u.log_text(), "staging entry has an unreadable state.json — held for operator");
+        crate::server::muxer::record_error(&path.to_string_lossy(), &u.held_reason(), u.hint());
+        return Some(ResumeAction::HeldUnreadableState {
+            reason: u.held_reason(),
+        });
+    }
+    // `.sweeping`/`.muxing` means the dir is actively owned, not orphaned;
+    // still bump `.restart_count` on the skip and promote to `.failed`
+    // at RESTART_LIMIT so a wedging sweep/mux doesn't spin forever.
+    if snap.has_sweeping || snap.has_muxing {
+        let rc = restart_count(path);
+        if rc >= RESTART_LIMIT {
+            let reason = format!(
+                "restart loop detected ({} attempts) on owned/in-progress dir ({}); state preserved at {}",
+                rc,
+                if snap.has_muxing {
+                    ".muxing"
+                } else {
+                    ".sweeping"
+                },
+                path.display()
+            );
+            tracing::error!(
+                path = %path.display(),
+                restart_count = rc,
+                has_sweeping = snap.has_sweeping,
+                has_muxing = snap.has_muxing,
+                "owned/in-progress staging entry exceeded restart limit — marking .failed"
+            );
+            // write_failed_marker already clears BOTH the .sweeping and
+            // .muxing markers unconditionally, so no explicit clear is
+            // needed here for the owned/in-progress dir.
+            quarantine_restart_loop(path, &reason);
+            return Some(ResumeAction::RestartLoopFailed { reason });
+        }
+        // Bump on every InProgress skip so a wedging owned sweep/mux
+        // still walks toward `.failed`. Best-effort: a bump failure
+        // just leaves the count where it was.
+        let attempt = increment_restart_count(path).unwrap_or(rc);
+        tracing::info!(
+            path = %path.display(),
+            has_sweeping = snap.has_sweeping,
+            has_muxing = snap.has_muxing,
+            restart_count = attempt,
+            limit = RESTART_LIMIT,
+            "staging entry is owned/in-progress (.sweeping/.muxing) — leaving alone, restart-counted"
+        );
+        return Some(ResumeAction::InProgress);
+    }
+    if !snap.has_partial_state() {
+        // No artifacts and no live state. Wipe only when nothing but the
+        // ripper's own bookkeeping is in it: anything else isn't ours.
+        if !holds_only_ripper_bookkeeping(path) {
+            tracing::warn!(path = %path.display(), "staging entry holds files the ripper did not write — leaving it alone");
+            return None;
+        }
+        match remove_bookkeeping_dir(path) {
+            Ok(_) => tracing::info!(path = %path.display(), "wiped empty staging entry"),
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "empty staging wipe skipped")
+            }
+        }
+        return None;
+    }
+
+    // Partial state, no terminal marker.
+    let rc = restart_count(path);
+    if rc >= RESTART_LIMIT {
+        let reason = format!(
+            "restart loop detected ({} attempts); partial state preserved at {}",
+            rc,
+            path.display()
+        );
+        tracing::error!(path = %path.display(), restart_count = rc, "marking staging entry .failed");
+        quarantine_restart_loop(path, &reason);
+        return Some(ResumeAction::RestartLoopFailed { reason });
+    }
+    // A cleanly-stopped resumable dir (ISO+mapfile, no marker) is NOT a
+    // crash loop, so do not bump `.restart_count` — that previously
+    // walked a healthy resumable rip to `.failed` on every restart.
+    tracing::info!(
+        path = %path.display(),
+        restart_count = rc,
+        has_iso = snap.has_iso,
+        has_mapfile = snap.has_mapfile,
+        has_mkv = snap.has_mkv,
+        "partial staging state preserved (cleanly-stopped, resumable — not restart-counted)"
+    );
+    Some(ResumeAction::ResumePreserved {
+        attempt: rc,
+        has_iso: snap.has_iso,
+        has_mapfile: snap.has_mapfile,
+        has_mkv: snap.has_mkv,
+    })
 }
 
 // Quarantine a restart-looping dir as `.failed` and reset its count. When the
