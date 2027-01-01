@@ -26,6 +26,7 @@
 - **Shutting down or signing out during a rip** is held up by Windows with the reason, instead of ending the rip without a question. "Shut down anyway" stops the rip as Exit does. (app only: the Windows interface; macOS already asked)
 - **An "&" in a file name** is shown on the progress and result pages; it was dropped. (app only: the Windows interface)
 - **The first window fits the screen.** On a laptop screen, such as 1920x1080 at 150%, it was larger than the screen, with the log or the title bar out of sight. (app only: the Windows interface)
+- **After a move to a monitor with another scale,** the open Format and Titles lists are wide enough for their entries, and the icon in the title bar is sharp. (app only: the Windows interface)
 
 ## [1.8.15] — 2026-12-30
 

@@ -564,6 +564,27 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
         names.all(|l| l.hwnd().style().raw() & no_prefix != 0),
     );
 
+    // On a monitor with twice the scale the open format list still shows its entries whole.
+    let now = window_dpi(sh.wnd.hwnd());
+    let move_to = |dpi: u32| {
+        let rc = sh.wnd.hwnd().GetWindowRect().unwrap();
+        unsafe {
+            sh.wnd.hwnd().SendMessage(msg::Wm {
+                msg_id: co::WM::DPICHANGED,
+                wparam: dpi as usize,
+                lparam: &rc as *const w::RECT as isize,
+            })
+        };
+    };
+    move_to(now * 2);
+    let text = combo_text_width(&sh.cmb_format, &combo_items(&sh.cmb_format));
+    let list = unsafe { sh.cmb_format.hwnd().SendMessage(msg::CbGetDroppedWidth {}) };
+    check(
+        "the-open-list-follows-the-dpi",
+        list.is_ok_and(|list| list as i32 > text),
+    );
+    move_to(now);
+
     // A language change reaches every label, note and button of the Settings form.
     let form = sh.app.borrow().settings_form().clone();
     let texts = |f: &mut dyn FnMut(&w::HWND)| {

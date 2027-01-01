@@ -406,13 +406,11 @@ pub fn system_locale_code() -> Option<String> {
 // ── window icon ───────────────────────────────────────────────────────────
 
 // Attach the embedded icon to the window (title bar/Alt-Tab/taskbar), not just the class icon.
-// Best-effort.
-fn set_icons(hwnd: &w::HWND) {
+// Best-effort. Called again on a DPI change, which frees the icons it replaces.
+fn set_icons(hwnd: &w::HWND, dpi: u32) {
     let Ok(hinst) = w::HINSTANCE::GetModuleHandle(None) else {
         return;
     };
-    let dpi = hwnd.GetDpiForWindow();
-
     // (which slot, which metric pair)
     let slots = [
         (co::ICON_SZ::SMALL, co::SM::CXSMICON, co::SM::CYSMICON),
@@ -432,13 +430,12 @@ fn set_icons(hwnd: &w::HWND) {
         );
         let Ok(mut icon) = loaded else { continue };
 
-        // Leak deliberately: the icon must outlive this call for the window's
-        // whole (one per process) lifetime, else the guard drops the HICON the
-        // title bar points at. Not `LR::SHARED`, which is unreliable at this size.
+        // Leak deliberately: the window keeps the icon until the next one replaces it, else the
+        // guard drops the HICON the title bar points at. Not `LR::SHARED`, which is unreliable
+        // at this size.
         let hicon = icon.leak();
-        unsafe {
-            hwnd.SendMessage(msg::WmSetIcon { size: slot, hicon });
-        }
+        let old = unsafe { hwnd.SendMessage(msg::WmSetIcon { size: slot, hicon }) };
+        drop(old.map(|old| unsafe { w::guard::DestroyIconGuard::new(old) }));
     }
 }
 
@@ -1541,11 +1538,14 @@ impl Shell {
         self.apply_dpi_at(window_dpi(self.wnd.hwnd()));
     }
 
-    /// The things besides the rectangles that scale: the type, the tri-state
-    /// tick glyphs in the tree's state image list, and the tree's row height and
-    /// indent. Called from `WM_CREATE` and again from every `WM_DPICHANGED`.
+    /// The things besides the rectangles that scale: the type, the window's icons, the open
+    /// lists' widths, the tri-state tick glyphs in the tree's state image list, and the tree's
+    /// row height and indent. Called from `WM_CREATE` and again from every `WM_DPICHANGED`.
     fn apply_dpi_at(&self, dpi: u32) {
         apply_ui_font(self.wnd.hwnd(), dpi);
+        set_icons(self.wnd.hwnd(), dpi);
+        fit_list(&self.cmb_format, dpi);
+        fit_list(&self.cmb_pick_titles, dpi);
         let _ = build_check_images(&self.tree, dpi);
         // After the font: a new font puts the tree back on its own row height.
         let s = lay::Scale::new(dpi);
@@ -2278,17 +2278,7 @@ impl Shell {
         if combo_items(&self.cmb_pick_titles) != labels {
             self.cmb_pick_titles.items().delete_all();
             let _ = self.cmb_pick_titles.items().add(&labels);
-            let box_w = self
-                .cmb_pick_titles
-                .hwnd()
-                .GetWindowRect()
-                .map_or(0, |r| r.right - r.left);
-            let text_w = combo_text_width(&self.cmb_pick_titles, &labels);
-            let dpi = window_dpi(self.wnd.hwnd());
-            set_dropped_width(
-                &self.cmb_pick_titles,
-                lay::combo_widths(dpi, box_w, text_w, box_w).1,
-            );
+            fit_list(&self.cmb_pick_titles, window_dpi(self.wnd.hwnd()));
         }
         self.cmb_pick_titles
             .items()
@@ -2418,17 +2408,7 @@ impl Shell {
             let _ = self.cmb_format.items().add(&wanted);
             self.memo.borrow_mut().formats = sig;
             // The box keeps its layout width; the open list shows every format in full.
-            let box_w = self
-                .cmb_format
-                .hwnd()
-                .GetWindowRect()
-                .map_or(0, |r| r.right - r.left);
-            let text_w = combo_text_width(&self.cmb_format, &wanted);
-            let dpi = window_dpi(self.wnd.hwnd());
-            set_dropped_width(
-                &self.cmb_format,
-                lay::combo_widths(dpi, box_w, text_w, box_w).1,
-            );
+            fit_list(&self.cmb_format, window_dpi(self.wnd.hwnd()));
         }
         let want_label = crate::ui::format_label(&v.format);
         let idx = wanted.iter().position(|t| *t == want_label);
@@ -2820,8 +2800,6 @@ impl Shell {
             me.apply_dpi();
             me.sync_tree_head();
             me.apply_tree_direction();
-            // Title-bar icons need the window, so they belong here too.
-            set_icons(me.wnd.hwnd());
             me.wnd.hwnd().DragAcceptFiles(true);
             // Nothing is open at launch: show the empty state rather than a
             // tree of invented rows.
@@ -3270,6 +3248,13 @@ fn combo_text_width(c: &gui::ComboBox, labels: &[String]) -> i32 {
         .map(|sz| sz.cx)
         .max()
         .unwrap_or(0)
+}
+
+/// Let a combo's open list show each of its entries in full. Windows never makes the list
+/// narrower than the box.
+fn fit_list(c: &gui::ComboBox, dpi: u32) {
+    let text_w = combo_text_width(c, &combo_items(c));
+    set_dropped_width(c, lay::combo_widths(dpi, 0, text_w, 0).1);
 }
 
 /// Let a combo's open list run wider than the box (`CB_SETDROPPEDWIDTH`).
