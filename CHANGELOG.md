@@ -17,6 +17,9 @@
 - **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)
 - **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
 - **A finished rip that lost video says so** on its card and in the browser's notification: how much, and how much of it is in the main title. It was a plain green "Done". (server only: its dashboard; the CLI and the app already did)
+- **Settings: a save changes only what you changed.** An open page used to send every field, so it undid changes made elsewhere since, and one old value that is no longer accepted, such as a folder or an address, blocked every other save. A failed save no longer undoes another one. (server only: its Settings page)
+- **Settings: editing the dots of a hidden address or password** is refused with the reason. An edited address was ignored and the page said "saved"; an edited password was stored with the dots. Spaces pasted around a password are removed, and the working and output folders can no longer be left empty. (server only: its Settings page)
+- Settings: going back from a section link no longer throws away what was typed, and leaving the page during a save no longer draws it over the next one. (server only: its Settings page)
 
 ## [1.8.15] — 2026-12-30
 

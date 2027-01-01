@@ -19,6 +19,7 @@ const DEFAULT_ROUTE = '/library';
 
 let current = null;
 let renderToken = 0;
+let shownRoute = '';
 
 // Old bookmarks: the Drives page was called Ripper.
 const RENAMED = { '/ripper': '/drives' };
@@ -31,6 +32,7 @@ function routeOf(path) {
 async function render(path) {
   const token = ++renderToken;
   const route = routeOf(path);
+  shownRoute = route;
   if (location.pathname !== route) history.replaceState(null, '', route + location.search + location.hash);
   if (current && current.cleanup) current.cleanup.forEach(f => { try { f(); } catch (e) { /* next */ } });
   // Remux is reached from the Library page and has no tab of its own.
@@ -72,7 +74,8 @@ document.addEventListener('click', (e) => {
   e.preventDefault();
   navigate(a.getAttribute('href'));
 });
-window.addEventListener('popstate', () => render(location.pathname));
+// A #section link on the same page fires this too: it must not redraw a half-filled form.
+window.addEventListener('popstate', () => { if (routeOf(location.pathname) !== shownRoute) render(location.pathname); });
 
 // ── Theme: remembered, defaulting to the OS ───────────────────────────────
 
@@ -104,7 +107,7 @@ function badge(href, text, label) {
   // "●" is drawn as a plain dot; a number as a count.
   b.classList.toggle('dot', text === '●');
   const shown = text === '●' ? '' : text;
-  if (b.textContent !== shown) b.textContent = shown;
+  if (b.textContent !== shownRoute) b.textContent = shown;
   b.setAttribute('aria-label', label);
   a.title = label;
 }

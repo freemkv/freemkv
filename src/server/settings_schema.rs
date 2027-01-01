@@ -93,9 +93,9 @@ pub enum Kind {
     /// Blank, or a language tag title selection understands; anything else is refused.
     Language,
     Path(PathRule),
-    /// Shown as the sentinel once set; the sentinel posted back is ignored.
+    /// Shown as the sentinel once set; the sentinel posted back means "unchanged".
     Secret,
-    /// Shown with its path masked (tokens live there); a masked value is ignored.
+    /// Shown with its path masked (tokens live there); the mask posted back means "unchanged".
     Url(UrlRule),
     /// A bare `host:port` the rip streams to, behind libfreemkv's address rule.
     Target,
@@ -413,14 +413,14 @@ fn has_parent_dir(p: &std::path::Path) -> bool {
         .any(|c| matches!(c, std::path::Component::ParentDir))
 }
 
-fn keydb_redacted_roundtrip(v: &str, current: &Config) -> bool {
-    !v.is_empty()
-        && !v.contains('/')
-        && current.keydb_path.as_deref().is_some_and(|stored| {
-            std::path::Path::new(stored)
-                .file_name()
-                .is_some_and(|n| n == std::ffi::OsStr::new(v))
-        })
+// Dots left in a changed secret would be stored as part of it.
+fn refuse_part_masked(key: &str, s: &str) -> Result<(), String> {
+    if s.contains(SECRET_SENTINEL) {
+        return Err(format!(
+            "{key}: the hidden part cannot be edited. Clear the field and enter the whole value"
+        ));
+    }
+    Ok(())
 }
 
 impl Field {
@@ -440,6 +440,13 @@ impl Field {
             }
             Kind::Path(rule) => {
                 let s = text()?;
+                // A folder with a default is needed; any other blank means "the usual place".
+                if mode == Mode::Save
+                    && s.trim().is_empty()
+                    && matches!(self.default, Def::Str(d) if !d.is_empty())
+                {
+                    return Err(format!("{key} must not be empty"));
+                }
                 if mode == Mode::Save && !s.is_empty() {
                     let p = std::path::Path::new(s);
                     match rule {
@@ -455,17 +462,21 @@ impl Field {
                 Ok(Some(json!(s)))
             }
             Kind::Secret => {
-                let s = text()?;
-                Ok((s != SECRET_SENTINEL).then(|| json!(s)))
+                let s = text()?.trim();
+                if s == SECRET_SENTINEL {
+                    return Ok(None);
+                }
+                if mode == Mode::Save {
+                    refuse_part_masked(key, s)?;
+                }
+                Ok(Some(json!(s)))
             }
             Kind::Url(rule) => {
                 let s = text()?;
                 if mode == Mode::Load {
                     return Ok(Some(json!(s)));
                 }
-                if s.contains(SECRET_SENTINEL) {
-                    return Ok(None);
-                }
+                refuse_part_masked(key, s)?;
                 let s = s.trim();
                 if !s.is_empty() {
                     let checked = match rule {
@@ -505,9 +516,6 @@ impl Field {
                 if mode == Mode::Load {
                     return Ok(Some(json!(s)));
                 }
-                if keydb_redacted_roundtrip(s, current) {
-                    return Ok(None);
-                }
                 if s.is_empty() {
                     return Ok(Some(Value::Null));
                 }
@@ -540,11 +548,7 @@ impl Field {
                         crate::server::web::resolve_webhook_entries(
                             &incoming,
                             &current.webhook_urls,
-                        )
-                        .map_err(|_| {
-                            "ambiguous masked webhook entry; re-enter the full webhook URL"
-                                .to_string()
-                        })?
+                        )?
                     }
                 };
                 Ok(Some(
@@ -603,21 +607,20 @@ pub struct Patch {
 /// checks (DNS), so call it before taking the config write lock.
 pub fn parse_patch(body: &Value, current: &Config) -> Result<Patch, String> {
     let mut patch = Patch::default();
-    let effective = |key: &str| {
-        body.get(key)
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .or_else(|| {
-                serde_json::to_value(current)
-                    .ok()?
-                    .get(key)?
-                    .as_str()
-                    .map(str::to_owned)
-            })
+    // What the form was filled with: a value posted back as it was shown is unchanged.
+    let shown = redacted(current);
+    let in_use = |w: When| {
+        let posted = body.get(w.key).and_then(Value::as_str);
+        posted.or(shown[w.key].as_str()) == Some(w.value)
     };
     for f in FIELDS.iter().filter(|f| f.group != Group::Hidden) {
-        let Some(raw) = body.get(f.key).filter(|x| !x.is_null()) else {
-            continue;
+        let target = f.show_if.filter(|_| matches!(f.kind, Kind::Target));
+        let raw = match body.get(f.key) {
+            Some(x) if x.is_null() => continue,
+            Some(x) if *x != shown[f.key] || matches!(f.kind, Kind::RipMode) => x,
+            // A stored target put into use now was never checked.
+            _ if target.is_some_and(|w| in_use(w) && shown[w.key] != w.value) => &shown[f.key],
+            _ => continue,
         };
         // A value of the wrong type is skipped and the rest saved, as 1.7.7
         // did; only a value of the right type that breaks a rule refuses the save.
@@ -627,10 +630,11 @@ pub fn parse_patch(body: &Value, current: &Config) -> Result<Patch, String> {
         }
         // A stream target that is not in use (an old one kept from autorip) is
         // stored as it is, not checked, so it cannot block every other save.
-        let inactive = matches!(f.kind, Kind::Target)
-            && f.show_if
-                .is_some_and(|w| effective(w.key).as_deref() != Some(w.value));
-        let mode = if inactive { Mode::Load } else { Mode::Save };
+        let mode = if target.is_some_and(|w| !in_use(w)) {
+            Mode::Load
+        } else {
+            Mode::Save
+        };
         if let Some(v) = f.parse(raw, mode, current)? {
             patch.values.push((f.key, v));
         }

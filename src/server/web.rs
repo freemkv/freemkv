@@ -1420,6 +1420,7 @@ pub(crate) fn resolve_webhook_entries(
     incoming: &[IncomingWebhook],
     existing: &[WebhookEntry],
 ) -> Result<Vec<WebhookEntry>, String> {
+    let ambiguous = || "ambiguous masked webhook entry; re-enter the full webhook URL".to_string();
     let mut resolved: Vec<WebhookEntry> = Vec::with_capacity(incoming.len());
     for hook in incoming {
         let s = hook.url.as_str();
@@ -1437,7 +1438,7 @@ pub(crate) fn resolve_webhook_entries(
                     }
                     // Index stale (row deleted/reordered) — reject rather
                     // than guess.
-                    _ => return Err(s.to_string()),
+                    _ => return Err(ambiguous()),
                 }
             } else {
                 // Fallback: no embedded index (older client). Match by origin;
@@ -1448,7 +1449,7 @@ pub(crate) fn resolve_webhook_entries(
                     .collect();
                 match matches.as_slice() {
                     [one] => one.url.clone(),
-                    _ => return Err(s.to_string()),
+                    _ => return Err(ambiguous()),
                 }
             }
         } else {
@@ -3047,7 +3048,9 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
     // Mutate inside the write guard, then snapshot+drop it BEFORE the save
     // (fs I/O can hang on NFS). `save_gen` is taken under the guard so save
     // order follows mutation order.
+    // `current` is what a failed save puts back, so it is taken under the guard too.
     let save_gen: u64;
+    let current: Config;
     let snapshot: Config = {
         let mut c = match cfg.write() {
             Ok(c) => c,
@@ -3059,6 +3062,7 @@ fn handle_settings_post(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
                 );
             }
         };
+        current = c.clone();
         crate::server::settings_schema::apply(&mut c, &parsed);
         save_gen = config::next_save_generation();
         c.clone()

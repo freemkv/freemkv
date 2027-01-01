@@ -153,7 +153,7 @@ async function mount(view, ctx) {
       }, 'Connect');
     });
     const form = $('#form', view);
-    const initial = JSON.stringify(collect());
+    const initial = collect();
 
     function current(key) {
       const on = form.querySelector('input[data-key="' + key + '"]:checked');
@@ -187,7 +187,15 @@ async function mount(view, ctx) {
       }
       return out;
     }
-    const dirty = () => JSON.stringify(collect()) !== initial;
+    // Only what was changed here is saved, so a change made elsewhere since is kept. A field
+    // shown for one choice goes with that choice.
+    const changes = () => {
+      const all = collect(), out = {};
+      for (const k in all) if (JSON.stringify(all[k]) !== JSON.stringify(initial[k])) out[k] = all[k];
+      for (const f of schema.fields) if (f.show_if && f.key in out) out[f.show_if.key] = all[f.show_if.key];
+      return out;
+    };
+    const dirty = () => Object.keys(changes()).length > 0;
     function paintDirty() {
       const d = dirty();
       const msg = $('#msg', form);
@@ -247,14 +255,15 @@ async function mount(view, ctx) {
       e.preventDefault();
       const btn = $('#save', form);
       const msg = $('#msg', form);
-      const body = collect();
+      const body = changes();
       let lastError = '';
       const r = await act(btn, () => api('POST', '/api/settings', body).catch(err => { lastError = err.message; throw err; }), 'Save');
       if (r) {
+        toast('Settings saved', 'ok');
+        if (ctx.stale()) return;
         const y = window.scrollY;
         await mount(view, ctx);
         window.scrollTo(0, y);
-        toast('Settings saved', 'ok');
       } else {
         msg.classList.add('bad');
         msg.textContent = 'Not saved: ' + (lastError || 'the server refused it');
