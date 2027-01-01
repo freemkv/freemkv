@@ -159,7 +159,7 @@ pub(crate) fn mkv_title(root: &Path, path: &Path) -> String {
     }
 }
 
-fn stem(p: &Path) -> String {
+pub(super) fn stem(p: &Path) -> String {
     p.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default()

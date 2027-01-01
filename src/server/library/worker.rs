@@ -135,7 +135,7 @@ pub(crate) enum Ending {
 
 fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job) {
     let mut job = job;
-    let debug = lib.queue.snapshot().debug_log;
+    let debug = lib.queue.read(|q| q.debug_log);
     let log = JobLog::create(&lib.log_path(&job.title));
     lib.stall_cancel.store(false, Ordering::SeqCst);
     lib.set_running(|r| {
@@ -538,12 +538,7 @@ fn persist_plan(
             "job changed while freezing title selection",
         ));
     }
-    *job = lib
-        .queue
-        .snapshot()
-        .jobs
-        .into_iter()
-        .find(|j| j.id == job.id)
+    *job = (lib.queue.job(job.id))
         .ok_or_else(|| std::io::Error::other("job disappeared while freezing title selection"))?;
     Ok(())
 }
@@ -1544,9 +1539,7 @@ fn links_not_saved(target: &Path, e: &std::io::Error) -> std::io::Error {
 // True when the queue shows every output of job `id` as Done (and the job exists).
 fn outputs_all_done(queue: &super::queue::QueueFile, id: u64) -> bool {
     queue
-        .jobs
-        .iter()
-        .find(|j| j.id == id)
+        .job(id)
         .is_some_and(|j| j.outputs.iter().all(|o| o.state == OutputState::Done))
 }
 
@@ -1882,13 +1875,19 @@ pub(crate) fn finish(
     sink: &dyn LineSink,
 ) {
     let now = crate::server::util::epoch_secs();
-    let snapshot = lib.queue.snapshot();
-    let loss = (snapshot.jobs.iter().find(|j| j.id == job.id)).and_then(Job::all_loss);
-    let job = snapshot
-        .jobs
-        .iter()
-        .find(|j| j.id == job.id && j.plan.is_some())
-        .unwrap_or(job);
+    let saved = lib.queue.job(job.id);
+    let loss = saved.as_ref().and_then(Job::all_loss);
+    let job = saved.as_ref().filter(|j| j.plan.is_some()).unwrap_or(job);
+    let fail = |code, message: String| {
+        lib.queue.finish(
+            job.id,
+            JobResult::Failed {
+                code,
+                message,
+                finished_at: now,
+            },
+        )
+    };
     match ending {
         Ending::Done { writing_app } => {
             let size = if job.plan.is_some() {
@@ -1942,14 +1941,7 @@ pub(crate) fn finish(
             }
             lib.queue.set_staged(job.id, kept);
             lib.queue.note_running(job.id, note);
-            lib.queue.finish(
-                job.id,
-                JobResult::Failed {
-                    code: None,
-                    message: "stalled".into(),
-                    finished_at: now,
-                },
-            );
+            fail(None, "stalled".into());
             sink.line(
                 LineKind::Err,
                 format!("Stopped: no progress. {}", safe_text(job)),
@@ -1965,14 +1957,7 @@ pub(crate) fn finish(
                 "Stopped."
             };
             lib.queue.set_staged(job.id, kept);
-            lib.queue.finish(
-                job.id,
-                JobResult::Failed {
-                    code: None,
-                    message: message.into(),
-                    finished_at: now,
-                },
-            );
+            fail(None, message.into());
             sink.line(LineKind::Warn, format!("{message} {}", safe_text(job)));
         }
         Ending::Stopped(JobNote::Cancelled) => {
@@ -2055,14 +2040,7 @@ pub(crate) fn finish(
                 message.push_str(" The finished MKV kept on local staging could not be used and was removed; queue a fresh remux.");
             }
             lib.queue.set_staged(job.id, kept.clone());
-            lib.queue.finish(
-                job.id,
-                JobResult::Failed {
-                    code,
-                    message: message.clone(),
-                    finished_at: now,
-                },
-            );
+            fail(code, message);
             if !sink.error_shown() {
                 sink.line(LineKind::Err, format!("{}: {text}", error_word()));
             }
@@ -2529,23 +2507,24 @@ impl JobSink<'_> {
 
     // What this job's new files lost, unless the user chose Retry knowing it.
     fn unaccepted_loss(&self) -> Option<String> {
-        let queue = self.lib.queue.snapshot();
-        let job = queue.jobs.iter().find(|j| j.id == self.job_id)?;
-        job.all_loss().filter(|_| !job.accept_loss)
+        self.lib.queue.read(|q| {
+            let job = q.job(self.job_id)?;
+            job.all_loss().filter(|_| !job.accept_loss)
+        })
     }
 
     // Why the new file for `target` may not replace (`replaces`) the one there: it has loss.
     fn refused_loss(&self, target: &Path, replaces: bool) -> Option<String> {
-        let queue = self.lib.queue.snapshot();
-        let job = queue.jobs.iter().find(|j| j.id == self.job_id)?;
-        let loss = job.loss.get(&*target.to_string_lossy())?;
-        (replaces && !job.accept_loss).then(|| {
-            crate::strings::fmt_or(
-                "server.library.lossy_not_replaced",
-                "The new file has loss, so the MKV you have, {path}, was not replaced. {loss} Retry to replace it all the same.",
-                &[("path", &target.display().to_string()), ("loss", loss)],
-            )
-        })
+        let loss = self.lib.queue.read(|q| {
+            let job = q.job(self.job_id)?;
+            let loss = job.loss.get(&*target.to_string_lossy())?;
+            (replaces && !job.accept_loss).then(|| loss.clone())
+        })?;
+        Some(crate::strings::fmt_or(
+            "server.library.lossy_not_replaced",
+            "The new file has loss, so the MKV you have, {path}, was not replaced. {loss} Retry to replace it all the same.",
+            &[("path", &target.display().to_string()), ("loss", &loss)],
+        ))
     }
 
     // The engine or the delivery reached `phase` of putting the new file in place.

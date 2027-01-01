@@ -4,7 +4,7 @@
 //! a Change match saves the identity, then queues its remux.
 //! Media scanning and muxing belong to the indexer and worker threads.
 
-use super::queue::{JobState, Untaken};
+use super::queue::{Job, JobState, Untaken};
 use super::{Library, dirs, instance};
 use crate::server::config::Config;
 use crate::server::web::{json_response, percent_decode, read_json_body};
@@ -372,7 +372,7 @@ pub fn handle(
         }
         (_, true, "/api/library/queue/stop-all") => {
             let (running, removed) = lib.stop_all();
-            let paused = lib.queue.snapshot().paused;
+            let paused = lib.queue.read(|q| q.paused);
             json_response(
                 request,
                 200,
@@ -448,14 +448,10 @@ fn clear_kept_remuxes_with(
     stage: &std::path::Path,
     picked: impl Fn(&std::path::Path),
 ) -> (usize, usize) {
-    let targets: Vec<PathBuf> = lib
-        .queue
-        .snapshot()
-        .jobs
-        .iter()
-        .filter(|j| j.staged.is_some() && matches!(j.state, JobState::Failed | JobState::Done))
-        .map(|j| j.target.clone())
-        .collect();
+    let abandoned =
+        |j: &&Job| j.staged.is_some() && matches!(j.state, JobState::Failed | JobState::Done);
+    let targets: Vec<PathBuf> =
+        (lib.queue).read(|q| (q.jobs.iter().filter(abandoned).map(|j| j.target.clone())).collect());
     let (mut discarded, mut failed) = (0, 0);
     for target in targets {
         picked(&target);
@@ -480,14 +476,11 @@ fn discard_kept(
     stage: Option<&std::path::Path>,
     abandoned: bool,
 ) -> Result<bool, (u16, String)> {
-    let kept = lib
-        .queue
-        .snapshot()
-        .jobs
-        .iter()
-        .rev()
-        .find(|j| j.owns_target(target) && j.staged.is_some())
-        .and_then(|j| j.staged.clone());
+    let kept = lib.queue.read(|q| {
+        (q.jobs.iter().rev())
+            .find(|j| j.owns_target(target) && j.staged.is_some())
+            .and_then(|j| j.staged.clone())
+    });
     let Some(kept) = kept else {
         return Err((404, "no finished file is kept for that title".into()));
     };
@@ -552,15 +545,16 @@ fn text_response(request: tiny_http::Request, body: &str) {
 }
 
 fn queue_json(lib: &Library) -> serde_json::Value {
-    let q = lib.queue.snapshot();
-    json!({
-        "paused": q.paused,
-        "debug_log": q.debug_log,
-        "queued": q.count(JobState::Queued),
-        "running": q.running(),
-        "done": q.count(JobState::Done),
-        "failed": q.count(JobState::Failed),
-        "jobs": q.jobs,
+    lib.queue.read(|q| {
+        json!({
+            "paused": q.paused,
+            "debug_log": q.debug_log,
+            "queued": q.count(JobState::Queued),
+            "running": q.running(),
+            "done": q.count(JobState::Done),
+            "failed": q.count(JobState::Failed),
+            "jobs": q.jobs,
+        })
     })
 }
 
@@ -673,7 +667,7 @@ pub fn sse_frame(cursor: &mut SseCursor, dirs: Option<&super::Dirs>) -> Option<S
     if let Some(last) = lines.last() {
         cursor.seq = last.seq;
     }
-    let snap = lib.queue.snapshot();
+    let (paused, queued) = (lib.queue).read(|q| (q.paused, q.count(JobState::Queued)));
     let body = json!({
         "queue_generation": q,
         "index_generation": generation.2,
@@ -682,8 +676,8 @@ pub fn sse_frame(cursor: &mut SseCursor, dirs: Option<&super::Dirs>) -> Option<S
         "indexing": lib.indexing(),
         "running": lib.running(),
         "job_title": lib.job_title(),
-        "paused": snap.paused,
-        "queued": snap.count(JobState::Queued),
+        "paused": paused,
+        "queued": queued,
         "lines": lines,
         "hold": lib.hold(),
         "folders": dirs.map(super::folder_views),
