@@ -278,6 +278,9 @@ pub struct DiscState {
     /// Count of abort-on-loss outcomes (informational; the dir stays resumable).
     #[serde(default)]
     pub aborted_loss_attempt: u64,
+    /// Why the capture was held for loss before another pass began on it.
+    #[serde(default)]
+    pub held_loss: Option<String>,
     /// E7034 hold on a `Ripped` dir: its keys need the disc's Volume ID (never saved,
     /// J6), so the mux worker stops re-dispatching it until the disc is inserted.
     #[serde(default)]
@@ -419,6 +422,7 @@ impl DiscState {
             accept_loss: false,
             failure_reason: None,
             aborted_loss_attempt: 0,
+            held_loss: None,
             needs_disc: false,
             disc_label: String::new(),
             disc_name: String::new(),
@@ -1728,6 +1732,11 @@ pub fn clear_sweeping_marker(staging_disc_dir: &Path) {
     mutate_state_if_present(staging_disc_dir, |s| {
         if s.state == StagingState::Sweeping {
             s.state = StagingState::Stopped;
+            // Another pass that ended early leaves the loss as it was, still to be accepted.
+            if let Some(reason) = s.held_loss.take() {
+                s.state = StagingState::AbortedLoss;
+                s.failure_reason = Some(reason);
+            }
         }
     });
     remove_legacy_marker(staging_disc_dir, SWEEPING_MARKER);
@@ -2418,7 +2427,7 @@ pub fn snapshot_staging_disc(dir: &Path) -> Option<StagingSnapshot> {
 /// (clean/failed → leave alone; partial state → restart-count or preserve for resume; junk →
 /// wipe). Returns a list of per-disc resume hints so the caller can log a summary at startup.
 /// **Never deletes user data that looks like an in-flight or recovered rip** — that's the whole
-/// point of this function; the only `remove_dir_all` is orphaned junk.
+/// point of this function; only a dir of the ripper's own bookkeeping is removed.
 pub fn resume_or_quarantine_staging(staging_dir: &str) -> Vec<StagingResumeHint> {
     let mut hints = Vec::new();
     let entries = match std::fs::read_dir(staging_dir) {
@@ -2448,6 +2457,12 @@ pub fn resume_or_quarantine_staging(staging_dir: &str) -> Vec<StagingResumeHint>
         let Some(snap) = snapshot_staging_disc(&path) else {
             continue;
         };
+
+        // No mux runs at startup. Only the worker takes a `Ripped` dir up again; any other
+        // dir left `muxing` would stay locked (this start is still counted below).
+        if snap.has_muxing && !snap.has_ripped {
+            clear_muxing_marker(&path);
+        }
 
         if !snap.has_iso && read_state(&path).is_some_and(|s| s.state == StagingState::Stopped) {
             continue;
@@ -2598,7 +2613,7 @@ pub fn resume_or_quarantine_staging(staging_dir: &str) -> Vec<StagingResumeHint>
                 tracing::warn!(path = %path.display(), "staging entry holds files the ripper did not write — leaving it alone");
                 continue;
             }
-            match std::fs::remove_dir_all(&path) {
+            match remove_bookkeeping_dir(&path) {
                 Ok(_) => tracing::info!(path = %path.display(), "wiped empty staging entry"),
                 Err(e) => {
                     tracing::warn!(path = %path.display(), error = %e, "empty staging wipe skipped")
@@ -2881,8 +2896,13 @@ fn clear_if_abandoned(dir: &Path) -> io::Result<bool> {
     if !idle || snap.has_partial_state() || !holds_only_ripper_bookkeeping(dir) {
         return Ok(false);
     }
-    // Name by name, state last, then a non-recursive rmdir: a listing that hid a
-    // capture file leaves the dir (and that file) in place.
+    remove_bookkeeping_dir(dir)?;
+    Ok(true)
+}
+
+// Name by name, state last, then a non-recursive rmdir: a listing that hid a
+// capture file leaves the dir (and that file) in place.
+fn remove_bookkeeping_dir(dir: &Path) -> io::Result<()> {
     let mut names: Vec<_> = std::fs::read_dir(dir)?
         .map(|e| e.map(|e| e.file_name()))
         .collect::<io::Result<_>>()?;
@@ -2893,8 +2913,7 @@ fn clear_if_abandoned(dir: &Path) -> io::Result<bool> {
         }
         std::fs::remove_file(dir.join(name))?;
     }
-    std::fs::remove_dir(dir)?;
-    Ok(true)
+    std::fs::remove_dir(dir)
 }
 
 /// Outcome of inspecting a single per-disc staging directory at
@@ -3231,6 +3250,14 @@ pub(super) fn begin_capture(
             ));
         }
     }
+    // Only an image outlives the next attempt; a file of a single pass is written anew.
+    st.held_loss = match st.state {
+        StagingState::AbortedLoss if super::resume::find_iso_and_mapfile(dir).is_some() => {
+            st.failure_reason.clone()
+        }
+        StagingState::Sweeping => st.held_loss,
+        _ => None,
+    };
     st.state = StagingState::Sweeping;
     st.max_retries = max_retries;
     apply_user_metadata(&mut st);

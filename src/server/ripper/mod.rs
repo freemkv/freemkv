@@ -21,7 +21,6 @@ pub mod state;
 // `#[allow(unused_imports)]` stays: the binary build doesn't use every
 // re-export, but `lib.rs` and `tests/` do.
 #[allow(unused_imports)]
-pub use mux::{bounded_call, watchdog_bump_restart_count};
 pub(crate) use session::adopt_halt;
 #[allow(unused_imports)]
 pub use session::{
@@ -4574,18 +4573,12 @@ fn rip_disc_inner(
             // `.done` pointing at a page-cache-only ISO. If fsync fails, withhold
             // the markers and preserve staging for retry.
             if !staging::durability_gate_passes(false, || staging::fsync_output_file(iso_path)) {
-                crate::server::log::device_log(
+                abort_post_mux_preserving_staging(
                     device,
                     "Durability gate failed: could not fsync ISO image to stable storage; \
                      withholding .done/.completed and preserving staging for retry",
+                    "ISO image not durable (fsync failed); rip preserved for retry",
                 );
-                update_state_with(device, |s| {
-                    if s.last_error.is_empty() {
-                        s.last_error =
-                            "ISO image not durable (fsync failed); rip preserved for retry"
-                                .to_string();
-                    }
-                });
                 unregister_halt(device);
                 return;
             }
@@ -4609,17 +4602,13 @@ fn rip_disc_inner(
                     ..Default::default()
                 }];
             }) {
-                crate::server::log::device_log(
+                abort_post_mux_preserving_staging(
                     device,
                     &format!(
                         "{marker_name} state write failed ({e}); ISO is staged but the mover cannot pick it up"
                     ),
+                    &format!("{marker_name} state write failed: {e}"),
                 );
-                update_state_with(device, |s| {
-                    if s.last_error.is_empty() {
-                        s.last_error = format!("{marker_name} state write failed: {e}");
-                    }
-                });
                 unregister_halt(device);
                 return;
             }

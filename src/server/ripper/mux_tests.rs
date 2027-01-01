@@ -29,30 +29,6 @@ fn the_soft_stall_threshold_and_terminal_statuses() {
     assert!(watchdog_may_mark_stalled("ripping"));
 }
 
-// The hard escalation must bump through the bounded production helper
-// (tests/watchdog.rs covers its timeout) before `exit(1)`, never inline.
-#[test]
-fn hard_watchdog_bumps_via_the_bounded_helper_before_exit() {
-    let src = crate::server::util::source_lf(include_str!("mux.rs"));
-    let start = src
-        .find("fn spawn_mux_watchdog(")
-        .expect("watchdog spawner");
-    let body = &src[start..];
-    let esc = body
-        .find("if stall_secs >= HARD_WATCHDOG_STALL_SECS {")
-        .expect("hard escalation branch");
-    let exit = esc + body[esc..].find("std::process::exit(1)").expect("exit(1)");
-    let region = &body[esc..exit];
-    assert!(
-        region.contains("watchdog_bump_restart_count(&wd_device, &wd_staging_disc_dir)"),
-        "the hard watchdog must call watchdog_bump_restart_count before exit(1)"
-    );
-    assert!(
-        !region.contains("increment_restart_count("),
-        "the counter bump must not be inlined (unbounded) in the escalation"
-    );
-}
-
 const DISC: u64 = 60_000_000_000; // 60 GB stand-in for a UHD
 
 // Regression: a hard producer read error must surface the SPECIFIC coded cause, not a
@@ -1044,44 +1020,6 @@ fn a_failed_watchdog_spawn_is_reported() {
             .any(|l| l.contains("stall watchdog") && l.contains("no threads")),
         "{log:?}"
     );
-}
-
-#[test]
-fn reboot_during_watchdog_counter_wait_suppresses_exit() {
-    use std::sync::{Arc, Barrier};
-    for completed in [false, true] {
-        let active = Arc::new(AtomicBool::new(true));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let worker = std::thread::spawn({
-            let (active, shutdown, entered, release) = (
-                active.clone(),
-                shutdown.clone(),
-                entered.clone(),
-                release.clone(),
-            );
-            move || {
-                watchdog_exit_after_counter(&active, &shutdown, || {
-                    entered.wait();
-                    release.wait();
-                })
-            }
-        });
-        entered.wait();
-        if completed {
-            active.store(false, Ordering::Release);
-        } else {
-            shutdown.store(true, Ordering::Release);
-        }
-        release.wait();
-        assert!(!worker.join().unwrap());
-    }
-    assert!(watchdog_exit_after_counter(
-        &AtomicBool::new(true),
-        &AtomicBool::new(false),
-        || {}
-    ));
 }
 
 #[test]

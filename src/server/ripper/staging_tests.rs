@@ -1642,6 +1642,56 @@ fn structural_mux_failure_quarantines_instead_of_stranding() {
     );
 }
 
+// A crash during a drive's own re-mux: no worker takes that dir up, so its lock goes at the
+// next start, and the crash is still counted.
+#[test]
+fn a_mux_lock_no_worker_will_release_is_cleared_at_startup() {
+    for state in [StagingState::Stopped, StagingState::AbortedLoss] {
+        let root = tmpdir();
+        let disc = root.join("MyDisc");
+        fs::create_dir_all(&disc).unwrap();
+        fs::write(disc.join("MyDisc.iso"), b"x").unwrap();
+        fs::write(disc.join("MyDisc.iso.mapfile"), b"x").unwrap();
+        let mut st = DiscState::new(state);
+        st.muxing = true;
+        write_state(&disc, &st);
+        resume_or_quarantine_staging(root.to_str().unwrap());
+        let after = read_state(&disc).unwrap();
+        assert!(!after.muxing, "{state:?}");
+        assert_eq!(after.state, state);
+        let counted = u64::from(state == StagingState::Stopped);
+        assert_eq!(restart_count(&disc), counted, "{state:?}");
+    }
+}
+
+// "Run one more pass" that ends early: the capture waits for the loss to be accepted, as before.
+#[test]
+fn another_pass_that_ends_early_keeps_the_held_loss() {
+    for (image, ends) in [
+        (true, StagingState::AbortedLoss),
+        (false, StagingState::Stopped),
+    ] {
+        let root = tmpdir();
+        let disc = root.join("MyDisc");
+        fs::create_dir_all(&disc).unwrap();
+        if image {
+            fs::write(disc.join("MyDisc.iso"), b"x").unwrap();
+            fs::write(disc.join("MyDisc.iso.mapfile"), b"x").unwrap();
+        } else {
+            fs::write(disc.join("MyDisc.mkv"), b"x").unwrap();
+        }
+        let mut st = DiscState::new(StagingState::AbortedLoss);
+        st.failure_reason = Some("aborted: 3.1 s lost in main movie".into());
+        write_state(&disc, &st);
+        begin_capture(&disc, 2, "").unwrap();
+        start_sweep(&disc, |_| {}).unwrap();
+        clear_sweeping_marker(&disc);
+        let after = read_state(&disc).unwrap();
+        assert_eq!(after.state, ends);
+        assert_eq!(after.failure_reason.is_some(), image);
+    }
+}
+
 // A `.muxing` lock dir is owned by the mux worker — the resume scan
 // leaves it InProgress but restart-counts it too, so a hard kill mid-mux
 // still walks toward `.failed` over RESTART_LIMIT restarts.

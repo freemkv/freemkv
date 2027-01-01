@@ -60,65 +60,6 @@ fn watchdog_may_mark_stalled(status: &str) -> bool {
     !matches!(status, "idle" | "done" | "complete" | "failed" | "error")
 }
 
-/// Deadline for the hard watchdog's pre-exit `.restart_count` bump.
-pub const WATCHDOG_BUMP_DEADLINE: Duration = Duration::from_secs(5);
-
-// The counter write can block. A reboot or completed mux during that wait
-// supersedes escalation, so decide again after the write before exiting.
-fn watchdog_exit_after_counter(
-    active: &AtomicBool,
-    shutdown: &AtomicBool,
-    bump: impl FnOnce(),
-) -> bool {
-    if !active.load(Ordering::Acquire) || shutdown.load(Ordering::Acquire) {
-        return false;
-    }
-    bump();
-    active.load(Ordering::Acquire) && !shutdown.load(Ordering::Acquire)
-}
-
-/// Run `op` on a named helper thread and wait at most `deadline` for it.
-/// Returns `true` if it finished in time; `false` on timeout or spawn failure.
-pub fn bounded_call(name: &str, deadline: Duration, op: impl FnOnce() + Send + 'static) -> bool {
-    let (tx, rx) = std::sync::mpsc::sync_channel::<()>(0);
-    let _ = std::thread::Builder::new()
-        .name(name.to_string())
-        .spawn(move || {
-            op();
-            let _ = tx.send(());
-        });
-    rx.recv_timeout(deadline).is_ok()
-}
-
-/// The hard watchdog's `.restart_count` bump, bounded by `WATCHDOG_BUMP_DEADLINE`
-/// so a wedged NFS syscall can't block the `exit(1)` that follows.
-pub fn watchdog_bump_restart_count(device: &str, staging_disc_dir: &std::path::Path) -> bool {
-    let bump_dir = staging_disc_dir.to_path_buf();
-    let done = bounded_call(
-        "autorip-watchdog-counter-bump",
-        WATCHDOG_BUMP_DEADLINE,
-        move || {
-            if let Err(e) = crate::server::ripper::staging::increment_restart_count(&bump_dir) {
-                // Unpersisted, RESTART_LIMIT can't engage for this dir: say so before exit.
-                eprintln!("watchdog: .restart_count bump failed for {bump_dir:?}: {e}");
-                tracing::error!(target: "mux", staging = %bump_dir.display(), error = %e, "watchdog: restart-count bump failed");
-            }
-        },
-    );
-    if !done {
-        eprintln!(
-            "[mux/{}] watchdog: counter bump timed out; proceeding to exit anyway",
-            device
-        );
-        tracing::error!(
-            target: "mux",
-            device = %device,
-            "watchdog: counter bump timed out; proceeding to exit anyway"
-        );
-    }
-    done
-}
-
 // Total Progress % during mux: same byte-weighted formula `state.rs` uses for sweep/patch, so
 // the bar progresses smoothly across the handoff.
 fn total_pct_byte_weight(
@@ -198,9 +139,7 @@ pub(crate) struct MuxInputs<'a> {
     /// the UI keeps showing it through the mux phase.
     pub(crate) batch: u16,
     /// Per-disc staging directory (e.g. `/staging/MyDisc/`). Used by
-    /// the hard watchdog to bump `.restart_count` before
-    /// `std::process::exit(1)` so the post-restart resume logic can
-    /// promote the disc to `.failed` once `RESTART_LIMIT` is reached.
+    /// the hard watchdog's exit message.
     pub(crate) staging_disc_dir: PathBuf,
     /// Damage fields snapshotted from the final sweep/patch pass.
     /// Carried into every per-frame `push_state` so /api/state preserves
@@ -505,7 +444,8 @@ fn spawn_mux_watchdog_with(
 
             // Hard escalation: the thread is stuck in an un-returning syscall
             // (hung NFS, wedged decrypt, frozen ioctl), so graceful cleanup is
-            // impossible — bump `.restart_count` and `exit(1)` for Docker to recover.
+            // impossible — `exit(1)` for Docker to recover. The startup scan
+            // counts the restart, from the dir's own `muxing` / `Sweeping` state.
             if stall_secs >= HARD_WATCHDOG_STALL_SECS {
                 let bytes_good = wbytes.load(Ordering::Relaxed);
                 let msg = format!(
@@ -525,12 +465,10 @@ fn spawn_mux_watchdog_with(
                     staging = %wd_staging_disc_dir.display(),
                     "hard watchdog escalating; exiting process for container restart"
                 );
-                // Best-effort: bump the restart counter (errors ignored, exiting
-                // anyway) so RESTART_LIMIT can engage, bounded so a wedged NFS
-                // mount still lets us `exit(1)`.
-                if !watchdog_exit_after_counter(&active, &crate::server::SHUTDOWN, || {
-                    watchdog_bump_restart_count(&wd_device, &wd_staging_disc_dir);
-                }) {
+                // A reboot or a mux that just finished supersedes the escalation.
+                if !active.load(Ordering::Acquire)
+                    || crate::server::SHUTDOWN.load(Ordering::Acquire)
+                {
                     break;
                 }
                 // No `drop(_wd_guard)` — that's the producer's
