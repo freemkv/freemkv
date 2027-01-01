@@ -1,6 +1,7 @@
 use crate::server::config::{self, Config, WebhookEntry};
 use crate::server::planner::MediaKind;
 use crate::server::ripper;
+use crate::server::util::locked;
 use std::io::Read as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1015,7 +1016,7 @@ fn handle_tmdb_search(cfg: &RwLock<Config>, url: &str) -> Answer {
         use std::time::{Duration, Instant};
         static LAST_TMDB_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
         const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(500);
-        let mut last = LAST_TMDB_SEARCH.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = locked(&LAST_TMDB_SEARCH);
         let now = Instant::now();
         if let Some(prev) = *last
             && now.duration_since(prev) < TMDB_MIN_INTERVAL
@@ -1696,7 +1697,7 @@ const SSE_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600
 fn sse_admit() -> (u64, Arc<AtomicBool>) {
     let id = SSE_NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let stop = Arc::new(AtomicBool::new(false));
-    let mut open = SSE_STREAMS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut open = locked(&SSE_STREAMS);
     while open.len() >= MAX_SSE_CLIENTS {
         if let Some((old, flag)) = open.pop_front() {
             flag.store(true, Ordering::SeqCst);
@@ -1708,10 +1709,7 @@ fn sse_admit() -> (u64, Arc<AtomicBool>) {
 }
 
 fn sse_leave(id: u64) {
-    SSE_STREAMS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(i, _)| *i != id);
+    locked(&SSE_STREAMS).retain(|(i, _)| *i != id);
 }
 
 // RAII admission token for a counted connection slot: decrements its counter
@@ -1816,7 +1814,7 @@ struct RefreshGuard {
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
         {
-            let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut map = locked(&QUEUE_VIEW_CACHE);
             if let Some(entry) = map.get_mut(&self.key) {
                 entry.scans.retain(|started| *started != self.claimed_at);
             }
@@ -1892,7 +1890,7 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
     // is never held across the scan: a slow-to-enumerate staging
     // dir must not park `/api/state`, which `--healthcheck` probes.
     let (deadline, cold_wait) = queue_view_limits(staging_dir);
-    let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = locked(&QUEUE_VIEW_CACHE);
     let waited_from = std::time::Instant::now();
     let claimed_at = loop {
         let entry = map.entry(staging_dir.to_string()).or_default();
@@ -1947,7 +1945,7 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
 
     // Phase 3 — publish. The single-flight marker is released by
     // `_refresh_guard` as this function returns.
-    let mut map = QUEUE_VIEW_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut map = locked(&QUEUE_VIEW_CACHE);
     // Opportunistic prune so ever-changing staging paths (or a test suite's
     // distinct tempdirs) can't grow this map forever. Keep anything scanning (this key too),
     // and any snapshot within RETAIN (not the serve TTL — see const).
@@ -1989,10 +1987,7 @@ fn get_state_json_with_cards(
     // Snapshot card/job associations under the progress lock; clone per-artifact
     // move bars and serialize after releasing the lock. Recover on poison as
     // MOVE_STATE does—dropping live bars would hide active moves.
-    let move_state = crate::server::mover::MOVE_STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let move_state = locked(&crate::server::mover::MOVE_STATE).clone();
     // Mux progress rides on the synthetic `_mux` device key in STATE (a
     // RipState seeded by the mux worker), serialized as part of `state`.
     // There is no separate live MuxState struct.
@@ -2034,10 +2029,7 @@ fn build_queue_views(staging_dir: &str) -> (Vec<String>, Vec<String>, usize, usi
 // handle_system_info so both derive from one place. Mutual exclusion comes from state.json
 // itself.
 fn queue_views(staging_dir: &str) -> QueueViews {
-    let active_move_dir = crate::server::mover::ACTIVE_MOVE_DIR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let active_move_dir = locked(&crate::server::mover::ACTIVE_MOVE_DIR).clone();
     // Move queue: staging dirs handed off to the mover (`state == Done`),
     // minus the one actively being moved (shown as live bars, not a queue row).
     let staging_entries = std::fs::read_dir(staging_dir)
@@ -2112,18 +2104,16 @@ fn handle_system_info(cfg: &RwLock<Config>) -> Answer {
         + queues.mux_full.saturating_sub(QUEUE_DISPLAY_CAP);
 
     // Mover errors: stuck staging dirs the user needs to act on.
-    let move_errors: Vec<crate::server::mover::MoverError> = crate::server::mover::MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
-    let mux_errors: Vec<crate::server::muxer::MuxerError> = crate::server::muxer::MUX_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .values()
-        .cloned()
-        .collect();
+    let move_errors: Vec<crate::server::mover::MoverError> =
+        locked(&crate::server::mover::MOVE_ERRORS)
+            .values()
+            .cloned()
+            .collect();
+    let mux_errors: Vec<crate::server::muxer::MuxerError> =
+        locked(&crate::server::muxer::MUX_ERRORS)
+            .values()
+            .cloned()
+            .collect();
 
     // System log: last 50 lines, in file order. Tail from the end with a
     // bounded read rather than slurping the whole file — device_system.log is
@@ -2682,7 +2672,7 @@ static LAST_REBOOT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mu
 
 // Take the reboot slot at `now`, unless a start or the last request is too recent.
 fn claim_reboot(now: std::time::Instant) -> bool {
-    let mut last = LAST_REBOOT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut last = locked(&LAST_REBOOT);
     if !reboot_allowed(now, STARTED.get().copied(), *last) {
         return false;
     }
