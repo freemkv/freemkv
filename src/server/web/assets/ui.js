@@ -101,9 +101,6 @@ export function confirmButton(btn, onConfirm, label = 'Confirm') {
   });
 }
 
-/** True while any confirm button on the page is armed (don't re-render it away). */
-export function anyArmed(root = document) { return !!root.querySelector('.btn.confirm'); }
-
 // ── Menus ──────────────────────────────────────────────────────────────────
 
 // Open menus, closed by one document-wide listener (added once, not per page).
@@ -321,10 +318,6 @@ export function updated(ts) {
   const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const today = d.toDateString() === new Date().toDateString();
   return 'Updated ' + (today ? time : d.toLocaleDateString([], { month: 'short', day: 'numeric' }) + ', ' + time);
-}
-export function date(ts) {
-  if (!ts) return '';
-  return new Date(ts * 1000).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
 }
 export function ago(ts) {
   if (!ts) return 'never';

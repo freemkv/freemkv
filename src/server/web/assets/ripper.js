@@ -496,9 +496,7 @@ function reviewPicker(it, reload, owner = '') {
       m.el.querySelector('#rv-proceed').onclick = async (e) => { const c = selection({ action: 'proceed' }); if (c && await resolve(e.currentTarget, c)) m.close(); };
       const episodes = m.el.querySelector('#rv-episodes');
       if (episodes) episodes.onclick = () => { m.close(); reviewEpisodes(it, reload, owner); };
-      const cb = m.el.querySelector('#rv-cancel');
-      cb.onclick = (e) => twoStep(e.currentTarget, async (b) => { if (await resolve(b, { action: 'cancel' })) m.close(); }, 'Confirm delete');
-      void cb;
+      m.el.querySelector('#rv-cancel').onclick = (e) => twoStep(e.currentTarget, async (b) => { if (await resolve(b, { action: 'cancel' })) m.close(); }, 'Confirm delete');
     },
   });
   async function resolve(btn, body) {
