@@ -796,6 +796,7 @@ fn row_reenqueue_of_done_output_still_performs_requested_remux() {
             secs: 1,
             finished_at: 1,
             writing_app: Some(current_stamp()),
+            loss: None,
         },
     );
     let (lib, job) = reenqueue_row(&t, lib, &old);
@@ -998,5 +999,80 @@ fn linked_landing_failure_reenqueue_recovers_after_source_change_without_remux()
             finish(&lib, &retry, ending, Duration::ZERO, &sink);
             assert_eq!(lib.queue.snapshot().jobs[0].state, JobState::Done);
         }
+    }
+}
+
+// A mux that finished but lost bytes of its source.
+fn lose(sink: &dyn Sink) {
+    let outcome = libfreemkv::MuxOutcome {
+        halted: false,
+        completed: true,
+        output_opened: true,
+        bytes_written: 1,
+        errors: 2,
+        lost_bytes: 4096,
+        streams: 1,
+        undelivered_streams: Vec::new(),
+    };
+    sink.event(&Event::TitleDone {
+        idx: 0,
+        dest: "mkv:///elsewhere.mkv",
+        result: Ok(&outcome),
+    });
+}
+
+#[test]
+fn a_remux_with_loss_replaces_an_mkv_only_on_the_users_say_and_reports_the_loss() {
+    for staged in [true, false] {
+        let (t, lib, dirs, job, target) = replacing();
+        let before = std::fs::read(&target).unwrap();
+        let stage = t.path().join("remux-stage");
+        let arbiter = Arbiter::new();
+        let mut sink = test_sink(&lib, &arbiter);
+        sink.job_id = job.id;
+        let run = || {
+            let job = lib.queue.snapshot().jobs[0].clone();
+            remux_fixture_with(
+                &job,
+                job.plan.as_ref().unwrap(),
+                &cfg(&dirs),
+                &sink,
+                |request, kept, ordinal| match kept {
+                    Some(kept) => resume_kept(kept, &request.target, &sink),
+                    None if staged => {
+                        execute_staged(request, &sink, &stage, ordinal, |local, s| {
+                            lose(s);
+                            engine_into_stage(local, s)
+                        })
+                    }
+                    None => {
+                        lose(&sink);
+                        land_like_the_engine(&sink, &request.target, &movie())
+                    }
+                },
+            )
+        };
+        let refused = run();
+        let Ending::Failed(e) = &refused else {
+            panic!("{refused:?}")
+        };
+        assert!(e.to_string().contains("has loss"), "staged {staged}: {e}");
+        assert_eq!(std::fs::read(&target).unwrap(), before, "staged {staged}");
+        if staged {
+            finish(&lib, &job, refused, Duration::ZERO, &sink);
+            assert!(lib.queue.retry_staged_now(&target));
+            assert_eq!(lib.queue.claim_next().unwrap().id, job.id);
+        } else {
+            lib.queue.accept_loss(&[job.iso.clone()].into());
+        }
+        let done = run();
+        assert!(matches!(done, Ending::Done { .. }), "{done:?}");
+        finish(&lib, &job, done, Duration::ZERO, &sink);
+        assert_eq!(std::fs::read(&target).unwrap(), movie());
+        let queue = lib.queue.snapshot();
+        let JobResult::Done { loss, .. } = &queue.results[&*target.to_string_lossy()] else {
+            panic!("staged {staged}")
+        };
+        assert!(loss.as_deref().is_some_and(|l| l.contains("A.mkv")));
     }
 }

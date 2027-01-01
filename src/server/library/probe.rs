@@ -134,6 +134,8 @@ pub enum AuditIssue {
     NoDuration,
     /// No Cues index, so the runtime can only be taken from the header.
     NoCues,
+    /// The header reads, but the index it points to does not: a copy that was cut off.
+    CutShort,
     /// The last Cues entry is not where the header's Duration says the file ends.
     RuntimeMismatch {
         runtime_secs: f64,
@@ -267,9 +269,15 @@ pub fn audit_fast(path: &Path) -> Option<AuditReport> {
         }
         Err(_) => return None,
     }
-    let probe = std::fs::File::open(path)
-        .map(std::io::BufReader::new)
-        .and_then(libfreemkv::probe_mkv_with_cues);
+    let open = || std::fs::File::open(path).map(std::io::BufReader::new);
+    let mut cut_short = false;
+    let probe = match open().and_then(libfreemkv::probe_mkv_with_cues) {
+        Err(e) if is_verdict(&e) => {
+            cut_short = true;
+            open().and_then(libfreemkv::probe_mkv)
+        }
+        probe => probe,
+    };
     let probe = match probe {
         Ok(p) => p,
         Err(e) if is_verdict(&e) => {
@@ -299,10 +307,15 @@ pub fn audit_fast(path: &Path) -> Option<AuditReport> {
     report.runtime_secs = probe.last_cue_secs;
     // A storage failure here leaves the detail to a later pass; the verdict stands.
     report.detail = super::media::read(path);
+    // The header's CodecID alone cannot name a VFW track; the detail can.
+    if let Some(d) = report.detail.as_ref().filter(|d| !d.video.is_empty()) {
+        report.video = d.video.iter().map(|v| v.codec.clone()).collect();
+    }
     if report.video_tracks == 0 {
         report.issues.push(AuditIssue::NoVideo);
     }
     match (probe.duration_secs, probe.last_cue_secs) {
+        _ if cut_short => report.issues.push(AuditIssue::CutShort),
         (None, _) => report.issues.push(AuditIssue::NoDuration),
         (Some(_), None) => report.issues.push(AuditIssue::NoCues),
         (Some(d), Some(r)) => {
@@ -405,11 +418,9 @@ impl ProbeCache {
             .insert(path.to_path_buf(), Stamp { sig, writing_app });
     }
 
-    /// Forget the stamps of every path not in `keep`.
-    pub fn retain(&self, keep: &[(PathBuf, FileSig)]) {
-        let keep: std::collections::HashSet<&Path> =
-            keep.iter().map(|(p, _)| p.as_path()).collect();
-        self.lock_stamps().retain(|p, _| keep.contains(p.as_path()));
+    /// Forget the stamps of every path `keep` refuses.
+    pub fn retain(&self, keep: &dyn Fn(&Path) -> bool) {
+        self.lock_stamps().retain(|p, _| keep(p));
     }
 
     fn lock_stamps(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Stamp>> {

@@ -336,3 +336,10 @@ for (const [name, savedKind, kind, savedPick, episode, stale, kept] of [
   if (kept) assert.deepEqual(JSON.parse(JSON.stringify(post.payload.title_pick)), savedPick);
   else assert.equal('title_pick' in post.payload, false);
 });
+
+test('a remux refused for its loss offers a Retry that says so', async () => {
+  const h = await harness();
+  const row = held({ code: null }, { mkv: '/tv/show.mkv', job: { state: 'failed', loss: { '/tv/show.mkv': '4 KB lost' } } });
+  assert.match(h.ui.actHtml(row), /data-remux data-lossy title="4 KB lost">Retry anyway</);
+  assert.doesNotMatch(h.ui.actHtml({ ...row, job: { state: 'failed' } }), /data-lossy/);
+});

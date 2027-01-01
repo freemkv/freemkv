@@ -35,6 +35,7 @@ pub(crate) fn write_kept(
         failed_phase: "copy".into(),
         error: "Stale file handle (os error 70)".into(),
         error_code: None,
+        loss: None,
     };
     write_sidecar(&stage.join(format!("{name}{KEPT_JSON}")), &record).unwrap();
     staged
@@ -236,6 +237,7 @@ fn run(
         expected_secs: Some(60.0),
         verified: &s.probe,
         target_before: TargetStamp::of(&s.target),
+        loss: None,
     };
     deliver_finished(&f, sink, halt, io, &|| None)
 }
@@ -628,6 +630,10 @@ fn one_target_has_one_kept_name_and_the_sidecar_is_written_whole() {
         name.starts_with("A_ B_.") && name.ends_with(KEPT_MKV),
         "{name}"
     );
+    // 255 bytes is the longest legal name; a sidecar is first written as `.tmp`.
+    let long = format!("/m/{0}/{0}.mkv", "千".repeat(80));
+    let (_, sidecar) = kept_paths(Path::new("/s"), Path::new(&long));
+    assert!(tmp_of(&sidecar).file_name().unwrap().len() <= 255);
 
     let (s, kept) = kept_after_a_failure();
     assert_eq!(
@@ -799,6 +805,7 @@ fn a_replace_whose_start_state_was_unreadable_is_refused_and_untouched() {
         expected_secs: Some(60.0),
         verified: &s.probe,
         target_before: TargetStamp::Unknown,
+        loss: None,
     };
     let e = deliver_finished(&f, &Events::default(), &Halt::new(), &OsIo, &|| None).unwrap_err();
     assert_eq!(

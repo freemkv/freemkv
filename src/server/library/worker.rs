@@ -135,7 +135,6 @@ pub(crate) enum Ending {
 
 fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job) {
     let mut job = job;
-    let planning = maybe_attach_tv_plan(lib, cfg, &mut job);
     let debug = lib.queue.snapshot().debug_log;
     let log = JobLog::create(&lib.log_path(&job.title));
     lib.stall_cancel.store(false, Ordering::SeqCst);
@@ -162,9 +161,36 @@ fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job)
         term: Mutex::new(Term::default()),
         landing: Mutex::new(None),
     };
+    let (id, started) = (job.id, Instant::now());
+    let done = AtomicBool::new(false);
+    let ending = std::thread::scope(|scope| {
+        let _ = std::thread::Builder::new()
+            .name("library-watchdog".into())
+            .spawn_scoped(scope, || watchdog(lib, id, &sink, &done));
+        // A parser that panics on a bad disc image fails this job, not the worker.
+        let ending = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan_and_remux(lib, cfg, &mut job, &sink)
+        }));
+        done.store(true, Ordering::SeqCst);
+        ending.unwrap_or_else(|_| {
+            Ending::Failed(std::io::Error::other(crate::strings::get_or(
+                "server.library.panicked",
+                "Internal error: the remux crashed on this disc image.",
+            )))
+        })
+    });
+    sink.close_open_line();
+    finish(lib, &job, ending, started.elapsed(), &sink);
+    lib.end_cancel(id);
+    lib.set_running(|r| *r = None);
+}
+
+fn plan_and_remux(lib: &Library, cfg: &Config, job: &mut Job, sink: &JobSink<'_>) -> Ending {
+    let planning = maybe_attach_tv_plan(lib, cfg, job);
+    sink.alive();
     let cmd = match &job.staged {
-        Some(kept) => kept_line(&job, kept),
-        None => command_line(&job),
+        Some(kept) => kept_line(job, kept),
+        None => command_line(job),
     };
     sink.emit(LineKind::Cmd, cmd);
     sink.emit(
@@ -172,21 +198,12 @@ fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job)
         format!("freemkv {}", crate::server::VERSION_LABEL),
     );
     sink.emit(LineKind::Out, String::new());
-    let started = Instant::now();
-    let done = AtomicBool::new(false);
-    let ending = after_tv_planning(planning, || {
-        std::thread::scope(|scope| {
-            let _ = std::thread::Builder::new()
-                .name("library-watchdog".into())
-                .spawn_scoped(scope, || watchdog(lib, job.id, &sink, &done));
-            let ending = remux(&job, cfg, &sink);
-            done.store(true, Ordering::SeqCst);
-            ending
-        })
-    });
-    sink.close_open_line();
-    finish(lib, &job, ending, started.elapsed(), &sink);
-    lib.set_running(|r| *r = None);
+    if planning.is_err()
+        && let Some(stopped) = cancelled_ending(sink)
+    {
+        return stopped;
+    }
+    after_tv_planning(planning, || remux(job, cfg, sink))
 }
 
 // The console's first line for a job that only copies in the file it kept: its ISO, and the
@@ -937,11 +954,10 @@ fn execute_staged(
         .job_id
         .saturating_mul(1000)
         .saturating_add(ordinal as u64);
-    let retention_failure = || {
-        sink.landing_source_changed()
-            .then(|| source_review().to_string())
-            .or_else(|| sink.landing_source_unreadable())
-            .or_else(|| sink.landing_unsaved())
+    let retention_failure = || match sink.refusal()? {
+        Refusal::TargetChanged => None,
+        Refusal::SourceChanged => Some(source_review().to_string()),
+        Refusal::SourceUnreadable(why) | Refusal::Unsaved(why) | Refusal::Lossy(why) => Some(why),
     };
     deliver::remux_via_stage(request, sink, dir, id, &retention_failure, engine)
         .map(|r| r.writing_app)
@@ -962,10 +978,17 @@ fn cancelled_ending(sink: &JobSink<'_>) -> Option<Ending> {
 }
 
 fn resume_kept(kept: &Path, target: &Path, sink: &JobSink<'_>) -> std::io::Result<Option<String>> {
-    if deliver::read(kept)?.target != target {
+    let info = deliver::read(kept)?;
+    if info.target != target {
         return Err(std::io::Error::other(
             "retained output destination differs from the queued target",
         ));
+    }
+    sink.lib
+        .queue
+        .set_loss(sink.job_id, target, info.loss.clone());
+    if let Some(why) = sink.refused_loss(target, info.replace) {
+        return Err(std::io::Error::other(why));
     }
     deliver::resume(kept, sink, &libfreemkv::Halt::new(), &deliver::OsIo).map(|d| d.writing_app)
 }
@@ -1279,63 +1302,51 @@ fn remux_planned_with_scan(
             }
             _ => SourceNow::Same,
         };
-        let unreadable = sink.landing_source_unreadable().or(match &source {
-            SourceNow::Unreadable(e) => Some(e.to_string()),
-            _ => None,
-        });
+        let refusal = match (sink.refusal(), source) {
+            (Some(Refusal::SourceChanged), _) | (_, SourceNow::Changed) => {
+                Some(Refusal::SourceChanged)
+            }
+            (_, SourceNow::Unreadable(e)) => Some(Refusal::SourceUnreadable(e.to_string())),
+            (refusal, SourceNow::Same) => refusal,
+        };
         writing_app = match result {
             Ok(app) => app,
-            Err(e) if sink.landing_source_changed() || matches!(source, SourceNow::Changed) => {
-                if let Err(error) = keep_refused_staged(sink, job.id, &output.id, &e, false) {
-                    sink.lib
-                        .queue
-                        .finish_output(job.id, &output.id, OutputState::Failed);
-                    return Ending::Failed(error);
-                }
-                sink.lib
-                    .queue
-                    .finish_output(job.id, &output.id, OutputState::Failed);
-                return Ending::Failed(source_review());
-            }
-            // The share is away, which a Retry waits on; it then looks at the ISO again.
-            Err(e) if let Some(why) = &unreadable => {
-                let kept = keep_refused_staged(sink, job.id, &output.id, &e, true);
+            Err(e) => {
+                let kept = match &refusal {
+                    Some(Refusal::SourceChanged) => {
+                        keep_refused_staged(sink, job.id, &output.id, &e, false)
+                    }
+                    Some(Refusal::SourceUnreadable(_)) => {
+                        keep_refused_staged(sink, job.id, &output.id, &e, true)
+                    }
+                    _ => {
+                        keep_staged(sink, job.id, &output.id, &e);
+                        Ok(())
+                    }
+                };
                 sink.lib
                     .queue
                     .finish_output(job.id, &output.id, OutputState::Failed);
                 if let Err(error) = kept {
                     return Ending::Failed(error);
                 }
-                // With nothing kept, `e` is only the stop this check caused.
-                let e = if deliver::kept_of(&e).is_some() {
-                    e
-                } else {
-                    std::io::Error::other(why.clone())
+                let is_kept = deliver::kept_of(&e).is_some();
+                let e = match refusal {
+                    Some(Refusal::SourceChanged) => return Ending::Failed(source_review()),
+                    Some(Refusal::TargetChanged) => return Ending::Failed(changed_during(&target)),
+                    Some(Refusal::Unsaved(why)) => {
+                        return Ending::Failed(std::io::Error::other(crate::strings::fmt_or(
+                            "server.library.landing_not_recorded",
+                            "The new file for {path} was not put in place because its landing could not be recorded ({error}). Retry once the config folder takes writes again.",
+                            &[("path", &target.display().to_string()), ("error", &why)],
+                        )));
+                    }
+                    // With nothing kept, `e` is only the stop this check caused.
+                    Some(Refusal::SourceUnreadable(why) | Refusal::Lossy(why)) if !is_kept => {
+                        std::io::Error::other(why)
+                    }
+                    _ => unpublished(&target, e),
                 };
-                return cancelled_ending(sink).unwrap_or(Ending::Failed(e));
-            }
-            Err(_) if let Some(changed) = sink.landing_refused() => {
-                sink.lib
-                    .queue
-                    .finish_output(job.id, &output.id, OutputState::Failed);
-                return Ending::Failed(changed_during(&changed));
-            }
-            Err(e) if let Some(why) = sink.landing_unsaved() => {
-                keep_staged(sink, job.id, &output.id, &e);
-                sink.lib
-                    .queue
-                    .finish_output(job.id, &output.id, OutputState::Failed);
-                return Ending::Failed(std::io::Error::other(crate::strings::fmt_or(
-                    "server.library.landing_not_recorded",
-                    "The new file for {path} was not put in place because its landing could not be recorded ({error}). Retry once the config folder takes writes again.",
-                    &[("path", &target.display().to_string()), ("error", &why)],
-                )));
-            }
-            Err(e) => {
-                keep_staged(sink, job.id, &output.id, &e);
-                sink.lib
-                    .queue
-                    .finish_output(job.id, &output.id, OutputState::Failed);
                 return cancelled_ending(sink).unwrap_or(Ending::Failed(e));
             }
         };
@@ -1382,6 +1393,17 @@ fn remux_planned_with_scan(
                 "not every new file is recorded as done; no old file was removed",
             ));
         }
+        // A file with loss does not stand in for the whole old one: that one stays.
+        if let Some(loss) = sink.unaccepted_loss()
+            && owned.iter().any(|o| !targets.contains(&o.path))
+        {
+            let message = crate::strings::fmt_or(
+                "server.library.lossy_kept_old",
+                "The new files are in place, but with loss, so the old files made from this ISO were kept. {loss}",
+                &[("loss", &loss)],
+            );
+            return Ending::Failed(std::io::Error::other(super::retire::KeptOld(message)));
+        }
         let roots = super::owned::roots(&super::dirs(cfg));
         let retire = super::retire::Retire {
             iso: &job.iso,
@@ -1403,6 +1425,25 @@ fn remux_planned_with_scan(
         }
     }
     Ending::Done { writing_app }
+}
+
+// A share that can only publish by risking an overwrite: the engine kept the verified file
+// beside the target, which the failure must name, as no sweep or page shows it.
+fn unpublished(target: &Path, e: std::io::Error) -> std::io::Error {
+    let Some(at) = freemkv_engine::RemuxUnpublished::of(&e).map(|u| u.kept.clone()) else {
+        return e;
+    };
+    std::io::Error::new(
+        e.kind(),
+        crate::strings::fmt_or(
+            "server.library.unpublished",
+            "The new MKV is finished and verified, but this share cannot put a new file in place safely, so it is kept as {kept}. Rename it to {path} to use it; a Retry would remux from the start.",
+            &[
+                ("kept", &at.display().to_string()),
+                ("path", &target.display().to_string()),
+            ],
+        ),
+    )
 }
 
 // Resolve the historic title identity uniquely; names and episode assignments remain frozen.
@@ -1842,6 +1883,7 @@ pub(crate) fn finish(
 ) {
     let now = crate::server::util::epoch_secs();
     let snapshot = lib.queue.snapshot();
+    let loss = (snapshot.jobs.iter().find(|j| j.id == job.id)).and_then(Job::all_loss);
     let job = snapshot
         .jobs
         .iter()
@@ -1865,10 +1907,11 @@ pub(crate) fn finish(
                     secs: took.as_secs(),
                     finished_at: now,
                     writing_app: writing_app.clone(),
+                    loss: loss.clone(),
                 },
             );
             sink.line(
-                LineKind::Ok,
+                loss.map_or(LineKind::Ok, |_| LineKind::Warn),
                 format!(
                     "Remuxed in {}: {}",
                     hms(took.as_secs()),
@@ -2118,6 +2161,14 @@ fn phase_words(phase: &str) -> Option<&'static str> {
 /// about the disc image or the mux, except the timeouts of a stalled read, write or flush.
 pub(crate) fn storage_fault(e: &std::io::Error) -> Option<Fault> {
     use libfreemkv::error::{E_SYNC_TIMEOUT, E_TIMED_OUT};
+    // The engine codes a failed landing E5000 around the system's own error.
+    let e = match e
+        .get_ref()
+        .and_then(|i| i.downcast_ref::<libfreemkv::Error>())
+    {
+        Some(libfreemkv::Error::IoError { source }) => source,
+        _ => e,
+    };
     match freemkv_engine::error_code(e) {
         Some(E_TIMED_OUT | E_SYNC_TIMEOUT) => Some(Fault::Unresponsive),
         Some(_) => None,
@@ -2424,15 +2475,25 @@ struct Landing {
     output_id: String,
     /// The owned file it replaces, as captured; `None` when it creates the file.
     replaces: Option<crate::server::util::Stamp>,
-    refused: bool,
     source: Option<(std::path::PathBuf, crate::server::util::Stamp)>,
-    source_changed: bool,
-    /// Why the source could not be looked at just before the rename; nothing lands then either.
-    source_unreadable: Option<String>,
-    /// Why the landing could not be recorded durably; it must not land then.
-    unsaved: Option<String>,
+    /// Set once: the file does not land, and the engine is told to stop.
+    refusal: Option<Refusal>,
     /// The new file's stamp as recorded durably just before the rename.
     recorded: Option<crate::server::util::Stamp>,
+}
+
+// Why a finished file may not land.
+#[derive(Clone, Debug, PartialEq)]
+enum Refusal {
+    /// The file it replaces changed since it was captured.
+    TargetChanged,
+    SourceChanged,
+    /// The source could not be looked at just before the rename.
+    SourceUnreadable(String),
+    /// The landing could not be recorded durably.
+    Unsaved(String),
+    /// It has loss and would replace a file without the user's say.
+    Lossy(String),
 }
 
 impl JobSink<'_> {
@@ -2448,11 +2509,8 @@ impl JobSink<'_> {
             target: target.to_path_buf(),
             output_id: output_id.to_string(),
             replaces,
-            refused: false,
             source,
-            source_changed: false,
-            source_unreadable: None,
-            unsaved: None,
+            refusal: None,
             recorded: None,
         });
     }
@@ -2463,76 +2521,78 @@ impl JobSink<'_> {
         landing.as_ref().and_then(|l| l.recorded)
     }
 
-    // Why the landing about to happen could not be recorded, if it could not.
-    fn landing_unsaved(&self) -> Option<String> {
+    // Why the file about to land may not, if it may not.
+    fn refusal(&self) -> Option<Refusal> {
         let landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
-        landing.as_ref().and_then(|l| l.unsaved.clone())
+        landing.as_ref().and_then(|l| l.refusal.clone())
     }
 
-    fn landing_source_changed(&self) -> bool {
-        self.landing
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|l| l.source_changed)
+    // What this job's new files lost, unless the user chose Retry knowing it.
+    fn unaccepted_loss(&self) -> Option<String> {
+        let queue = self.lib.queue.snapshot();
+        let job = queue.jobs.iter().find(|j| j.id == self.job_id)?;
+        job.all_loss().filter(|_| !job.accept_loss)
     }
 
-    fn landing_source_unreadable(&self) -> Option<String> {
-        let landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
-        landing.as_ref().and_then(|l| l.source_unreadable.clone())
+    // Why the new file for `target` may not replace (`replaces`) the one there: it has loss.
+    fn refused_loss(&self, target: &Path, replaces: bool) -> Option<String> {
+        let queue = self.lib.queue.snapshot();
+        let job = queue.jobs.iter().find(|j| j.id == self.job_id)?;
+        let loss = job.loss.get(&*target.to_string_lossy())?;
+        (replaces && !job.accept_loss).then(|| {
+            crate::strings::fmt_or(
+                "server.library.lossy_not_replaced",
+                "The new file has loss, so the MKV you have, {path}, was not replaced. {loss} Retry to replace it all the same.",
+                &[("path", &target.display().to_string()), ("loss", loss)],
+            )
+        })
     }
 
-    // Whether the last check before landing found the replaced file changed.
-    fn landing_refused(&self) -> Option<std::path::PathBuf> {
-        let landing = self.landing.lock().unwrap_or_else(|e| e.into_inner());
-        landing
-            .as_ref()
-            .filter(|l| l.refused)
-            .map(|l| l.target.clone())
+    // The engine or the delivery reached `phase` of putting the new file in place.
+    fn before_landing(&self, phase: &str) {
+        let mut guard = self.landing.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(landing) = guard.as_mut().filter(|l| l.refusal.is_none()) else {
+            return;
+        };
+        if let Some(why) = self.refused_loss(&landing.target, landing.replaces.is_some()) {
+            landing.refusal = Some(Refusal::Lossy(why));
+        } else if phase == "replace" {
+            match self.record_landing(landing) {
+                Ok(stamp) => landing.recorded = Some(stamp),
+                Err(refusal) => landing.refusal = Some(refusal),
+            }
+        }
     }
 
     // Just before the rename: refuse a replaced file that changed since it was captured, else
     // record the new file's stamp so a restart after the rename knows it landed.
-    fn before_landing(&self) {
-        let mut guard = self.landing.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(landing) = guard.as_mut() else {
-            return;
-        };
+    fn record_landing(&self, landing: &Landing) -> Result<crate::server::util::Stamp, Refusal> {
+        use super::owned::Present;
         if let Some((iso, stamp)) = &landing.source {
             match source_now(iso, Some(*stamp)) {
                 SourceNow::Same => {}
-                SourceNow::Changed => {
-                    landing.source_changed = true;
-                    return;
-                }
-                SourceNow::Unreadable(e) => {
-                    landing.source_unreadable = Some(e.to_string());
-                    return;
-                }
+                SourceNow::Changed => return Err(Refusal::SourceChanged),
+                SourceNow::Unreadable(e) => return Err(Refusal::SourceUnreadable(e.to_string())),
             }
         }
         if let Some(captured) = landing.replaces {
-            landing.refused = match super::owned::present(&landing.target) {
-                Ok(super::owned::Present::File(now)) => now != captured,
-                Ok(super::owned::Present::Gone) => false,
-                _ => true,
-            };
-        }
-        if landing.refused {
-            return;
+            match super::owned::present(&landing.target) {
+                Ok(Present::File(now)) if now == captured => {}
+                Ok(Present::Gone) => {}
+                _ => return Err(Refusal::TargetChanged),
+            }
         }
         let partial = super::queue::partial_path(&landing.target);
-        let recorded = crate::server::util::Stamp::read(&partial).and_then(|stamp| {
-            self.lib
-                .queue
-                .set_output_landing(self.job_id, &landing.output_id, stamp)
-                .map(|()| stamp)
-        });
-        match recorded {
-            Ok(stamp) => landing.recorded = Some(stamp),
-            Err(e) => landing.unsaved = Some(e.to_string()),
-        }
+        crate::server::util::Stamp::read(&partial)
+            .and_then(|stamp| {
+                self.lib
+                    .queue
+                    .set_output_landing(self.job_id, &landing.output_id, stamp)
+                    .map(|()| stamp)
+            })
+            .map_err(|e| Refusal::Unsaved(e.to_string()))
     }
+
     fn preempted(&self) -> bool {
         self.arbiter.rip_active() || self.arbiter.rip_started_since(self.epoch)
     }
@@ -2672,8 +2732,8 @@ impl Sink for JobSink<'_> {
         self.alive();
         match e {
             Event::Phase { name } => {
-                if *name == "replace" {
-                    self.before_landing();
+                if matches!(*name, "copy" | "replace") {
+                    self.before_landing(name);
                 }
                 self.phase(name)
             }
@@ -2682,7 +2742,7 @@ impl Sink for JobSink<'_> {
                 self.term().mux_started = Some(Instant::now());
                 self.emit(LineKind::Out, format!("{}{}", opening(dest), ok()));
             }
-            Event::TitleDone { result, .. } => {
+            Event::TitleDone { result, dest, .. } => {
                 let (progress, started) = {
                     let mut t = self.term();
                     (std::mem::take(&mut t.progress), t.mux_started)
@@ -2699,12 +2759,20 @@ impl Sink for JobSink<'_> {
                     Ok(o) => {
                         self.emit(LineKind::Out, String::new());
                         let secs = started.map_or(0.0, |s| s.elapsed().as_secs_f64());
-                        let kind = if o.completed {
+                        let target = (self.landing.lock().unwrap_or_else(|e| e.into_inner()))
+                            .as_ref()
+                            .map_or_else(|| Path::new(*dest).into(), |l| l.target.clone());
+                        let loss = deliver::loss_of(o, &target);
+                        let kind = if o.completed && loss.is_none() {
                             LineKind::Ok
                         } else {
                             LineKind::Warn
                         };
                         self.emit(kind, transcript::complete_line(o.bytes_written, secs));
+                        for line in loss.iter().flat_map(|l| l.lines()) {
+                            self.emit(LineKind::Warn, line.to_string());
+                        }
+                        self.lib.queue.set_loss(self.job_id, &target, loss);
                     }
                     Err(err) => {
                         self.term().error_shown = true;
@@ -2733,10 +2801,7 @@ impl Sink for JobSink<'_> {
             || shutting_down()
             || self.lib.stall_cancel.load(Ordering::SeqCst)
             || self.lib.cancelled(self.job_id)
-            || self.landing_source_changed()
-            || self.landing_source_unreadable().is_some()
-            || self.landing_refused().is_some()
-            || self.landing_unsaved().is_some()
+            || self.refusal().is_some()
     }
 }
 
@@ -2764,12 +2829,20 @@ pub(crate) fn stall_action(stall_secs: u64, warned: bool, cancelled: bool) -> St
     }
 }
 
+const CLOCK_JUMP_SECS: u64 = 30;
+
 // Runs beside the remux until `done`; its only lever is the job's own cancel flag.
 fn watchdog(lib: &Library, job_id: u64, sink: &JobSink<'_>, done: &AtomicBool) {
     let (mut warned, mut cancelled) = (false, false);
+    let mut tick = crate::server::util::epoch_secs();
     while !done.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(500));
         let now = crate::server::util::epoch_secs();
+        // The machine slept or its clock was set: that time is no stall.
+        if now.abs_diff(tick) > CLOCK_JUMP_SECS {
+            sink.alive();
+        }
+        tick = now;
         let stall = now.saturating_sub(sink.last_activity.load(Ordering::Relaxed));
         if stall >= 60 {
             lib.set_running(|r| {
@@ -2952,10 +3025,8 @@ fn deep_one(
     }
     let duration = lib.audits.report(path, sig).and_then(|r| r.duration_secs);
     tracing::info!(file = %path.display(), "deep audit: decoding");
-    let _ = std::fs::create_dir_all(&lib.log_dir);
-    let err_file = lib.log_dir.join("deep-audit.stderr");
     let progress = |stage: &'static str, secs: f64| lib.audits.progress(stage, secs, duration);
-    match super::deep::full_decode(&ffmpeg, path, library, duration, &err_file, stop, &progress) {
+    match super::deep::full_decode(&ffmpeg, path, library, duration, stop, &progress) {
         Some(v) => lib.audits.record_deep(path, sig, v, now()),
         None if !lib.audits.cancelled_deep() => lib.audits.requeue_front(path.to_path_buf()),
         None => {}

@@ -1298,7 +1298,7 @@ fn preflight_validate(
 
     // A folder the Flatpak was not given: the output would go with the sandbox.
     if let Some(path) = parsed_dest.path()
-        && let Err(e) = crate::platform::check_dest(path)
+        && let Err(e) = freemkv::platform::check_dest(path)
     {
         return Err(strings::fmt(
             "error.dest_not_writable",

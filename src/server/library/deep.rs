@@ -9,8 +9,9 @@
 //! and retried with backoff. [`super::audit`] queues the files and keeps the verdicts.
 
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 // A normal decode stays near 1 GB; some HEVC streams grow without bound (one took a host down).
@@ -18,7 +19,10 @@ const RSS_CAP_MIB: u64 = 3072;
 const TIMEOUT: Duration = Duration::from_secs(3 * 3600);
 const RETRY_BASE_SECS: u64 = 600;
 const RETRY_CAP_SECS: u64 = 6 * 3600;
-const STDERR_TAIL_BYTES: u64 = 2_000_000;
+// The last stderr lines a verdict keeps, and how many of each kind of bad line.
+const TAIL_LINES: usize = 200;
+const FIRST_LINES: usize = 50;
+const LINE_MAX: u64 = 1 << 16;
 // ffmpeg is stopped and the file judged once its stderr passes this.
 const STDERR_CAP_BYTES: u64 = 256 << 20;
 
@@ -92,7 +96,8 @@ pub(super) fn retry_due(attempts: u32, last_try: u64, now: u64) -> bool {
 // Decoder errors that mean damage.
 fn is_bad(line: &str) -> bool {
     let l = line.to_ascii_lowercase();
-    const PLAIN: [&str; 5] = [
+    const PLAIN: [&str; 6] = [
+        "file ended prematurely",
         "error while decoding",
         "invalid data found",
         "non-existing pps",
@@ -112,6 +117,22 @@ fn is_bad(line: &str) -> bool {
             .iter()
             .any(|w| l.contains(&format!("{c}{w}")))
     })
+}
+
+// The storage failed a read: the rest of the file was not looked at, whatever the exit code.
+fn is_read_fault(line: &str) -> bool {
+    let l = line.to_ascii_lowercase();
+    [
+        "read error at pos",
+        "input/output error",
+        "stale file handle",
+        "connection timed out",
+        "host is down",
+        "no route to host",
+        "not connected",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
 }
 
 // Entropy-decode desync: ffmpeg logs these and still exits 0, yet a clean file logs none.
@@ -144,33 +165,104 @@ fn is_ambiguous(line: &str) -> bool {
     l.contains("invalid data found") || l.contains("error submitting packet")
 }
 
+/// How many lines of one kind a run printed, and the first of them.
+#[derive(Clone, Debug, Default)]
+pub struct Found {
+    count: u64,
+    first: Vec<String>,
+}
+
+impl Found {
+    fn add(&mut self, line: &str) {
+        self.count += 1;
+        if self.first.len() < FIRST_LINES {
+            self.first.push(line.to_owned());
+        }
+    }
+}
+
+/// What one ffmpeg run said on stderr.
+#[derive(Clone, Debug, Default)]
+pub struct Heard {
+    /// The last stderr lines, of `printed`.
+    pub lines: std::collections::VecDeque<String>,
+    pub printed: Found,
+    pub bad: Found,
+    /// Bad lines a decoder limitation excuses ([`is_ambiguous`]).
+    pub ambiguous: Found,
+    pub stamps: Found,
+    pub limited: bool,
+    pub flood: u64,
+    /// The container ends before its last element does.
+    cut_off: bool,
+    /// A read failed, so the run says nothing about the file.
+    pub unread: bool,
+}
+
 /// What one ffmpeg run did.
 #[derive(Clone, Debug, Default)]
 pub struct Run {
     pub rc: Option<i32>,
     pub signal: Option<i32>,
-    pub lines: Vec<String>,
+    pub heard: Heard,
     pub peak_rss_mib: u64,
     pub runaway: bool,
     /// Its stderr outgrew the cap: a desync flood no clean file produces.
     pub overflow: bool,
     pub timed_out: bool,
     pub cancelled: bool,
-    pub flood: u64,
+}
+
+impl Heard {
+    // One stderr line: every line is judged here as it arrives, and only samples are kept.
+    fn hear(&mut self, line: &str) {
+        if line.trim().is_empty() {
+            return;
+        }
+        // ffmpeg reports the plain end of a cut-off file as an input/output error too.
+        let cut_off = line.contains("File ended prematurely");
+        self.unread |= is_read_fault(line) && !self.cut_off;
+        self.cut_off |= cut_off;
+        self.limited |= is_limitation(line);
+        self.flood += flood_count(line);
+        if is_bad(line) {
+            if is_ambiguous(line) {
+                self.ambiguous.add(line);
+            } else {
+                self.bad.add(line);
+            }
+        }
+        if is_timestamp_fault(line) {
+            self.stamps.add(line);
+        }
+        self.printed.add(line);
+        if self.lines.len() == TAIL_LINES {
+            self.lines.pop_front();
+        }
+        self.lines.push_back(line.to_owned());
+    }
+
+    // The bad lines no decoder limitation explains, and how many there were.
+    fn damage(&self) -> (u64, Vec<String>) {
+        let mut first = self.bad.first.clone();
+        if self.limited {
+            return (self.bad.count, first);
+        }
+        first.extend(self.ambiguous.first.iter().cloned());
+        first.truncate(FIRST_LINES);
+        (self.bad.count + self.ambiguous.count, first)
+    }
 }
 
 /// Judge one run. `stage` is `demux` or `decode`.
 pub fn classify(run: &Run, stage: &str, now: u64) -> Verdict {
-    let limited = run.lines.iter().any(|l| is_limitation(l));
-    let bad: Vec<String> = run
-        .lines
-        .iter()
-        .filter(|l| is_bad(l) && !(limited && is_ambiguous(l)))
-        .cloned()
-        .collect();
-    let flood_corrupt = run.flood > 0;
+    let limited = run.heard.limited;
+    let (damage, bad) = run.heard.damage();
+    let flood_corrupt = run.heard.flood > 0;
     let signal = run.signal.map(signal_name);
-    let (completed, clean, reason) = if run.runaway {
+    let (completed, clean, reason) = if run.heard.unread {
+        (false, false, "media_unavailable")
+    } else if run.runaway {
         (true, false, "memory_runaway")
     } else if run.overflow {
         (true, false, "stderr_overflow")
@@ -201,16 +293,15 @@ pub fn classify(run: &Run, stage: &str, now: u64) -> Verdict {
         // No exit status: ffmpeg never ran, or could not be waited on. Says nothing of the file.
         (false, false, "not_run")
     };
-    let errors = if !bad.is_empty() {
-        bad.len() as u64
-    } else if flood_corrupt {
-        run.flood
-    } else if completed && !clean {
-        1
-    } else {
+    let errors = if !completed {
         0
+    } else if damage > 0 {
+        damage
+    } else if flood_corrupt {
+        run.heard.flood
+    } else {
+        u64::from(!clean)
     };
-    let tail = run.lines.len().saturating_sub(200);
     Verdict {
         clean,
         completed,
@@ -221,11 +312,11 @@ pub fn classify(run: &Run, stage: &str, now: u64) -> Verdict {
         signal,
         peak_rss_mib: run.peak_rss_mib,
         limited,
-        flood: run.flood,
-        bad: bad.into_iter().take(50).collect(),
-        stderr: run.lines[tail..].to_vec(),
-        stderr_lines: run.lines.len(),
-        sample: run.lines.iter().take(8).cloned().collect(),
+        flood: run.heard.flood,
+        bad,
+        stderr: run.heard.lines.iter().cloned().collect(),
+        stderr_lines: run.heard.printed.count as usize,
+        sample: run.heard.printed.first.iter().take(8).cloned().collect(),
         scanned: now,
         reached_secs: None,
         forensic: None,
@@ -243,7 +334,6 @@ pub fn forensic(
     ffmpeg: &Path,
     mkv: &Path,
     duration: f64,
-    err_file: &Path,
     stop: &dyn Fn() -> bool,
 ) -> Option<Forensic> {
     let bin = ffmpeg.to_string_lossy();
@@ -264,39 +354,32 @@ pub fn forensic(
             .copied()
             .chain(["-map", "0:v:0", "-f", "null", "-"])
             .collect();
-        let run = run_monitored(&decode, err_file, stop, &|_| {});
+        let run = run_monitored(&decode, stop, &|_| {});
         if run.cancelled {
             return None;
         }
-        let payload = run.lines.iter().filter(|l| is_bad(l)).count() as u64 + run.flood;
+        let payload = run.heard.bad.count + run.heard.ambiguous.count + run.heard.flood;
         let demux: Vec<&str> = head
             .iter()
             .copied()
             .chain(["-map", "0", "-c", "copy", "-f", "null", "-"])
             .collect();
-        let run = run_monitored(&demux, err_file, stop, &|_| {});
+        let run = run_monitored(&demux, stop, &|_| {});
         if run.cancelled {
             return None;
         }
-        let container: Vec<&String> = run.lines.iter().filter(|l| is_bad(l)).collect();
-        let stamps: Vec<&String> = run.lines.iter().filter(|l| is_timestamp_fault(l)).collect();
-        f.container_sample.extend(
-            container
-                .iter()
-                .take(20 - f.container_sample.len().min(20))
-                .map(|l| (*l).clone()),
-        );
-        f.timestamp_sample.extend(
-            stamps
-                .iter()
-                .take(10 - f.timestamp_sample.len().min(10))
-                .map(|l| (*l).clone()),
-        );
+        let heard = run.heard;
+        let container = heard.bad.count + heard.ambiguous.count;
+        f.container_sample.extend(heard.bad.first);
+        f.container_sample.extend(heard.ambiguous.first);
+        f.container_sample.truncate(20);
+        f.timestamp_sample.extend(heard.stamps.first);
+        f.timestamp_sample.truncate(10);
         f.windows.push(Window {
             at_secs: at,
             payload_errors: payload,
-            container_errors: container.len() as u64,
-            timestamp_errors: stamps.len() as u64,
+            container_errors: container,
+            timestamp_errors: heard.stamps.count,
         });
     }
     let hit = |g: fn(&Window) -> u64| f.windows.iter().any(|w| g(w) > 0);
@@ -344,35 +427,29 @@ fn rss_mib(_pid: u32) -> u64 {
     0
 }
 
-/// Run `argv` at low CPU and IO priority, stderr to `err_file`, under the memory cap and
-/// timeout; `stop` ends it early (setting off, a remux or rip wants the disks). Each
-/// `out_time_us=` line of the `-progress pipe:1` stream reaches `on_secs`.
+/// Run `argv` at low CPU and IO priority, its stderr judged line by line, under the memory
+/// cap and timeout; `stop` ends it early (setting off, a remux or rip wants the disks).
+/// Each `out_time_us=` line of the `-progress pipe:1` stream reaches `on_secs`.
 pub fn run_monitored(
     argv: &[&str],
-    err_file: &Path,
     stop: &dyn Fn() -> bool,
     on_secs: &(dyn Fn(f64) + Sync),
 ) -> Run {
-    run_capped(argv, err_file, STDERR_CAP_BYTES, stop, on_secs)
+    run_capped(argv, STDERR_CAP_BYTES, stop, on_secs)
 }
 
 fn run_capped(
     argv: &[&str],
-    err_file: &Path,
     stderr_cap: u64,
     stop: &dyn Fn() -> bool,
     on_secs: &(dyn Fn(f64) + Sync),
 ) -> Run {
     let mut run = Run::default();
-    let Ok(err) = std::fs::File::create(err_file) else {
-        run.lines = vec![format!("cannot create {}", err_file.display())];
-        return run;
-    };
     let mut cmd = std::process::Command::new(argv[0]);
     cmd.args(&argv[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(err);
+        .stderr(std::process::Stdio::piped());
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -389,13 +466,15 @@ fn run_capped(
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            run.lines = vec![format!("cannot run {}: {e}", argv[0])];
+            run.heard.hear(&format!("cannot run {}: {e}", argv[0]));
             return run;
         }
     };
     let started = Instant::now();
-    let stdout = child.stdout.take();
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let written = AtomicU64::new(0);
     std::thread::scope(|scope| {
+        let heard = stderr.map(|err| scope.spawn(|| read_stderr(err, &written)));
         if let Some(out) = stdout {
             scope.spawn(move || {
                 for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
@@ -408,10 +487,9 @@ fn run_capped(
                 }
             });
         }
-        watch(&mut child, &mut run, started, (err_file, stderr_cap), stop);
+        watch(&mut child, &mut run, started, (&written, stderr_cap), stop);
+        run.heard = heard.and_then(|h| h.join().ok()).unwrap_or_default();
     });
-    read_stderr(err_file, &mut run);
-    let _ = std::fs::remove_file(err_file);
     run
 }
 
@@ -420,7 +498,7 @@ fn watch(
     child: &mut std::process::Child,
     run: &mut Run,
     started: Instant,
-    (err_file, stderr_cap): (&Path, u64),
+    (written, stderr_cap): (&AtomicU64, u64),
     stop: &dyn Fn() -> bool,
 ) {
     // Polled quickly at first, so the short sampling runs do not each wait out a full nap.
@@ -439,7 +517,7 @@ fn watch(
         run.peak_rss_mib = run.peak_rss_mib.max(rss);
         if rss > RSS_CAP_MIB {
             run.runaway = true;
-        } else if std::fs::metadata(err_file).is_ok_and(|m| m.len() > stderr_cap) {
+        } else if written.load(Ordering::Relaxed) > stderr_cap {
             run.overflow = true;
         } else if started.elapsed() > TIMEOUT {
             run.timed_out = true;
@@ -466,27 +544,17 @@ fn watch(
     }
 }
 
-// Count desync lines across all of stderr; keep only its last 2 MB as lines.
-fn read_stderr(path: &Path, run: &mut Run) {
-    let Ok(f) = std::fs::File::open(path) else {
-        return;
-    };
-    let mut r = std::io::BufReader::new(f);
+// Judge every stderr line until the pipe closes, counting what was `written`.
+fn read_stderr(err: impl Read, written: &AtomicU64) -> Heard {
+    let mut heard = Heard::default();
+    let mut r = std::io::BufReader::new(err);
     let mut buf = Vec::new();
-    while r.read_until(b'\n', &mut buf).is_ok_and(|n| n > 0) {
-        run.flood += flood_count(&String::from_utf8_lossy(&buf));
+    while let Ok(n @ 1..) = (&mut r).take(LINE_MAX).read_until(b'\n', &mut buf) {
+        written.fetch_add(n as u64, Ordering::Relaxed);
+        heard.hear(String::from_utf8_lossy(&buf).trim_end());
         buf.clear();
     }
-    let mut f = r.into_inner();
-    let len = f.seek(SeekFrom::End(0)).unwrap_or(0);
-    let _ = f.seek(SeekFrom::Start(len.saturating_sub(STDERR_TAIL_BYTES)));
-    let mut tail = Vec::new();
-    let _ = f.read_to_end(&mut tail);
-    run.lines = String::from_utf8_lossy(&tail)
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(str::to_owned)
-        .collect();
+    heard
 }
 
 /// The full audit of one MKV: demux every stream, then decode base video and audio.
@@ -499,7 +567,6 @@ pub fn full_decode(
     mkv: &Path,
     library: &Path,
     duration: Option<f64>,
-    err_file: &Path,
     stop: &dyn Fn() -> bool,
     progress: &(dyn Fn(&'static str, f64) + Sync),
 ) -> Option<Verdict> {
@@ -509,14 +576,14 @@ pub fn full_decode(
         *r = r.max(t);
         progress(stage, t);
     };
-    let mut v = decode_stages(ffmpeg, mkv, library, err_file, stop, &heard)?;
+    let mut v = decode_stages(ffmpeg, mkv, library, stop, &heard)?;
     let secs = *reached.lock().unwrap_or_else(|e| e.into_inner());
     v.reached_secs = (secs > 0.0).then_some(secs);
     if v.completed
         && !v.clean
         && let Some(d) = duration.filter(|d| *d > 0.0)
     {
-        v.forensic = forensic(ffmpeg, mkv, d, err_file, stop);
+        v.forensic = forensic(ffmpeg, mkv, d, stop);
     }
     Some(v)
 }
@@ -525,7 +592,6 @@ fn decode_stages(
     ffmpeg: &Path,
     mkv: &Path,
     library: &Path,
-    err_file: &Path,
     stop: &dyn Fn() -> bool,
     progress: &(dyn Fn(&'static str, f64) + Sync),
 ) -> Option<Verdict> {
@@ -558,7 +624,7 @@ fn decode_stages(
         .copied()
         .chain(["-map", "0", "-c", "copy", "-f", "null", "-"])
         .collect();
-    let run = run_monitored(&demux, err_file, stop, &|t| progress("reading", t));
+    let run = run_monitored(&demux, stop, &|t| progress("reading", t));
     if run.cancelled {
         return None;
     }
@@ -572,7 +638,7 @@ fn decode_stages(
         .copied()
         .chain(["-map", "0:v:0", "-map", "0:a?", "-f", "null", "-"])
         .collect();
-    let mut run = run_monitored(&decode, err_file, stop, &|t| progress("decoding", t));
+    let mut run = run_monitored(&decode, stop, &|t| progress("decoding", t));
     if run.cancelled {
         return None;
     }

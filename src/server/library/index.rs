@@ -86,35 +86,67 @@ fn has_ext(p: &Path, ext: &str) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
 }
 
-/// Every `.mkv` under `root` (any depth). A `.partial` is never listed.
-pub fn list_mkvs(root: &Path) -> Listing<MkvFile> {
-    let mut out = Listing::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+// A hidden or NAS system entry (`.AppleDouble`, `._Title.mkv`, `@eaDir`, `#recycle`): never a
+// title. Other `#` names stay listed, since films have them (`#Alive (2020)`).
+fn is_system_name(name: &str) -> bool {
+    name.starts_with(['.', '@'])
+        || ["#recycle", "#snapshot", "lost+found", "$RECYCLE.BIN"]
+            .iter()
+            .any(|s| name.eq_ignore_ascii_case(s))
+}
+
+// The `ext` files under `root`, folders entered `depth` deep (every depth when `None`), sorted.
+// Links are followed only by a bounded walk, which cannot loop; a dangling one is no file.
+fn walk<T>(root: &Path, ext: &str, depth: Option<u8>, file: impl Fn(PathBuf) -> T) -> Listing<T> {
+    let (mut paths, mut incomplete) = (Vec::new(), false);
+    let mut dirs = vec![(root.to_path_buf(), 0u8)];
+    while let Some((dir, level)) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
-            out.incomplete = true;
+            incomplete = true;
             continue;
         };
         for entry in entries {
             let Ok(entry) = entry else {
-                out.incomplete = true;
+                incomplete = true;
                 continue;
             };
+            if is_system_name(&entry.file_name().to_string_lossy()) {
+                continue;
+            }
             let path = entry.path();
-            let Ok(ft) = entry.file_type() else {
-                out.incomplete = true;
-                continue;
+            let is_dir = match entry.file_type() {
+                Ok(t) if t.is_symlink() && depth.is_some() => {
+                    std::fs::metadata(&path).map(|m| m.is_dir())
+                }
+                other => other.map(|t| t.is_dir()),
             };
-            if ft.is_dir() {
-                stack.push(path);
-            } else if has_ext(&path, "mkv") {
-                let title = mkv_title(root, &path);
-                out.files.push(MkvFile { path, title });
+            match is_dir {
+                Ok(true) if depth.is_none_or(|d| level < d) => {
+                    dirs.push((path, level.saturating_add(1)));
+                }
+                Ok(false) if has_ext(&path, ext) => match path.to_str() {
+                    Some(_) => paths.push(path),
+                    // Its name cannot be saved in any of the library's JSON files.
+                    None => tracing::warn!(?path, "not listed: the file name is not UTF-8"),
+                },
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => incomplete = true,
+                _ => {}
             }
         }
     }
-    out.files.sort_by(|a, b| a.path.cmp(&b.path));
-    out
+    paths.sort();
+    Listing {
+        files: paths.into_iter().map(file).collect(),
+        incomplete,
+    }
+}
+
+/// Every `.mkv` under `root` (any depth). A `.partial` is never listed.
+pub fn list_mkvs(root: &Path) -> Listing<MkvFile> {
+    walk(root, "mkv", None, |path| MkvFile {
+        title: mkv_title(root, &path),
+        path,
+    })
 }
 
 pub(crate) fn mkv_title(root: &Path, path: &Path) -> String {
@@ -136,36 +168,10 @@ fn stem(p: &Path) -> String {
 /// The `.iso` files directly in `root`, and with `subfolders` also those one
 /// folder down (`dvd/`, `hddvd/`, `bd/`, ...).
 pub fn list_isos(root: &Path, subfolders: bool) -> Listing<IsoFile> {
-    let mut out = Listing::default();
-    let mut dirs = vec![(root.to_path_buf(), 0u8)];
-    while let Some((dir, depth)) = dirs.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            out.incomplete = true;
-            continue;
-        };
-        for entry in entries {
-            let Ok(entry) = entry else {
-                out.incomplete = true;
-                continue;
-            };
-            let path = entry.path();
-            // `metadata` follows a symlinked ISO, which `file_type` would not.
-            let Ok(meta) = std::fs::metadata(&path) else {
-                out.incomplete = true;
-                continue;
-            };
-            if meta.is_dir() {
-                if subfolders && depth == 0 {
-                    dirs.push((path, 1));
-                }
-            } else if has_ext(&path, "iso") {
-                let title = stem(&path);
-                out.files.push(IsoFile { path, title });
-            }
-        }
-    }
-    out.files.sort_by(|a, b| a.path.cmp(&b.path));
-    out
+    walk(root, "iso", Some(u8::from(subfolders)), |path| IsoFile {
+        title: stem(&path),
+        path,
+    })
 }
 
 /// How a row can be treated.
@@ -305,7 +311,7 @@ pub fn classify(
             .flatten()
             .collect();
         if years.len() < 2 {
-            rows.push(group_row(library, key, &ms, &is));
+            rows.extend(group_rows(library, key, &ms, &is));
             continue;
         }
         for year in years.iter().map(|y| Some(*y)).chain([None]) {
@@ -321,7 +327,7 @@ pub fn classify(
                 .collect();
             if !ms.is_empty() || !is.is_empty() {
                 let key = year.map_or_else(|| key.clone(), |y| format!("{key}-{y}"));
-                rows.push(group_row(library, key, &ms, &is));
+                rows.extend(group_rows(library, key, &ms, &is));
             }
         }
     }
@@ -332,6 +338,18 @@ pub fn classify(
             .then(a.target.cmp(&b.target))
     });
     rows
+}
+
+// A title's only MKV is its feature when named after its folder; an extra or an episode is not,
+// so the ISO then makes its own `Title/Title.mkv` and never lands on that file.
+fn group_rows(library: &Path, key: String, ms: &[&MkvFile], is: &[&IsoFile]) -> Vec<Row> {
+    match (ms, is) {
+        ([m], [_]) if normalise_title(&stem(&m.path)) != normalise_title(&m.title) => vec![
+            group_row(library, key.clone(), ms, &[]),
+            group_row(library, key, &[], is),
+        ],
+        _ => vec![group_row(library, key, ms, is)],
+    }
 }
 
 fn group_row(library: &Path, key: String, ms: &[&MkvFile], is: &[&IsoFile]) -> Row {
