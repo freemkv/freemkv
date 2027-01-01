@@ -4,7 +4,7 @@
 //!   1. disc→ISO: Disc::copy() (not a stream)
 //!   2. Everything else: input → PES → output, one title at a time
 //!
-//! Batch (multiple titles) is just a for loop calling pipe() per title.
+//! Batch (multiple titles) is just a for loop muxing one title at a time.
 
 use crate::cli_entry::is_url_token;
 use crate::disc_info::sanitize;
@@ -736,28 +736,24 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     // `preflight_validate`. A disc source skips the upfront `scan_iso` but
     // still honors multiple `-t` flags, building jobs from `title_nums`.
     let iso_disc = if is_disc { None } else { scan_iso(source) };
-    let scanned_titles = disc_scan
+    let scanned = disc_scan
         .as_ref()
         .map(|(disc, _, _)| &disc.titles)
         .or_else(|| iso_disc.as_ref().map(|(disc, _)| &disc.titles));
-    if let Some(msg) = scanned_titles.and_then(|t| no_titles_error(t)) {
+    if let Some(msg) = scanned.and_then(|t| no_titles_error(t)) {
         out.raw(Always, &msg);
         return 1;
     }
     if automatic_title {
-        let scanned = disc_scan
-            .as_ref()
-            .map(|(disc, _, _)| disc)
-            .or_else(|| iso_disc.as_ref().map(|(disc, _)| disc));
         // An unscanned source has one title, so the presentation language changes nothing.
-        if let Some(index) = scanned.and_then(|disc| main_pick.title(&disc.titles)) {
+        if let Some(index) = scanned.and_then(|titles| main_pick.title(titles)) {
             title_nums = vec![index + 1];
         }
     }
     let titles = iso_disc.as_ref().map(|(d, _)| d.titles.clone());
     let is_dir_dest = dest_is_directory(dest, &parsed_dest);
 
-    // A drive's titles are numbered by this scan: `-t all` counts them, and `pipe_disc` checks
+    // A drive's titles are numbered by this scan: `-t all` counts them, and `drive_title` checks
     // its own re-scan against the identity each number has here.
     let disc_identities: Vec<TitleIdentity> = disc_scan
         .iter()
@@ -768,7 +764,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     }
     // `--source-names`: each scanned title's source (`00024.mpls`), by 0-based title index,
     // the order `-t N` counts in.
-    let sources: Option<Vec<String>> = scanned_titles
+    let sources: Option<Vec<String>> = scanned
         .filter(|_| source_names)
         .map(|titles| titles.iter().map(|t| t.playlist.clone()).collect());
     let layout = JobLayout {
@@ -788,7 +784,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
         None => return 1,
     };
     // Validate every selected title before any output opens, including drive jobs.
-    if let Some(scanned) = scanned_titles {
+    if let Some(scanned) = scanned {
         for (idx, _) in &jobs {
             if let Some(idx) = idx
                 && let Some(title) = scanned.get(*idx)
@@ -838,49 +834,46 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
 
     // KU §2.1 invariant 1: every key this rip reads with, from ONE resolve over its titles,
     // before its first output byte. A stream source (no AACS) has none.
-    let rip_titles: Vec<usize> = jobs.iter().map(|(t, _)| t.unwrap_or(0)).collect();
+    let indices: Vec<usize> = jobs.iter().map(|(t, _)| t.unwrap_or(0)).collect();
+    let scope = |found: usize| {
+        let known = indices.iter().copied().filter(|&t| t < found).collect();
+        libfreemkv::keys::KeyScope::Titles(known)
+    };
     let set = if let Some((disc, mut reader, _)) = disc_scan {
-        let known: Vec<usize> = rip_titles
-            .iter()
-            .copied()
-            .filter(|&t| t < disc.titles.len())
-            .collect();
-        let scope = libfreemkv::keys::KeyScope::Titles(known);
-        let set = disc_rip_keys(&disc, reader.as_mut(), scope, &keys, &out);
-        drop(reader);
-        match set {
-            Some(set) => Some(set),
-            None => return 1,
-        }
-    } else if iso_disc.is_some() {
-        let n = titles.as_ref().map_or(0, Vec::len);
-        let known = rip_titles.iter().copied().filter(|&t| t < n).collect();
-        let scope = libfreemkv::keys::KeyScope::Titles(known);
-        match image_rip_keys(source, scope, &keys, &out) {
-            Some(opened) => Some(opened.keys),
-            None => return 1,
-        }
+        let scope = scope(disc.titles.len());
+        // The reader is dropped here: each title opens the drive again.
+        disc_rip_keys(&disc, reader.as_mut(), scope, &keys, &out).map(Some)
+    } else if let Some(titles) = &titles {
+        image_rip_keys(source, scope(titles.len()), &keys, &out).map(Some)
     } else if let (false, libfreemkv::StreamUrl::M2ts { path }) =
         (raw, libfreemkv::parse_url(source))
     {
         // A loose clip's keys come only from its disc folder, walked up to (1.8.0).
-        match loose_clip_keys(&path, &keys, &out) {
-            Ok(set) => set,
-            Err(()) => return 1,
-        }
+        loose_clip_keys(&path, &keys, &out).ok()
     } else {
-        None
+        Some(None)
     };
-    let set = set.unwrap_or_else(libfreemkv::keys::KeyRing::none);
+    let Some(set) = set else {
+        return 1;
+    };
 
     // A multi-title rip with no specific title named must skip an uncrackable
     // incidental title (menu stub) rather than abort. `-t all` isn't the same
     // as naming titles, so `!all_titles` keeps a stub from aborting it.
     let (multi_title, explicit_selection) = title_policy(jobs.len(), &title_nums, all_titles);
 
+    let rip = TitleRip {
+        source,
+        keys: &keys,
+        set: set.unwrap_or_else(libfreemkv::keys::KeyRing::none),
+        raw,
+        streams: &streams,
+        default_audio_language: default_audio_language.as_deref(),
+        multi_title,
+        out: &out,
+    };
     // The engine owns the per-title loop and its skip / stop policy; the CLI muxes one
     // title and renders what the loop decides.
-    let indices: Vec<usize> = jobs.iter().map(|(t, _)| t.unwrap_or(0)).collect();
     let loop_sink = CliTitleLoopSink { out: &out };
     let outcome =
         freemkv_engine::run_titles_with(&indices, explicit_selection, &loop_sink, |idx| {
@@ -889,83 +882,33 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
                 return Ok(());
             };
             let r = (|| -> Result<(), PipeFail> {
-                if let (Some(idx), Some(t)) = (title_idx, &titles) {
-                    if !title_in_range(*idx, t.len()) {
-                        return Err(PipeFail::fatal(strings::fmt(
-                            "rip.warning_title_range",
-                            &[
-                                ("num", &(idx + 1).to_string()),
-                                ("count", &t.len().to_string()),
-                            ],
-                        )));
-                    }
-                    let title = &t[*idx];
-                    out.raw(
-                        Normal,
-                        &strings::fmt(
-                            "rip.title_info",
-                            &[
-                                ("num", &(idx + 1).to_string()),
-                                ("duration", &title.duration_display()),
-                                ("size", &format!("{:.1}", title.size_gb())),
-                            ],
-                        ),
-                    );
-                }
                 if is_disc {
-                    // Disc source: use open_drive() directly — one session, no double init.
-                    return pipe_disc(
-                        source,
-                        dest_url,
-                        title_idx.unwrap_or(0),
-                        job_identity(&disc_identities, *title_idx),
-                        &keys,
-                        &set,
-                        raw,
-                        &streams,
-                        default_audio_language.as_deref(),
-                        multi_title,
-                        &out,
-                    );
+                    let expected = job_identity(&disc_identities, *title_idx);
+                    return rip.drive_title(dest_url, idx, expected);
                 }
-                // Non-disc (ISO): translate the -a/-s language policy into PIDs against THIS
-                // scanned title. A typo'd language tag fails the whole rip.
-                let selection = match (&titles, title_idx) {
-                    (Some(t), Some(idx)) if stream_sel_active => match streams.resolve(&t[*idx]) {
-                        Ok(sel) => {
-                            check_selection_coverage(
-                                &streams,
-                                &t[*idx],
-                                idx + 1,
-                                multi_title,
-                                &out,
-                            )
-                            .map_err(PipeFail::fatal)?;
-                            sel
-                        }
-                        Err(e) => {
-                            return Err(PipeFail::fatal(render_stream_sel_error(&e, &t[*idx])));
-                        }
-                    },
-                    _ => libfreemkv::StreamSelection::default(),
+                let (Some(idx), Some(titles)) = (*title_idx, &titles) else {
+                    return rip.url_title(dest_url, idx, libfreemkv::StreamSelection::default());
                 };
-                // Every title reads through the rip's one set: no lookup after it (KU §2.1).
-                #[allow(clippy::needless_update)]
-                let opts = libfreemkv::InputOptions {
-                    title_index: *title_idx,
-                    raw,
-                    selection,
-                    keys: Some(set.clone()),
-                    ..Default::default()
-                };
-                pipe(
-                    source,
-                    dest_url,
-                    &opts,
-                    &keys,
-                    default_audio_language.as_deref(),
-                    &out,
-                )
+                let num = (idx + 1).to_string();
+                if !title_in_range(idx, titles.len()) {
+                    return Err(PipeFail::fatal(strings::fmt(
+                        "rip.warning_title_range",
+                        &[("num", &num), ("count", &titles.len().to_string())],
+                    )));
+                }
+                let title = &titles[idx];
+                out.raw(
+                    Normal,
+                    &strings::fmt(
+                        "rip.title_info",
+                        &[
+                            ("num", &num),
+                            ("duration", &title.duration_display()),
+                            ("size", &format!("{:.1}", title.size_gb())),
+                        ],
+                    ),
+                );
+                rip.url_title(dest_url, idx, rip.selection(title, idx)?)
             })();
             // A failed title's blank follows its notice, which `CliTitleLoopSink` prints.
             if r.is_ok() {
@@ -1387,7 +1330,7 @@ fn build_jobs<'a>(
             };
             (indices, name)
         }
-        // A drive's titles: `pipe_disc` scans per title, one job per requested title.
+        // A drive's titles: `drive_title` scans per title, one job per requested title.
         _ if is_disc && !title_nums.is_empty() => (requested(), "disc".to_string()),
         // No title list, single pass (a streaming source).
         _ => {
@@ -1715,69 +1658,75 @@ pub(crate) fn info_clip_keys(
     }
 }
 
-/// Open an image rip's source and resolve its keys once (KU §3.2); `halt` stops the
-/// resolve. `None` once the refusal is shown.
-fn open_rip_image(
-    source: &str,
-    scope: libfreemkv::keys::KeyScope,
-    keys: &KeyConfig,
-    halt: &libfreemkv::Halt,
-    out: &Output,
-) -> Option<freemkv_engine::OpenedImage> {
-    let src = freemkv_engine::ImageSource::from_url(source)?;
-    let o = crate::rip_keys::ImageOpen {
-        scope,
-        seed: None,
-        drive_disc: None,
-        halt: Some(halt.clone()),
-    };
-    let (opened, trace) = crate::rip_keys::open_image(&src, key_source_factory(keys, out), o);
-    emit_resolution_trace(out, &trace);
-    let opened = match opened {
-        Ok(o) => o,
-        Err(e) => {
-            report_keys(Err(e), out);
-            return None;
-        }
-    };
-    report_keys(Ok(opened.keys.clone()), out)?;
-    Some(opened)
-}
-
-/// [`open_rip_image`] under the process Ctrl-C token.
+/// Open an image rip's source and resolve its keys once (KU §3.2); Ctrl-C stops it. `None`
+/// once the refusal is shown.
 fn image_rip_keys(
     source: &str,
     scope: libfreemkv::keys::KeyScope,
     keys: &KeyConfig,
     out: &Output,
-) -> Option<freemkv_engine::OpenedImage> {
-    open_rip_image(source, scope, keys, crate::cli_stop::token(), out)
+) -> Option<libfreemkv::keys::KeyRing> {
+    let src = freemkv_engine::ImageSource::from_url(source)?;
+    let o = crate::rip_keys::ImageOpen {
+        scope,
+        seed: None,
+        drive_disc: None,
+        halt: Some(crate::cli_stop::token().clone()),
+    };
+    let (opened, trace) = crate::rip_keys::open_image(&src, key_source_factory(keys, out), o);
+    emit_resolution_trace(out, &trace);
+    report_keys(opened.map(|opened| opened.keys), out)
 }
 
-#[allow(clippy::too_many_arguments)] // cohesive single-title disc rip
-fn pipe_disc(
-    source: &str,
-    dest: &str,
-    title_idx: usize,
-    expected: Option<&TitleIdentity>,
-    keys: &KeyConfig,
-    set: &libfreemkv::keys::KeyRing,
+/// What every title of a rip is muxed with.
+struct TitleRip<'a> {
+    source: &'a str,
+    keys: &'a KeyConfig,
+    /// The rip's one key set: no title looks a key up after it (KU §2.1).
+    set: libfreemkv::keys::KeyRing,
     raw: bool,
-    streams: &freemkv_engine::StreamChoice,
-    default_audio_language: Option<&str>,
+    streams: &'a freemkv_engine::StreamChoice,
+    default_audio_language: Option<&'a str>,
     multi_title: bool,
-    out: &Output,
-) -> Result<(), PipeFail> {
-    out.raw_inline(Normal, &strings::fmt("rip.opening", &[("device", source)]));
-    // KU §3.3: each title reopens the drive with `open_scan` (no key call) and reads
-    // through the rip's one set, after `is_for`. Tray unlock is guaranteed by `Drive::drop`.
-    let mut session =
-        open_drive_scan(device_target(source), keys, false).map_err(|e| reopen_failure(&e))?;
-    // ── Pre-flight validation (borrows the scanned disc; no drive I/O) ──
-    let batch = libfreemkv::disc::detect_max_batch_sectors(session.device_path());
-    // Resolved -a/-s PID selection for this title (default = keep all).
-    let mut selection = libfreemkv::StreamSelection::default();
-    {
+    out: &'a Output,
+}
+
+impl TitleRip<'_> {
+    // The -a/-s language policy as PIDs of this scanned title. A bad tag is a hard error (typo),
+    // and so is a requested language the one title lacks; several titles warn and keep the
+    // video. Never silently ship a track-less file. Default All/All is a no-op.
+    fn selection(
+        &self,
+        title: &libfreemkv::DiscTitle,
+        title_idx: usize,
+    ) -> Result<libfreemkv::StreamSelection, PipeFail> {
+        if self.streams.is_all() {
+            return Ok(libfreemkv::StreamSelection::default());
+        }
+        let selection = self
+            .streams
+            .resolve(title)
+            .map_err(|e| PipeFail::fatal(render_stream_sel_error(&e, title)))?;
+        let num = title_idx + 1;
+        check_selection_coverage(self.streams, title, num, self.multi_title, self.out)
+            .map_err(PipeFail::fatal)?;
+        Ok(selection)
+    }
+
+    // One title of a drive, which is opened and scanned again for it.
+    fn drive_title(
+        &self,
+        dest: &str,
+        title_idx: usize,
+        expected: Option<&TitleIdentity>,
+    ) -> Result<(), PipeFail> {
+        let opening = strings::fmt("rip.opening", &[("device", self.source)]);
+        self.out.raw_inline(Normal, &opening);
+        // KU §3.3: each title reopens the drive with `open_scan` (no key call) and reads
+        // through the rip's one set, after `is_for`. Tray unlock is guaranteed by `Drive::drop`.
+        let mut session = open_drive_scan(device_target(self.source), self.keys, false)
+            .map_err(|e| reopen_failure(&e))?;
+        // ── Pre-flight validation (borrows the scanned disc; no drive I/O) ──
         let disc = session
             .disc()
             .ok_or_else(|| PipeFail::from_typed(libfreemkv::Error::NoStreams))?;
@@ -1785,76 +1734,74 @@ fn pipe_disc(
         // prevents a panic on `disc.titles[title_idx]`, identity catches a diverging re-scan.
         let title =
             resolve_scanned_title(&disc.titles, title_idx, expected).map_err(PipeFail::fatal)?;
-        crate::rip_keys::check_reopened(set, disc).map_err(PipeFail::from_typed)?;
-
-        // Translate the -a/-s language policy into PIDs against this scanned
-        // title. A bad tag is a hard error (typo). Default All/All is a no-op.
-        if !streams.is_all() {
-            selection = streams
-                .resolve(title)
-                .map_err(|e| PipeFail::fatal(render_stream_sel_error(&e, title)))?;
-            // A requested language absent from this title: error (single) or
-            // warn+keep-video (batch) — never silently ship a track-less file.
-            check_selection_coverage(streams, title, title_idx + 1, multi_title, out)
-                .map_err(PipeFail::fatal)?;
-        }
-
+        crate::rip_keys::check_reopened(&self.set, disc).map_err(PipeFail::from_typed)?;
+        let selection = self.selection(title, title_idx)?;
         // KU §3.5: the one decrypt gate, from the set (AACS) or the disc (CSS).
         let scope = libfreemkv::keys::KeyScope::Titles(vec![title_idx]);
-        crate::rip_keys::gate(disc, raw, Some(set), &scope).map_err(PipeFail::from_typed)?;
+        crate::rip_keys::gate(disc, self.raw, Some(&self.set), &scope)
+            .map_err(PipeFail::from_typed)?;
+        // The live drive is opened and the source is ready — complete the source
+        // "opening…" line started above.
+        self.out.raw(Normal, &strings::get("rip.ok"));
+        let held = freemkv_engine::Held::Session(&mut session);
+        self.mux(dest, title_idx, selection, Some(held))
     }
 
-    // The live drive is opened and the source is ready — complete the source
-    // "opening…" line started above.
-    out.raw(Normal, &strings::get("rip.ok"));
-
-    // The engine muxes the title off the held drive through the rip's set: it stages the
-    // drive, builds the stream, pumps headers, opens the sink and pumps frames.
-    let metadata_sink = is_metadata_sink(dest);
-    let events = Arc::new(CliMuxEvents::new(*out, dest.to_string(), metadata_sink));
-    let plan = title_plan(source, dest, title_idx, raw, keys, streams);
-    let with = freemkv_engine::RunWith {
-        keys: Some(set.clone()),
-        held: Some(freemkv_engine::Held::Session(&mut session)),
-        title: freemkv_engine::TitleOptions {
-            selection: Some(selection),
-            skip_errors: false,
-            batch_sectors: batch,
-            default_audio_language: default_audio_language.map(str::to_string),
-        },
-        ..cli_title_run(events.clone())
-    };
-    finalize_mux(run_title(&plan, with, out), out, &events)
-}
-
-// A CLI title run's context: the process Ctrl-C token as its halt and the CLI's renderer
-// as its event listener.
-fn cli_title_run(events: Arc<CliMuxEvents>) -> freemkv_engine::RunWith<'static> {
-    freemkv_engine::RunWith {
-        halt: Some(crate::cli_stop::token().clone()),
-        events: Some(events),
-        ..freemkv_engine::RunWith::default()
+    // One title of an image, folder or file, which the engine opens.
+    fn url_title(
+        &self,
+        dest: &str,
+        title_idx: usize,
+        selection: libfreemkv::StreamSelection,
+    ) -> Result<(), PipeFail> {
+        let opening = strings::fmt("rip.opening", &[("device", self.source)]);
+        self.out.raw_inline(Normal, &opening);
+        self.out.raw(Normal, &strings::get("rip.ok"));
+        self.mux(dest, title_idx, selection, None)
     }
-}
 
-// The engine plan for one title of `source` into `dest`.
-fn title_plan(
-    source: &str,
-    dest: &str,
-    title_idx: usize,
-    raw: bool,
-    keys: &KeyConfig,
-    streams: &freemkv_engine::StreamChoice,
-) -> freemkv_engine::Plan {
-    freemkv_engine::Plan {
-        source: source.to_string(),
-        dest: dest.to_string(),
-        titles: freemkv_engine::Selection::Titles(vec![title_idx]),
-        streams: streams.clone(),
-        raw,
-        multipass: false,
-        keys: crate::plan_core::key_params(&key_settings(keys)),
-        force: false,
+    // The engine's title run: it opens the source (or stages the held drive), builds the stream,
+    // pumps headers, opens the sink and pumps frames. The CLI keeps only presentation, via
+    // `CliMuxEvents` (stream-info, progress bar), and its Ctrl-C token.
+    fn mux(
+        &self,
+        dest: &str,
+        title_idx: usize,
+        selection: libfreemkv::StreamSelection,
+        held: Option<freemkv_engine::Held<'_>>,
+    ) -> Result<(), PipeFail> {
+        let metadata_sink = is_metadata_sink(dest);
+        let events = Arc::new(CliMuxEvents::new(
+            *self.out,
+            dest.to_string(),
+            metadata_sink,
+        ));
+        let plan = freemkv_engine::Plan {
+            source: self.source.to_string(),
+            dest: dest.to_string(),
+            titles: freemkv_engine::Selection::Titles(vec![title_idx]),
+            // `selection` below is what these resolved to.
+            streams: freemkv_engine::StreamChoice::default(),
+            raw: self.raw,
+            multipass: false,
+            keys: crate::plan_core::key_params(&key_settings(self.keys)),
+            force: false,
+        };
+        let with = freemkv_engine::RunWith {
+            keys: Some(self.set.clone()),
+            held,
+            title: freemkv_engine::TitleOptions {
+                selection: Some(selection),
+                skip_errors: false,
+                // The drive's detected maximum; an image's own reader batches by itself.
+                batch_sectors: 0,
+                default_audio_language: self.default_audio_language.map(str::to_string),
+            },
+            halt: Some(crate::cli_stop::token().clone()),
+            events: Some(events.clone()),
+            ..freemkv_engine::RunWith::default()
+        };
+        finalize_mux(run_title(&plan, with, self.out), self.out, &events)
     }
 }
 
@@ -1938,45 +1885,6 @@ fn interrupted_error(out: &Output) -> String {
     out.blank(Normal);
     out.raw(Normal, &strings::get("error.interrupted_incomplete"));
     strings::get("rip.interrupted")
-}
-
-fn pipe(
-    source: &str,
-    dest: &str,
-    opts: &libfreemkv::InputOptions,
-    keys: &KeyConfig,
-    default_audio_language: Option<&str>,
-    out: &Output,
-) -> Result<(), PipeFail> {
-    // Source open, header pump/gate, sink open, metadata short-circuit, frame pump and
-    // NoStreams guard all live in the engine's title run. The CLI keeps only presentation,
-    // via `CliMuxEvents` (stream-info, progress bar).
-    out.raw_inline(Normal, &strings::fmt("rip.opening", &[("device", source)]));
-    out.raw(Normal, &strings::get("rip.ok"));
-
-    let metadata_sink = is_metadata_sink(dest);
-    let events = Arc::new(CliMuxEvents::new(*out, dest.to_string(), metadata_sink));
-    let streams = freemkv_engine::StreamChoice::default();
-    let plan = title_plan(
-        source,
-        dest,
-        opts.title_index.unwrap_or(0),
-        opts.raw,
-        keys,
-        &streams,
-    );
-    let with = freemkv_engine::RunWith {
-        keys: opts.keys.clone(),
-        title: freemkv_engine::TitleOptions {
-            selection: Some(opts.selection.clone()),
-            skip_errors: false,
-            // Unused by a URL source (its image highway owns batching).
-            batch_sectors: 0,
-            default_audio_language: default_audio_language.map(str::to_string),
-        },
-        ..cli_title_run(events.clone())
-    };
-    finalize_mux(run_title(&plan, with, out), out, &events)
 }
 
 // ── Disc → ISO (raw sector copy, not a stream) ────────────────────────────

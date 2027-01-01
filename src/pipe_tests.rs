@@ -844,7 +844,7 @@ fn fmt_err_non_code_string_uses_generic() {
 
 #[test]
 fn no_keydb_aacs_disc_surfaces_e7022_in_english() {
-    // The error pipe_disc returns, rendered for the user.
+    // The error drive_title returns, rendered for the user.
     let disp = libfreemkv::Error::NoDiscKey {
         disc_hash: "deadbeefcafe".to_string(),
     }
@@ -1326,7 +1326,7 @@ fn out_of_range_title_is_failure() {
     assert!(!title_in_range(3, 3), "one past the end is out of range");
     assert!(!title_in_range(99, 3), "far past the end is out of range");
     assert!(!title_in_range(0, 0), "no titles → any index out of range");
-    // `pipe_disc` applies the SAME rule through this function now; it used
+    // `drive_title` applies the SAME rule through this function now; it used
     // to spell the comparison out inline, so hardening one copy left the
     // other open, risking an index panic mid-rip if inverted.
 }
@@ -2450,7 +2450,7 @@ fn retired_value_flags_are_rejected_by_the_parser() {
 
 // WS3 — device comes from the source URL (`disc:///dev/sgN`), not a
 // `--device` flag. Pins the exact `parse_url` shape that `info_cmd` /
-// `pipe_disc` / `dir_to_extract` depend on to read the device out.
+// `drive_title` / `dir_to_extract` depend on to read the device out.
 
 #[test]
 fn device_comes_from_disc_url() {
