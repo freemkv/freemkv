@@ -1049,7 +1049,7 @@ fn no_production_code_is_allowed_to_be_dead() {
     assert!(
         !prod_src().contains(&allow),
         "an allow(dead_code) hides helpers nothing calls; gate them on \
-             cfg(debug_assertions) with their only caller, self_test"
+             cfg(debug_assertions) with their only caller"
     );
 }
 

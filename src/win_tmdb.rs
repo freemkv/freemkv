@@ -59,12 +59,6 @@ fn line(parent: &(impl GuiParent + 'static), text: &str, size: (i32, i32)) -> gu
     )
 }
 
-fn set_text(l: &gui::Label, text: &str) {
-    if l.hwnd().GetWindowText().unwrap_or_default() != text {
-        let _ = l.hwnd().SetWindowText(text);
-    }
-}
-
 /// The disc page's TMDB button, the match and its poster, and the name the rip saves as.
 #[derive(Clone)]
 pub(super) struct MatchRow {
@@ -139,8 +133,8 @@ impl MatchRow {
 
     pub(super) fn fill(&self, v: Option<&DetailsView>, wnd: &gui::WindowMain) {
         if let Some(v) = v {
-            set_text(&self.status, &v.tmdb);
-            set_text(&self.saves_as, &v.saves_as);
+            retext(&self.status, &v.tmdb);
+            retext(&self.saves_as, &v.saves_as);
         }
         let changed = (self.picture.borrow_mut()).set(v.and_then(|v| v.poster.as_ref()));
         if let Some(r) = self.at.get().filter(|_| changed) {
@@ -283,8 +277,7 @@ impl SearchWindow {
         for (index, row) in self.rows.iter().enumerate() {
             let sh = shell.clone();
             row.choose.on().bn_clicked(move || {
-                let fx = sh.app_mut(|a| a.pick_tmdb(index));
-                sh.perform(fx);
+                sh.apply(|a| a.pick_tmdb(index));
                 Ok(())
             });
         }
@@ -301,8 +294,7 @@ impl SearchWindow {
 
     fn search(&self, sh: &Shell) {
         let query = self.field.text().unwrap_or_default();
-        let fx = sh.app_mut(|a| a.search_tmdb(&query));
-        sh.perform(fx);
+        sh.apply(|a| a.search_tmdb(&query));
     }
 
     fn dismiss(&self, sh: &Shell) {
@@ -333,13 +325,13 @@ impl SearchWindow {
             self.hide();
             return;
         };
-        set_text(&self.note, &v.note);
+        retext(&self.note, &v.note);
         let mut repaint = false;
         for (i, row) in self.rows.iter().enumerate() {
             let result = v.results.get(i);
             if let Some(r) = result {
-                set_text(&row.heading, &r.heading);
-                set_text(&row.overview, &r.overview);
+                retext(&row.heading, &r.heading);
+                retext(&row.overview, &r.overview);
             }
             show(&row.heading, result.is_some());
             show(&row.overview, result.is_some());
