@@ -850,6 +850,18 @@ fn windows_menus_and_dialogs_follow_the_core_source_inspection_only() {
     }
 }
 
+// Source inspection only: a key press needs a window server.
+#[test]
+fn escape_closes_the_tmdb_window_source_inspection_only() {
+    let body = fn_body(
+        include_str!("mac_tmdb.rs"),
+        "fn new(mtm: MainThreadMarker, query",
+    );
+    let close = &body[body.find("sel!(performClose:)").expect("a close button")..];
+    assert!(close.contains("close.setKeyEquivalent(&NSString::from_str(\"\\u{1b}\"))"));
+    assert!(close.contains("page.addSubview(&close)"));
+}
+
 // STOPGAP, NOT COVERAGE: whether AppKit calls back on ⌘Q needs a live
 // `NSApplication`, which this crate cannot stand up in a unit test.
 // Source inspection only; fails if any of the three delegate pieces is removed.
