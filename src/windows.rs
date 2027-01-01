@@ -750,54 +750,48 @@ impl Shell {
             ..Default::default()
         });
 
+        // `id` 0 lets winsafe number the button, as its default does.
+        let mk_button = |text: &str, wd: i32, ht: i32, style: co::BS, id: u16| {
+            gui::Button::new(
+                &wnd,
+                gui::ButtonOpts {
+                    text,
+                    width: s.px(wd),
+                    height: s.px(ht),
+                    control_style: style,
+                    ctrl_id: id,
+                    ..Default::default()
+                },
+            )
+        };
+        let mk_label = |text: &str, wd: i32, ht: i32, style: co::SS| {
+            gui::Label::new(
+                &wnd,
+                gui::LabelOpts {
+                    text,
+                    size: (s.px(wd), s.px(ht)),
+                    control_style: style,
+                    ..Default::default()
+                },
+            )
+        };
+        // winsafe's own defaults.
+        let push = co::BS::PUSHBUTTON;
+        let plain = co::SS::LEFT | co::SS::NOTIFY;
+        let full_w = lay::W - lay::PAD * 2;
+        let g = crate::strings::get;
+
         // ── empty page ──
-        let lbl_empty_head = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.page.empty_title"),
-                size: (s.px(lay::W - lay::PAD * 2), s.px(26)),
-                control_style: co::SS::CENTER,
-                ..Default::default()
-            },
-        );
-        let lbl_empty_sub = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.page.empty_subtitle"),
-                size: (s.px(lay::W - lay::PAD * 2), s.px(20)),
-                control_style: co::SS::CENTER,
-                ..Default::default()
-            },
-        );
-        let btn_open_disc = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.open_disc"),
-                width: s.px(180),
-                height: s.px(30),
-                ctrl_id: ID_OPEN_DISC_EMPTY,
-                ..Default::default()
-            },
-        );
-        let btn_open = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.open_file"),
-                width: s.px(180),
-                height: s.px(30),
-                ctrl_id: ID_OPEN_EMPTY,
-                ..Default::default()
-            },
-        );
-        let btn_open_folder = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get_or("gui.btn.open_folder", "Open folder…"),
-                width: s.px(180),
-                height: s.px(30),
-                ctrl_id: ID_OPEN_FOLDER_EMPTY,
-                ..Default::default()
-            },
+        let lbl_empty_head = mk_label(&g("gui.page.empty_title"), full_w, 26, co::SS::CENTER);
+        let lbl_empty_sub = mk_label(&g("gui.page.empty_subtitle"), full_w, 20, co::SS::CENTER);
+        let btn_open_disc = mk_button(&g("gui.btn.open_disc"), 180, 30, push, ID_OPEN_DISC_EMPTY);
+        let btn_open = mk_button(&g("gui.btn.open_file"), 180, 30, push, ID_OPEN_EMPTY);
+        let btn_open_folder = mk_button(
+            &crate::strings::get_or("gui.btn.open_folder", "Open folder…"),
+            180,
+            30,
+            push,
+            ID_OPEN_FOLDER_EMPTY,
         );
         let home_list = gui::ListBox::new(
             &wnd,
@@ -806,39 +800,26 @@ impl Shell {
                 ..Default::default()
             },
         );
-        let home_open = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get_or("gui.home.open", "Open"),
-                width: s.px(200),
-                height: s.px(30),
-                ..Default::default()
-            },
+        let home_open = mk_button(
+            &crate::strings::get_or("gui.home.open", "Open"),
+            200,
+            30,
+            push,
+            0,
         );
-        let home_prefer = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get_or("gui.home.use_startup", "Use at startup"),
-                width: s.px(200),
-                height: s.px(30),
-                ..Default::default()
-            },
+        let home_prefer = mk_button(
+            &crate::strings::get_or("gui.home.use_startup", "Use at startup"),
+            200,
+            30,
+            push,
+            0,
         );
 
         // ── titles page ──
         // The selection bar's labels; their texts are the core's.
         let lbl_pick: Vec<gui::Label> = crate::ui::pick_labels()
             .iter()
-            .map(|t| {
-                gui::Label::new(
-                    &wnd,
-                    gui::LabelOpts {
-                        text: &format!("{t}:"),
-                        size: (s.px(80), s.px(16)),
-                        ..Default::default()
-                    },
-                )
-            })
+            .map(|t| mk_label(&format!("{t}:"), 80, 16, plain))
             .collect();
         let cmb_pick_titles = gui::ComboBox::new(
             &wnd,
@@ -866,27 +847,11 @@ impl Shell {
         };
         let btn_pick_audio = mk_pick_btn(ID_PICK_AUDIO);
         let btn_pick_subs = mk_pick_btn(ID_PICK_SUBS);
-        let lbl_pick_banner = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                size: (s.px(300), s.px(16)),
-                ..Default::default()
-            },
-        );
+        let lbl_pick_banner = mk_label("", 300, 16, plain);
         // ── disc details row ──
         let lbl_details: Vec<gui::Label> = crate::ui::details_labels()
             .iter()
-            .map(|t| {
-                gui::Label::new(
-                    &wnd,
-                    gui::LabelOpts {
-                        text: &format!("{t}:"),
-                        size: (s.px(80), s.px(16)),
-                        ..Default::default()
-                    },
-                )
-            })
+            .map(|t| mk_label(&format!("{t}:"), 80, 16, plain))
             .collect();
         let edit_details: Vec<(crate::ui::DetailField, gui::Edit)> = [
             crate::ui::DetailField::Name,
@@ -956,14 +921,7 @@ impl Shell {
                 ..Default::default()
             },
         );
-        let lbl_out = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.group.output"),
-                size: (s.px(300), s.px(16)),
-                ..Default::default()
-            },
-        );
+        let lbl_out = mk_label(&g("gui.group.output"), 300, 16, plain);
         let cmb_format = gui::ComboBox::new(
             &wnd,
             gui::ComboBoxOpts {
@@ -982,46 +940,16 @@ impl Shell {
                 ..Default::default()
             },
         );
-        let btn_browse = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.browse"),
-                width: s.px(34),
-                height: s.px(25),
-                ctrl_id: ID_BROWSE,
-                ..Default::default()
-            },
+        let btn_browse = mk_button(&g("gui.btn.browse"), 34, 25, push, ID_BROWSE);
+        let btn_run = mk_button(
+            &g("gui.btn.run_now"),
+            lay::RUN_W,
+            28,
+            co::BS::DEFPUSHBUTTON,
+            ID_RUN,
         );
-        let btn_run = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.run_now"),
-                width: s.px(lay::RUN_W),
-                height: s.px(28),
-                control_style: co::BS::DEFPUSHBUTTON,
-                ctrl_id: ID_RUN,
-                ..Default::default()
-            },
-        );
-        let btn_eject = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.menu.eject"),
-                width: s.px(110),
-                height: s.px(26),
-                ctrl_id: ID_EJECT,
-                ..Default::default()
-            },
-        );
-        let lbl_free = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                size: (s.px(300), s.px(16)),
-                control_style: co::SS::LEFT | co::SS::ENDELLIPSIS,
-                ..Default::default()
-            },
-        );
+        let btn_eject = mk_button(&g("gui.menu.eject"), 110, 26, push, ID_EJECT);
+        let lbl_free = mk_label("", 300, 16, co::SS::LEFT | co::SS::ENDELLIPSIS);
 
         // ── progress page ──
         let grp_prog = gui::Button::new(
@@ -1041,41 +969,19 @@ impl Shell {
         let mut lbl_keys = Vec::with_capacity(7);
         let mut lbl_vals = Vec::with_capacity(7);
         for k in labels.iter() {
-            lbl_keys.push(gui::Label::new(
-                &wnd,
-                gui::LabelOpts {
-                    text: k,
-                    size: (s.px(110), s.px(16)),
-                    control_style: co::SS::RIGHT,
-                    ..Default::default()
-                },
-            ));
-            lbl_vals.push(gui::Label::new(
-                &wnd,
-                gui::LabelOpts {
-                    text: "",
-                    size: (s.px(lay::W - 200), s.px(16)),
-                    // A file name's `&` is shown, not taken for an accelerator.
-                    control_style: co::SS::LEFT | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
-                    ..Default::default()
-                },
+            lbl_keys.push(mk_label(k, 110, 16, co::SS::RIGHT));
+            // A file name's `&` is shown, not taken for an accelerator.
+            lbl_vals.push(mk_label(
+                "",
+                lay::W - 200,
+                16,
+                co::SS::LEFT | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
             ));
         }
-        let mk_label = |text: &str, wd: i32, style: co::SS| {
-            gui::Label::new(
-                &wnd,
-                gui::LabelOpts {
-                    text,
-                    size: (wd, s.px(16)),
-                    control_style: style,
-                    ..Default::default()
-                },
-            )
-        };
-        let lbl_saving_cur = mk_label("", s.px(320), co::SS::LEFT);
-        let lbl_cur = mk_label("", s.px(330), co::SS::RIGHT);
-        let lbl_saving_all = mk_label("", s.px(320), co::SS::LEFT);
-        let lbl_all = mk_label("", s.px(330), co::SS::RIGHT);
+        let lbl_saving_cur = mk_label("", 320, 16, co::SS::LEFT);
+        let lbl_cur = mk_label("", 330, 16, co::SS::RIGHT);
+        let lbl_saving_all = mk_label("", 320, 16, co::SS::LEFT);
+        let lbl_all = mk_label("", 330, 16, co::SS::RIGHT);
         let mk_bar = |id: u16| {
             gui::ProgressBar::new(
                 &wnd,
@@ -1089,57 +995,18 @@ impl Shell {
         };
         let bar_cur = mk_bar(ID_BAR_CUR);
         let bar_all = mk_bar(ID_BAR_ALL);
-        let btn_cancel = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.cancel"),
-                width: s.px(110),
-                height: s.px(30),
-                ctrl_id: ID_CANCEL,
-                ..Default::default()
-            },
-        );
+        let btn_cancel = mk_button(&g("gui.btn.cancel"), 110, 30, push, ID_CANCEL);
 
         // ── result page ──
-        let lbl_result_head = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &crate::strings::get("gui.result.finished"),
-                size: (s.px(lay::W - lay::PAD * 2), s.px(26)),
-                control_style: co::SS::CENTER,
-                ..Default::default()
-            },
+        let lbl_result_head = mk_label(&g("gui.result.finished"), full_w, 26, co::SS::CENTER);
+        let lbl_result_line = mk_label(
+            "",
+            full_w,
+            20,
+            co::SS::CENTER | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
         );
-        let lbl_result_line = gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: "",
-                size: (s.px(lay::W - lay::PAD * 2), s.px(20)),
-                control_style: co::SS::CENTER | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
-                ..Default::default()
-            },
-        );
-        let btn_reveal = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.show_explorer"),
-                width: s.px(170),
-                height: s.px(32),
-                ctrl_id: ID_REVEAL,
-                ..Default::default()
-            },
-        );
-        let btn_done = gui::Button::new(
-            &wnd,
-            gui::ButtonOpts {
-                text: &crate::strings::get("gui.btn.done"),
-                width: s.px(170),
-                height: s.px(32),
-                control_style: co::BS::DEFPUSHBUTTON,
-                ctrl_id: ID_DONE,
-                ..Default::default()
-            },
-        );
+        let btn_reveal = mk_button(&g("gui.btn.show_explorer"), 170, 32, push, ID_REVEAL);
+        let btn_done = mk_button(&g("gui.btn.done"), 170, 32, co::BS::DEFPUSHBUTTON, ID_DONE);
 
         // ── the log ──
         let log = gui::Edit::new(
