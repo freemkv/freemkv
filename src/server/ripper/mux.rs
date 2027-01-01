@@ -355,10 +355,9 @@ fn spawn_mux_watchdog_with(
                 std::time::Instant::now(),
             );
 
-            // Hard escalation: the thread is stuck in an un-returning syscall
-            // (hung NFS, wedged decrypt, frozen ioctl), so graceful cleanup is
-            // impossible — `exit(1)` for Docker to recover. The startup scan
-            // counts the restart, from the dir's own `muxing` / `Sweeping` state.
+            // The thread is stuck in a syscall that never returns (hung NFS, frozen ioctl), so it
+            // cannot clean up: exit for Docker to restart. The startup scan counts the restart
+            // from the dir's own `muxing` / `Sweeping` state.
             if stall_secs >= HARD_WATCHDOG_STALL_SECS {
                 let bytes_good = wd_bytes.load(Ordering::Relaxed);
                 let msg = format!(

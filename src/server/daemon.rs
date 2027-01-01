@@ -681,9 +681,10 @@ fn run_bootstrap() {
     }
 
     // Where installs from before settings.json had their keydb folder; nothing here reads it.
-    let old = Path::new("/home/autorip/.config/freemkv");
-    if let Err(e) = std::fs::create_dir_all("/home/autorip/.config")
-        .and_then(|()| link_keydb_dir(&Path::new(&autorip_dir).join("freemkv"), old))
+    let config = Path::new("/home/autorip").join(".config");
+    let old = config.join("freemkv");
+    if let Err(e) = std::fs::create_dir_all(&config)
+        .and_then(|()| link_keydb_dir(&Path::new(&autorip_dir).join("freemkv"), &old))
     {
         eprintln!("bootstrap: symlink {}: {e}", old.display());
     }

@@ -332,10 +332,9 @@ pub(crate) fn share_drive(session: &mut libfreemkv::Drive, flags: DriveFlags, ba
         }
         data
     });
-    // Vendor buffers: key in `drive.toml`, file, data. mode6 is MTK. The rest are
-    // Renesas/Pioneer's, before/knock/after: 0xB0_* are the two windows read pre-knock, 0x41
-    // is the enable knock, *_postknock are those windows post-knock (0xF4 window). Diff to
-    // see what the knock frees.
+    // Vendor buffers: key in `drive.toml`, file, data. mode6 is MTK, the rest Renesas/Pioneer:
+    // 0xB0_* are two windows read before the enable knock (0x41), *_postknock the same windows
+    // after it (0xF4 window). Their diff shows what the knock frees.
     let mut buffers = [
         ("0xF1", "rb_f1.bin", &rb_f1),
         ("mode6", "rb_mode6.bin", &capture.rb_mode6),
