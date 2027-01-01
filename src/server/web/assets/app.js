@@ -107,7 +107,7 @@ function badge(href, text, label) {
   // "●" is drawn as a plain dot; a number as a count.
   b.classList.toggle('dot', text === '●');
   const shown = text === '●' ? '' : text;
-  if (b.textContent !== shownRoute) b.textContent = shown;
+  if (b.textContent !== shown) b.textContent = shown;
   b.setAttribute('aria-label', label);
   a.title = label;
 }
