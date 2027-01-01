@@ -6690,8 +6690,8 @@ fn aacs_failure_message(err: Option<&libfreemkv::Error>) -> String {
         // The drive's own certificate failed: no host certificate can help.
         ec::E_AACS_CERT_VERIFY => error_line(
             code,
-            "The drive's own AACS certificate is not valid, so no host certificate can \
-             unlock it. Try another drive.",
+            "The drive's own AACS certificate could not be verified, so no host certificate \
+             can unlock it. Try another drive.",
         ),
 
         // Drive does not support raw-read mode AND no host certs are
