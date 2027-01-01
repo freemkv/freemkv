@@ -5698,7 +5698,7 @@ impl Shell {
 // After the gate's checks: every screen and state the `ui-screenshots` gallery shows that the
 // checks did not capture. A capture that fails is a `GATE NOTE`, never a gate failure.
 
-// A combo's box and the window of its list.
+/// A combo's box and the window of its list.
 #[cfg(debug_assertions)]
 fn combo_info(c: &gui::ComboBox) -> w::COMBOBOXINFO {
     let mut info = w::COMBOBOXINFO::default();
