@@ -76,7 +76,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-appender = "0.2"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 libc = "0.2"
-mimalloc = "0.1"
+mimalloc = "3.7"
 
 # ── Server shell (`--features server`) ─────────────────────────────────────
 tiny_http = { version = "0.12", optional = true }
