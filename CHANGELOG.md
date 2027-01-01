@@ -33,6 +33,7 @@
 - **A second server on the same port stops before it touches anything:** it used to start work on the drives and the staging folder first. (server only: the app has no port)
 - **The server's web page is up at once on a first start:** it waited for the KEYDB download. A download that fails is tried again after 15 minutes instead of a day, and a server restarted every day still refreshes its KEYDB. (server only: the app downloads the KEYDB on request)
 - The notification of a rip that ends as the server stops is still sent, the last log lines are written, and "Keep logs for" set to 0 keeps every log instead of deleting them all. (server only: its stop and its logs)
+- **Connected Libraries survive a power loss and a copied configuration:** the list is written safely, a damaged one is kept as `libraries.json.unreadable`, and two servers made from one `/config` no longer take each other for themselves. Title lists and TMDB searches on a connected Library have 30 seconds instead of 5. (server only: the app connects to none)
 
 ## [1.8.15] — 2026-12-30
 
