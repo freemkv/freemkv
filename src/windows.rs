@@ -1100,7 +1100,8 @@ impl Shell {
                 gui::LabelOpts {
                     text: "",
                     size: (s.px(lay::W - 200), s.px(16)),
-                    control_style: co::SS::LEFT | co::SS::ENDELLIPSIS,
+                    // A file name's `&` is shown, not taken for an accelerator.
+                    control_style: co::SS::LEFT | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
                     ..Default::default()
                 },
             ));
@@ -1159,7 +1160,7 @@ impl Shell {
             gui::LabelOpts {
                 text: "",
                 size: (s.px(lay::W - lay::PAD * 2), s.px(20)),
-                control_style: co::SS::CENTER | co::SS::ENDELLIPSIS,
+                control_style: co::SS::CENTER | co::SS::ENDELLIPSIS | co::SS::NOPREFIX,
                 ..Default::default()
             },
         );

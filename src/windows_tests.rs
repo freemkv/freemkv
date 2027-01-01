@@ -556,6 +556,14 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
     let mut out = Vec::new();
     let mut check = |name: &str, ok: bool| out.push((ok, name.to_string()));
 
+    // An `&` in a file name shows as one.
+    let mut names = sh.lbl_vals.iter().chain([&sh.lbl_result_line]);
+    let no_prefix = co::SS::NOPREFIX.raw();
+    check(
+        "file-names-keep-their-ampersand",
+        names.all(|l| l.hwnd().style().raw() & no_prefix != 0),
+    );
+
     // A language change reaches every label, note and button of the Settings form.
     let form = sh.app.borrow().settings_form().clone();
     let texts = |f: &mut dyn FnMut(&w::HWND)| {

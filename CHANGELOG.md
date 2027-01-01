@@ -24,6 +24,7 @@
 - **A language picked in Settings** also changes the row labels and notes of the Settings window; they kept the old language until the next start. (app only: the Windows interface; macOS and Linux already did)
 - **Cancel in Settings discards a text typed just before it.** The edit was saved when the click took the cursor out of its field. (app only: the Windows interface; macOS already did)
 - **Shutting down or signing out during a rip** is held up by Windows with the reason, instead of ending the rip without a question. "Shut down anyway" stops the rip as Exit does. (app only: the Windows interface; macOS already asked)
+- **An "&" in a file name** is shown on the progress and result pages; it was dropped. (app only: the Windows interface)
 
 ## [1.8.15] — 2026-12-30
 
