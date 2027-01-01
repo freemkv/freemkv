@@ -56,6 +56,39 @@ fn an_empty_tv_folder_is_never_written_into() {
     planned_target_ok(&cfg, &plan, &targets[0]).unwrap();
 }
 
+// Episodes replaced under the name their folder already has, in other capitals, still run.
+#[test]
+fn a_tv_plan_may_file_under_its_names_in_other_capitals() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    let (cfg, d) = with_tv(&t, &dirs);
+    std::fs::create_dir_all(d.tv.as_ref().unwrap().join("Other Show")).unwrap();
+    lib.queue.add(vec![NewJob {
+        title: "Show".into(),
+        iso: d.isos.as_ref().unwrap().join("A.iso"),
+        target: d.library.join("Show/Show.mkv"),
+        replace: false,
+    }]);
+    let id = lib.queue.claim_next().unwrap().id;
+    let plan = tv_plan();
+    let (root, targets) = tv_destinations(&cfg, &plan).unwrap();
+    let lower = |target: &PathBuf| {
+        let below = target.strip_prefix(&root).unwrap().to_string_lossy();
+        root.join(below.to_lowercase())
+    };
+    let targets: Vec<PathBuf> = targets.iter().map(lower).collect();
+    assert!(freeze_fixture_plan(&lib, id, plan.clone(), Some(targets.clone())).unwrap());
+    let job = lib.queue.job(id).unwrap();
+    let arbiter = Arbiter::new();
+    let mut sink = test_sink(&lib, &arbiter);
+    sink.job_id = id;
+    let ending = remux_fixture_with(&job, &plan, &cfg, &sink, |request, _, _| {
+        std::fs::write(&request.target, movie())?;
+        Ok(Some(current_stamp()))
+    });
+    assert!(matches!(ending, Ending::Done { .. }), "{ending:?}");
+    assert!(targets.iter().all(|target| target.is_file()));
+}
+
 // A job whose frozen plan files under the TV folder.
 fn queued_tv_job(lib: &Library, cfg: &Config, d: &Dirs) -> Job {
     lib.queue.add(vec![NewJob {

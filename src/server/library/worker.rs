@@ -746,7 +746,36 @@ fn attach_corrected_plan_with_scan(
     );
     let request = crate::server::planner::TitleRequest::new(media.clone(), pick, &disc.titles);
     let (plan, targets) = corrected_request_plan_for(cfg, &disc.titles, &request, row)?;
+    let (links, iso) = (super::links::entries(&lib.config_dir), job.iso.clone());
+    let targets = unless_stopped(lib, job.id, move || {
+        let kept = |target| kept_spelling(&links, &iso, target);
+        Ok(targets.into_iter().map(kept).collect::<Vec<_>>())
+    })?;
     persist_plan(lib, job, plan, Some(targets), source_stamp, &disc.titles)
+}
+
+// `target`, or the name a file of this ISO already has there when only the letter case differs
+// and the disk takes both for one file. That file keeps its name: renaming its folder would
+// leave the links of other files in it pointing at names that are gone.
+fn kept_spelling(
+    links: &std::collections::HashMap<std::path::PathBuf, super::links::Link>,
+    iso: &Path,
+    target: std::path::PathBuf,
+) -> std::path::PathBuf {
+    use super::owned::{Present, present};
+    if links.contains_key(&target) {
+        return target;
+    }
+    let old = links.iter().find(|(old, link)| {
+        let is =
+            |path: &Path| matches!(present(path), Ok(Present::File(s)) if Some(s) == link.stamp);
+        link.iso == iso && same_but_case(old, &target) && is(old) && is(&target)
+    });
+    old.map_or(target, |(old, _)| old.clone())
+}
+
+fn same_but_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 // The corrected plan, or for an episode `row` only the output that lands on it.
@@ -1103,7 +1132,11 @@ fn remux_outputs(
     if targets.len() != plan.outputs.len() {
         return Err(Error::other("remux output count does not match its plan").into());
     }
-    if tv_destinations(cfg, plan).is_some_and(|(_, expected)| expected != targets) {
+    // In any letter case: see `kept_spelling`.
+    let moved = |(_, expected): (_, Vec<std::path::PathBuf>)| {
+        !(expected.iter().zip(&targets)).all(|(a, b)| same_but_case(a, b))
+    };
+    if tv_destinations(cfg, plan).is_some_and(moved) {
         return Err(Error::other(
             "TV destinations changed; preserve this plan and queue a new job with the current TV folder",
         )
