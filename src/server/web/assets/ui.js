@@ -303,7 +303,7 @@ export function fmtMs(ms) {
 export function lossText(s) {
   const ms = Math.max(s.total_lost_ms || 0, (s.lost_video_secs || 0) * 1000);
   if (!(ms > 0 || s.errors > 0 || s.num_bad_ranges > 0 || s.bytes_lost > 0)) return '';
-  return 'Part of the disc could not be read' + (ms > 0 ? ': about ' + fmtMs(ms) + ' of video is lost' : '')
+  return 'Part of the disc is missing from this rip' + (ms > 0 ? ': about ' + fmtMs(ms) + ' of video is lost' : '')
     + (s.main_lost_ms > 0 ? ', ' + fmtMs(s.main_lost_ms) + ' of it in the main title' : '') + '.';
 }
 export function clock(ts) {

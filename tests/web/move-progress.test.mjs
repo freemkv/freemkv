@@ -9,7 +9,7 @@ async function page(...names) {
   const module = new vm.SourceTextModule(source + '\nexport { ' + names.join(', ') + ' };', { context });
   await module.link(specifier => {
     const imported = specifier === './ui.js'
-      ? ['esc', 'escLinks', '$', 'put', 'fill', 'api', 'act', 'toast', 'twoStep', 'terminal', 'modal', 'bytes', 'plural', 'ICON']
+      ? ['esc', 'escLinks', '$', 'put', 'fill', 'api', 'act', 'toast', 'twoStep', 'terminal', 'modal', 'bytes', 'plural', 'fmtMs', 'lossText', 'ICON']
       : specifier === './bus.js' ? ['subscribe']
       : specifier === './titles.js' ? ['openTitlesDialog', 'driveTitles']
       : ['connections', 'subscribeConnections', 'driveState', 'busyDriveCount'];

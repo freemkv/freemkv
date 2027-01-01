@@ -89,7 +89,7 @@ test('a finished rip that lost video says how much, a clean one says nothing', a
   const banners = await bannersHtml();
   const html = banners({ status: 'done', errors: 40, total_lost_ms: 2500, main_lost_ms: 500 });
   assert.match(html, /class="banner warn".*about 2\.50 s of video is lost, 500 ms of it in the main title/);
-  assert.match(banners({ status: 'done', num_bad_ranges: 1 }), /Part of the disc could not be read\./);
+  assert.match(banners({ status: 'done', num_bad_ranges: 1 }), /Part of the disc is missing from this rip\./);
   assert.equal(banners({ status: 'done', errors: 0, total_lost_ms: 0, lost_video_secs: 0, num_bad_ranges: 0 }), '');
   assert.equal(banners({ status: 'ripping', total_lost_ms: 2500 }), '', 'a running rip has its own figures');
 });
