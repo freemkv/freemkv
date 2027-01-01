@@ -42,11 +42,10 @@ services:
       # - UMASK=022                      # octal: permissions new files and folders do not get
       # Tracing filter (env-filter syntax). Default `autorip=info,libfreemkv=warn`
       # (`autorip` directives also cover the daemon's `freemkv::server` targets).
-      # Crank to debug for deep-dives: `AUTORIP_LOG_LEVEL=autorip=debug`. The
-      # JSON stream lands in /config/logs/autorip.jsonl (never rolled), human-
-      # readable in /config/logs/autorip.log.<UTC-date> (daily-rolled). Env-only
-      # because the tracing filter is built at startup, before the web server is up.
-      - AUTORIP_LOG_LEVEL=autorip=info,libfreemkv=warn
+      # Crank to debug for deep-dives: `AUTORIP_LOG_LEVEL=autorip=debug`. Once set it wins over
+      # the web UI's Debug switch, so leave it out unless the switch is not enough. The logs are
+      # /config/logs/autorip.log and, as JSON, autorip.jsonl; each is kept to a fixed size.
+      # - AUTORIP_LOG_LEVEL=autorip=info,libfreemkv=warn
       #
       # OPTIONAL: in-container NFS mount (v0.25.4+). Use this instead of
       # the host bind-mount for /output if your NFS share goes stale on
@@ -62,11 +61,15 @@ services:
       # - NFS_EXPORT=/mnt/user/media
       # - NFS_MOUNTPOINT=/output
       # - NFS_OPTS=vers=4.1,nconnect=4,nolock,actimeo=3,hard,_netdev
+    logging:                            # Docker keeps its own copy of the log, unbounded by default
+      options:
+        max-size: 10m
+        max-file: "3"
     volumes:
       - /dev:/dev                       # live host /dev — handles USB re-enumeration (sg4 ↔ sg5 between reconnects)
       - ./config:/config
       - /mnt/media:/output              # remove this line if using the in-container NFS_HOST mount above
-      - /tmp/autorip:/staging
+      - ./staging:/staging              # work in progress: room for a whole disc (UHD: 100 GB), on a disk that outlives a reboot
       - /sys:/sys:ro
     ports:
       - 8080:8080

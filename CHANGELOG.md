@@ -35,6 +35,7 @@
 - The notification of a rip that ends as the server stops is still sent, the last log lines are written, and "Keep logs for" set to 0 keeps every log instead of deleting them all. (server only: its stop and its logs)
 - **Connected Libraries survive a power loss and a copied configuration:** the list is written safely, a damaged one is kept as `libraries.json.unreadable`, and two servers made from one `/config` no longer take each other for themselves. Title lists and TMDB searches on a connected Library have 30 seconds instead of 5. (server only: the app connects to none)
 - A Windows folder with the read-only attribute is no longer reported as not writable; the attribute forbids nothing there. (server only: folder checks are its)
+- The Docker Compose example keeps unfinished rips across a reboot of the host (staging was in `/tmp`), limits Docker's own log and no longer switches off the Debug button. (server only: its container)
 
 ## [1.8.15] — 2026-12-30
 
