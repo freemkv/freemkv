@@ -34,6 +34,11 @@ struct Entry {
 }
 
 impl Entry {
+    // The destination in its planned form; a journal without one has only the resolved path.
+    fn planned_name(&self) -> String {
+        (self.planned.clone()).unwrap_or_else(|| self.destination.to_string_lossy().into_owned())
+    }
+
     fn prepared(&self) -> io::Result<Stamp> {
         self.prepared
             .ok_or_else(|| io::Error::other("delivery identity missing"))
@@ -73,7 +78,7 @@ pub(super) struct RetryState {
 }
 
 // A lock set being taken: whatever it holds when dropped is deleted, not just released.
-struct Held(Vec<libfreemkv::io::ArtifactLock>);
+pub(super) struct Held(pub Vec<libfreemkv::io::ArtifactLock>);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -209,6 +214,17 @@ impl Manifest {
         Ok(manifest)
     }
 
+    /// The journal in `dir`, which the caller knows was written.
+    pub fn saved(dir: &Path) -> io::Result<Self> {
+        Self::load(dir)?.ok_or_else(|| io::Error::other("delivery manifest disappeared"))
+    }
+
+    fn entry(&mut self, index: usize) -> io::Result<&mut Entry> {
+        self.entries
+            .get_mut(index)
+            .ok_or_else(|| io::Error::other("invalid delivery entry"))
+    }
+
     fn save(&self) -> io::Result<()> {
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         // An error may follow a successful rename. Never roll back or assume
@@ -229,9 +245,8 @@ impl Manifest {
 
     // Load, change and save the journal in `dir` as one step against other updates.
     fn update(dir: &Path, change: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
-        let _serial = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
-        let mut manifest =
-            Self::load(dir)?.ok_or_else(|| io::Error::other("delivery manifest disappeared"))?;
+        let _serial = super::lock(&UPDATE);
+        let mut manifest = Self::saved(dir)?;
         change(&mut manifest)?;
         manifest.save()
     }
@@ -242,7 +257,7 @@ impl Manifest {
 
     /// Persist (or clear) the retry state of the plan in `dir`; no journal, nothing to do.
     pub fn record_retry(dir: &Path, state: Option<RetryState>) -> io::Result<()> {
-        let _serial = UPDATE.lock().unwrap_or_else(|e| e.into_inner());
+        let _serial = super::lock(&UPDATE);
         let Some(mut manifest) = Self::load(dir)? else {
             return Ok(());
         };
@@ -299,38 +314,21 @@ impl Manifest {
     pub fn delivered_stamps(&self) -> Vec<(String, Option<Stamp>)> {
         self.entries
             .iter()
-            .map(|e| {
-                let planned = e.planned.clone();
-                (
-                    planned.unwrap_or_else(|| e.destination.to_string_lossy().into_owned()),
-                    e.prepared,
-                )
-            })
+            .map(|e| (e.planned_name(), e.prepared))
             .collect()
     }
 
     pub fn moves(&self) -> Vec<(PathBuf, String)> {
         self.entries
             .iter()
-            .map(|e| {
-                (
-                    e.source.clone(),
-                    e.planned
-                        .clone()
-                        .unwrap_or_else(|| e.destination.to_string_lossy().into_owned()),
-                )
-            })
+            .map(|e| (e.source.clone(), e.planned_name()))
             .collect()
     }
 
     // The destination work (sync, stamp) runs before the journal update takes its lock.
     fn prepare(dir: &Path, index: usize, candidate: &Path) -> io::Result<()> {
-        let manifest =
-            Self::load(dir)?.ok_or_else(|| io::Error::other("delivery manifest disappeared"))?;
-        let entry = manifest
-            .entries
-            .get(index)
-            .ok_or_else(|| io::Error::other("invalid delivery entry"))?;
+        let mut manifest = Self::saved(dir)?;
+        let entry = manifest.entry(index)?;
         verify_parent(&entry.destination)?;
         entry.source_identity.verify(&entry.source)?;
         let file = std::fs::OpenOptions::new()
@@ -343,11 +341,7 @@ impl Manifest {
             return Err(io::Error::other("delivery candidate size changed"));
         }
         Self::update(dir, |manifest| {
-            manifest
-                .entries
-                .get_mut(index)
-                .ok_or_else(|| io::Error::other("invalid delivery entry"))?
-                .prepared = Some(identity);
+            manifest.entry(index)?.prepared = Some(identity);
             Ok(())
         })
     }
@@ -357,13 +351,7 @@ impl Manifest {
         index: usize,
         progress: &dyn Fn(u8, f64, f64, f64),
     ) -> io::Result<super::MoveOutcome> {
-        let manifest =
-            Self::load(dir)?.ok_or_else(|| io::Error::other("delivery manifest disappeared"))?;
-        let entry = manifest
-            .entries
-            .get(index)
-            .ok_or_else(|| io::Error::other("invalid delivery entry"))?
-            .clone();
+        let entry = Self::saved(dir)?.entry(index)?.clone();
         verify_parent(&entry.destination)?;
         super::sweep_temporaries(&entry.destination)?;
         // Ours only as prepared: its recorded size and pinned time, and on adoption its
@@ -393,11 +381,7 @@ impl Manifest {
                 #[cfg(test)]
                 tests::adopting(dir);
                 Self::update(dir, |manifest| {
-                    manifest
-                        .entries
-                        .get_mut(index)
-                        .ok_or_else(|| io::Error::other("invalid delivery entry"))?
-                        .completed = true;
+                    manifest.entry(index)?.completed = true;
                     Ok(())
                 })?;
                 super::clear_stale_dest_error(&entry.destination);
@@ -437,12 +421,8 @@ impl Manifest {
     }
 
     fn settle(dir: &Path, index: usize) -> io::Result<()> {
-        let manifest =
-            Self::load(dir)?.ok_or_else(|| io::Error::other("delivery manifest disappeared"))?;
-        let entry = manifest
-            .entries
-            .get(index)
-            .ok_or_else(|| io::Error::other("invalid delivery entry"))?;
+        let mut manifest = Self::saved(dir)?;
+        let entry = manifest.entry(index)?;
         verify_parent(&entry.destination)?;
         let prepared = entry.prepared()?;
         prepared.verify(&entry.destination)?;

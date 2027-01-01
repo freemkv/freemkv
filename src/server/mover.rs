@@ -43,13 +43,34 @@ pub enum MovePhase {
     Blocked,
 }
 
-fn block_move(index: usize) {
-    let mut states = MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = states.get_mut(index) {
-        entry.phase = MovePhase::Blocked;
-        entry.speed_mbs = 0.0;
-        entry.eta.clear();
+impl MoveState {
+    // Nothing more is copied for this bar: `phase`, with no speed and no ETA.
+    fn stop(&mut self, phase: MovePhase) {
+        self.phase = phase;
+        self.speed_mbs = 0.0;
+        self.eta.clear();
     }
+}
+
+// `m`, whatever a thread that panicked holding it left behind.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// Change the bar of planned file `index`, if it is still shown.
+fn with_bar(index: usize, change: impl FnOnce(&mut MoveState)) {
+    if let Some(bar) = lock(&MOVE_STATE).get_mut(index) {
+        change(bar);
+    }
+}
+
+// What `f` reads or changes in the error row for `path`, if there is one.
+fn with_row<R>(path: &str, f: impl FnOnce(&mut MoverError) -> R) -> Option<R> {
+    lock(&MOVE_ERRORS).get_mut(path).map(f)
+}
+
+fn block_move(index: usize) {
+    with_bar(index, |bar| bar.stop(MovePhase::Blocked));
 }
 
 /// Live per-artifact move bars for the staging dir currently being moved.
@@ -98,7 +119,7 @@ impl MoveStateGuard {
     /// (so the Move queue excludes it). The returned guard clears both statics
     /// on drop.
     fn arm(dir_basename: String) -> Self {
-        *ACTIVE_MOVE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir_basename);
+        *lock(&ACTIVE_MOVE_DIR) = Some(dir_basename);
         MoveStateGuard
     }
 }
@@ -107,8 +128,8 @@ impl Drop for MoveStateGuard {
     fn drop(&mut self) {
         // Recover-and-proceed on poison: skipping the clear is exactly the
         // stuck-bar-for-the-process-lifetime failure this guard prevents.
-        MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        *ACTIVE_MOVE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        lock(&MOVE_STATE).clear();
+        *lock(&ACTIVE_MOVE_DIR) = None;
     }
 }
 
@@ -159,6 +180,35 @@ pub struct MoverError {
     teardown_attempts: u32,
 }
 
+impl MoverError {
+    // A first failure, free to be tried again at once.
+    fn new(path: &str, reason: &str, hint: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            reason: reason.to_string(),
+            hint: hint.to_string(),
+            attempts: 0,
+            retry_held: false,
+            waiting_for_folder: false,
+            waiting_root: None,
+            worker_active: false,
+            retrying: false,
+            copy_stalled: false,
+            retry_after: Some(std::time::Instant::now()),
+            owner: None,
+            missing_folder: false,
+            stall_resume: None,
+            teardown_attempts: 0,
+        }
+    }
+
+    // Try again at `at`; `None` holds the row for the operator's Retry.
+    fn retry_at(&mut self, at: Option<std::time::Instant>) {
+        self.retry_after = at;
+        self.retry_held = at.is_none();
+    }
+}
+
 fn retry_delay(attempts: u32) -> Option<std::time::Duration> {
     match attempts {
         1 => Some(std::time::Duration::from_secs(30)),
@@ -168,13 +218,7 @@ fn retry_delay(attempts: u32) -> Option<std::time::Duration> {
 }
 
 fn mark_retrying(path: &str) {
-    if let Some(error) = MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(path)
-    {
-        error.retrying = true;
-    }
+    with_row(path, |row| row.retrying = true);
 }
 
 // Clears the row's "Retrying now." when the pass that set it ends, by whatever exit; a pass
@@ -183,34 +227,12 @@ struct RetryingGuard(String);
 
 impl Drop for RetryingGuard {
     fn drop(&mut self) {
-        if let Some(error) = MOVE_ERRORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_mut(&self.0)
-        {
-            error.retrying = false;
-        }
-    }
-}
-
-// The destination lock sidecars of one pass. Every exit deletes them (a cooperating writer
-// re-creates its own), so no `<destination>.lock` is ever left in the library.
-struct TargetLocks(Vec<libfreemkv::io::ArtifactLock>);
-
-impl Drop for TargetLocks {
-    fn drop(&mut self) {
-        for lock in self.0.drain(..) {
-            if let Err(e) = lock.delete() {
-                tracing::warn!(error = %e, "delivery lock sidecar retained");
-            }
-        }
+        with_row(&self.0, |row| row.retrying = false);
     }
 }
 
 fn move_retry_ready(path: &str, now: std::time::Instant) -> bool {
-    MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    lock(&MOVE_ERRORS)
         .get(path)
         .is_none_or(|error| error.retry_after.is_some_and(|deadline| now >= deadline))
 }
@@ -223,12 +245,7 @@ fn schedule_move_retry(path: &str) {
 
 // `schedule_move_retry` with the log sink given (the stall monitor's is silent).
 fn schedule_move_retry_with(path: &str, log: impl FnOnce(&str)) {
-    let attempts = MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .map(|error| error.attempts.saturating_add(1));
-    if let Some(attempts) = attempts {
+    if let Some(attempts) = with_row(path, |row| row.attempts.saturating_add(1)) {
         commit_retry_with(path, attempts, retry_delay(attempts), log);
     }
 }
@@ -244,7 +261,7 @@ fn commit_stall(path: &str) {
 // The stalled worker returned: the stall's attempt stands, and its backoff runs from now (a
 // share back from a long hang is not copied to again at once), recorded afresh.
 fn finish_stall(path: &str) {
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = lock(&MOVE_ERRORS);
     match errors
         .get_mut(path)
         .and_then(|row| Some((row.stall_resume.take()?, row)))
@@ -254,10 +271,7 @@ fn finish_stall(path: &str) {
             drop(errors);
             commit_retry(path, attempts, retry_delay(attempts));
         }
-        Some((None, row)) => {
-            row.retry_after = None;
-            row.retry_held = true;
-        }
+        Some((None, row)) => row.retry_at(None),
         None => {
             drop(errors);
             schedule_move_retry(path);
@@ -268,12 +282,10 @@ fn finish_stall(path: &str) {
 // A delivery refused before its journal exists has none to count in: its row carries the
 // backoff (30 s, 2 min, then held for Retry). In memory: a restart tries again.
 fn back_off_unjournaled(path: &str) {
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(row) = errors.get_mut(path) {
+    with_row(path, |row| {
         row.attempts = row.attempts.saturating_add(1);
-        row.retry_after = retry_delay(row.attempts).map(|d| std::time::Instant::now() + d);
-        row.retry_held = row.retry_after.is_none();
-    }
+        row.retry_at(retry_delay(row.attempts).map(|d| std::time::Instant::now() + d));
+    });
 }
 
 fn schedule_failed_delivery(path: &str, outcomes: &[MoveOutcome]) {
@@ -295,12 +307,7 @@ pub static MOVE_ERRORS: once_cell::sync::Lazy<Mutex<BTreeMap<String, MoverError>
 
 // Stop automatic retries until the operator chooses Retry.
 fn hold_for_operator(path: &str) {
-    let attempts = MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .map(|error| error.attempts);
-    if let Some(attempts) = attempts {
+    if let Some(attempts) = with_row(path, |row| row.attempts) {
         commit_retry(path, attempts, None);
     }
 }
@@ -322,14 +329,13 @@ fn apply_retry(row: &mut MoverError, state: &manifest::RetryState) {
 // value (corruption, a clock stepped back) is clamped, never added unchecked.
 fn apply_retry_at(row: &mut MoverError, state: &manifest::RetryState, now: std::time::Instant) {
     row.attempts = state.attempts;
-    row.retry_after = state.not_before.map(|t| {
+    row.retry_at(state.not_before.map(|t| {
         let left = t
             .duration_since(std::time::SystemTime::now())
             .unwrap_or_default()
             .min(LONGEST_BACKOFF);
         now.checked_add(left).unwrap_or(now)
-    });
-    row.retry_held = row.retry_after.is_none();
+    }));
 }
 
 // A journaled dir's retry state is written first and is authoritative, so neither a
@@ -346,12 +352,7 @@ fn commit_retry_with(
     delay: Option<std::time::Duration>,
     log: impl FnOnce(&str),
 ) {
-    let Some(row) = MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .cloned()
-    else {
+    let Some(row) = with_row(path, |row| row.clone()) else {
         return;
     };
     let state = manifest::RetryState {
@@ -361,7 +362,7 @@ fn commit_retry_with(
         hint: row.hint,
     };
     let saved = manifest::Manifest::record_retry(Path::new(path), Some(state.clone()));
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = lock(&MOVE_ERRORS);
     let Some(row) = errors.get_mut(path) else {
         return;
     };
@@ -370,15 +371,13 @@ fn commit_retry_with(
     let stalled = row.worker_active;
     if stalled {
         row.stall_resume = Some(row.retry_after);
-        row.retry_after = None;
-        row.retry_held = true;
+        row.retry_at(None);
     }
     let Err(error) = saved else {
         return;
     };
     tracing::warn!(%error, dir = path, "mover: retry state not persisted");
-    row.retry_after = None;
-    row.retry_held = true;
+    row.retry_at(None);
     if stalled {
         row.stall_resume = Some(None);
     }
@@ -406,12 +405,18 @@ enum Attempt {
     Recreate,
 }
 
+// Whether the backoff in `path`'s row is over at `now`.
+fn due(path: &str, now: std::time::Instant) -> Attempt {
+    if move_retry_ready(path, now) {
+        Attempt::Due
+    } else {
+        Attempt::Wait
+    }
+}
+
 // Rebuild a missing error row from the journal, or apply a pending operator Retry.
 fn restore_retry(path: &str, saved: &manifest::Manifest) -> Attempt {
-    let requested = RETRY_REQUESTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path);
+    let requested = lock(&RETRY_REQUESTS).remove(path);
     if let Some(folder_wait) = requested {
         if let Err(error) = manifest::Manifest::record_retry(Path::new(path), None) {
             record_error(
@@ -429,52 +434,22 @@ fn restore_retry(path: &str, saved: &manifest::Manifest) -> Attempt {
     }
     let now = std::time::Instant::now();
     let Some(state) = saved.retry() else {
-        return if move_retry_ready(path, now) {
-            Attempt::Due
-        } else {
-            Attempt::Wait
-        };
+        return due(path, now);
     };
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = lock(&MOVE_ERRORS);
     // The row already holds this state (its deadline clamped when first derived) or one the
     // journal failed to record: it stands. Re-deriving would clamp afresh every pass.
     if errors
         .get(path)
-        .is_some_and(|row| row.attempts >= state.attempts)
+        .is_none_or(|row| row.attempts < state.attempts)
     {
-        drop(errors);
-        return if move_retry_ready(path, now) {
-            Attempt::Due
-        } else {
-            Attempt::Wait
-        };
+        let row = errors
+            .entry(path.to_string())
+            .or_insert_with(|| MoverError::new(path, &state.reason, &state.hint));
+        apply_retry_at(row, state, now);
     }
-    let row = errors
-        .entry(path.to_string())
-        .or_insert_with(|| MoverError {
-            path: path.to_string(),
-            reason: state.reason.clone(),
-            hint: state.hint.clone(),
-            attempts: 0,
-            retry_held: false,
-            waiting_for_folder: false,
-            waiting_root: None,
-            worker_active: false,
-            retrying: false,
-            copy_stalled: false,
-            retry_after: None,
-            owner: None,
-            missing_folder: false,
-            stall_resume: None,
-            teardown_attempts: 0,
-        });
-    apply_retry_at(row, state, now);
     drop(errors);
-    if move_retry_ready(path, now) {
-        Attempt::Due
-    } else {
-        Attempt::Wait
-    }
+    due(path, now)
 }
 
 fn record_error(path: &str, reason: &str, hint: &str) {
@@ -495,34 +470,18 @@ fn record_error_at_stage(
     log: impl FnOnce(&str),
 ) {
     let same_reason = {
-        let mut m = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-        let same_reason = m.get(path).map(|e| e.reason == reason).unwrap_or(false);
-        let attempts = m.get(path).map_or(0, |e| e.attempts);
-        let teardown_attempts = m.get(path).map_or(0, |e| e.teardown_attempts);
-        let retry_after = m
-            .get(path)
-            .map_or(Some(std::time::Instant::now()), |e| e.retry_after);
-        m.insert(
-            path.to_string(),
-            MoverError {
-                path: path.to_string(),
-                reason: reason.to_string(),
-                hint: hint.to_string(),
-                attempts,
-                retry_held: retry_after.is_none(),
-                waiting_for_folder: waiting_root.is_some(),
-                waiting_root: waiting_root.map(Path::to_path_buf),
-                worker_active: false,
-                retrying: false,
-                copy_stalled: false,
-                retry_after,
-                owner: None,
-                missing_folder: false,
-                stall_resume: None,
-                teardown_attempts,
-            },
-        );
-        same_reason
+        let mut row = MoverError::new(path, reason, hint);
+        row.waiting_for_folder = waiting_root.is_some();
+        row.waiting_root = waiting_root.map(Path::to_path_buf);
+        let mut errors = lock(&MOVE_ERRORS);
+        // A new failure takes over the row's retry budget and deadline, nothing else.
+        if let Some(old) = errors.get(path) {
+            row.attempts = old.attempts;
+            row.teardown_attempts = old.teardown_attempts;
+            row.retry_at(old.retry_after);
+        }
+        let old = errors.insert(path.to_string(), row);
+        old.is_some_and(|old| old.reason == reason)
     };
     if !same_reason {
         log(&format!("Move blocked: {} — {}", path, reason));
@@ -530,7 +489,7 @@ fn record_error_at_stage(
 }
 
 fn clear_recovered_folder_wait(path: &str) {
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = lock(&MOVE_ERRORS);
     if errors
         .get(path)
         .is_some_and(|error| error.waiting_for_folder && error.attempts == 0)
@@ -542,16 +501,13 @@ fn clear_recovered_folder_wait(path: &str) {
 // A root that passed preflight is healthy for every item that was waiting on it; rows with
 // attempts>0 are failed-delivery history and stay.
 fn clear_recovered_folder_waits_for(root: &Path) {
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = lock(&MOVE_ERRORS);
     errors.retain(|_, e| !(e.attempts == 0 && e.waiting_root.as_deref() == Some(root)));
 }
 
 // Drop the row for `path` and every destination row its delivery raised.
 fn clear_error(path: &str) {
-    MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|key, e| key != path && e.owner.as_deref() != Some(path));
+    lock(&MOVE_ERRORS).retain(|key, e| key != path && e.owner.as_deref() != Some(path));
 }
 
 // Drop any MOVE_ERRORS row keyed by this DESTINATION path, on every exit from move_file that
@@ -584,13 +540,9 @@ fn record_dest_error(dest: &Path, job: &Path, step: &str, error: &dyn std::fmt::
         "Check the destination folder's permissions, free space and mount. The delivery's own row shows when it is tried again.",
     );
     record_error(&key, &reason, &hint);
-    if let Some(row) = MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(key.as_ref())
-    {
-        row.owner = Some(job.to_string_lossy().into_owned());
-    }
+    with_row(&key, |row| {
+        row.owner = Some(job.to_string_lossy().into_owned())
+    });
 }
 
 // Both retry maps, always locked MOVE_ERRORS first: one order everywhere, so Retry, Retry
@@ -598,8 +550,8 @@ fn record_dest_error(dest: &Path, job: &Path, step: &str, error: &dyn std::fmt::
 fn with_retry_maps<R>(
     f: impl FnOnce(&mut BTreeMap<String, MoverError>, &mut std::collections::HashMap<String, bool>) -> R,
 ) -> R {
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-    let mut requests = RETRY_REQUESTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut errors = lock(&MOVE_ERRORS);
+    let mut requests = lock(&RETRY_REQUESTS);
     f(&mut errors, &mut requests)
 }
 
@@ -723,6 +675,12 @@ pub(crate) enum MoveError {
 
 impl std::error::Error for MoveError {}
 
+impl From<std::io::Error> for MoveError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Unreadable(e.to_string())
+    }
+}
+
 impl std::fmt::Display for MoveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -811,13 +769,16 @@ fn copy_counting_with_halt(
             activity.set(operation);
         }
     };
-    let cancelled = || cancel() || halt.is_some_and(|halt| halt.is_cancelled());
-    if cancelled() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "copy cancelled before start",
-        ));
-    }
+    let unless_stopped = |stopped: &str| {
+        if cancel() || halt.is_some_and(|halt| halt.is_cancelled()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                stopped,
+            ));
+        }
+        Ok(())
+    };
+    unless_stopped("copy cancelled before start")?;
 
     // Write to a sibling temp on the DEST filesystem, fsync it, then rename(2)
     // over the final name. Writing directly risks a truncated file at the
@@ -849,12 +810,7 @@ fn copy_counting_with_halt(
             // Honour SIGTERM between chunks: without this the shutdown join
             // blocks for the whole remaining copy until docker stop's grace
             // expires and SIGKILL lands mid-write; Interrupted unlinks the temp.
-            if cancelled() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "copy aborted: shutdown requested",
-                ));
-            }
+            unless_stopped("copy aborted: shutdown requested")?;
             stage("reading staged source");
             let n = reader
                 .read(&mut buf)
@@ -862,12 +818,7 @@ fn copy_counting_with_halt(
             if n == 0 {
                 break;
             }
-            if cancelled() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Interrupted,
-                    "copy cancelled after read",
-                ));
-            }
+            unless_stopped("copy cancelled after read")?;
             stage("writing destination temporary file");
             writer
                 .write_all(&buf[..n])
@@ -911,51 +862,34 @@ fn copy_counting_with_halt(
         Ok(total)
     };
 
-    let total = match copy_to_tmp() {
-        Ok(t) => t,
-        Err(e) => {
-            // Drop the partial temp so the next attempt starts clean and
-            // no orphan lingers on the dest fs.
-            stage("removing cancelled destination temporary file");
-            remove_temporary(&tmp);
-            return Err(e);
-        }
-    };
+    let total = copy_to_tmp().inspect_err(|_| {
+        // Drop the partial temp so the next attempt starts clean and
+        // no orphan lingers on the dest fs.
+        stage("removing cancelled destination temporary file");
+        remove_temporary(&tmp);
+    })?;
 
     // fsync the dest parent dir so the temp's dirent is durable, rename(2)
     // over the final name, then fsync again so the rename is durable before
     // move_file unlinks the source: a crash never leaves a truncated file.
-    if let Some(parent) = dest.parent() {
-        stage("syncing destination directory before publication");
-        libfreemkv::io::fsync::dir(parent);
-    }
-    if cancel() || halt.is_some_and(|halt| halt.is_cancelled()) {
-        remove_temporary(&tmp);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "copy aborted before publication",
-        ));
-    }
-    stage("validating and checkpointing destination candidate");
-    if let Err(e) = before_publish(&tmp) {
-        remove_temporary(&tmp);
-        return Err(e);
-    }
-    if cancel() || halt.is_some_and(|halt| halt.is_cancelled()) {
-        remove_temporary(&tmp);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Interrupted,
-            "publication cancelled",
-        ));
-    }
-    stage("publishing destination");
-    if let Err(e) = libfreemkv::io::publish::no_replace(&tmp, dest) {
-        remove_temporary(&tmp);
-        return Err(std::io::Error::new(
-            e.kind(),
-            format!("publish destination {}: {e}", dest.display()),
-        ));
-    }
+    let publish = || {
+        if let Some(parent) = dest.parent() {
+            stage("syncing destination directory before publication");
+            libfreemkv::io::fsync::dir(parent);
+        }
+        unless_stopped("copy aborted before publication")?;
+        stage("validating and checkpointing destination candidate");
+        before_publish(&tmp)?;
+        unless_stopped("publication cancelled")?;
+        stage("publishing destination");
+        libfreemkv::io::publish::no_replace(&tmp, dest).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("publish destination {}: {e}", dest.display()),
+            )
+        })
+    };
+    publish().inspect_err(|_| remove_temporary(&tmp))?;
     if let Some(parent) = dest.parent() {
         stage("syncing published destination directory");
         libfreemkv::io::fsync::dir(parent);
@@ -1046,12 +980,11 @@ fn copy_error_kind(error: &std::io::Error) -> std::io::ErrorKind {
 fn check_post_copy_mkv(dst: &Path) -> Result<(), MoveError> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut f = std::fs::File::open(dst).map_err(|e| MoveError::Unreadable(e.to_string()))?;
+    let mut f = std::fs::File::open(dst)?;
 
     // Head: EBML magic 1A 45 DF A3 in the first 4 bytes.
     let mut head = [0u8; 4];
-    f.read_exact(&mut head)
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?;
+    f.read_exact(&mut head)?;
     if head != [0x1A, 0x45, 0xDF, 0xA3] {
         return Err(MoveError::MkvBadHead);
     }
@@ -1059,20 +992,14 @@ fn check_post_copy_mkv(dst: &Path) -> Result<(), MoveError> {
     // Tail: confirm the last 8 bytes are readable (not truncated to zero).
     // We do NOT structurally parse EBML — the mux already validated the
     // stream on write; this only catches a cp that truncated the output.
-    let size = f
-        .metadata()
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?
-        .len();
+    let size = f.metadata()?.len();
     if size < 5 {
         return Err(MoveError::MkvBadTail);
     }
     let tail_len = 8u64.min(size);
-    f.seek(SeekFrom::End(-(tail_len as i64)))
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?;
+    f.seek(SeekFrom::End(-(tail_len as i64)))?;
     let mut tail = [0u8; 8];
-    let read = f
-        .read(&mut tail[..tail_len as usize])
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?;
+    let read = f.read(&mut tail[..tail_len as usize])?;
     if read < tail_len as usize {
         return Err(MoveError::MkvBadTail);
     }
@@ -1090,11 +1017,8 @@ fn check_post_copy_m2ts(dst: &Path) -> Result<(), MoveError> {
     const SAMPLE_PACKETS: u64 = 8;
     const THRESHOLD: usize = 6; // out of 2 * SAMPLE_PACKETS (head + tail = 16 samples)
 
-    let mut f = std::fs::File::open(dst).map_err(|e| MoveError::Unreadable(e.to_string()))?;
-    let size = f
-        .metadata()
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?
-        .len();
+    let mut f = std::fs::File::open(dst)?;
+    let size = f.metadata()?.len();
     // Require room for two DISTINCT, non-overlapping sample windows: with a
     // single window a small file's head and tail windows would overlap, so
     // one intact head could double-count and let a tail-truncated cp pass.
@@ -1104,27 +1028,16 @@ fn check_post_copy_m2ts(dst: &Path) -> Result<(), MoveError> {
 
     let mut count = 0usize;
     let mut buf = vec![0u8; (PKT * SAMPLE_PACKETS) as usize];
-
-    // Head
-    f.read_exact(&mut buf)
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?;
-    for i in 0..SAMPLE_PACKETS as usize {
-        let off = i * PKT as usize + SYNC_OFFSET;
-        if buf[off] == 0x47 {
-            count += 1;
-        }
-    }
-
-    // Tail
-    f.seek(SeekFrom::End(-((PKT * SAMPLE_PACKETS) as i64)))
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?;
-    f.read_exact(&mut buf)
-        .map_err(|e| MoveError::Unreadable(e.to_string()))?;
-    for i in 0..SAMPLE_PACKETS as usize {
-        let off = i * PKT as usize + SYNC_OFFSET;
-        if buf[off] == 0x47 {
-            count += 1;
-        }
+    for window in [
+        SeekFrom::Start(0),
+        SeekFrom::End(-((PKT * SAMPLE_PACKETS) as i64)),
+    ] {
+        f.seek(window)?;
+        f.read_exact(&mut buf)?;
+        count += buf
+            .chunks_exact(PKT as usize)
+            .filter(|packet| packet[SYNC_OFFSET] == 0x47)
+            .count();
     }
 
     // 6 / 16 sync bytes is loose, giving cushion for a non-BD-TS m2ts
@@ -1253,11 +1166,7 @@ fn split_moved_away(
     });
     for output in &gone {
         let staged = dir.join(&output.filename);
-        if MOVED_AWAY_LOGGED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(staged.clone())
-        {
+        if lock(&MOVED_AWAY_LOGGED).insert(staged.clone()) {
             crate::server::log::syslog(&format!(
                 "{}: already filed by the earlier version (no longer staged); not delivered again",
                 staged.display()
@@ -1338,49 +1247,30 @@ pub(crate) fn record_test_error(path: &str) {
 pub(crate) fn record_test_dest_error(dest: &str, owner: &str) {
     record_error_with(owner, "test failure", "test hint", |_| {});
     record_error_with(dest, "publication failed: test", "test hint", |_| {});
-    let mut errors = MOVE_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(row) = errors.get_mut(owner) {
-        row.retry_after = None;
-        row.retry_held = true;
-    }
-    if let Some(row) = errors.get_mut(dest) {
-        row.owner = Some(owner.to_string());
-    }
+    with_row(owner, |row| row.retry_at(None));
+    with_row(dest, |row| row.owner = Some(owner.to_string()));
 }
 
 // Whether an operator Retry for `path` was waiting for the next pass; it is taken.
 #[cfg(test)]
 pub(crate) fn take_retry_request(path: &str) -> bool {
-    RETRY_REQUESTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(path)
-        .is_some()
+    lock(&RETRY_REQUESTS).remove(path).is_some()
 }
 
 // Forget in-memory mover state, as a process restart would.
 #[cfg(test)]
 pub(super) fn forget_process_state() {
-    MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner()).clear();
-    *ACTIVE_MOVE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    RETRY_REQUESTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
-    STRANDED_WARNED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clear();
+    lock(&MOVE_STATE).clear();
+    *lock(&ACTIVE_MOVE_DIR) = None;
+    lock(&MOVE_ERRORS).clear();
+    lock(&RETRY_REQUESTS).clear();
+    lock(&STRANDED_WARNED).clear();
 }
 
 // Drop STRANDED_WARNED entries whose staging dir is gone. Mirrors prune_move_errors, same
 // liveness guarantee.
 fn prune_stranded_warned(seen: &std::collections::HashSet<String>) {
-    let mut m = STRANDED_WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = lock(&STRANDED_WARNED);
     m.retain(|key| seen.contains(key));
 }
 
@@ -1470,25 +1360,26 @@ fn check_and_move(cfg: &Config) {
         };
         let dir = entry.path();
         // An entry observed before a failed stat is not confirmed absent.
-        seen_dirs.insert(dir.to_string_lossy().to_string());
+        let dir_str = dir.to_string_lossy().into_owned();
+        seen_dirs.insert(dir_str.clone());
         if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        if !move_retry_ready(&dir.to_string_lossy(), std::time::Instant::now()) {
+        if !move_retry_ready(&dir_str, std::time::Instant::now()) {
             continue;
         }
         let job_lease = crate::server::ripper::staging::job_lease(&dir);
         let Ok(_job_owner) = job_lease.try_lock() else {
             continue;
         };
-        mark_retrying(&dir.to_string_lossy());
-        let _retrying = RetryingGuard(dir.to_string_lossy().into_owned());
+        mark_retrying(&dir_str);
+        let _retrying = RetryingGuard(dir_str.clone());
 
         let delivery = match manifest::Manifest::load(&dir) {
             Ok(delivery) => delivery,
             Err(e) => {
                 record_error(
-                    &dir.to_string_lossy(),
+                    &dir_str,
                     &format!("delivery journal unreadable: {e}"),
                     "Repair the journal or staging storage; no files have been adopted or discarded.",
                 );
@@ -1496,16 +1387,11 @@ fn check_and_move(cfg: &Config) {
             }
         };
         let attempt = match &delivery {
-            Some(saved) => restore_retry(&dir.to_string_lossy(), saved),
+            Some(saved) => restore_retry(&dir_str, saved),
             None => {
                 // Nothing to reset without a journal: the Retry is spent on this pass.
-                let requested = RETRY_REQUESTS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(dir.to_string_lossy().as_ref())
-                    .is_some();
-                if requested || move_retry_ready(&dir.to_string_lossy(), std::time::Instant::now())
-                {
+                let requested = lock(&RETRY_REQUESTS).remove(&dir_str).is_some();
+                if requested || move_retry_ready(&dir_str, std::time::Instant::now()) {
                     Attempt::Due
                 } else {
                     Attempt::Wait
@@ -1574,10 +1460,7 @@ fn check_and_move(cfg: &Config) {
                             // Stranded/unreadable dir (Fault). WARN ONCE per
                             // dir — the mover rescans every ~10s and would
                             // otherwise re-WARN forever. First → WARN, then debug.
-                            let first = STRANDED_WARNED
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .insert(dir.to_string_lossy().to_string());
+                            let first = lock(&STRANDED_WARNED).insert(dir_str.clone());
                             if first {
                                 tracing::warn!(
                                     marker = %marker_path.display(),
@@ -1662,7 +1545,7 @@ fn check_and_move(cfg: &Config) {
                     // read_dir error). Without this arm the dir is skipped
                     // silently forever — a `.done` marker never acted on.
                     record_error(
-                        &dir.to_string_lossy(),
+                        &dir_str,
                         &format!("cannot list staging directory {}: {}", dir.display(), e),
                         "check that the staging mount is healthy and readable",
                     );
@@ -1699,7 +1582,7 @@ fn check_and_move(cfg: &Config) {
                 Ok(None) => {}
                 Ok(Some(name)) => {
                     record_error(
-                        &dir.to_string_lossy(),
+                        &dir_str,
                         &format!("staging holds a file this hand-off does not list: {name}"),
                         "Nothing was moved or deleted. Rename it to the output it is, or remove it if it is not wanted, then choose Retry.",
                     );
@@ -1707,7 +1590,7 @@ fn check_and_move(cfg: &Config) {
                 }
                 Err(e) => {
                     record_error(
-                        &dir.to_string_lossy(),
+                        &dir_str,
                         &format!("cannot list staging directory {}: {e}", dir.display()),
                         "check that the staging mount is healthy and readable",
                     );
@@ -1726,8 +1609,6 @@ fn check_and_move(cfg: &Config) {
             // and its own ISO-prune in the keep_iso=false multipass path).
             continue;
         }
-
-        let dir_str = dir.to_string_lossy().to_string();
 
         // From here the pass can publish move progress and leave via several
         // `continue`s, so arm the RAII clear now. This also marks the dir's
@@ -1761,11 +1642,14 @@ fn check_and_move(cfg: &Config) {
         // Nothing below touches a destination root before it passes a bounded write test:
         // a stale or hung share holds the move (output kept in staging) and never blocks here.
         // Each root is tested once per attempt.
+        let dest_roots = match &delivery {
+            Some(saved) => saved.roots.clone(),
+            None => planned_roots(cfg, &tmdb_result, &planned_moves),
+        };
         let mut root_checks = RootChecks::default();
         let mut folder_missing = false;
-        let unavailable = if let Some(saved) = &delivery {
-            match saved
-                .roots
+        let unavailable = if delivery.is_some() {
+            match dest_roots
                 .iter()
                 .find_map(|root| root_checks.check(Path::new(root)).err())
             {
@@ -1778,7 +1662,7 @@ fn check_and_move(cfg: &Config) {
                 None => None,
             }
         } else {
-            unreachable_root(cfg, &tmdb_result, &planned_moves, &mut root_checks)
+            unreachable_root(&dest_roots, &mut root_checks)
         };
         // A check the server's stop cut short says nothing about the folder: no row, no log.
         if root_checks.stopped {
@@ -1797,26 +1681,14 @@ fn check_and_move(cfg: &Config) {
                 Some(&p.path),
                 crate::server::log::syslog,
             );
-            if folder_missing
-                && let Some(row) = MOVE_ERRORS
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get_mut(&dir_str)
-            {
-                row.missing_folder = true;
+            if folder_missing {
+                with_row(&dir_str, |row| row.missing_folder = true);
             }
             continue;
         }
         clear_recovered_folder_wait(&dir_str);
-        let passed_roots: Vec<std::path::PathBuf> = match &delivery {
-            Some(saved) => saved.roots.iter().map(std::path::PathBuf::from).collect(),
-            None => planned_roots(cfg, &tmdb_result, &planned_moves)
-                .into_iter()
-                .map(std::path::PathBuf::from)
-                .collect(),
-        };
-        for root in &passed_roots {
-            clear_recovered_folder_waits_for(root);
+        for root in &dest_roots {
+            clear_recovered_folder_waits_for(Path::new(root));
         }
 
         // Two discs of one boxset share a TMDB title/filename; `disc_variant`
@@ -1929,17 +1801,6 @@ fn check_and_move(cfg: &Config) {
         // FAIL-LOUD destination-root validation (Mercy incident hardening):
         // confirm the root exists/is a dir/is writable before creating a
         // subdir — never `create_dir_all` (swallows a rip into the overlay).
-        let mut dest_roots: Vec<String> = Vec::new();
-        for (src, _dest) in &planned_moves {
-            let fname = src.file_name().unwrap_or_default().to_string_lossy();
-            let r = destination_root_for(cfg, &tmdb_result, &fname);
-            if !dest_roots.iter().any(|existing| existing == &r) {
-                dest_roots.push(r);
-            }
-        }
-        if let Some(saved) = &delivery {
-            dest_roots = saved.roots.clone();
-        }
         let blocked_root = dest_roots.iter().find_map(|r| {
             validate_root_checked(r, &mut root_checks)
                 .err()
@@ -2099,11 +1960,10 @@ fn check_and_move(cfg: &Config) {
             }
         }
 
-        let target_locks = match manifest::Manifest::load(&dir).and_then(|m| {
-            m.ok_or_else(|| std::io::Error::other("delivery manifest disappeared"))?
-                .lock_targets()
-        }) {
-            Ok(locks) => TargetLocks(locks),
+        // Every exit deletes the sidecars (a cooperating writer re-creates its own), so no
+        // `<destination>.lock` is ever left in the library.
+        let target_locks = match manifest::Manifest::saved(&dir).and_then(|m| m.lock_targets()) {
+            Ok(locks) => manifest::Held(locks),
             Err(e) => {
                 if shutdown_interrupted(&e) {
                     log_interrupted_delivery(&dir_str);
@@ -2154,7 +2014,7 @@ fn check_and_move(cfg: &Config) {
                     eta: String::new(),
                 })
                 .collect();
-            *MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = seeded;
+            *lock(&MOVE_STATE) = seeded;
         }
         let mut outcomes: Vec<MoveOutcome> = Vec::new();
         let mut held: Option<String> = None;
@@ -2170,57 +2030,44 @@ fn check_and_move(cfg: &Config) {
                 } else {
                     String::new()
                 };
-                let mut ms = MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = ms.get_mut(i) {
-                    entry.phase = if pct >= 100 {
-                        MovePhase::Finalizing
+                with_bar(i, |bar| {
+                    bar.progress_pct = pct;
+                    bar.progress_gb = gb;
+                    bar.total_gb = total_gb;
+                    if pct >= 100 {
+                        bar.stop(MovePhase::Finalizing);
                     } else {
-                        MovePhase::Copying
-                    };
-                    entry.progress_pct = pct;
-                    entry.progress_gb = gb;
-                    entry.total_gb = total_gb;
-                    entry.speed_mbs = if pct >= 100 { 0.0 } else { speed };
-                    entry.eta = if pct >= 100 { String::new() } else { eta };
-                }
+                        bar.phase = MovePhase::Copying;
+                        bar.speed_mbs = speed;
+                        bar.eta = eta;
+                    }
+                });
             };
             let outcome = match manifest::Manifest::deliver(&dir, i, &on_progress) {
                 Ok(outcome) => outcome,
                 Err(e) => {
                     crate::server::log::syslog(&format!("Delivery journal held {}: {e}", dest));
-                    block_move(i);
                     held.get_or_insert(e.to_string());
                     MoveOutcome::Failed
                 }
             };
             outcomes.push(outcome);
-            {
-                let mut ms = MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = ms.get_mut(i) {
-                    entry.phase = match outcome {
-                        MoveOutcome::Moved | MoveOutcome::Skipped => MovePhase::Delivered,
-                        _ => MovePhase::Blocked,
-                    };
-                    entry.speed_mbs = 0.0;
-                    entry.eta.clear();
-                }
+            // Peg this artifact's bar to 100% on success. Skipped (idempotent
+            // re-move) reports no progress, so it'd sit at 0% otherwise;
+            // Moved may stop short of 100. Failed/Collision stay stalled.
+            if matches!(outcome, MoveOutcome::Moved | MoveOutcome::Skipped) {
+                with_bar(i, |bar| {
+                    bar.stop(MovePhase::Delivered);
+                    bar.progress_pct = 100;
+                    bar.progress_gb = bar.total_gb;
+                });
+            } else {
+                block_move(i);
             }
             if matches!(outcome, MoveOutcome::Stalled | MoveOutcome::Interrupted) {
                 // The worker has drained; a stall consumes a retry attempt, an
                 // interruption just stops. Publish no further artifact this tick.
                 break;
-            }
-            // Peg this artifact's bar to 100% on success. Skipped (idempotent
-            // re-move) reports no progress, so it'd sit at 0% otherwise;
-            // Moved may stop short of 100. Failed/Collision stay stalled.
-            if matches!(outcome, MoveOutcome::Moved | MoveOutcome::Skipped) {
-                let mut ms = MOVE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(entry) = ms.get_mut(i) {
-                    entry.progress_pct = 100;
-                    entry.progress_gb = entry.total_gb;
-                    entry.speed_mbs = 0.0;
-                    entry.eta = String::new();
-                }
             }
             match outcome {
                 MoveOutcome::Collision | MoveOutcome::Interrupted => {}
@@ -2267,30 +2114,15 @@ fn check_and_move(cfg: &Config) {
             }
         }
 
-        let any_collision = outcomes.iter().any(|o| matches!(o, MoveOutcome::Collision));
-        let any_failed = outcomes.iter().any(|o| matches!(o, MoveOutcome::Failed));
-        let any_unsupported = outcomes
-            .iter()
-            .any(|o| matches!(o, MoveOutcome::Unsupported));
-        let any_size_mismatch = outcomes
-            .iter()
-            .any(|o| matches!(o, MoveOutcome::SizeMismatch));
-        let any_post_copy_invalid = outcomes
-            .iter()
-            .any(|o| matches!(o, MoveOutcome::PostCopyInvalid));
-
-        if outcomes
-            .iter()
-            .any(|o| matches!(o, MoveOutcome::Interrupted))
-        {
+        if outcomes.contains(&MoveOutcome::Interrupted) {
             log_interrupted_delivery(&dir_str);
             continue;
         }
-        if outcomes.iter().any(|o| matches!(o, MoveOutcome::Stalled)) {
+        if outcomes.contains(&MoveOutcome::Stalled) {
             finish_stall(&dir_str);
             continue;
         }
-        if any_unsupported {
+        if outcomes.contains(&MoveOutcome::Unsupported) {
             record_error(
                 &dir_str,
                 "destination does not support a required delivery operation",
@@ -2300,76 +2132,14 @@ fn check_and_move(cfg: &Config) {
             continue;
         }
 
-        if any_collision {
-            record_error(
-                &dir_str,
-                "destination already exists as a different file — not overwriting",
-                "another disc of the same title is normally filed alongside as `_2`, `_3`, ... — reaching this means that could not be done: every variant name is taken, or the destination changed mid-move. Verify/rename the existing library file, or correct the title, then re-run; the new rip is preserved in staging.",
-            );
+        // Leave the dir alone; it is retried on its backoff, then held for Retry.
+        if let Some((reason, hint)) = delivery_failure(&outcomes, held) {
+            record_error(&dir_str, &reason, &hint);
             schedule_failed_delivery(&dir_str, &outcomes);
             continue;
         }
 
-        // Surface size-mismatch distinctly so the operator knows the dest is
-        // the broken side (src is intact). Checked before `any_failed` so a
-        // mixed batch surfaces the more diagnostic reason.
-        if any_size_mismatch {
-            record_error(
-                &dir_str,
-                "post-cp validation failed: destination size does not match source",
-                &crate::strings::get_or(
-                    "server.mover.size_mismatch_hint",
-                    "Check the destination filesystem for ENOSPC / short writes. The mover removes only its temp file and tries again after 30 s, then 2 min; after that it waits for Retry (if a dst file remains, remove it).",
-                ),
-            );
-            schedule_failed_delivery(&dir_str, &outcomes);
-            continue;
-        }
-
-        if any_post_copy_invalid {
-            record_error(
-                &dir_str,
-                "post-cp validation failed: destination is structurally invalid or unreadable",
-                &crate::strings::get_or(
-                    "server.mover.post_copy_invalid_hint",
-                    "The copy is the correct size but failed a format/readability check (truncated header/tail, bad TS sync, or unreadable dst); see device_system.log for the specific check. The mover removes only its temp file and tries again after 30 s, then 2 min; after that it waits for Retry (if a dst file remains, remove it).",
-                ),
-            );
-            schedule_failed_delivery(&dir_str, &outcomes);
-            continue;
-        }
-
-        if let Some(reason) = held {
-            record_error(
-                &dir_str,
-                &format!("delivery held: {reason}"),
-                "The library file does not match what this delivery prepared, and it is never removed automatically. Inspect it, remove it if it is broken or not this rip, then choose Retry. Staged sources are retained.",
-            );
-            schedule_failed_delivery(&dir_str, &outcomes);
-            continue;
-        }
-
-        if any_failed {
-            // Leave the dir alone; it is retried on its backoff, then held for Retry.
-            // Surface a summary error so the UI shows what's failing.
-            let reason = match take_failure() {
-                Some(cause) => format!("copy to destination failed: {cause}"),
-                None => "copy to destination failed".to_string(),
-            };
-            record_error(
-                &dir_str,
-                &reason,
-                &crate::strings::get_or(
-                    "server.mover.copy_failed_hint",
-                    "See device_system.log for the underlying error. The delivery is tried again after 30 s, then 2 min; after that it waits for Retry.",
-                ),
-            );
-            schedule_failed_delivery(&dir_str, &outcomes);
-            continue;
-        }
-
-        let delivered = match manifest::Manifest::load(&dir).and_then(|m| {
-            let m = m.ok_or_else(|| std::io::Error::other("delivery manifest disappeared"))?;
+        let delivered = match manifest::Manifest::saved(&dir).and_then(|m| {
             m.verify_delivered()?;
             Ok(m)
         }) {
@@ -2460,20 +2230,67 @@ fn check_and_move(cfg: &Config) {
     prune_stranded_warned(&seen_dirs);
 }
 
+// Why a delivery with no stall, stop or unsupported step did not finish, and its hint; `None`
+// when every file is in place. A mixed batch names its most diagnostic failure: a size
+// mismatch says the destination is the broken side, a plain copy failure says least.
+fn delivery_failure(outcomes: &[MoveOutcome], held: Option<String>) -> Option<(String, String)> {
+    use crate::strings::get_or;
+    if outcomes.contains(&MoveOutcome::Collision) {
+        return Some((
+            "destination already exists as a different file — not overwriting".into(),
+            "another disc of the same title is normally filed alongside as `_2`, `_3`, ... — reaching this means that could not be done: every variant name is taken, or the destination changed mid-move. Verify/rename the existing library file, or correct the title, then re-run; the new rip is preserved in staging.".into(),
+        ));
+    }
+    if outcomes.contains(&MoveOutcome::SizeMismatch) {
+        return Some((
+            "post-cp validation failed: destination size does not match source".into(),
+            get_or(
+                "server.mover.size_mismatch_hint",
+                "Check the destination filesystem for ENOSPC / short writes. The mover removes only its temp file and tries again after 30 s, then 2 min; after that it waits for Retry (if a dst file remains, remove it).",
+            ),
+        ));
+    }
+    if outcomes.contains(&MoveOutcome::PostCopyInvalid) {
+        return Some((
+            "post-cp validation failed: destination is structurally invalid or unreadable".into(),
+            get_or(
+                "server.mover.post_copy_invalid_hint",
+                "The copy is the correct size but failed a format/readability check (truncated header/tail, bad TS sync, or unreadable dst); see device_system.log for the specific check. The mover removes only its temp file and tries again after 30 s, then 2 min; after that it waits for Retry (if a dst file remains, remove it).",
+            ),
+        ));
+    }
+    if let Some(reason) = held {
+        return Some((
+            format!("delivery held: {reason}"),
+            "The library file does not match what this delivery prepared, and it is never removed automatically. Inspect it, remove it if it is broken or not this rip, then choose Retry. Staged sources are retained.".into(),
+        ));
+    }
+    if outcomes.contains(&MoveOutcome::Failed) {
+        return Some((
+            match take_failure() {
+                Some(cause) => format!("copy to destination failed: {cause}"),
+                None => "copy to destination failed".to_string(),
+            },
+            get_or(
+                "server.mover.copy_failed_hint",
+                "See device_system.log for the underlying error. The delivery is tried again after 30 s, then 2 min; after that it waits for Retry.",
+            ),
+        ));
+    }
+    None
+}
+
 // A delivered dir whose staging teardown cannot run: shown, retried after 30 s and 2 min, then
 // held for Retry, on a count of its own (no copy is involved). In memory: a restart re-checks.
 fn teardown_blocked(dir: &str, reason: &str, hint: &str) {
     record_error(dir, reason, hint);
-    if let Some(row) = MOVE_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_mut(dir)
-    {
+    with_row(dir, |row| {
         row.teardown_attempts = row.teardown_attempts.saturating_add(1);
-        row.retry_after = retry_delay(row.teardown_attempts)
-            .and_then(|d| std::time::Instant::now().checked_add(d));
-        row.retry_held = row.retry_after.is_none();
-    }
+        row.retry_at(
+            retry_delay(row.teardown_attempts)
+                .and_then(|d| std::time::Instant::now().checked_add(d)),
+        );
+    });
 }
 
 // Listing errors the tests inject into a staging dir's listing; none otherwise.
@@ -2986,7 +2803,7 @@ fn root_reason(root: &str, p: &crate::server::health::Problem) -> String {
     }
 }
 
-// The distinct absolute destination roots `planned` writes into.
+// The distinct destination roots `planned` writes into, as configured.
 fn planned_roots(
     cfg: &Config,
     tmdb: &Option<tmdb::TmdbResult>,
@@ -2999,7 +2816,7 @@ fn planned_roots(
             tmdb,
             &src.file_name().unwrap_or_default().to_string_lossy(),
         );
-        if !r.is_empty() && Path::new(&r).is_absolute() && !roots.contains(&r) {
+        if !roots.contains(&r) {
             roots.push(r);
         }
     }
@@ -3028,17 +2845,16 @@ fn missing_folder(
     })
 }
 
-// The first destination root of `planned` that is stale, unmounted, failing or not answering.
-// A root that is missing, read-only or refused is left to `validate_destination_root`'s messages.
+// The first of `roots` that is stale, unmounted, failing or not answering. A root that is not
+// absolute, missing, read-only or refused is left to `validate_destination_root`'s messages.
 fn unreachable_root(
-    cfg: &Config,
-    tmdb: &Option<tmdb::TmdbResult>,
-    planned: &[(std::path::PathBuf, String)],
+    roots: &[String],
     checks: &mut RootChecks,
 ) -> Option<crate::server::health::Problem> {
     use crate::server::health::Fault;
-    planned_roots(cfg, tmdb, planned).iter().find_map(|r| {
-        checks.check(Path::new(r)).err().filter(|p| {
+    let mut absolute = roots.iter().map(Path::new).filter(|r| r.is_absolute());
+    absolute.find_map(|r| {
+        checks.check(r).err().filter(|p| {
             matches!(
                 p.fault,
                 Fault::Stale | Fault::Io | Fault::Unresponsive | Fault::Unmounted
@@ -3096,30 +2912,22 @@ fn configured_destination_roots(cfg: &Config) -> Vec<String> {
     // Validate the RESOLVED roots — the same joined paths the move actually
     // uses, not the raw relative `movie_dir`/`tv_dir`. Otherwise this would
     // flag a valid relative "movies" as "not absolute", or miss a bad join.
-    let movie_root = if cfg.movie_dir.is_empty() {
-        None
-    } else {
-        Some(resolve_media_root(&cfg.output_dir, &cfg.movie_dir))
-    };
-    let tv_root = if cfg.tv_dir.is_empty() {
-        None
-    } else {
-        Some(resolve_media_root(&cfg.output_dir, &cfg.tv_dir))
-    };
+    let set = [&cfg.movie_dir, &cfg.tv_dir]
+        .into_iter()
+        .filter(|dir| !dir.is_empty());
     // Deduplicate identical resolved roots (movie_dir resolving to the same
     // path as output_dir is common) so the operator doesn't see the same
     // warning twice.
-    let mut seen: Vec<String> = Vec::new();
-    for root in [movie_root, tv_root, Some(cfg.output_dir.replace('\\', "/"))]
-        .into_iter()
-        .flatten()
+    let mut roots: Vec<String> = Vec::new();
+    for root in set
+        .map(|dir| resolve_media_root(&cfg.output_dir, dir))
+        .chain([resolve_media_root(&cfg.output_dir, "")])
     {
-        if root.is_empty() || seen.contains(&root) {
-            continue;
+        if !root.is_empty() && !roots.contains(&root) {
+            roots.push(root);
         }
-        seen.push(root);
     }
-    seen
+    roots
 }
 
 // Render a destination path as an ABSOLUTE path for logging, so the mover
@@ -3169,17 +2977,19 @@ fn move_file(
         record_dest_error(dest, job, "publication checkpoint failed", &e);
         return MoveOutcome::Failed;
     }
-    match publish_rename(src, dest, job) {
-        Ok(()) => {
-            if let Some(parent) = dest.parent()
-                && let Err(e) = libfreemkv::io::fsync::dir_checked(parent)
-            {
-                record_dest_error(dest, job, "publication directory sync failed", &e);
-                return MoveOutcome::Failed;
-            }
-            clear_stale_dest_error(dest);
-            return MoveOutcome::Moved;
+    // `dest` is in place: moved once its folder is on disk.
+    let published = || {
+        if let Some(parent) = dest.parent()
+            && let Err(e) = libfreemkv::io::fsync::dir_checked(parent)
+        {
+            record_dest_error(dest, job, "publication directory sync failed", &e);
+            return MoveOutcome::Failed;
         }
+        clear_stale_dest_error(dest);
+        MoveOutcome::Moved
+    };
+    match publish_rename(src, dest, job) {
+        Ok(()) => return published(),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return MoveOutcome::Collision,
         Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
         Err(e) => {
@@ -3252,15 +3062,8 @@ fn move_file(
     match result {
         Ok(_bytes) => {
             on_progress(100, total_gb, total_gb, 0.0);
-            if let Some(parent) = dest.parent()
-                && let Err(e) = libfreemkv::io::fsync::dir_checked(parent)
-            {
-                record_dest_error(dest, job, "publication directory sync failed", &e);
-                return MoveOutcome::Failed;
-            }
-            clear_stale_dest_error(dest);
             // Retire sources only after exact identities and durable links.
-            MoveOutcome::Moved
+            published()
         }
         Err(e) => {
             if !copy_monitor::was_stalled(&e) && !shutdown_interrupted(&e) {
@@ -3314,6 +3117,7 @@ fn copy_poll_interval() -> std::time::Duration {
 // scoped to jobs under one path so concurrent tests are not affected.
 #[cfg(test)]
 pub(crate) mod test_hooks {
+    use super::lock;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -3326,26 +3130,16 @@ pub(crate) mod test_hooks {
     pub struct Reset(u64);
     impl Drop for Reset {
         fn drop(&mut self) {
-            HOOKS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(id, ..)| *id != self.0);
+            lock(&HOOKS).retain(|(id, ..)| *id != self.0);
         }
     }
     pub fn set(scope: &Path, window: Duration, hook: Hook) -> Reset {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        HOOKS.lock().unwrap_or_else(|e| e.into_inner()).push((
-            id,
-            scope.to_path_buf(),
-            window,
-            hook,
-        ));
+        lock(&HOOKS).push((id, scope.to_path_buf(), window, hook));
         Reset(id)
     }
     fn scoped(job: &Path) -> Option<(Duration, Hook)> {
-        HOOKS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        lock(&HOOKS)
             .iter()
             .find(|(_, scope, ..)| job.starts_with(scope))
             .map(|(_, _, window, hook)| (*window, hook.clone()))
@@ -3372,20 +3166,13 @@ pub(crate) mod test_hooks {
     }
     impl Drop for Preflights {
         fn drop(&mut self) {
-            PREFLIGHTS
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(id, ..)| *id != self.0);
+            lock(&PREFLIGHTS).retain(|(id, ..)| *id != self.0);
         }
     }
     pub fn count_preflights(scope: &Path) -> Preflights {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let n = Arc::new(AtomicU64::new(0));
-        PREFLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).push((
-            id,
-            scope.to_path_buf(),
-            n.clone(),
-        ));
+        lock(&PREFLIGHTS).push((id, scope.to_path_buf(), n.clone()));
         Preflights(id, n)
     }
     type Watch = (u64, PathBuf, Hook);
@@ -3394,24 +3181,16 @@ pub(crate) mod test_hooks {
     pub struct Watching(u64);
     impl Drop for Watching {
         fn drop(&mut self) {
-            AFTER_PREFLIGHT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain(|(id, ..)| *id != self.0);
+            lock(&AFTER_PREFLIGHT).retain(|(id, ..)| *id != self.0);
         }
     }
     pub fn on_preflight(scope: &Path, hook: Hook) -> Watching {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        AFTER_PREFLIGHT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((id, scope.to_path_buf(), hook));
+        lock(&AFTER_PREFLIGHT).push((id, scope.to_path_buf(), hook));
         Watching(id)
     }
     pub fn after_preflight(root: &Path) {
-        let hooks: Vec<Hook> = AFTER_PREFLIGHT
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let hooks: Vec<Hook> = lock(&AFTER_PREFLIGHT)
             .iter()
             .filter(|(_, scope, _)| root.starts_with(scope))
             .map(|(_, _, hook)| hook.clone())
@@ -3424,29 +3203,18 @@ pub(crate) mod test_hooks {
     /// a bar shown blocked).
     pub static STALL_COMMITS: Mutex<Vec<(String, bool, bool)>> = Mutex::new(Vec::new());
     pub fn committing_stall(path: &str) {
-        let active = super::MOVE_ERRORS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let active = lock(&super::MOVE_ERRORS)
             .get(path)
             .is_some_and(|e| e.worker_active && e.copy_stalled);
-        let blocked = super::MOVE_STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let blocked = lock(&super::MOVE_STATE)
             .iter()
             .any(|s| matches!(s.phase, super::MovePhase::Blocked));
-        STALL_COMMITS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push((path.to_string(), active, blocked));
+        lock(&STALL_COMMITS).push((path.to_string(), active, blocked));
     }
     /// Staging dirs whose listing reports one entry error.
     pub static LISTING_FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     pub fn listing_faults(dir: &Path) -> Vec<std::io::Result<PathBuf>> {
-        let faulty = LISTING_FAULTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p == dir);
+        let faulty = lock(&LISTING_FAULTS).iter().any(|p| p == dir);
         if faulty {
             vec![Err(std::io::Error::other("injected listing fault"))]
         } else {
@@ -3456,18 +3224,14 @@ pub(crate) mod test_hooks {
     /// Staging dirs whose delivery plan save fails after the journal was written.
     pub static PLAN_SAVE_FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     pub fn plan_saved(dir: &Path) -> std::io::Result<()> {
-        let faulty = PLAN_SAVE_FAULTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|p| p == dir);
+        let faulty = lock(&PLAN_SAVE_FAULTS).iter().any(|p| p == dir);
         match faulty {
             true => Err(std::io::Error::other("injected directory sync fault")),
             false => Ok(()),
         }
     }
     pub fn preflighted(root: &Path) {
-        for (_, scope, n) in PREFLIGHTS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for (_, scope, n) in lock(&PREFLIGHTS).iter() {
             if root.starts_with(scope) {
                 n.fetch_add(1, Ordering::SeqCst);
             }
