@@ -10,8 +10,14 @@ impl freemkv_engine::Sink for Diagnostics {
 pub fn lookup(label: &str, api_key: &str) -> Result<Option<TmdbResult>, LookupFailed> {
     Client::new(api_key, &Diagnostics).lookup(label)
 }
-pub fn search(query: &str, api_key: &str, limit: usize) -> Vec<TmdbResult> {
-    Client::new(api_key, &Diagnostics).search(query, limit)
+/// The matches for `query`, or why TMDB gave none.
+pub fn search(query: &str, api_key: &str, limit: usize) -> Result<Vec<TmdbResult>, Problem> {
+    let client = Client::new(api_key, &Diagnostics);
+    let found = client.search(query, limit);
+    match client.problem() {
+        Some(problem) if found.is_empty() => Err(problem),
+        _ => Ok(found),
+    }
 }
 pub fn season_episodes(tv_id: u64, season: u16, api_key: &str) -> Vec<Episode> {
     Client::new(api_key, &Diagnostics).season_episodes(tv_id, season)

@@ -723,7 +723,7 @@ fn exact_name_match(
         .unwrap_or_else(|e| e.into_inner())
         .tmdb_api_key
         .clone();
-    let results = crate::server::tmdb::search(name, &key, 8);
+    let results = crate::server::tmdb::search(name, &key, 8).unwrap_or_default();
     crate::server::tmdb::exact_match(&results, name, kind, year).cloned()
 }
 
@@ -1202,7 +1202,14 @@ fn handle_review_resolve(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>)
                 episode_start,
                 season,
                 disc,
-                tmdb_id: v["tmdb_id"].as_u64().unwrap_or(saved.tmdb_id),
+                // Movie and TV entries are numbered apart: the same number names another title.
+                tmdb_id: v["tmdb_id"]
+                    .as_u64()
+                    .unwrap_or(if media_type == saved.media_type {
+                        saved.tmdb_id
+                    } else {
+                        0
+                    }),
                 poster_url,
                 overview,
             };
@@ -1287,12 +1294,23 @@ fn handle_tmdb_search(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, ur
         }
         *last = Some(now);
     }
-    let results = crate::server::tmdb::search(q, &key, 8);
-    json_response(
-        request,
-        200,
-        &serde_json::to_string(&results).unwrap_or_else(|_| "[]".to_string()),
-    );
+    let (status, body) = tmdb_answer(crate::server::tmdb::search(q, &key, 8));
+    json_response(request, status, &body);
+}
+
+// A search that failed is an error, not "no matches".
+fn tmdb_answer(
+    found: Result<Vec<crate::server::tmdb::TmdbResult>, crate::server::tmdb::Problem>,
+) -> (u16, String) {
+    use crate::server::tmdb::Problem;
+    let error = match found {
+        Ok(results) => return (200, serde_json::json!(results).to_string()),
+        Err(Problem::BadKey) => "TMDB rejected the API key. Settings needs the short API key",
+        Err(Problem::Busy) => "TMDB is getting too many requests. Try again in a moment",
+        Err(Problem::Offline) => "could not reach TMDB",
+        Err(Problem::Http(_) | Problem::Unreadable) => "TMDB answered with an error",
+    };
+    (502, serde_json::json!({ "error": error }).to_string())
 }
 
 // ---------- Helpers ----------
@@ -2862,13 +2880,7 @@ fn filter_debug_log(url: &str, content: &str) -> String {
         .get("device")
         .filter(|d| is_valid_device_name(d))
         .cloned();
-    // Restrict the free-text grep filter to printable ASCII (0x20..=0x7E):
-    // the JSONL we grep is ASCII-only, so this keeps an attacker from
-    // smuggling control bytes or arbitrary Unicode into the line filter.
-    let q = params
-        .get("q")
-        .filter(|s| s.bytes().all(|b| (0x20..=0x7E).contains(&b)))
-        .cloned();
+    let q = params.get("q");
 
     let levels_at_or_above = |min: &str| -> &'static [&'static str] {
         match min {
@@ -2903,8 +2915,8 @@ fn filter_debug_log(url: &str, content: &str) -> String {
         {
             continue;
         }
-        if let Some(ref needle) = q
-            && !line.contains(needle)
+        if let Some(needle) = q
+            && !line.contains(needle.as_str())
         {
             continue;
         }

@@ -5466,6 +5466,8 @@ pub(crate) mod http {
         std::fs::create_dir_all(&dir).unwrap();
         let mut saved = ripper::staging::DiscState::new(ripper::staging::StagingState::Review);
         saved.title = "Show".into();
+        saved.media_type = MediaKind::Tv;
+        saved.tmdb_id = 7;
         saved.disc_identity = "stable-disc".into();
         saved.iso_path = dir.join("disc.iso").to_string_lossy().into_owned();
         std::fs::write(&saved.iso_path, b"capture").unwrap();
@@ -5491,6 +5493,7 @@ pub(crate) mod http {
             (Some(2), Some(3), Some(5)),
             "omitted numbers are kept"
         );
+        assert_eq!(operator.tmdb_id, 7);
         let (status, reply) =
             resolve(r#"{"dir":"held-keep","action":"proceed","media_type":"movie"}"#);
         assert_eq!(status, 200, "{reply}");
@@ -5499,6 +5502,10 @@ pub(crate) mod http {
         assert_eq!(operator.media_type, MediaKind::Movie);
         let numbers = (operator.season, operator.disc, operator.episode_start);
         assert_eq!(numbers, (None, None, None));
+        assert_eq!(
+            operator.tmdb_id, 0,
+            "a TV entry's number names another movie"
+        );
     }
 
     // A held capture's title list needs a plain staging dir that holds a rip with its image.
