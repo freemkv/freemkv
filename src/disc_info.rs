@@ -684,7 +684,9 @@ fn emit_aacs_block(
 ) {
     out.blank(Normal);
     // The crypto block leads with the MKB generation.
-    out.raw(Normal, &format!("MKB v{}", aacs.mkb_version.unwrap_or(0)));
+    if let Some(version) = aacs.mkb_version {
+        out.raw(Normal, &format!("MKB v{version}"));
+    }
     out.raw(Normal, &format!("Disc hash: {}", aacs.disc_hash));
     // Volume ID (from the SCSI AACS handshake). Absent on an ISO scan
     // (no handshake) — the 16 bytes stay zero there, so only show it

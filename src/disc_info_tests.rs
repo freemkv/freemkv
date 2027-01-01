@@ -799,4 +799,12 @@ fn the_aacs_block_never_renders_key_material() {
     assert!(text.contains("Disc hash: 0xfeedface"), "{text}");
     assert!(text.contains("MKB v77"), "{text}");
     assert!(text.contains("VID: 0x9c9c"), "{text}");
+    // A disc whose MKB could not be read has no version to show.
+    let unread = libfreemkv::test_util::aacs_state()
+        .mkb_version(None)
+        .build();
+    let ((), text) = crate::output::capture(|| {
+        emit_aacs_block(&Output::new(true, false), &unread, None);
+    });
+    assert!(!text.contains("MKB"), "{text}");
 }

@@ -20,6 +20,9 @@
 - **The summary of a rip says when titles lost data,** and names a disc that changed during the rip; only the log did. (app only: the CLI and the server have their own summaries)
 - **A drive that stops answering during a multi-pass rip** ends it with an error that says to power-cycle the drive and run again. The image and its mapfile are kept. It was reported as a finished rip, or its titles were made from the half-read image. (app only: the CLI and the server have their own verdicts)
 - **A disc image or folder with parts that could not be decrypted** is called incomplete in the summary, and a rip stopped for too much unreadable data says how much was lost. (app only: the CLI and the server have their own summaries)
+- **Stop ends the scan of a disc image,** when it is opened as well as at the start of a rip. (app only: it is the app's Stop button)
+- **Decrypt threads set back to automatic** applies to the next rip. The earlier number stayed in use until the app was started again. (app only: the CLI has no such setting, the server applies its own)
+- The disc information no longer shows "MKB v0" when the version of the MKB could not be read. (CLI, app only: the server does not show it)
 
 ## [1.8.15] — 2026-12-30
 

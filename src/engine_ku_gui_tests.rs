@@ -82,6 +82,25 @@ fn gui_open_token_cancels_inflight_key_lookup() {
     );
 }
 
+// The rip's own scan of an image ends with the Stop button, and a rip with the automatic thread
+// count (0) undoes an earlier rip's.
+#[test]
+fn a_rips_scan_stops_and_the_automatic_thread_count_comes_back() {
+    let dir = TempDir::new("scan-stop");
+    let iso = bd_image(&[Some(K1)], 1).write(dir.path(), "disc.iso");
+    let r = req(&iso, &dir.path().join("out"), vec![0]);
+    let stopped = Arc::new(RunState::default());
+    stopped.cancel.store(true, Ordering::SeqCst);
+    let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso), &stopped);
+    let code = format!("E{}", libfreemkv::Error::Halted.code());
+    assert!(scan.is_err_and(|e| e.contains(&code)));
+
+    // More threads than the automatic count ever is.
+    libfreemkv::set_decrypt_threads(64);
+    let _ = run(&req(&dir.path().join("absent.iso"), dir.path(), vec![0]));
+    assert_ne!(libfreemkv::decrypt_threads(), 64);
+}
+
 // Stop design v5 §2.5: "The lock is taken only by the freemkv CLI/GUI and the engine
 // `_with` entries"; "Deleted on success … Kept after Stop". While another process holds
 // `<final>.lock` the GUI writes nothing and Stop ends the wait. Per spec.
@@ -1110,9 +1129,9 @@ fn start_uses_the_scan_of_open_only_while_the_image_is_unchanged() {
         let titles = |scan: &fe::ImageScan| scan.disc().titles.as_ptr();
         let kept = r.scan.as_ref().expect("Open keeps its scan");
         let shown = kept.0.lock().unwrap().as_ref().map(titles);
-        let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso)).unwrap();
-        assert!(Some(titles(&scan)) == shown, "the scan shown");
         let st = Arc::new(RunState::default());
+        let scan = rip_scan(&r, &fe::ImageSource::from_path(&iso), &st).unwrap();
+        assert!(Some(titles(&scan)) == shown, "the scan shown");
         let scope = libfreemkv::keys::KeyScope::Titles(vec![1]);
         let opened = open_rip_image(&r, scan, scope, &UiSink(st.clone()), &st).unwrap();
         assert!(opened.prescanned, "scanned again");

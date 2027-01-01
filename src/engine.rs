@@ -809,7 +809,7 @@ pub fn scan_with_keys_under(
     // A FOLDER is an image-level source too: "Open Folder" / drag-and-drop.
     let src = fe::ImageSource::from_path(path);
     let (asked, source) = lookup_begins(keys, path, &tok.halt);
-    let scan = fe::ImageScan::scan(&src, None).map_err(|e| coded_error(&e))?;
+    let scan = fe::ImageScan::scan(&src, Some(&tok.halt)).map_err(|e| coded_error(&e))?;
     let main = open_scope(scan.disc(), ticks);
     let o = crate::rip_keys::ImageOpen {
         scope: libfreemkv::keys::KeyScope::Titles(main.clone()),
@@ -940,7 +940,7 @@ fn disc_details(disc: &libfreemkv::Disc, key_summary: &str) -> Vec<String> {
             "Bus Encryption Required: {}",
             bus_encryption_word(aacs)
         ));
-        d.push(format!("MKB v{}", aacs.mkb_version.unwrap_or(0)));
+        d.extend(aacs.mkb_version.map(|v| format!("MKB v{v}")));
         d.push(format!("Disc hash: {}", aacs.disc_hash));
         if aacs.volume_id.iter().any(|&b| b != 0) {
             let vid: String = aacs.volume_id.iter().map(|b| format!("{b:02x}")).collect();
@@ -3623,16 +3623,13 @@ fn damage_note(result: &fe::MultipassResult) -> String {
 }
 
 fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<String, String> {
+    // 0 sizes the AACS decrypt pool automatically, also after a run that had a count.
+    libfreemkv::set_decrypt_threads(req.decrypt_threads);
     if is_disc_source(&req.source) {
         return run_disc(req, sink, state);
     }
     if is_stream_source(&req.source) {
         return run_stream(req, sink, state);
-    }
-    // Pin the AACS decrypt pool if the user set a thread count; 0 leaves the
-    // library to size it automatically.
-    if req.decrypt_threads > 0 {
-        libfreemkv::set_decrypt_threads(req.decrypt_threads);
     }
     // Folder OR image — `Ui::open` already scans a folder through `scan_dir`,
     // so without this the GUI listed a folder's titles and then failed the
@@ -3640,7 +3637,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     let src_path = std::path::Path::new(&req.source);
     whole_image_gate(&req.format, src_path)?;
     let src = fe::ImageSource::from_path(src_path);
-    let scan = rip_scan(req, &src)?;
+    let scan = rip_scan(req, &src, state)?;
     let disc = scan.disc();
     let kind = out_kind(&req.format);
     let whole = whole_disc(kind);
@@ -3805,11 +3802,16 @@ fn release_iso_lock(
 
 /// The scan this rip of `src` picks its titles from: the one Open showed while the file is the
 /// same, else a new one.
-fn rip_scan(req: &RipRequest, src: &fe::ImageSource) -> Result<fe::ImageScan, String> {
+fn rip_scan(
+    req: &RipRequest,
+    src: &fe::ImageSource,
+    state: &Arc<RunState>,
+) -> Result<fe::ImageScan, String> {
+    let watch = CancelWatch::new(state);
     let kept = req.scan.as_ref().and_then(KeptScan::take);
     match kept.filter(|s| s.source() == src) {
-        Some(scan) => scan.refreshed(None),
-        None => fe::ImageScan::scan(src, None),
+        Some(scan) => scan.refreshed(Some(&watch.halt)),
+        None => fe::ImageScan::scan(src, Some(&watch.halt)),
     }
     .map_err(|e| coded_error(&e))
 }
@@ -4673,9 +4675,6 @@ fn run_disc_scanning(
         bool,
     ) -> Result<libfreemkv::DiscSession, libfreemkv::Error>,
 ) -> Result<String, String> {
-    if req.decrypt_threads > 0 {
-        libfreemkv::set_decrypt_threads(req.decrypt_threads);
-    }
     let kind = out_kind(&req.format);
 
     // Scan once (shared drive core, no key call): titles, label, per-disc name. Open's scan
