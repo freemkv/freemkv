@@ -447,14 +447,9 @@ fn writable(p: &Path) -> std::io::Result<()> {
             Err(std::io::Error::last_os_error())
         }
     }
+    // A Windows folder's read-only attribute only marks a customized one; it forbids no write.
     #[cfg(not(unix))]
-    {
-        if std::fs::metadata(p)?.permissions().readonly() {
-            Err(std::io::ErrorKind::PermissionDenied.into())
-        } else {
-            Ok(())
-        }
-    }
+    std::fs::metadata(p).map(|_| ())
 }
 
 // Whether `path` lies under the share at `mountpoint` while `table` (the mount table, `None`
