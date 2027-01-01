@@ -340,7 +340,7 @@ impl Snapshot {
     fn differs(&mut self, old: &Snapshot) -> bool {
         let time = (self.scanned_at, self.scan_ms);
         (self.scanned_at, self.scan_ms) = (old.scanned_at, old.scan_ms);
-        let differs = self != old || old.scanned_at.is_none();
+        let differs = *self != *old || old.scanned_at.is_none();
         (self.scanned_at, self.scan_ms) = time;
         differs
     }

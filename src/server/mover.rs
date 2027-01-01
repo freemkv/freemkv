@@ -1822,9 +1822,9 @@ fn check_and_move(cfg: &Config) {
         // Two discs of one boxset share a TMDB title/filename; `disc_variant`
         // gives disc 2 `Title (Year)_2.mkv` instead of a collision. ONE variant
         // covers the whole file set (MKV+ISO matched); a STAT failure aborts as `uncertain`.
-        // Only the ISO of a TV disc, named for its show alone, is numbered apart from the
-        // episodes, which have names of their own.
         if delivery.is_none() {
+            // Only the ISO of a TV disc, named for its show alone, is numbered apart from the
+            // episodes, which have names of their own.
             let by_episode = state_outputs.iter().any(|o| o.episode.is_some());
             let apart = |src: &Path| by_episode && is_iso_file(&src.to_string_lossy());
             let mut uncertain = None;
@@ -2685,7 +2685,7 @@ pub(crate) fn build_destination(
     let meta = tmdb.as_ref().map(|result| {
         let mut meta = MediaMetadata::from(result);
         // Names are ASCII: titles in another script would all be one `untitled`.
-        if !named(&meta.title) && meta.tmdb_id > 0 {
+        if !meta.title.trim().is_empty() && !named(&meta.title) && meta.tmdb_id > 0 {
             meta.title = format!("untitled tmdb-{}", meta.tmdb_id);
         }
         MediaMetadata { season, ..meta }

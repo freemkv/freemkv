@@ -1056,7 +1056,7 @@ fn a_title_in_another_script_is_told_apart_by_its_tmdb_id() {
 
 #[test]
 fn a_reserved_name_is_taken_whatever_its_letter_case() {
-    let reserved = ["/nope/Alien (1979).mkv".into()];
+    let reserved = [std::path::PathBuf::from("/nope/Alien (1979).mkv")];
     assert!(is_reserved("/nope/alien (1979).mkv", &reserved));
     assert!(!is_reserved("/nope/Aliens (1986).mkv", &reserved));
 }
