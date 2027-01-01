@@ -69,7 +69,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
     assert!(blocking.contains("whole_image_gate(&req.format, src_path)?;"));
     let titles = slice(
         "\nfn run_blocking(",
-        "        .push(format!(\"selection resolved to titles",
+        "        state.say(format!(\"selection resolved to titles",
     );
     assert!(
         titles.contains("fe::ensure_titles_staged(src_path, disc, &indices)"),

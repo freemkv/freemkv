@@ -3660,6 +3660,11 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     let src_path = std::path::Path::new(&req.source);
     whole_image_gate(&req.format, src_path)?;
     let src = fe::ImageSource::from_path(src_path);
+    // A Retry stays the Retry until the key sources answered it (no drive, the wrong disc
+    // or a Stop leaves it armed): KU §4.2 "Retry does the same `open_scan` and re-open".
+    state
+        .needs_disc
+        .store(req.vid_from.is_some(), Ordering::SeqCst);
     let scan = rip_scan(req, &src, state)?;
     let disc = scan.disc();
     let kind = out_kind(&req.format);
@@ -3849,11 +3854,6 @@ fn open_rip_image(
     sink: &UiSink,
     state: &Arc<RunState>,
 ) -> Result<fe::OpenedImage, String> {
-    // A Retry stays the Retry until the key sources answered it (no drive, the wrong disc
-    // or a Stop leaves it armed): KU §4.2 "Retry does the same `open_scan` and re-open".
-    if req.vid_from.is_some() {
-        state.needs_disc.store(true, Ordering::SeqCst);
-    }
     // The Retry opens a drive; a disc an earlier Open still holds would refuse that open.
     if req.vid_from.is_some() {
         HOLD.release();

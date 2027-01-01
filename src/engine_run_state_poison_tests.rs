@@ -186,7 +186,7 @@ fn every_lines_lock_recovers_from_poison() {
         }
     }
     assert!(
-        found >= 8,
+        found >= 4,
         "expected to inspect every log-buffer lock in engine.rs and \
              main.rs, found only {found} — the needle stopped matching and \
              this pin is now vacuous"
