@@ -4303,7 +4303,10 @@ impl Prefs {
             let me = self.clone();
             let sh = shell.clone();
             f.on().en_kill_focus(move || {
-                me.commit(&sh, lay::FormCommit::FocusLost);
+                // Focus on its way to Cancel is not an edit: Cancel discards the form.
+                if w::HWND::GetFocus().as_ref() != Some(me.btn_cancel.hwnd()) {
+                    me.commit(&sh, lay::FormCommit::FocusLost);
+                }
                 Ok(())
             });
         }

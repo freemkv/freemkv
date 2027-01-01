@@ -576,6 +576,21 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
     texts(&mut |h| stale += usize::from(h.GetWindowText().is_ok_and(|t| t == "stale")));
     check("no-settings-text-outlives-a-language-change", stale == 0);
 
+    // Cancel discards the field it takes the focus from.
+    sh.prefs.show(&form);
+    let mut fields = sh.prefs.fields.iter();
+    let (_, drive) = fields.find(|(k, _)| *k == "preferred_drive").unwrap();
+    let _ = drive.focus();
+    let had_focus = w::HWND::GetFocus().as_ref() == Some(drive.hwnd());
+    let _ = drive.set_text("discarded");
+    let _ = sh.prefs.btn_cancel.focus();
+    check("the-settings-field-took-the-focus", had_focus);
+    check(
+        "cancel-saves-nothing",
+        *sh.app.borrow().settings_form() == form,
+    );
+    sh.prefs.hide();
+
     out
 }
 

@@ -22,6 +22,7 @@
 - **"Show in Explorer" opens the folder of the rip** instead of its parent folder with it highlighted, also for a destination typed with forward slashes. (app only: the Windows interface)
 - **Language "Auto" follows the Windows display language** at startup. It followed the regional format, so an English Windows with German dates started in German. (app only: the Windows interface)
 - **A language picked in Settings** also changes the row labels and notes of the Settings window; they kept the old language until the next start. (app only: the Windows interface; macOS and Linux already did)
+- **Cancel in Settings discards a text typed just before it.** The edit was saved when the click took the cursor out of its field. (app only: the Windows interface; macOS already did)
 
 ## [1.8.15] — 2026-12-30
 
