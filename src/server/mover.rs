@@ -1034,8 +1034,7 @@ fn check_post_copy_m2ts(dst: &Path) -> Result<(), MoveError> {
     ] {
         f.seek(window)?;
         f.read_exact(&mut buf)?;
-        count += buf
-            .chunks_exact(PKT as usize)
+        count += (buf.as_chunks::<{ PKT as usize }>().0.iter())
             .filter(|packet| packet[SYNC_OFFSET] == 0x47)
             .count();
     }
