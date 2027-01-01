@@ -153,25 +153,6 @@ fn the_row_signature_sees_every_identity_field_and_the_row_count() {
 }
 
 #[test]
-fn the_menu_gate_matches_the_core_dispatch_rule() {
-    for (_, ma) in ACTIONS {
-        let gate = gating_cmd(ma);
-        assert!(
-            action_enabled(gate, false, false),
-            "{ma:?} greyed while idle"
-        );
-    }
-    let open = Some(Cmd::Open);
-    assert!(!action_enabled(open.clone(), true, false));
-    // A drop or Open Disc mid-scan would be silently refused by the core.
-    assert!(!action_enabled(open, false, true));
-    assert!(action_enabled(Some(Cmd::Close), false, true));
-    assert!(!action_enabled(Some(Cmd::Close), true, false));
-    assert!(action_enabled(Some(Cmd::ToggleLog), true, true));
-    assert!(action_enabled(None, true, true));
-}
-
-#[test]
 fn the_log_appends_while_log_first_holds_and_rebuilds_when_it_moves() {
     let m = |first, len| LogMemo { first, len };
     assert_eq!(log_delta(&m(0, 2), &m(0, 2)), LogDelta::Same);

@@ -242,7 +242,8 @@ impl Shell {
             }
         }
         for (action, gate) in self.actions.borrow().iter() {
-            action.set_enabled(glue::action_enabled(gate.clone(), running, opening));
+            let blocked = gate.as_ref().is_some_and(|c| self.app.borrow().blocked(c));
+            action.set_enabled(!blocked);
         }
     }
 
@@ -567,15 +568,11 @@ impl Shell {
         });
 
         // Dropping a file or folder on the window opens it, as on macOS and
-        // Windows. Refused mid-rip or mid-scan by the core's rule for Open.
+        // Windows. Refused mid-rip, mid-scan or mid-eject by the core's rule for Open.
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let me = self.clone();
         drop.connect_drop(move |_, value, _, _| {
-            let (running, opening) = {
-                let a = me.app.borrow();
-                (a.running(), a.opening())
-            };
-            if !glue::action_enabled(Some(Cmd::Open), running, opening) {
+            if me.app.borrow().blocked(&Cmd::Open) {
                 return false;
             }
             let Some(path) = value

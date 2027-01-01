@@ -60,7 +60,7 @@ pub fn action_name_for(a: &MenuAction) -> Option<&'static str> {
     ACTIONS.iter().find(|(_, m)| m == a).map(|(n, _)| *n)
 }
 
-/// The `Cmd` whose running-rip rule gates this action. Open disc is an Open
+/// The `Cmd` whose `App::blocked` greys this action. Open disc is an Open
 /// for this purpose (the macOS and Windows shells map it the same way).
 pub fn gating_cmd(a: &MenuAction) -> Option<Cmd> {
     match a {
@@ -68,14 +68,6 @@ pub fn gating_cmd(a: &MenuAction) -> Option<Cmd> {
         MenuAction::OpenDisc => Some(Cmd::Open),
         _ => None,
     }
-}
-
-/// Whether an action gated by `gate` is live: the same rule `App::dispatch`
-/// applies first, so a greyed row is exactly a refused command. The drop
-/// target and the Open Disc button ask it for `Cmd::Open`.
-pub fn action_enabled(gate: Option<Cmd>, running: bool, opening: bool) -> bool {
-    let Some(cmd) = gate else { return true };
-    !(crate::ui::blocked_while_running(&cmd) && (running || (opening && cmd != Cmd::Close)))
 }
 
 /// Spell a shared `Accel` the way `gtk_accelerator_parse` reads it:

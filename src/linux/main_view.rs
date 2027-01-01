@@ -586,10 +586,7 @@ impl MainView {
         let shell = self.shell.clone();
         open.connect_clicked(move |_| {
             if let Some(shell) = shell.upgrade() {
-                let source = shell.app.borrow().home_drive_source(index);
-                if let Some(source) = source {
-                    shell.open_path(&source);
-                }
+                shell.apply(|a| a.open_home_drive(index));
             }
         });
         row.add_suffix(&open);

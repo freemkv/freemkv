@@ -4954,6 +4954,8 @@ fn source_numbering_scan_error_clears_but_retained_sources_keep_overrides() {
     app.run = None;
     let (_tx, rx) = std::sync::mpsc::channel();
     app.ejecting = Some((app.source.clone(), rx));
+    assert!(app.blocked(&Cmd::Open) && app.blocked(&Cmd::Close));
+    assert!(!app.blocked(&Cmd::ToggleLog));
     app.open("/media/b.mkv");
     app.open_async("/media/b.mkv");
     assert_eq!(app.source, "/media/a.mkv");

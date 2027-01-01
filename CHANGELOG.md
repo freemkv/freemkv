@@ -18,6 +18,7 @@
 - **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
 - **Flatpak: a rip to a folder the Flatpak has no access to is refused.** It was written to memory, reported as finished, and gone when the app closed. The Videos folder is made when there is none. (CLI, app only: the server has no Flatpak)
 - **Flatpak and Snap: the computer stays awake during a rip.** The sandbox kept freemkv from holding off sleep. (app only: the command line in these packages still cannot)
+- **Linux: Open and the other commands that wait for an eject are greyed out while the disc is ejected,** and Open on a drive of the start screen is named in the log at once. (app only: the macOS and Windows interfaces already did)
 
 ## [1.8.15] — 2026-12-30
 
