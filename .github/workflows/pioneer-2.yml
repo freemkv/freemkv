@@ -16,6 +16,9 @@ jobs:
       - run: |
           set -euo pipefail
           OR_DEV=1 bash .github/scripts/clone-siblings.sh siblings "$GITHUB_REF_NAME"
+          # pioneer-optical 2.0.0 pins zopfli 0.8.2 and zip 9 needs 0.8.3: read zips without zopfli.
+          sed -i.bak "/^zip = /s/\\[\"deflate\"\\]/[\"deflate-flate2-zlib-rs\"]/" siblings/freemkv-keysources/Cargo.toml
+          grep "^zip = .*deflate-flate2-zlib-rs" siblings/freemkv-keysources/Cargo.toml
           mkdir -p .cargo
           {
             echo '[patch.crates-io]'
