@@ -548,8 +548,6 @@ struct Memo {
     pick: Option<crate::ui::PickView>,
     /// The disc details row as last filled in.
     details: Option<crate::ui::DetailsView>,
-    /// The free-space line last shown.
-    free_line: Option<String>,
     /// The page the controls were last shown for.
     page: Option<Page>,
 }
@@ -1205,6 +1203,11 @@ impl Shell {
     // `cw`/`ch` and the returned rects are physical pixels, as `WM_SIZE` reports.
     fn relayout(&self, cw: i32, ch: i32) {
         let v = self.app.borrow().view();
+        self.relayout_to(&v, cw, ch);
+    }
+
+    // `relayout` for a view already built: every render has one.
+    fn relayout_to(&self, v: &View, cw: i32, ch: i32) {
         let hidden = v.log_hidden;
         let dpi = window_dpi(self.wnd.hwnd());
         let label_w = |i: usize| {
@@ -1843,14 +1846,14 @@ impl Shell {
         }
         self.prefs.paint_keydb(v.keydb_line(), v.keydb_busy);
         self.about.paint_keydb(&v.keydb_status);
-        let _ = self
-            .lbl_empty_head
-            .hwnd()
-            .SetWindowText(&crate::ui::empty_heading(v.disc_present));
-        let _ = self
-            .lbl_empty_sub
-            .hwnd()
-            .SetWindowText(&crate::ui::empty_description(v.disc_present));
+        retext(
+            &self.lbl_empty_head,
+            &crate::ui::empty_heading(v.disc_present),
+        );
+        retext(
+            &self.lbl_empty_sub,
+            &crate::ui::empty_description(v.disc_present),
+        );
         let home = (
             v.home_drives.clone(),
             v.preferred_drive.clone(),
@@ -2004,31 +2007,28 @@ impl Shell {
             let _ = self.edit_out.set_text(&v.output_dir);
         }
         self.btn_run.hwnd().EnableWindow(v.can_run);
-        // Set only when the line changes; the core measures it off this thread.
-        if self.memo.borrow().free_line.as_deref() != Some(v.free_space_line.as_str()) {
-            let _ = self.lbl_free.hwnd().SetWindowText(&v.free_space_line);
-            self.memo.borrow_mut().free_line = Some(v.free_space_line.clone());
-        }
+        // The core measures it off this thread.
+        retext(&self.lbl_free, &v.free_space_line);
 
         // ── progress ──
         if let Some(info) = &v.info {
             for (i, val) in info.iter().enumerate() {
                 if let Some(l) = self.lbl_vals.get(i) {
-                    let _ = l.hwnd().SetWindowText(val);
+                    retext(l, val);
                 }
             }
         }
         self.bar_cur.set_position(v.bar_current.round() as u32);
         self.bar_all.set_position(v.bar_overall.round() as u32);
-        let _ = self.lbl_cur.hwnd().SetWindowText(&v.caption_current);
-        let _ = self.lbl_all.hwnd().SetWindowText(&v.caption_overall);
-        let _ = self.lbl_saving_cur.hwnd().SetWindowText(&v.saving_current);
-        let _ = self.lbl_saving_all.hwnd().SetWindowText(&v.saving_overall);
+        retext(&self.lbl_cur, &v.caption_current);
+        retext(&self.lbl_all, &v.caption_overall);
+        retext(&self.lbl_saving_cur, &v.saving_current);
+        retext(&self.lbl_saving_all, &v.saving_overall);
 
         // ── result ──
         // NEVER hardcode "Finished" — a cancelled run says otherwise.
-        let _ = self.lbl_result_head.hwnd().SetWindowText(&v.result_heading);
-        let _ = self.lbl_result_line.hwnd().SetWindowText(&v.result_summary);
+        retext(&self.lbl_result_head, &v.result_heading);
+        retext(&self.lbl_result_line, &v.result_summary);
 
         // ── log ──
         // Only new lines are appended, so selection survives an ordinary tick.
@@ -2093,7 +2093,9 @@ impl Shell {
         // a toggle that always says "Show log" is wrong half the time.
         self.sync_log_menu_title(&v.log_menu_label);
         self.sync_menu_enabled();
-        self.relayout_now();
+        if let Ok(rc) = self.wnd.hwnd().GetClientRect() {
+            self.relayout_to(&v, rc.right, rc.bottom);
+        }
     }
 
     // The characters selected in the log pane, `start..end`. Raw EM_GETSEL: `msg::EmGetSel`
@@ -4402,13 +4404,12 @@ impl Shell {
         }
         self.sync_tree_head();
         self.apply_tree_direction();
-        // Force the format dropdown, the tree, the selection bar and the free-space
-        // line to repaint in the new language.
+        // Force the format dropdown, the tree, the selection bar and the details row
+        // to repaint in the new language.
         self.memo.borrow_mut().formats.clear();
         self.memo.borrow_mut().rows = None;
         self.memo.borrow_mut().pick = None;
         self.memo.borrow_mut().details = None;
-        self.memo.borrow_mut().free_line = None;
         // The rebuilt menu bar starts all-enabled.
         self.memo.borrow_mut().menu_blocked = None;
         let form = self.app.borrow().settings_form().clone();
