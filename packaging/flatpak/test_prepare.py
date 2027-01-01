@@ -49,6 +49,8 @@ class PackageTests(unittest.TestCase):
     def test_bare_command_launches_the_gui_build(self):
         manifest = prepare.manifest("a" * 64)
         module = manifest["modules"][0]
+        # The default output folder is shared even where it did not exist yet.
+        self.assertIn("--filesystem=xdg-videos:create", manifest["finish-args"])
         self.assertEqual(manifest["command"], "freemkv")
         self.assertIn("--features gui --bin freemkv", module["build-commands"][0])
         self.assertEqual(len(module["sources"]), 1)

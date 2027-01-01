@@ -1271,6 +1271,19 @@ fn preflight_validate(
         return Err(strings::get("error.dest_is_source"));
     }
 
+    // A folder the Flatpak was not given: the output would go with the sandbox.
+    if let Some(path) = parsed_dest.path()
+        && let Err(e) = crate::platform::check_dest(path)
+    {
+        return Err(strings::fmt(
+            "error.dest_not_writable",
+            &[
+                ("path", &path.display().to_string()),
+                ("error", &e.to_string()),
+            ],
+        ));
+    }
+
     // 5. Destination writability for a single-file output. Directory dests
     // (created on demand by `dir_jobs`) and scheme-only sinks (no fs path)
     // are not pre-checked here.

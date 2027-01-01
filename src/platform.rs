@@ -56,6 +56,12 @@ pub fn default_dest_dir() -> std::path::PathBuf {
     imp::default_dest_dir()
 }
 
+/// Refuse an output path the Flatpak was not given. Such a folder is an empty one in memory
+/// there, and a rip written to it is gone when the app closes.
+pub fn check_dest(path: &std::path::Path) -> std::io::Result<()> {
+    imp::check_dest(path)
+}
+
 /// Whether `p` is an absolute path *on this OS*.
 ///
 /// Used to reject a stale or placeholder destination. Testing `starts_with('/')`
@@ -158,7 +164,7 @@ pub(crate) mod snap {
 
 #[cfg(unix)]
 mod imp {
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     pub fn home_dir() -> PathBuf {
         // NEVER an empty path. `unwrap_or_default()` returned one, and every
@@ -198,6 +204,26 @@ mod imp {
             let dirs = std::fs::read_to_string(config.join("user-dirs.dirs")).ok();
             super::xdg::videos_dir(std::env::var_os("XDG_VIDEOS_DIR"), dirs.as_deref(), &home)
         }
+    }
+
+    pub fn check_dest(path: &Path) -> std::io::Result<()> {
+        // All the sandbox was not given is on its own root, a tmpfs; its /tmp is its own too.
+        if Path::new("/.flatpak-info").exists()
+            && (path.starts_with("/tmp") || same_volume(path, Path::new("/")))
+        {
+            return Err(std::io::Error::other(
+                "The freemkv Flatpak has no access to this folder: a rip written there would be \
+                 lost when it closes. Choose the folder with Browse, or use Videos or Downloads.",
+            ));
+        }
+        Ok(())
+    }
+
+    // Whether `path`, or the nearest ancestor of it that exists, is on the volume of `other`.
+    pub fn same_volume(path: &Path, other: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let volume = |p: &Path| std::fs::metadata(p).ok().map(|m| m.dev());
+        volume(nearest_existing(path, |q| q.exists())).is_some_and(|v| volume(other) == Some(v))
     }
 
     /// The nearest ancestor of `p` (itself included) that `exists`. A relative path with
@@ -272,6 +298,10 @@ mod imp {
     /// The Windows equivalent of `~/Movies` is the Videos known folder.
     pub fn default_dest_dir() -> PathBuf {
         home_dir().join("Videos")
+    }
+
+    pub fn check_dest(_path: &std::path::Path) -> std::io::Result<()> {
+        Ok(())
     }
 
     // `GetDiskFreeSpaceExW` gives the free bytes available to the calling user
