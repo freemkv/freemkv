@@ -21,9 +21,13 @@ fn rediscover_from(
     keep_waiting: bool,
 ) -> (Option<String>, HashMap<String, usize>) {
     let mut probes: HashMap<String, usize> = HashMap::new();
+    let others: Vec<String> = (script.iter().map(|(p, _)| p.to_string()))
+        .filter(|p| p != path)
+        .collect();
     let found = rediscover_drive_with(
         "sg4",
         path,
+        &others,
         expected,
         |p| {
             let n = probes.entry(p.to_string()).or_default();
@@ -105,19 +109,30 @@ fn with_no_identity_cached_a_present_neighbour_is_accepted() {
     assert_eq!(found.as_deref(), Some("/dev/sg3"));
 }
 
-// Only /dev/sgN is rediscovered, and never below sg0.
+// Without an identity to compare, two other drives leave no telling which one is ours.
 #[test]
-fn rediscovery_needs_an_sg_path_and_never_probes_below_sg0() {
-    let (found, probes) = rediscover_from("/dev/sr0", Some("VID"), &[], &[], true);
+fn with_no_identity_cached_one_of_two_drives_is_not_guessed() {
+    let script: &[(&str, &[DiscPresence])] = &[("/dev/sg3", &[Present]), ("/dev/sg5", &[Absent])];
+    let (found, _) = rediscover_from("/dev/sg4", None, script, &[], true);
     assert_eq!(found, None);
-    assert!(probes.is_empty(), "a non-sgN path probes nothing");
-    let (_, probes) = rediscover_from("/dev/sg1", Some("VID"), &[], &[], true);
-    let mut probed: Vec<&str> = probes.keys().map(String::as_str).collect();
-    probed.sort_unstable();
-    assert_eq!(
-        probed,
-        ["/dev/sg0", "/dev/sg1", "/dev/sg2", "/dev/sg3", "/dev/sg4"]
+}
+
+// Any drive is found again, whatever the platform names it, and wherever it went.
+#[test]
+fn rediscovery_works_for_any_device_path() {
+    let (found, _) = rediscover_from(
+        "/dev/sr0",
+        Some("VID"),
+        &[("/dev/sr0", &[Present])],
+        &[],
+        true,
     );
+    assert_eq!(found.as_deref(), Some("/dev/sr0"));
+    for (from, to) in [("/dev/disk4", "/dev/disk9"), ("/dev/sg4", "/dev/sg12")] {
+        let (found, _) =
+            rediscover_from(from, Some("VID"), &[(to, &[Present])], &[(to, "VID")], true);
+        assert_eq!(found.as_deref(), Some(to));
+    }
 }
 
 #[test]

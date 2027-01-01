@@ -1032,8 +1032,8 @@ fn keyless_rip_message(
 }
 
 use session::{
-    BankedRefusal, DriveSession, drop_session, rip_thread_running, session_is_scanned,
-    store_session, take_session,
+    BankedRefusal, DriveSession, drive_in_use, drop_session, rip_thread_running,
+    session_is_scanned, store_session, take_session,
 };
 use staging::staging_free_bytes;
 use state::{PassContext, PassProgressState, is_in_cooldown, push_pass_state};
@@ -1566,7 +1566,7 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                 // Don't probe drives a worker still holds. `rip_thread_running`
                 // covers eject_drive's tail that `is_busy` alone misses, where
                 // probing would overwrite a terminal STATE row with a bogus error.
-                if is_busy(&device) || rip_thread_running(&device) {
+                if drive_in_use(&device) {
                     current_with_disc.insert(device.clone());
                     continue;
                 }
@@ -3153,6 +3153,7 @@ struct HaltGuard {
 impl Drop for HaltGuard {
     fn drop(&mut self) {
         unregister_halt(&self.device);
+        session::note_drive_path(&self.device, None);
     }
 }
 
@@ -5557,6 +5558,9 @@ pub(crate) fn should_auto_eject(auto_eject: bool, device: &str) -> bool {
 pub fn eject_drive(device_path: &str) -> Result<(), libfreemkv::Error> {
     let dev = device_key(device_path);
     let dev = dev.as_str();
+    // Where a bridge crash put the drive during its rip; another may have its old node.
+    let moved = session::moved_drive_path(dev);
+    let device_path = moved.as_deref().unwrap_or(device_path);
     // Halt and drain any in-flight rip on this device BEFORE dropping
     // the session — otherwise the rip thread could still be inside a
     // libfreemkv call holding the Drive while we yank it.
