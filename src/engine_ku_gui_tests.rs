@@ -735,15 +735,8 @@ fn an_image_is_never_copied_into_itself() {
                 std::fs::rename(out.join(from), out.join(to)).unwrap();
             }
         }
-        // As a stopped copy leaves it.
         let second = out.join(second);
         let map_path = fe::mapfile_path_for(&second);
-        let mut map = fe::Mapfile::load(&map_path).unwrap();
-        let (start, count) = fx.clip(1);
-        let (at, len) = (u64::from(start) * 2048, u64::from(count) * 2048);
-        map.record(at, len, fe::SectorStatus::NonTried).unwrap();
-        map.flush().unwrap();
-        drop(map);
         let read = || {
             (
                 std::fs::read(&second).unwrap(),
@@ -765,6 +758,23 @@ fn an_image_is_never_copied_into_itself() {
         assert!(read() == before, "{what}: the source changed {log:?}");
         let third = format!("{label} (3).iso");
         assert!(names_in(&out).contains(&third), "{what}: {log:?}");
+        // One that a stopped copy left is refused, and stays as it was.
+        if !linked {
+            let mut map = fe::Mapfile::load(&map_path).unwrap();
+            let (start, count) = fx.clip(1);
+            let (at, len) = (u64::from(start) * 2048, u64::from(count) * 2048);
+            map.record(at, len, fe::SectorStatus::NonTried).unwrap();
+            map.flush().unwrap();
+            drop(map);
+            let (before, names) = (read(), names_in(&out));
+            let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+            let (Err(why), _) = with_sources(f, || run(&r)) else {
+                panic!("{what}: a cut image was copied")
+            };
+            assert!(why.starts_with("E6022"), "{what}: {why}");
+            assert!(read() == before, "{what}: the source changed");
+            assert_eq!(names_in(&out), names, "{what}");
+        }
     }
 }
 

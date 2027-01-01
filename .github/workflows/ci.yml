@@ -77,9 +77,9 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',web-tests,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',web-tests,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # Our Macs have no Node of their own.
+      # Our own machines may have no Node.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        if: runner.environment == 'self-hosted' && runner.os == 'macOS'
+        if: runner.environment == 'self-hosted'
         with: { node-version: '24' }
       - run: node --experimental-vm-modules --test tests/web/*.test.mjs
 
@@ -477,6 +477,9 @@ jobs:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
           self: freemkv
+      - name: Install a C compiler where the runner image has none
+        if: runner.os == 'Linux'
+        run: command -v cc >/dev/null || bash freemkv/.github/scripts/install-linux-deps.sh build-essential
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable

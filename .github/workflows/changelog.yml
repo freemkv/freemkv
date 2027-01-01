@@ -25,6 +25,12 @@ jobs:
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',changelog-coverage,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',changelog-coverage,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install a C compiler where the runner image has none
+        if: runner.os == 'Linux'
+        run: command -v cc >/dev/null || bash .github/scripts/install-linux-deps.sh build-essential
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: stable
       - name: Every unreleased CHANGELOG line names its front ends
         run: |
           CARGO_MANIFEST_DIR="$PWD" rustc --edition 2024 --test tests/changelog_coverage.rs -o "$RUNNER_TEMP/changelog_coverage"

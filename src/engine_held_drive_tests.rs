@@ -1242,7 +1242,7 @@ fn a_library_folder_without_permission_is_named_as_the_reason() {
 }
 
 /// A drive's bring-up and scan can take a minute on a damaged disc. Those a rip makes need a
-/// live drive, so this reads the wiring: none is out of the Stop button's reach.
+/// live drive, so this reads the wiring: each is a form that takes the Stop button's token.
 #[test]
 fn every_scan_a_rip_makes_listens_to_stop() {
     for (name, src) in [
@@ -1253,7 +1253,7 @@ fn every_scan_a_rip_makes_listens_to_stop() {
         for line in code {
             let mut scans = line.split(concat!("fe::", "open_scan")).skip(1);
             assert!(
-                scans.all(|rest| rest.starts_with("_with")),
+                scans.all(|rest| rest.starts_with("_with(") || rest.starts_with("_from(")),
                 "{name}: {line}"
             );
         }
