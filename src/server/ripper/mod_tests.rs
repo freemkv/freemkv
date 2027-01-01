@@ -3,13 +3,14 @@
 
 use super::{
     FmtsGate, FmtsGatePlan, HaltGuard, PatchDecision, SweepingGuard, aacs_failure_message,
-    bad_sector_statuses, disk_space_preflight_message, disk_space_required_bytes,
+    bad_sector_statuses, blank_packs, disk_space_preflight_message, disk_space_required_bytes,
     end_of_recovery_promotion, fmts_gate_decision, fmts_gate_plan, format_lib_error,
     format_pass_error, header_phase_disposition, incomplete_mux_status, is_fmts_key_missing_error,
     is_safe_staging_segment, iso_names_notice, list_staging_basenames, patch_made_progress,
-    patch_pass_decision, plan_passes, pre_pass_converged, prune_intermediate_iso, register_halt,
-    resumable_dir_blocked, resumable_for_job, resume_remaining_iso_bytes, scope_bad_bytes,
-    scope_converged, skip_diskcheck_value, staging_disc_owned_by_worker, staging_free_bytes,
+    patch_pass_decision, plan_passes, pre_pass_converged, prune_intermediate_iso, recovery_line,
+    register_halt, resumable_dir_blocked, resumable_for_job, resume_remaining_iso_bytes,
+    scope_bad_bytes, scope_converged, skip_diskcheck_value, staging_disc_owned_by_worker,
+    staging_free_bytes,
 };
 use crate::server::ripper::session::device_halt;
 use crate::server::ripper::staging;
