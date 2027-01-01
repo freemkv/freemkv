@@ -418,7 +418,7 @@ fn parse_error_code(s: &str) -> Option<(&str, &str)> {
 // ── CLI entry point ─────────────────────────────────────────────────────────
 
 /// Flags parsed from the rip argument list.
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct ParsedFlags {
     presentation_language: Option<String>,
     default_audio_language: Option<String>,
@@ -428,9 +428,7 @@ struct ParsedFlags {
     multipass: bool,
     /// `--force`: overwrite into a non-empty `dir://` target.
     force: bool,
-    keydb_path: Option<String>,
-    key_url: Option<String>,
-    key_auth: Option<String>,
+    keys: KeyConfig,
     title_nums: Vec<usize>,
     /// `-t all`: rip every title. Without it (and without any `-t N`), the
     /// default is the MAIN TITLE only — obfuscated discs with 50+ similar-
@@ -443,47 +441,6 @@ struct ParsedFlags {
     /// `--source-names`: name each title's file after the title's own source
     /// (`<name>_00024.mkv` for `00024.mpls`) instead of `<name>_t<N>`.
     source_names: bool,
-}
-
-// Without the key service's URL and token; every field is named, so that a new one is not
-// forgotten here.
-impl std::fmt::Debug for ParsedFlags {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let ParsedFlags {
-            presentation_language,
-            default_audio_language,
-            verbose,
-            quiet,
-            raw,
-            multipass,
-            force,
-            keydb_path,
-            key_url,
-            key_auth,
-            title_nums,
-            all_titles,
-            streams,
-            source_names,
-        } = self;
-        let key_url = crate::plan_core::redacted(key_url.as_deref());
-        let key_auth = crate::plan_core::redacted(key_auth.as_deref());
-        f.debug_struct("ParsedFlags")
-            .field("presentation_language", presentation_language)
-            .field("default_audio_language", default_audio_language)
-            .field("verbose", verbose)
-            .field("quiet", quiet)
-            .field("raw", raw)
-            .field("multipass", multipass)
-            .field("force", force)
-            .field("keydb_path", keydb_path)
-            .field("key_url", &key_url)
-            .field("key_auth", &key_auth)
-            .field("title_nums", title_nums)
-            .field("all_titles", all_titles)
-            .field("streams", streams)
-            .field("source_names", source_names)
-            .finish()
-    }
 }
 
 fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String> {
@@ -529,37 +486,37 @@ fn parse_stream_spec(spec: &str) -> Result<freemkv_engine::StreamFilter, String>
     })
 }
 
-/// Where the CLI looks up AACS keys for a disc, assembled from the key flags.
+/// Where the CLI looks up AACS keys for a disc: its key flags.
 ///
 /// Every rip asks these sources once, up front, through the one resolve (KU §2.1). When
 /// both `--keydb` and `--key-url` are given, the keydb is consulted first (local-first),
 /// so an offline hit never makes a key-service round-trip. Passing `--key-url` alone
 /// bypasses the keydb entirely. See [`key_params`] for the full source-list policy. A drive's
 /// host certificates come from the same sources.
-#[derive(Default, Clone, PartialEq, Eq)]
-pub struct KeyConfig {
-    /// `--keydb PATH` — local `keydb.cfg` (else the standard location).
-    pub(crate) keydb_path: Option<String>,
-    /// `--key-url URL` — remote key-service base URL (enables the online source).
-    pub(crate) key_url: Option<String>,
-    /// `--key-auth TOKEN` — bearer token sent to the key service (optional).
-    pub(crate) key_auth: Option<String>,
+pub(crate) use crate::plan_core::CliKeys as KeyConfig;
+
+fn needs_value(flag: &str, example: &str) -> String {
+    strings::fmt(
+        "error.flag_needs_value",
+        &[("flag", flag), ("example", example)],
+    )
 }
 
-impl std::fmt::Debug for KeyConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("KeyConfig")
-            .field("keydb_path", &self.keydb_path)
-            .field(
-                "key_url",
-                &crate::plan_core::redacted(self.key_url.as_deref()),
-            )
-            .field(
-                "key_auth",
-                &crate::plan_core::redacted(self.key_auth.as_deref()),
-            )
-            .finish()
-    }
+// The value after the flag at `args[*i]`, stepping `i` onto it. `None` when a positional URL or
+// another flag follows: `-a --raw` must not swallow the `--raw`. `is_flag_token` lets `-1`
+// through, so a negative number still reaches its flag's range check.
+fn optional_value<'a>(args: &'a [String], i: &mut usize) -> Option<&'a String> {
+    let value = args
+        .get(*i + 1)
+        .filter(|v| !is_url_token(v) && !crate::cli_entry::is_flag_token(v))?;
+    *i += 1;
+    Some(value)
+}
+
+// [`optional_value`] of a flag that has to have one; the error names the flag as it was typed.
+fn flag_value<'a>(args: &'a [String], i: &mut usize, example: &str) -> Result<&'a String, String> {
+    let flag = &args[*i];
+    optional_value(args, i).ok_or_else(|| needs_value(flag, example))
 }
 
 fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
@@ -567,44 +524,21 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            // `--log-level N` sets the tracing level; widens prose detail at
-            // level >= 2. VAL-1: reject a bad value with a clean localized
-            // error rather than silently leaving the user without a log file.
+            // `--log-level N` sets the tracing level; widens prose detail at level >= 2.
+            // VAL-1: reject a bad value with a clean localized error. A missing one is
+            // reported by logging init, in its own words.
             "--log-level" => {
-                match args.get(i + 1) {
-                    // `is_flag_token` lets `-1` through, so an out-of-range
-                    // negative still reaches the range error below rather than
-                    // being re-reported as a missing value.
-                    Some(s) if !is_url_token(s) && !crate::cli_entry::is_flag_token(s) => {
-                        i += 1;
-                        match s.parse::<u8>() {
-                            Ok(n) if n >= 1 => f.verbose = n >= 2,
-                            _ => {
-                                return Err(strings::fmt(
-                                    "error.invalid_log_level",
-                                    &[("value", s)],
-                                ));
-                            }
-                        }
+                if let Some(s) = optional_value(args, &mut i) {
+                    match s.parse::<u8>() {
+                        Ok(n) if n >= 1 => f.verbose = n >= 2,
+                        _ => return Err(strings::fmt("error.invalid_log_level", &[("value", s)])),
                     }
-                    // No value or a URL follows: logging init already handles
-                    // the bare --log-level case with its own plain-English
-                    // diagnostic; nothing to do here.
-                    _ => {}
                 }
             }
             // `--log-file PATH` is consumed by logging init; swallow its value
             // here so the path isn't mistaken for a positional / unknown flag.
             "--log-file" => {
-                // Not a positional URL, and not another flag. Guarding on
-                // `is_url_token` alone meant `--log-file --raw` consumed
-                // `--raw`, silently dropping it and writing a decrypted image.
-                if args
-                    .get(i + 1)
-                    .is_some_and(|p| !is_url_token(p) && !crate::cli_entry::is_flag_token(p))
-                {
-                    i += 1;
-                }
+                optional_value(args, &mut i);
             }
             "-q" | "--quiet" => f.quiet = true,
             "--raw" => f.raw = true,
@@ -612,173 +546,62 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
             "--force" => f.force = true,
             "--source-names" => f.source_names = true,
             "-t" | "--title" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // `-t all` — rip every title (the pre-1.6 default; now opt-in).
-                    Some(v) if v.eq_ignore_ascii_case("all") => {
-                        i += 1;
-                        f.all_titles = true;
-                    }
-                    // Not a positional URL, and not another flag: `-t --force`
-                    // used to swallow a flag. `is_flag_token` lets `-1` through
-                    // so a negative number still reaches the range check below.
-                    Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                        i += 1;
-                        match v.parse::<usize>() {
-                            Ok(n) if n >= 1 => f.title_nums.push(n),
-                            _ => {
-                                return Err(strings::fmt("error.invalid_title", &[("value", v)]));
-                            }
-                        }
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "-t 1")],
-                        ));
+                let v = flag_value(args, &mut i, "-t 1")?;
+                // `-t all` — rip every title (the pre-1.6 default; now opt-in).
+                if v.eq_ignore_ascii_case("all") {
+                    f.all_titles = true;
+                } else {
+                    match v.parse::<usize>() {
+                        Ok(n) if n >= 1 => f.title_nums.push(n),
+                        _ => return Err(strings::fmt("error.invalid_title", &[("value", v)])),
                     }
                 }
             }
-            "--presentation-language" => match args.get(i + 1) {
-                Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                    i += 1;
-                    // Selection keeps title 0 for a tag it cannot match, so refuse it here.
-                    if v.trim().is_empty() || !strings::is_presentation_language(v) {
-                        return Err(render_error(&strings::presentation_language_unknown(v)));
-                    }
-                    f.presentation_language = Some(v.clone());
+            "--presentation-language" => {
+                let v = flag_value(args, &mut i, "--presentation-language de")?;
+                // Selection keeps title 0 for a tag it cannot match, so refuse it here.
+                if v.trim().is_empty() || !strings::is_presentation_language(v) {
+                    return Err(render_error(&strings::presentation_language_unknown(v)));
                 }
-                _ => {
-                    return Err(strings::fmt(
-                        "error.flag_needs_value",
-                        &[
-                            ("flag", "--presentation-language"),
-                            ("example", "--presentation-language de"),
-                        ],
-                    ));
+                f.presentation_language = Some(v.clone());
+            }
+            "--default-audio-language" => {
+                let v = flag_value(args, &mut i, "--default-audio-language de")?;
+                if v.trim().is_empty() || !strings::is_presentation_language(v) {
+                    return Err(render_error(&strings::option_language_unknown(
+                        "--default-audio-language",
+                        v,
+                    )));
                 }
-            },
-            "--default-audio-language" => match args.get(i + 1) {
-                Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                    i += 1;
-                    if v.trim().is_empty() || !strings::is_presentation_language(v) {
-                        return Err(render_error(&strings::option_language_unknown(
-                            "--default-audio-language",
-                            v,
-                        )));
-                    }
-                    f.default_audio_language = Some(
-                        freemkv_engine::canonical_language_code(v).unwrap_or_else(|| v.to_string()),
-                    );
-                }
-                _ => {
-                    return Err(strings::fmt(
-                        "error.flag_needs_value",
-                        &[
-                            ("flag", "--default-audio-language"),
-                            ("example", "--default-audio-language de"),
-                        ],
-                    ));
-                }
-            },
+                f.default_audio_language =
+                    Some(freemkv_engine::canonical_language_code(v).unwrap_or_else(|| v.clone()));
+            }
             "-a" | "--audio" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // Not a positional URL, and not another flag: `-a --raw`
-                    // used to set the audio spec to "--raw" and swallow the
-                    // `--raw`. See `cli_entry::is_flag_token`.
-                    Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                        i += 1;
-                        f.streams.audio = parse_stream_spec(v)?;
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "-a eng,spa")],
-                        ));
-                    }
-                }
+                f.streams.audio = parse_stream_spec(flag_value(args, &mut i, "-a eng,spa")?)?;
             }
             "-s" | "--subtitles" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // Not a positional URL, and not another flag: `-s --raw`
-                    // used to set the subtitle spec to "--raw" and swallow the
-                    // `--raw`. See `cli_entry::is_flag_token`.
-                    Some(v) if !is_url_token(v) && !crate::cli_entry::is_flag_token(v) => {
-                        i += 1;
-                        f.streams.subtitles = parse_stream_spec(v)?.into();
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "-s eng")],
-                        ));
-                    }
-                }
+                f.streams.subtitles =
+                    parse_stream_spec(flag_value(args, &mut i, "-s eng")?)?.into();
             }
             "--keydb" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    // Not a positional URL, and not another flag: `--keydb
-                    // --raw` used to set the path to "--raw" and swallow the
-                    // `--raw`. See `cli_entry::is_flag_token`.
-                    Some(p) if !is_url_token(p) && !crate::cli_entry::is_flag_token(p) => {
-                        i += 1;
-                        f.keydb_path = Some(p.clone());
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "--keydb keydb.cfg")],
-                        ));
-                    }
-                }
+                f.keys.keydb_path = Some(flag_value(args, &mut i, "--keydb keydb.cfg")?.clone());
             }
             // `--key-url URL`: a key-service URL IS `https://…`, which
             // `is_url_token` also matches, so require http(s) directly instead
             // of excluding URL tokens. VAL-2: non-http(s) gets its own error.
-            "--key-url" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    Some(u) if is_keyserver_url(u) => {
-                        i += 1;
-                        f.key_url = Some(u.clone());
-                    }
-                    Some(u) if u.contains("://") && !is_keyserver_url(u) => {
-                        // Has a scheme but not http(s) (`ftp://…`, `disc://…`):
-                        // give the clear bad-scheme error instead of the
-                        // misleading "requires a value" (the old `A && !A` guard).
-                        return Err(strings::fmt("error.key_url_bad_scheme", &[("value", u)]));
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[
-                                ("flag", flag),
-                                ("example", "--key-url https://keys.example/keys"),
-                            ],
-                        ));
-                    }
+            "--key-url" => match args.get(i + 1) {
+                Some(u) if is_keyserver_url(u) => {
+                    i += 1;
+                    f.keys.key_url = Some(u.clone());
                 }
-            }
-            // `--key-auth TOKEN` — bearer token for the key service, an opaque
-            // string (not a URL). Reject a missing value: a following stream-URL
-            // or FLAG (`--key-auth --raw`) means it was omitted; don't swallow it.
+                Some(u) if u.contains("://") => {
+                    return Err(strings::fmt("error.key_url_bad_scheme", &[("value", u)]));
+                }
+                _ => return Err(needs_value(&args[i], "--key-url https://keys.example/keys")),
+            },
+            // `--key-auth TOKEN` — bearer token for the key service, an opaque string.
             "--key-auth" => {
-                let flag = &args[i];
-                match args.get(i + 1) {
-                    Some(t) if !is_url_token(t) && !crate::cli_entry::is_flag_token(t) => {
-                        i += 1;
-                        f.key_auth = Some(t.clone());
-                    }
-                    _ => {
-                        return Err(strings::fmt(
-                            "error.flag_needs_value",
-                            &[("flag", flag), ("example", "--key-auth TOKEN")],
-                        ));
-                    }
-                }
+                f.keys.key_auth = Some(flag_value(args, &mut i, "--key-auth TOKEN")?.clone());
             }
             // An unrecognized dash-prefixed token is a typo (`--titel`,
             // `--qiet`), not something to silently ignore. Bare `-` and
@@ -833,9 +656,7 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
         raw,
         multipass,
         force,
-        keydb_path,
-        key_url,
-        key_auth,
+        keys,
         mut title_nums,
         all_titles,
         streams,
@@ -859,12 +680,6 @@ pub fn run(source: &str, dest: &str, args: &[String]) -> i32 {
     // Pre-1.6 the empty case meant all-titles, which on an obfuscated disc
     // (50+ near-equal playlists) turned a 40 GB disc into ~200 GB of duplicates.
     normalize_title_nums(&mut title_nums, all_titles);
-
-    let keys = KeyConfig {
-        keydb_path,
-        key_url,
-        key_auth,
-    };
 
     let out = output(verbose, quiet);
 
@@ -1840,19 +1655,14 @@ fn key_params(keys: &KeyConfig) -> freemkv_engine::KeyParams {
 /// asks only the key service; otherwise the keydb (the explicit one, or the default
 /// path) and then the service.
 pub(crate) fn key_settings(keys: &KeyConfig) -> crate::plan_core::KeySettings {
-    let (flags, default) = cli_keys(keys);
-    crate::plan_core::cli_key_settings(&flags, &default)
+    crate::plan_core::cli_key_settings(keys, &default_keydb(keys))
 }
 
-// The key flags as `plan_core` takes them, and the keydb path they default to.
-fn cli_keys(keys: &KeyConfig) -> (crate::plan_core::CliKeys, String) {
-    let flags = crate::plan_core::CliKeys {
-        keydb: keys.keydb_path.clone(),
-        key_url: keys.key_url.clone(),
-        key_auth: keys.key_auth.clone(),
-    };
-    let default = resolved_keydb_path(&keys.keydb_path);
-    (flags, default.to_string_lossy().into_owned())
+// The keydb a rip without `--keydb` asks.
+fn default_keydb(keys: &KeyConfig) -> String {
+    resolved_keydb_path(&keys.keydb_path)
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Print why `--key-url` is left out, by the check that leaves it out: the static one. A host
@@ -2370,8 +2180,7 @@ pub(crate) fn cli_plan(
     keys: &KeyConfig,
     flags: (bool, bool, bool),
 ) -> freemkv_engine::Plan {
-    let (cli_keys, default_keydb) = cli_keys(keys);
-    crate::plan_core::cli_plan(source, dest, &cli_keys, &default_keydb, flags)
+    crate::plan_core::cli_plan(source, dest, keys, &default_keydb(keys), flags)
 }
 
 // The CLI's rendering of the plan it runs (`--log-level 2`). Exhaustive on purpose (anti-drift

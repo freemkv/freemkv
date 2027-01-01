@@ -56,15 +56,18 @@ impl std::fmt::Debug for KeySettings {
 /// The CLI's key flags (`--keydb`, `--key-url`, `--key-auth`).
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CliKeys {
-    pub keydb: Option<String>,
+    /// `--keydb PATH`: the local keydb (else the standard location).
+    pub keydb_path: Option<String>,
+    /// `--key-url URL`: the online key service.
     pub key_url: Option<String>,
+    /// `--key-auth TOKEN`: its bearer token.
     pub key_auth: Option<String>,
 }
 
 impl std::fmt::Debug for CliKeys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CliKeys")
-            .field("keydb", &self.keydb)
+            .field("keydb_path", &self.keydb_path)
             .field("key_url", &redacted(self.key_url.as_deref()))
             .field("key_auth", &redacted(self.key_auth.as_deref()))
             .finish()
@@ -74,9 +77,13 @@ impl std::fmt::Debug for CliKeys {
 /// The CLI's key flags as settings: `--key-url` with no `--keydb` asks only the key service;
 /// otherwise the keydb (`--keydb`, else `default_keydb`) and then the service.
 pub fn cli_key_settings(k: &CliKeys, default_keydb: &str) -> KeySettings {
-    let online_only = k.key_url.is_some() && k.keydb.is_none();
+    let online_only = k.key_url.is_some() && k.keydb_path.is_none();
     KeySettings {
-        keydb_path: Some(k.keydb.clone().unwrap_or_else(|| default_keydb.to_string())),
+        keydb_path: Some(
+            k.keydb_path
+                .clone()
+                .unwrap_or_else(|| default_keydb.to_string()),
+        ),
         key_url: k.key_url.clone(),
         key_auth: k.key_auth.clone(),
         mode: if online_only {
