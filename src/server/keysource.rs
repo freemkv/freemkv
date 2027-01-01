@@ -491,7 +491,7 @@ fn rip_keys_map()
 /// Keep the rip's key set for the staged `iso` until its mux is done (memory only).
 pub fn hold_rip_keys(iso: &Path, keys: libfreemkv::keys::KeyRing) {
     rip_keys_map().insert(iso.to_path_buf(), keys);
-    crate::server::muxer::release_key_hold(iso);
+    crate::server::muxer::release_retry_hold(iso);
 }
 
 /// The key set held for `iso`, if this process ripped it.
@@ -507,7 +507,7 @@ pub fn forget_rip_keys(iso: &Path) {
 /// Drop every key set held for an image under `dir`, a staging job whose capture is gone.
 pub(crate) fn forget_rip_keys_under(dir: &Path) {
     rip_keys_map().retain(|iso, _| !iso.starts_with(dir));
-    crate::server::muxer::release_key_hold(dir);
+    crate::server::muxer::release_retry_hold(dir);
 }
 
 /// Where a staged image's keys come from (KU §3.2).

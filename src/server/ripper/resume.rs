@@ -461,7 +461,7 @@ fn validate_replanned_capture(
     use ReplanRefusal::{NeedsDisc, Unusable};
     let titles = resume_titles(disc, outputs).map_err(Unusable)?;
     if !titles_captured(disc, &titles, iso, mapfile).map_err(Unusable)? {
-        return Err(NeedsDisc("the corrected episode plan needs sectors not captured yet; insert the same disc and resume to read them".into()));
+        return Err(NeedsDisc(crate::server::muxer::REPLAN_NEEDS_DISC.into()));
     }
     Ok(())
 }
@@ -1057,13 +1057,13 @@ fn remux_space_shortfall(
 }
 
 // The re-mux space check: planned outputs (ISO already staged) vs free space at the dir.
-// Returns (required bytes, operator message) when staging is too full.
+// Returns the operator message when staging is too full.
 fn remux_space_refusal(
     cfg: &Config,
     staging_dir: &Path,
     titles: &[libfreemkv::DiscTitle],
     plan_outputs: &[staging::Output],
-) -> Option<(u64, String)> {
+) -> Option<String> {
     let fanout: Vec<usize> = if !plan_outputs.is_empty() {
         plan_outputs.iter().map(|o| o.title_index).collect()
     } else {
@@ -1078,28 +1078,7 @@ fn remux_space_refusal(
         .fold(0u64, |acc, m| acc.saturating_add(m.len()));
     let label = staging_dir.to_string_lossy();
     let avail = staging::staging_free_bytes(&label);
-    remux_space_shortfall(required, existing, avail, &label).map(|msg| (required, msg))
-}
-
-// Last refused `required` per staging dir, so a persistently full disk logs once.
-static SPACE_REFUSED: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>,
-> = std::sync::LazyLock::new(Default::default);
-
-// True when this refusal is new for the dir (first, or a different requirement).
-fn note_space_refusal(staging_dir: &Path, required: u64) -> bool {
-    SPACE_REFUSED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(staging_dir.to_path_buf(), required)
-        != Some(required)
-}
-
-fn forget_space_refusal(staging_dir: &Path) {
-    SPACE_REFUSED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(staging_dir);
+    remux_space_shortfall(required, existing, avail, &label)
 }
 
 pub(super) fn check_resume_state(saved: &staging::DiscState) -> Result<(), String> {
@@ -1207,7 +1186,7 @@ pub fn resume_remux(cfg: &Arc<RwLock<Config>>, device: &str, classification: Res
 }
 
 // `resume_remux` waiting at most `lease_wait` for the job; the mux slot (`claim_slot`,
-// which stops a Library remux) is taken only once the job is this resume's to mux.
+// which stops a Library remux) is taken only once every check passed and a mux starts.
 fn resume_remux_within<S>(
     cfg: &Arc<RwLock<Config>>,
     device: &str,
@@ -1288,7 +1267,6 @@ fn resume_remux_within<S>(
             return;
         }
     };
-    let _mux_slot = claim_slot();
 
     // The deliverable plan the rip recorded in `state.json` (movie = 1 output;
     // TV = one per episode). Absent = legacy/movie; present-but-unreadable is
@@ -1599,18 +1577,13 @@ fn resume_remux_within<S>(
     }
 
     // Space preflight before the key round-trip: a full staging volume must not cost a
-    // key-service call per worker tick. Logged once per (dir, required) until it clears.
-    if let Some((required, msg)) =
-        remux_space_refusal(&cfg_read, &staging_dir, &disc.titles, &plan_outputs)
-    {
-        if note_space_refusal(&staging_dir, required) {
-            crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
-        }
+    // key-service call per worker try.
+    if let Some(msg) = remux_space_refusal(&cfg_read, &staging_dir, &disc.titles, &plan_outputs) {
+        crate::server::log::device_log(device, &format!("Auto-resume aborted: {msg}"));
         reset_status_after_ripping(device, "error", &display_name, "", "", Some(msg));
         super::update_state_with(device, |s| s.failure_space = true);
         return;
     }
-    forget_space_refusal(&staging_dir);
 
     // Open the image through the engine. Its keys resolve here, once, for every title
     // this resume muxes (the primary and a TV plan's other episodes), so no later mux of
@@ -2044,7 +2017,8 @@ fn resume_remux_within<S>(
         }
     };
 
-    let mux_outcome = match super::mux::mux_iso(
+    let _mux_slot = claim_slot();
+    let mut mux_outcome = match super::mux::mux_iso(
         super::mux::MuxInputs {
             device,
             display_name: display_name.clone(),
@@ -2690,8 +2664,17 @@ pub(crate) fn remux_from_ripped_marker(
     staging_dir: &std::path::Path,
     marker: &crate::server::muxer::RippedMarker,
 ) -> MuxHandoffOutcome {
-    let iso_path = std::path::PathBuf::from(&marker.iso_path);
-    let mapfile_path = std::path::PathBuf::from(&marker.mapfile_path);
+    // A staging folder that was moved or mounted elsewhere still holds what its state names.
+    let staged = |saved: &str| {
+        let saved = PathBuf::from(saved);
+        let here = staging_dir.join(saved.file_name().unwrap_or_default());
+        if !saved.exists() && here.is_file() {
+            here
+        } else {
+            saved
+        }
+    };
+    let (iso_path, mapfile_path) = (staged(&marker.iso_path), staged(&marker.mapfile_path));
     let mux_device = "_mux";
     // Before the `_mux` row below: a Stop is accepted on that row, so it must find the token.
     let halt = super::session::adopt_halt(mux_device);
