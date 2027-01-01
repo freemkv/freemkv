@@ -398,7 +398,8 @@ fn a_lossy_extraction_reports_the_unreadable_span_in_mib() {
     let msg = summarize_extract(&res, std::path::Path::new("/out/Disc"));
     assert_eq!(
         msg,
-        "Decrypted file tree written to /out/Disc — 3 files, 3.0 MiB unreadable"
+        "Decrypted file tree written to /out/Disc — 3 files, 3.0 MiB unreadable or not decrypted, \
+         left blank"
     );
 }
 

@@ -1783,8 +1783,9 @@ fn an_iso_copy_takes_the_cli_copy_verdict() {
         ..clean_result()
     };
     let msg = iso_recovery_result(&undecrypted, "/x.iso", None).expect("kept");
+    let blank = crate::disc_copy_verdict::undecrypted_note(false, 0, 0).expect("said");
     assert!(
-        msg.contains("incomplete") && !msg.contains("--multipass"),
+        msg.contains(&blank) && !msg.contains("--multipass"),
         "{msg}"
     );
     let no_data = fe::MultipassResult {

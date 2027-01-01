@@ -2722,6 +2722,12 @@ fn render_copy(
                         ],
                     ),
                 );
+                let (lost, pending) = (r.bytes_unreadable, r.bytes_pending);
+                if let Some(blank) =
+                    crate::disc_copy_verdict::undecrypted_note(r.complete, lost, pending)
+                {
+                    out.raw(Always, &blank);
+                }
                 if main_lost_secs > 0.0 {
                     let main_str = fmt_damage_time(main_lost_secs);
                     out.raw(
@@ -2731,7 +2737,7 @@ fn render_copy(
                 }
                 // Also after `--multipass`, while there is anything left to read: a unit that was
                 // read but could not be decrypted does not come back with another pass.
-                if resumable && r.bytes_unreadable.saturating_add(r.bytes_pending) > 0 {
+                if resumable && (lost > 0 || pending > 0) {
                     out.raw(
                         Always,
                         &crate::disc_copy_verdict::retry_with_multipass_hint(),

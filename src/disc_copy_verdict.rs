@@ -32,6 +32,20 @@ pub fn retry_with_multipass_hint() -> String {
     )
 }
 
+/// A finished image copy with nothing left to read that is still not complete: parts of it that no
+/// key opens are blank. How many is in the engine's warning, which both shells show; its result
+/// carries no count.
+///
+/// `get_or`, as above: a new key.
+pub fn undecrypted_note(complete: bool, unreadable: u64, pending: u64) -> Option<String> {
+    (!complete && unreadable == 0 && pending == 0).then(|| {
+        crate::strings::get_or(
+            "rip.undecrypted_blank",
+            "The copy is finished, but parts of it could not be decrypted and are blank. Another pass cannot change that, only a fresh copy.",
+        )
+    })
+}
+
 /// A decrypted copy that keeps its `AACS` folder says so: some players then treat it as
 /// encrypted. `None` once the folder was renamed `SCAA` (or there was nothing to rename).
 /// Only an ISO whose root directory was unreadable can be renamed by a later run, so only

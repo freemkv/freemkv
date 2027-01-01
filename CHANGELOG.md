@@ -19,7 +19,6 @@
 - **A title whose mux ended unfinished without a Stop** is reported as failed (E9078) and its broken file is removed. It was kept and called cancelled. (app only: the CLI leaves the file, the server already did)
 - **The summary of a rip says when titles lost data,** and names a disc that changed during the rip; only the log did. (app only: the CLI and the server have their own summaries)
 - **A drive that stops answering during a multi-pass rip** ends it with an error that says to power-cycle the drive and run again. The image and its mapfile are kept. It was reported as a finished rip, or its titles were made from the half-read image. (app only: the CLI and the server have their own verdicts)
-- **A disc image or folder with parts that could not be decrypted** is called incomplete in the summary, and a rip stopped for too much unreadable data says how much was lost. (app only: the CLI and the server have their own summaries)
 - **Stop ends the scan of a disc image,** when it is opened as well as at the start of a rip. (app only: it is the app's Stop button)
 - **Decrypt threads set back to automatic** applies to the next rip. The earlier number stayed in use until the app was started again. (app only: the CLI has no such setting, the server applies its own)
 - The disc information no longer shows "MKB v0" when the version of the MKB could not be read. (CLI, app only: the server does not show it)
@@ -30,6 +29,8 @@
 - The progress of a disc copy no longer places damage "in movie" that is not in the main title. (CLI only: the app and the server show it differently)
 - A rip whose titles were all skipped says that nothing was written and exits with 1, not 0. (CLI only: an exit code)
 - With `stdio://`, a message about a wrong option goes to stderr, not into the stream. (CLI only: the app and the server have no such output)
+- **A copy with parts that no key could decrypt says at its end that they are blank,** and that only a fresh copy can change that. The folder summary counts them with the unreadable data. (CLI, app only: the server has its own messages)
+- A rip stopped for too much unreadable data says how much was lost. (app only: the CLI and the server have their own summaries)
 
 ## [1.8.15] — 2026-12-30
 

@@ -48,3 +48,14 @@ fn a_kept_aacs_folder_is_named_and_a_renamed_one_is_silent() {
         }
     }
 }
+
+// Only a copy that read everything and is still not complete has blank parts to tell of.
+#[test]
+fn parts_no_key_opens_are_said_to_be_blank() {
+    crate::strings::set_locale("en");
+    let note = undecrypted_note(false, 0, 0).expect("the copy is not whole");
+    assert!(note.contains("could not be decrypted") && note.contains("blank"));
+    for (complete, unreadable, pending) in [(true, 0, 0), (false, 1, 0), (false, 0, 1)] {
+        assert_eq!(undecrypted_note(complete, unreadable, pending), None);
+    }
+}

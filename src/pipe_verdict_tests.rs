@@ -275,6 +275,7 @@ fn a_lossy_copy_reports_its_loss_and_exits_with_its_own_code() {
         bytes_unreadable: 0,
         ..lossy
     };
+    let blank = crate::disc_copy_verdict::undecrypted_note(false, 0, 0).expect("said");
     for (copy, resumable) in [(&lossy, false), (&undecrypted, true)] {
         let path = std::path::Path::new("/nonexistent/x.iso");
         let now = std::time::Instant::now();
@@ -283,6 +284,8 @@ fn a_lossy_copy_reports_its_loss_and_exits_with_its_own_code() {
         });
         assert_eq!(code, DISC_COPY_DAMAGED_EXIT, "{printed}");
         assert!(!printed.contains("--multipass"), "{printed:?}");
+        // What is blank is said, also under -q.
+        assert_eq!(printed.contains(&blank), resumable, "{printed:?}");
     }
 
     let src = include_str!("pipe.rs").replace("\r\n", "\n");

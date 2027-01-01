@@ -1,6 +1,7 @@
 //! Bridge to `freemkv-engine`. Everything the UI knows about discs, keys and
 //! rips comes through here — no engine types leak into the AppKit shell.
 
+use crate::disc_copy_verdict::undecrypted_note;
 use crate::strings::plural;
 use freemkv_engine as fe;
 use freemkv_engine::metadata::tmdb::{Episode as TmdbEpisode, Problem as TmdbProblem, TmdbResult};
@@ -2670,7 +2671,12 @@ pub fn summarize_image_decrypt(
     dest: &std::path::Path,
     names: Option<&DecryptedNames>,
 ) -> String {
-    with_names_note(image_decrypt_line(result, dest), names, true)
+    let (lost, pending) = (result.bytes_unreadable, result.bytes_pending);
+    let mut summary = image_decrypt_line(result, dest);
+    if let Some(note) = undecrypted_note(result.complete || result.halted, lost, pending) {
+        summary = format!("{summary}\n{note}");
+    }
+    with_names_note(summary, names, true)
 }
 
 fn image_decrypt_line(result: &fe::CopyResult, dest: &std::path::Path) -> String {
@@ -2687,22 +2693,20 @@ fn image_decrypt_line(result: &fe::CopyResult, dest: &std::path::Path) -> String
         dest.display(),
         shortfall(
             result.complete,
-            result.bytes_unreadable,
-            result.bytes_pending
+            &[
+                (result.bytes_unreadable, "unreadable"),
+                (result.bytes_pending, "not read")
+            ]
         )
     )
 }
 
 // What an output lacks, as the tail of its summary; empty when it is whole. `complete` is the
 // authority: without a byte count (units that could not be decrypted) it is still incomplete.
-fn shortfall(complete: bool, unreadable: u64, pending: u64) -> String {
-    let mib = |b: u64| b as f64 / 1_048_576.0;
+fn shortfall(complete: bool, lost: &[(u64, &str)]) -> String {
     let mut lacks = String::new();
-    if unreadable > 0 {
-        lacks += &format!(", {:.1} MiB unreadable", mib(unreadable));
-    }
-    if pending > 0 {
-        lacks += &format!(", {:.1} MiB not read", mib(pending));
+    for (bytes, what) in lost.iter().filter(|(bytes, _)| *bytes > 0) {
+        lacks += &format!(", {:.1} MiB {what}", *bytes as f64 / 1_048_576.0);
     }
     if lacks.is_empty() && !complete {
         lacks += ", incomplete";
@@ -2743,7 +2747,14 @@ fn extract_line(res: &libfreemkv::ExtractResult, dest: &std::path::Path) -> Stri
             "Decrypted file tree written to {} — {n} {}{}",
             dest.display(),
             plural(n, "file", "files"),
-            shortfall(res.complete, res.bytes_unreadable, 0)
+            // One count for both: what no key opens is blank in the files, as what is not read.
+            shortfall(
+                res.complete,
+                &[(
+                    res.bytes_unreadable,
+                    "unreadable or not decrypted, left blank"
+                )]
+            )
         )
     }
 }
@@ -3586,7 +3597,7 @@ fn fmt_damage_time(secs: f64) -> String {
 
 fn damage_note(result: &fe::MultipassResult) -> String {
     if result.unreadable_bytes == 0 && result.pending_bytes == 0 {
-        // Every sector was read, yet units that could not be decrypted leave it short.
+        // No byte count, yet short: a staged image that lacks sectors of its titles.
         return match result.complete {
             true => String::new(),
             false => "\nThe image is incomplete; see the log.".to_string(),
@@ -4570,8 +4581,12 @@ fn iso_recovery_result(
             crate::disc_copy_verdict::iso_no_data_error(result.unreadable_bytes)
         ));
     }
-    let mut note = damage_note(result);
-    if result.unreadable_bytes > 0 || result.pending_bytes > 0 {
+    let (lost, pending) = (result.unreadable_bytes, result.pending_bytes);
+    let mut note = match undecrypted_note(result.complete, lost, pending) {
+        Some(blank) => format!("\n{blank}"),
+        None => damage_note(result),
+    };
+    if lost > 0 || pending > 0 {
         note.push('\n');
         note.push_str(&crate::disc_copy_verdict::retry_with_multipass_hint());
     }
