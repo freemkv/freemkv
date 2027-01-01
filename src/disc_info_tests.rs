@@ -245,7 +245,7 @@ fn image_info_names_the_disc_hash_of_an_aacs_image() {
     let flags = InfoFlags::default();
     let ((), text) = crate::output::capture(|| print_disc_titles(&disc, &flags));
     assert!(text.contains(&format!("Disc hash: {hash}")), "{text}");
-    assert!(text.contains("Bus encryption: no"), "{text}");
+    assert!(text.contains("Bus encryption: not required"), "{text}");
     // Without a readable certificate the flag is not guessed.
     disc.aacs.as_mut().unwrap().bus_encryption_flag = None;
     let ((), text) = crate::output::capture(|| print_disc_titles(&disc, &flags));

@@ -94,7 +94,7 @@ function discHtml(s) {
   if (!title) return '<div class="drive-idle">' + ICON.disc + 'Disc inserted' + (s.status === 'idle' ? ' · press Scan to see what it is' : '') + '</div>';
   const poster = s.tmdb_poster ? '<img class="poster" src="' + esc(s.tmdb_poster) + '" alt="">' : '<div class="poster">' + ICON.disc + '</div>';
   const fmt = s.disc_format && s.disc_format !== 'unknown' ? '<span class="badge fmt-' + esc(s.disc_format) + '">' + esc(s.disc_format.toUpperCase()) + '</span>' : '';
-  const bus = s.bus_encryption ? '<span class="badge badge-muted" title="Bus encryption flag on the disc">Bus encryption: ' + esc(s.bus_encryption) + '</span>' : '';
+  const bus = s.bus_encryption ? '<span class="badge badge-muted" title="Whether the disc requires bus encryption">Bus encryption: ' + esc(s.bus_encryption) + '</span>' : '';
   const ks = s.key_status || '';
   const keys = s.status === 'idle' && ks ? '<div class="keys" style="color:' + (ks.indexOf('Missing') === 0 ? 'var(--warn)' : 'var(--ok)') + '">' + esc(ks) + '</div>' : '';
   const eps = episodesHtml(s.episodes);

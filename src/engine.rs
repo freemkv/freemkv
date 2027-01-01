@@ -322,12 +322,12 @@ fn fmt_dur(secs: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
 }
 
-/// What the disc's own certificate says about bus encryption: "yes", "no", or "unknown" when no
-/// certificate could be read. Shared by the CLI, every GUI and the server.
+/// Whether the disc requires bus encryption, by its own certificate: "unknown" when none could
+/// be read. Shared by the CLI, every GUI and the server.
 pub fn bus_encryption_word(aacs: &libfreemkv::AacsState) -> &'static str {
     match aacs.bus_encryption_flag {
-        Some(true) => "yes",
-        Some(false) => "no",
+        Some(true) => "required",
+        Some(false) => "not required",
         None => "unknown",
     }
 }
