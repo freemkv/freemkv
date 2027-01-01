@@ -269,6 +269,31 @@ fn an_automatic_movie_plan_scans_the_image_and_writes_no_media() {
     assert!(!job.target.exists(), "planning writes no media");
 }
 
+// A match without a TMDB id, its title in another script, is filed under its ISO's name.
+#[test]
+fn a_match_in_another_script_is_not_filed_as_untitled() {
+    let (t, lib, mut job) = imaged("SHIN_GODZILLA");
+    let cfg = Config {
+        output_dir: t.path().join("output").to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let media = MediaMetadata {
+        title: "\u{30b4}\u{30b8}\u{30e9}".into(),
+        kind: Some(MediaKind::Movie),
+        ..Default::default()
+    };
+    let stamp = crate::server::library::links::iso_stamp(&job.iso).unwrap();
+    let saved = (&media, None);
+    attach_corrected_plan_with_scan(&lib, &cfg, &mut job, saved, None, stamp, scan_disc).unwrap();
+    let target = job.output_targets().remove(0);
+    // The ISO's name, not `untitled`, which every such match would otherwise share.
+    assert!(
+        target.ends_with("SHIN_GODZILLA.mkv"),
+        "{}",
+        target.display()
+    );
+}
+
 // A corrected name that differs only in capitals is, on a disk that ignores them, the file
 // this ISO already made: it is replaced under the name it has, not refused as somebody's.
 #[test]

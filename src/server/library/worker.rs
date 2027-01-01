@@ -739,12 +739,22 @@ fn attach_corrected_plan_with_scan(
     let source_stamp = matched_source;
     let disc = scan(&job.iso)?;
     // The confirmed match outranks the labels, which fill only the numbers it left open.
-    let media = &crate::server::planner::MediaMetadata::resolve(
+    let mut media = crate::server::planner::MediaMetadata::resolve(
         media,
         None,
         &disc_labels(&disc, &job.title),
     );
-    let request = crate::server::planner::TitleRequest::new(media.clone(), pick, &disc.titles);
+    // Names are ASCII. Without a TMDB id to tell it apart, a title in another script is filed
+    // under the name of its ISO or disc, not with all the others as `untitled`.
+    let named = |name: &&str| name.chars().any(|c| c.is_ascii_alphanumeric());
+    let stem = super::index::stem(&job.iso);
+    if media.tmdb_id == 0
+        && !named(&media.title.as_str())
+        && let Some(name) = [stem.as_str(), &disc.volume_id].into_iter().find(named)
+    {
+        media.title = name.to_string();
+    }
+    let request = crate::server::planner::TitleRequest::new(media, pick, &disc.titles);
     let (plan, targets) = corrected_request_plan_for(cfg, &disc.titles, &request, row)?;
     let (links, iso) = (super::links::entries(&lib.config_dir), job.iso.clone());
     let targets = unless_stopped(lib, job.id, move || {
