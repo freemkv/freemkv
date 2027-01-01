@@ -25,6 +25,11 @@
 - The disc information no longer shows "MKB v0" when the version of the MKB could not be read. (CLI, app only: the server does not show it)
 - **Ripping into a folder never replaces an earlier file.** When `disc_t1.mkv`, or another of the run's files, is there, all of them get the same free number: `disc_t1 (2).mkv`, `disc_t2 (2).mkv`. So do the files that several titles make beside a file name. A single file named on the command line is still written to as it is. (CLI only: the app already did, the server names its own files)
 - **A title chosen with `-t` is checked again when the drive is read,** as with `-t all` and without `-t`: when the disc lists other titles by then, the rip stops instead of writing another title. (CLI only: the app already did, the server has no `-t`)
+- **Warnings about a rip or a disc copy are shown,** such as parts that could not be decrypted or a drive that stopped answering; they were dropped. (CLI only: the app and the server already log them)
+- **The advice to run again with `--multipass`** appears only after a copy from a drive to a disc image that still has something to read. (CLI, app only: the server has no such option)
+- The progress of a disc copy no longer places damage "in movie" that is not in the main title. (CLI only: the app and the server show it differently)
+- A rip whose titles were all skipped says that nothing was written and exits with 1, not 0. (CLI only: an exit code)
+- With `stdio://`, a message about a wrong option goes to stderr, not into the stream. (CLI only: the app and the server have no such output)
 
 ## [1.8.15] — 2026-12-30
 

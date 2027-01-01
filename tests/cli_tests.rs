@@ -21,6 +21,16 @@ fn combined_output(out: &std::process::Output) -> String {
     )
 }
 
+// With `stdio://`, stdout is the ripped stream: a message about a wrong flag goes to stderr.
+#[test]
+fn a_wrong_flag_keeps_a_stdio_stream_clean() {
+    let args = ["iso://absent.iso", "stdio://", "--bogus"];
+    let out = freemkv().args(args).output().expect("failed to run");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(out.stdout.is_empty(), "{:?}", out.stdout);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--bogus"));
+}
+
 // ── No arguments ────────────────────────────────────────────────────────────
 
 // CLI build only: a bare launch of the app build opens the window (see tests/launch.rs).
