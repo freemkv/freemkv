@@ -16,6 +16,8 @@
 
 - **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)
 - **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
+- **A title whose mux ended unfinished without a Stop** is reported as failed (E9078) and its broken file is removed. It was kept and called cancelled. (app only: the CLI and the server already did)
+- **The summary of a rip says when titles lost data,** and names a disc that changed during the rip; only the log did. (app only: the CLI and the server have their own summaries)
 
 ## [1.8.15] — 2026-12-30
 

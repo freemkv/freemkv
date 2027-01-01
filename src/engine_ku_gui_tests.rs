@@ -854,6 +854,47 @@ fn a_conversion_stopped_in_the_middle_keeps_its_partial_file() {
     }
 }
 
+// A mux that ends unfinished with no Stop is a failed title (E9078), and its file is taken back.
+#[test]
+fn a_mux_that_ends_unfinished_without_a_stop_fails_and_keeps_no_file() {
+    let fx = bd_image(&[Some(K1), Some(K2)], 2);
+    for container in [false, true] {
+        let dir = TempDir::new("unfinished");
+        let (mut source, out) = (dir.path().join("clip.mpg"), dir.path().join("out"));
+        match container {
+            true => crate::lossy::mpg_source_fixture(&source),
+            false => source = fx.write(dir.path(), "disc.iso"),
+        }
+        let unfinished = |plan: &fe::Plan| {
+            std::fs::write(plan.dest.trim_start_matches("mkv://"), b"half a film")?;
+            Ok(libfreemkv::MuxOutcome {
+                completed: false,
+                halted: false,
+                output_opened: true,
+                bytes_written: 11,
+                errors: 0,
+                lost_bytes: 0,
+                streams: 1,
+                undelivered_streams: Vec::new(),
+            })
+        };
+        TEST_MUX.with(|t| *t.borrow_mut() = Some(Box::new(unfinished)));
+        let f = factory(&[(Answer::Keydb, &[K1, K2])], &Calls::default());
+        let (done, _) = with_sources(f, || run(&req(&source, &out, vec![0])));
+        TEST_MUX.with(|t| *t.borrow_mut() = None);
+        let text = done.expect_err("an unfinished mux is a failure");
+        assert!(
+            text.contains(&explain(9078)) || text.contains("E9078"),
+            "{text}"
+        );
+        assert_eq!(
+            names_in(&out),
+            Vec::<String>::new(),
+            "container {container}"
+        );
+    }
+}
+
 /// FT2 (§2.5): a raw disc→ISO rip with auto_eject ejects on the scan's own handle once
 /// the read is done: the one open is the scan, and LoEj reaches that handle.
 #[test]

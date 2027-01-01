@@ -5,7 +5,7 @@ use crate::strings::plural;
 use freemkv_engine as fe;
 use freemkv_engine::metadata::tmdb::{Episode as TmdbEpisode, Problem as TmdbProblem, TmdbResult};
 use libfreemkv::whole_disc::DecryptedNames;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// One row of the title tree, already formatted for display.
@@ -2233,6 +2233,12 @@ pub struct RunState {
 }
 
 impl RunState {
+    /// Adds `line` to the run's log, past a lock a panicked worker poisoned.
+    fn say(&self, line: String) {
+        let mut lines = self.lines.lock().unwrap_or_else(|e| e.into_inner());
+        lines.push(line);
+    }
+
     // Applies `f` to the bars and republishes them into `prog`, in one critical section.
     fn with_bars(&self, f: impl FnOnce(&mut Bars, &mut Prog)) {
         let mut bars = self.bars.lock().unwrap_or_else(|e| e.into_inner());
@@ -2398,11 +2404,7 @@ impl Drop for TitleBars<'_> {
 // a poisoned `lines` mutex means a worker panicked, exactly when the log matters most.
 impl fe::Sink for UiSink {
     fn log(&self, _level: fe::Level, msg: &str) {
-        self.0
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(msg.to_string());
+        self.0.say(msg.to_string());
     }
     fn progress(&self, p: &fe::Progress) {
         self.0.progress(p);
@@ -2587,12 +2589,16 @@ pub fn summarize_outcome(
             title_index,
             code,
             kind,
-            ..
+            data,
         } => Err(with_partial(format!(
             "{}title {} failed: {}",
             so_far(),
             title_index + 1,
-            describe_failure(*code, *kind)
+            match code {
+                // The app's own words: an uncoded error carries no data otherwise.
+                None if !data.is_empty() => data.clone(),
+                _ => describe_failure(*code, *kind),
+            }
         ))),
         fe::RipOutcome::Ok { .. } if written == 0 && partial > 0 => {
             Ok(with_partial("Cancelled".to_string()))
@@ -3001,19 +3007,11 @@ fn start_rip_with(
         let sink = UiSink(state.clone());
         // The plan this run carries out, in the run log.
         let plan = gui_plan(&req, &plan_dest(&req));
-        state
-            .lines
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(plan_line(&plan));
+        state.say(plan_line(&plan));
         let res = run(&req, &sink, &state);
         let cancelled = state.cancel.load(Ordering::Relaxed);
         if let (Err(e), false) = (&res, cancelled) {
-            state
-                .lines
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(e.clone());
+            state.say(e.clone());
         }
         let (text, verdict) = run_verdict(res, cancelled);
         *state
@@ -3081,14 +3079,10 @@ fn run_extract_folder(
     .map_err(io_failure)?;
     let dest = std::path::PathBuf::from(claim.target.trim_end_matches('/'));
     show_output(state, &dest.to_string_lossy());
-    state
-        .lines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(format!(
-            "extracting decrypted file tree → {}",
-            dest.display()
-        ));
+    state.say(format!(
+        "extracting decrypted file tree → {}",
+        dest.display()
+    ));
     let plan = fe::Plan {
         raw: false,
         multipass: false,
@@ -3111,15 +3105,11 @@ fn run_extract_folder(
             claim.keep();
             for f in &res.files {
                 if f.bytes_unreadable > 0 {
-                    state
-                        .lines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(format!(
-                            "  {} — {:.1} MiB unreadable",
-                            f.path.display(),
-                            f.bytes_unreadable as f64 / 1_048_576.0
-                        ));
+                    state.say(format!(
+                        "  {} — {:.1} MiB unreadable",
+                        f.path.display(),
+                        f.bytes_unreadable as f64 / 1_048_576.0
+                    ));
                 }
             }
             Ok(summarize_extract(&res, &dest))
@@ -3471,7 +3461,7 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
     let naming = number_names(req, &out, named, (None, &name), Taken::default(), sink);
 
     if req.explicit_streams {
-        state.lines.lock().unwrap_or_else(|e| e.into_inner()).push(
+        state.say(
             "Note: track selection is not applied to container sources yet — every track is kept."
                 .to_string(),
         );
@@ -3498,25 +3488,19 @@ fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<
         },
         ..fe::RunWith::default()
     };
-    let o = stopped_before_output(run_title(&plan, with, sink))
+    let o = run_title(&plan, 0, with, sink)
         .map_err(|e| format!("convert failed: {}", io_failure(e)))?;
     claim.keep();
     if !o.completed {
-        // Recovering, like every other `lines` lock in this file. A worker
-        // that panicked earlier poisons `lines`, so `unwrap()` here would turn
-        // one dead thread into a second panic while reporting the partial file.
-        state
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(format!("cancelled — partial output kept: {target}"));
+        state.say(format!("cancelled — partial output kept: {target}"));
     } else {
-        let mut lines = state.lines.lock().unwrap_or_else(|e| e.into_inner());
-        lines.push(format!("wrote {target}"));
+        state.say(format!("wrote {target}"));
         // A completed export can still be LOSSY — a missing track OR bytes
         // dropped inside the tracks. Say so on the same run that reports the
         // write, never after a silent "Finished".
-        lines.extend(lossy_lines(&o, &target));
+        for line in lossy_lines(&o, &target) {
+            state.say(line);
+        }
     }
     Ok(summarize_stream(&o, &target, &req.dest_dir))
 }
@@ -3566,8 +3550,7 @@ fn mux_selected_titles(
     // The engine owns the per-title loop (skip/abort policy); we only supply
     // "mux one title".
     state.plan_titles(title_sizes(disc, indices));
-    let written = std::cell::Cell::new(0usize);
-    let partial = std::cell::Cell::new(0usize);
+    let tally = Tally::default();
     let outcome = fe::run_titles(indices, !req.titles.is_empty(), sink, |idx| {
         let _bars = TitleBars::start(state, idx);
         // Destination per output kind: a per-title file for the container /
@@ -3580,37 +3563,10 @@ fn mux_selected_titles(
         // raw here.
         let plan = title_plan(req, source_url, &claim.url, idx, false);
         let with = image_title_run(set, req, idx);
-        let muxed = stopped_before_output(run_title(&plan, with, sink));
-        match muxed {
+        match run_title(&plan, idx, with, sink) {
             Ok(o) => {
                 claim.keep();
-                if !o.completed {
-                    // Cancelled or truncated: a partial file is on disk. Keep it,
-                    // don't count it as a full write, and SAY it's partial —
-                    // never "nothing written" when a file is in the folder.
-                    partial.set(partial.get() + 1);
-                    state
-                        .lines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(format!(
-                            "title {} cancelled — partial output kept: {}",
-                            idx + 1,
-                            target
-                        ));
-                    return Ok(());
-                }
-                {
-                    let mut lines = state.lines.lock().unwrap_or_else(|e| e.into_inner());
-                    lines.push(format!("title {} -> {}", idx + 1, target));
-                    // Completed, but not everything: a lossy export is never
-                    // silent. See `lossy_lines`.
-                    lines.extend(lossy_lines(&o, &target));
-                }
-                written.set(written.get() + 1);
-                state
-                    .titles_done
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tally.muxed(state, idx, &o, &target);
                 Ok(())
             }
             Err(e) => {
@@ -3622,13 +3578,7 @@ fn mux_selected_titles(
         }
     });
 
-    summarize_outcome(
-        &outcome,
-        written.get(),
-        partial.get(),
-        indices.len(),
-        &req.dest_dir,
-    )
+    tally.summary(outcome, indices.len(), &req.dest_dir)
 }
 
 // Human time for a lost-playback duration, e.g. "4m" or "12.4s". A tiny
@@ -3720,11 +3670,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
         // A staged image holds only the titles it was staged for (checked by extents, so the
         // staging mux's re-mapped selection passes); anything else would mux zero-fill.
         fe::ensure_titles_staged(src_path, disc, &indices).map_err(|e| gui_error(&e, src_path))?;
-        state
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(format!("selection resolved to titles {indices:?}"));
+        state.say(format!("selection resolved to titles {indices:?}"));
         require_selection(whole, &indices)?;
         indices
     };
@@ -3771,11 +3717,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
             let former = former_image(req, &disc);
             let (dest, replace) = free_image((&dest, &former), source, &ours, req.force, sink);
             show_output(state, &dest.to_string_lossy());
-            state
-                .lines
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(format!("decrypting image → {}", dest.display()));
+            state.say(format!("decrypting image → {}", dest.display()));
             // One plain pass over the opened image, read through the rip's set; the app
             // holds the image's lock.
             let plan = fe::Plan {
@@ -3866,11 +3808,7 @@ fn release_iso_lock(
     let done = (res.is_ok() && !halted) || !iso.exists();
     if halted && !done {
         let kept = crate::strings::get_or("stop.progress_kept", "Progress kept");
-        state
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(kept);
+        state.say(kept);
     }
     crate::artifact_lock::release(lock, done);
 }
@@ -4046,11 +3984,7 @@ fn log_walk(
 /// KU §2.6: an HD DVD set applied without proof says so in the run log.
 fn note_best_effort(set: &libfreemkv::keys::KeyRing, state: &Arc<RunState>) {
     if let Some(note) = crate::rip_keys::best_effort_note(&set.status()) {
-        state
-            .lines
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(note);
+        state.say(note);
     }
 }
 
@@ -5018,8 +4952,7 @@ fn run_disc_scanning(
     // The engine owns the per-title loop (skip/abort policy); we only supply
     // "mux one title" — exactly the ISO path's shape, but each title reopens
     // its own DiscSession off the live drive.
-    let written = std::cell::Cell::new(0usize);
-    let partial = std::cell::Cell::new(0usize);
+    let tally = Tally::default();
     let outcome = fe::run_titles(&indices, !req.titles.is_empty(), sink, |idx| {
         let _bars = TitleBars::start(state, idx);
 
@@ -5039,11 +4972,7 @@ fn run_disc_scanning(
             // straight out never reaches the arm that logs a per-title reason,
             // so "no disc in the drive" reaches the user as "Write failed (Other)."
             Err(e) => {
-                state
-                    .lines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(format!("Title {}: {}", idx + 1, explain(e.code())));
+                state.say(format!("Title {}: {}", idx + 1, explain(e.code())));
                 return Err(e.into());
             }
         };
@@ -5058,11 +4987,8 @@ fn run_disc_scanning(
         // the `Err(e)` arm below — the ONLY place a per-title failure becomes a
         // log line — and the user is told "Write failed (Other)" instead.
         if let Err(msg) = verify_title_identity(picked_ids.get(idx), &rescanned, idx) {
-            state
-                .lines
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(msg.clone());
+            state.say(msg.clone());
+            tally.refuse(idx, msg.clone());
             return Err(std::io::Error::other(msg));
         }
         // The rescan must be the disc the set is for, and the set must open this title
@@ -5073,11 +4999,7 @@ fn run_disc_scanning(
                 .and_then(|()| crate::rip_keys::gate(d, false, Some(&set), &title));
             if let Err(e) = checked {
                 let msg = format!("Title {}: {}", idx + 1, explain(e.code()));
-                state
-                    .lines
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push(msg);
+                state.say(msg);
                 return Err(e.into());
             }
         }
@@ -5088,30 +5010,7 @@ fn run_disc_scanning(
         match mux_session_title(req, &mut session, idx, &set, &dest_url, sink) {
             Ok(o) => {
                 claim.keep();
-                if !o.completed {
-                    // Cancelled or truncated: a partial file is on disk — keep
-                    // it, don't count it as a full write, and say it's partial.
-                    partial.set(partial.get() + 1);
-                    state
-                        .lines
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .push(format!(
-                            "title {} cancelled — partial output kept: {}",
-                            idx + 1,
-                            target
-                        ));
-                    return Ok(());
-                }
-                {
-                    let mut lines = state.lines.lock().unwrap_or_else(|e| e.into_inner());
-                    lines.push(format!("title {} -> {}", idx + 1, target));
-                    // Completed, but not everything: a lossy export is never
-                    // silent. See `lossy_lines`.
-                    lines.extend(lossy_lines(&o, &target));
-                }
-                written.set(written.get() + 1);
-                state.titles_done.fetch_add(1, Ordering::Relaxed);
+                tally.muxed(state, idx, &o, &target);
                 Ok(())
             }
             Err(e) => {
@@ -5128,13 +5027,7 @@ fn run_disc_scanning(
         eject_device(&device, sink);
     }
 
-    summarize_outcome(
-        &outcome,
-        written.get(),
-        partial.get(),
-        indices.len(),
-        &req.dest_dir,
-    )
+    tally.summary(outcome, indices.len(), &req.dest_dir)
 }
 
 /// Mux `indices` out of a staged (raw) image with the rip's set, from the drive's scan:
@@ -5151,7 +5044,6 @@ fn mux_staged_titles(
     sink: &UiSink,
     state: &Arc<RunState>,
 ) -> Result<String, String> {
-    use std::sync::atomic::AtomicUsize;
     // J14: "an image mux never rescans when the caller has a scanned disc", so the drive's
     // title numbers (the user's picks) index the set and the image alike.
     let keys = if set.forensic_pending() {
@@ -5199,10 +5091,7 @@ fn mux_staged_titles(
     struct Staged<'a> {
         ui: &'a UiSink,
         claims: &'a Mutex<std::collections::HashMap<usize, std::io::Result<Claim>>>,
-        /// The last title that got no file, and why.
-        unclaimed: Mutex<Option<(usize, std::io::Error)>>,
-        written: AtomicUsize,
-        partial: AtomicUsize,
+        tally: Tally,
     }
     impl fe::Sink for Staged<'_> {
         fn log(&self, level: fe::Level, msg: &str) {
@@ -5226,69 +5115,31 @@ fn mux_staged_titles(
                 // Why there was none, not what the mux made of that.
                 Some(Err(e)) => {
                     title_failed(&self.ui.0, *idx, &e);
-                    let mut unclaimed = self.unclaimed.lock().unwrap_or_else(|e| e.into_inner());
-                    *unclaimed = Some((*idx, e));
-                    return;
+                    let why = describe_failure(fe::error_code(&e), e.kind());
+                    return self.tally.refuse(*idx, why);
                 }
                 None => None,
             };
-            let o = match result {
-                Ok(o) => o,
-                Err(e) => return title_failed(&self.ui.0, *idx, e),
-            };
-            if o.halted && !o.output_opened {
-                return title_failed(&self.ui.0, *idx, &libfreemkv::Error::Halted.into());
+            match result {
+                // The engine's loop reports an unfinished mux as an error.
+                Ok(o) => {
+                    let target = claim.as_mut().map_or("", |claim| {
+                        claim.keep();
+                        claim.target.as_str()
+                    });
+                    self.tally.muxed(&self.ui.0, *idx, o, target);
+                }
+                Err(e) => title_failed(&self.ui.0, *idx, e),
             }
-            if let Some(claim) = &mut claim
-                && (o.completed || o.output_opened)
-            {
-                claim.keep();
-            }
-            let target = (claim.as_ref()).map_or("", |claim| claim.target.as_str());
-            let mut lines = self.ui.0.lines.lock().unwrap_or_else(|e| e.into_inner());
-            if !o.completed {
-                self.partial.fetch_add(1, Ordering::Relaxed);
-                lines.push(format!(
-                    "title {} cancelled — partial output kept: {target}",
-                    idx + 1
-                ));
-                return;
-            }
-            lines.push(format!("title {} -> {target}", idx + 1));
-            lines.extend(lossy_lines(o, target));
-            self.written.fetch_add(1, Ordering::Relaxed);
-            self.ui.0.titles_done.fetch_add(1, Ordering::Relaxed);
         }
     }
     let staged = Staged {
         ui: sink,
         claims: &claims,
-        unclaimed: Mutex::new(None),
-        written: AtomicUsize::new(0),
-        partial: AtomicUsize::new(0),
+        tally: Tally::default(),
     };
-    let mut outcome = fe::mux_image_titles(&opened, &plan, &dest, &staged);
-    // The mux of a title without a file failed for its empty address: say why it had none.
-    let unclaimed = (staged.unclaimed.lock().unwrap_or_else(|e| e.into_inner())).take();
-    if let Some((idx, e)) = unclaimed
-        && let fe::RipOutcome::Failed {
-            title_index,
-            code,
-            kind,
-            ..
-        } = &mut outcome
-        && *title_index == idx
-        && *code == Some(libfreemkv::error::E_STREAM_URL_INVALID)
-    {
-        (*code, *kind) = (fe::error_code(&e), e.kind());
-    }
-    summarize_outcome(
-        &outcome,
-        staged.written.load(Ordering::Relaxed),
-        staged.partial.load(Ordering::Relaxed),
-        indices.len(),
-        &req.dest_dir,
-    )
+    let outcome = fe::mux_image_titles(&opened, &plan, &dest, &staged);
+    staged.tally.summary(outcome, indices.len(), &req.dest_dir)
 }
 
 /// What a disc is looked up on TMDB as: the typed name, else its own label, with a typed
@@ -5760,11 +5611,73 @@ fn show_output(state: &RunState, output: &str) {
 // Why title `idx` was not written, in the run's log.
 fn title_failed(state: &RunState, idx: usize, e: &std::io::Error) {
     let why = describe_failure(fe::error_code(e), e.kind());
-    state
-        .lines
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(format!("Title {}: {why}", idx + 1));
+    state.say(format!("Title {}: {why}", idx + 1));
+}
+
+// What a title loop's muxes came to: the one report of a written title, for all three loops.
+#[derive(Default)]
+struct Tally {
+    written: AtomicUsize,
+    partial: AtomicUsize,
+    lossy: AtomicUsize,
+    /// The last title the app itself refused, and why: the engine's outcome has no text for it.
+    refused: Mutex<Option<(usize, String)>>,
+}
+
+impl Tally {
+    // A partial file is no written title, and a lossy export is never silent.
+    fn muxed(&self, state: &RunState, idx: usize, o: &libfreemkv::MuxOutcome, target: &str) {
+        let n = idx + 1;
+        if !o.completed {
+            self.partial.fetch_add(1, Ordering::Relaxed);
+            return state.say(format!(
+                "title {n} cancelled — partial output kept: {target}"
+            ));
+        }
+        state.say(format!("title {n} -> {target}"));
+        let lost = lossy_lines(o, target);
+        let lossy = usize::from(!lost.is_empty());
+        self.lossy.fetch_add(lossy, Ordering::Relaxed);
+        for line in lost {
+            state.say(line);
+        }
+        self.written.fetch_add(1, Ordering::Relaxed);
+        state.titles_done.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn refuse(&self, idx: usize, why: String) {
+        *self.refused.lock().unwrap_or_else(|e| e.into_inner()) = Some((idx, why));
+    }
+
+    fn summary(
+        self,
+        mut outcome: fe::RipOutcome,
+        total: usize,
+        dest_dir: &str,
+    ) -> Result<String, String> {
+        let refused = self.refused.into_inner().unwrap_or_else(|e| e.into_inner());
+        if let fe::RipOutcome::Failed {
+            title_index,
+            code,
+            data,
+            ..
+        } = &mut outcome
+            && let Some((_, why)) = refused.filter(|(idx, _)| idx == title_index)
+        {
+            (*code, *data) = (None, why);
+        }
+        let (written, partial) = (self.written.into_inner(), self.partial.into_inner());
+        let lossy = match self.lossy.into_inner() {
+            0 => String::new(),
+            n => format!(
+                " — data lost in {n} {}, see the log",
+                plural(n, "title", "titles")
+            ),
+        };
+        summarize_outcome(&outcome, written, partial, total, dest_dir)
+            .map(|s| s + &lossy)
+            .map_err(|s| s + &lossy)
+    }
 }
 
 // What names the files of a run of `titles`, before any number: see `naming_plan`.
@@ -6319,7 +6232,7 @@ fn mux_session_title(
         title: title_options(req, Some(idx)),
         ..fe::RunWith::default()
     };
-    stopped_before_output(run_title(&plan, with, sink))
+    run_title(&plan, idx, with, sink)
 }
 
 // The app's plan for title `idx` of `source` (a URL) into `dest`.
@@ -6354,23 +6267,34 @@ thread_local! {
 }
 
 // Run a title plan; the mux's outcome, or the error it failed with as the library reports it.
+// A mux that did not finish is a kept partial file only after a Stop that found its output open.
 fn run_title(
     plan: &fe::Plan,
+    idx: usize,
     with: fe::RunWith<'_>,
     sink: &UiSink,
 ) -> std::io::Result<libfreemkv::MuxOutcome> {
     #[cfg(test)]
-    if let Some(muxed) = TEST_MUX.with(|t| t.borrow_mut().as_mut().map(|mux| mux(plan))) {
-        return muxed;
+    let stub = TEST_MUX.with(|t| t.borrow_mut().as_mut().map(|mux| mux(plan)));
+    #[cfg(not(test))]
+    let stub: Option<std::io::Result<libfreemkv::MuxOutcome>> = None;
+    let o = match stub {
+        Some(muxed) => muxed?,
+        None => match fe::run_with(plan, with, sink)? {
+            fe::Report::Title { outcome } => outcome,
+            _ => {
+                let url = plan.dest.clone();
+                return Err(libfreemkv::Error::StreamUrlInvalid { url }.into());
+            }
+        },
+    };
+    if o.completed || (o.halted && o.output_opened) {
+        return Ok(o);
     }
-    match fe::run_with(plan, with, sink) {
-        Ok(fe::Report::Title { outcome }) => Ok(outcome),
-        Ok(_) => Err(libfreemkv::Error::StreamUrlInvalid {
-            url: plan.dest.clone(),
-        }
-        .into()),
-        Err(e) => Err(e.into()),
-    }
+    Err(match o.halted {
+        true => libfreemkv::Error::Halted.into(),
+        false => libfreemkv::Error::MuxIncomplete { title: idx + 1 }.into(),
+    })
 }
 
 // What was at a path before a title's mux: length and mtime, `None` when absent.
@@ -6386,16 +6310,6 @@ fn output_stamp(path: &str) -> OutputStamp {
 fn remove_failed_output(path: &str, before: OutputStamp) {
     if output_stamp(path) != before {
         let _ = std::fs::remove_file(path);
-    }
-}
-
-// A Stop that ended a mux before its output opened is a stop, not a kept partial file.
-fn stopped_before_output(
-    r: std::io::Result<libfreemkv::MuxOutcome>,
-) -> std::io::Result<libfreemkv::MuxOutcome> {
-    match r {
-        Ok(o) if o.halted && !o.output_opened => Err(libfreemkv::Error::Halted.into()),
-        r => r,
     }
 }
 
