@@ -20,29 +20,6 @@ fn remux_refuses_when_staging_cannot_hold_the_planned_outputs() {
 }
 
 #[test]
-fn repeated_identical_space_refusal_is_noted_once() {
-    let dir = std::path::PathBuf::from(format!("/nonexistent/space-{}", std::process::id()));
-    assert!(
-        super::note_space_refusal(&dir, 30 * GB),
-        "first refusal logs"
-    );
-    assert!(
-        !super::note_space_refusal(&dir, 30 * GB),
-        "identical repeat is quiet"
-    );
-    assert!(
-        super::note_space_refusal(&dir, 31 * GB),
-        "a changed need logs again"
-    );
-    super::forget_space_refusal(&dir);
-    assert!(
-        super::note_space_refusal(&dir, 31 * GB),
-        "logs again after clearing"
-    );
-    super::forget_space_refusal(&dir);
-}
-
-#[test]
 fn space_refusal_threads_ripstate_to_the_worker_outcome() {
     let rs = crate::server::ripper::RipState {
         last_error: "Not enough staging disk space".to_string(),

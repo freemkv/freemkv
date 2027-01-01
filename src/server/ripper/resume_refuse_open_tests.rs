@@ -94,7 +94,7 @@ fn a_stop_while_a_key_refusal_is_worded_is_idle_not_an_error() {
 }
 
 // A queued image whose key source refused muxes by itself once the key settings or the keydb
-// change (`waits_for_keys`), so its log must not send the operator back to the rip.
+// change (`waits_to_retry`), so its log must not send the operator back to the rip.
 #[test]
 fn a_queued_image_without_keys_says_what_starts_its_mux() {
     let refused = libfreemkv::Error::KeyServiceUnauthorized;

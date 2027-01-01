@@ -169,7 +169,7 @@ fn fmts_gate_decision_honors_capture_without_keys() {
 #[test]
 fn fmts_gate_plan_routes_side_effects() {
     assert_eq!(
-        fmts_gate_plan(FmtsGate::Proceed),
+        fmts_gate_plan(FmtsGate::Proceed, false),
         FmtsGatePlan {
             defer_forensic_mux: false,
             quarantine: false,
@@ -177,7 +177,7 @@ fn fmts_gate_plan_routes_side_effects() {
         "Proceed rips normally — no deferral, no quarantine"
     );
     assert_eq!(
-        fmts_gate_plan(FmtsGate::CaptureOnly),
+        fmts_gate_plan(FmtsGate::CaptureOnly, false),
         FmtsGatePlan {
             defer_forensic_mux: true,
             quarantine: false,
@@ -185,12 +185,16 @@ fn fmts_gate_plan_routes_side_effects() {
         "CaptureOnly must defer the forensic mux (capture ISO now), not quarantine"
     );
     assert_eq!(
-        fmts_gate_plan(FmtsGate::Skip),
+        fmts_gate_plan(FmtsGate::Skip, false),
         FmtsGatePlan {
             defer_forensic_mux: false,
             quarantine: true,
         },
         "Skip must quarantine the staging dir, not set the deferral flag"
+    );
+    assert!(
+        !fmts_gate_plan(FmtsGate::Skip, true).quarantine,
+        "an image captured before stays resumable"
     );
 }
 
@@ -971,6 +975,7 @@ fn key_file_unreadable_renders_clean_the_disc_advice() {
     let s = format_lib_error("Disc scan", &Error::AacsKeyFileUnreadable);
     assert!(s.starts_with("Disc scan failed:"), "msg: {s}");
     assert!(s.to_lowercase().contains("clean the disc"), "msg: {s}");
+    assert!(super::is_key_refusal(&Error::AacsKeyFileUnreadable));
     let s = aacs_failure_message(Some(&Error::AacsKeyFileUnreadable));
     assert!(s.starts_with("Error: E7031 "), "msg: {s}");
     assert!(s.contains("Unit_Key_RO.inf"), "msg: {s}");
@@ -3307,9 +3312,45 @@ fn mux_loss_gate_fires_only_on_mux_contributed_loss_over_threshold() {
         "...including at zero tolerance"
     );
 
+    // A read loss that could not be timed (NaN) hides no mux loss over the threshold.
+    assert!(mux_loss_aborts(true, false, f64::NAN, 5.0, 2));
+
     // A NaN demux loss is not mux-contributed loss (NaN comparisons are false), so the
     // gate does not fire; the mux reports 0.0, never NaN, for a zero-bitrate title.
     assert!(!mux_loss_aborts(true, false, f64::NAN, f64::NAN, 0));
+}
+
+// The line that ends a capture calls only a complete one recovered in full.
+#[test]
+fn blank_packs_are_never_all_data_recovered() {
+    let dir = tempfile::tempdir().unwrap();
+    let map = dir.path().join("Heat.iso.mapfile");
+    std::fs::write(&map, "# Mapfile\n# freemkv-blanked: 200\n0x0 ? 1 0\n").unwrap();
+    let blank = blank_packs(&map);
+    assert_eq!(blank.sectors, 600);
+    let line = recovery_line(false, f64::NAN, 0, &blank.notice);
+    assert!(
+        line.contains("200 encrypted packs (about 1.23 MB)"),
+        "{line}"
+    );
+    assert!(line.contains("blank"), "{line}");
+
+    std::fs::write(&map, "# Mapfile\n0x0 ? 1 0\n").unwrap();
+    let none = blank_packs(&map);
+    assert_eq!((none.sectors, &*none.notice), (0, ""));
+    assert!(recovery_line(true, 0.0, 0, "").starts_with("All data recovered"));
+    for (lost, says) in [(0.0, "elsewhere"), (f64::NAN, "unknown"), (1500.0, "1.50s")] {
+        let line = recovery_line(false, lost, 5, "");
+        assert!(line.contains(says) && !line.contains("All data"), "{line}");
+    }
+}
+
+#[test]
+fn an_iso_says_its_loss_in_sectors_of_the_disc() {
+    let iso = sweep_loss_text(true, 3 * 2048, 0.0, 0);
+    assert!(iso.starts_with("3 sectors of the disc"), "{iso}");
+    let film = sweep_loss_text(false, 3 * 2048, 2500.0, 1);
+    assert_eq!(film, "2.50s lost in main movie (threshold 1s)");
 }
 
 #[test]
@@ -3730,6 +3771,45 @@ fn post_mux_marker_write_abort_releases_the_drive() {
         st.last_error
     );
     forget_device(device);
+}
+
+// A server restart with the finished disc still in the drive is not an insert: what waits to
+// be delivered or reviewed is kept. A job that is not finished does not stop the rip.
+#[test]
+fn a_finished_disc_found_at_the_first_look_is_left_alone() {
+    for (marker, stands_down) in [
+        (staging::COMPLETED_MARKER, true),
+        (staging::REVIEW_MARKER, true),
+        (staging::ABORTED_LOSS_MARKER, false),
+    ] {
+        let device = "sg_resident_disc_test";
+        let tmp = tempfile::TempDir::new().unwrap();
+        let cfg = seed_scanned_disc(device, "Resident Disc", tmp.path());
+        let sanitized = crate::server::util::sanitize_path_compact("Resident Disc");
+        staging_disc_with_markers(tmp.path(), &sanitized, &[marker]);
+        assert_eq!(
+            super::finished_disc_stands_down(&cfg, device),
+            stands_down,
+            "{marker}"
+        );
+        forget_device(device);
+    }
+}
+
+#[test]
+fn the_rip_complete_webhook_names_what_the_card_names() {
+    let mut row = super::RipState {
+        disc_name: "DISC_LABEL".into(),
+        errors: 3,
+        main_lost_ms: 1500.0,
+        ..Default::default()
+    };
+    assert_eq!(super::rip_complete_event(&row, "/x").title, "DISC_LABEL");
+    row.tmdb_title = "Typed Title".into();
+    row.tmdb_year = 1999;
+    let event = super::rip_complete_event(&row, "/x");
+    assert_eq!((event.title, event.year), ("Typed Title", 1999));
+    assert_eq!((event.errors, event.lost_video_secs), (3, 1.5));
 }
 
 #[test]

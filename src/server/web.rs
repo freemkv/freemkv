@@ -3681,20 +3681,6 @@ fn handle_rip(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &s
         return;
     };
     ripper::release_stopped_disc(device);
-    let _ = spawn_rip_after_claim(request, cfg, device, resume_mode, claim_gen);
-}
-
-// Spawn the rip worker for `device`, assuming the caller ALREADY won the
-// claim. Shared by handle_rip and handle_accept_loss. Returns true if
-// spawned, so accept_loss can disarm its pre-written marker if unused.
-#[must_use]
-fn spawn_rip_after_claim(
-    request: tiny_http::Request,
-    cfg: &Arc<RwLock<Config>>,
-    device: &str,
-    resume_mode: ResumeMode,
-    claim_gen: u64,
-) -> bool {
     let dev = device.to_string();
     let dev_path = device_path(device);
     let cfg = Arc::clone(cfg);
@@ -3729,11 +3715,10 @@ fn spawn_rip_after_claim(
             500,
             r#"{"ok":false,"error":"thread spawn failed"}"#,
         );
-        return false;
+        return;
     }
 
     json_response(request, 200, r#"{"ok":true}"#);
-    true
 }
 
 // Entry verdict for handle_accept_loss's ownership gates, factored out so
@@ -3780,8 +3765,8 @@ fn accept_loss_entry_verdict(dir_exists: bool, is_muxing: bool) -> AcceptLossEnt
 }
 
 // POST /api/accept-loss/{device}: accept a recorded over-threshold loss and
-// deliver the existing rip. Writes .accept-loss, clears terminal/abort
-// markers, then re-muxes the EXISTING ISO — fixing the exhaust->.failed loop.
+// deliver the existing rip. `staging::accept_loss` hands it to the mux worker or the mover;
+// nothing is read from the drive, so its tile is free again at once.
 fn handle_accept_loss(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, device: &str) {
     // The scan's staging job, never the title: a boxset sibling shares it.
     let staging = {
@@ -3836,49 +3821,22 @@ fn handle_accept_loss(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>, de
     // Claim the device BEFORE touching any on-disk marker: a rejected 409
     // must leave the staging dir untouched, or the next legitimate rip
     // would silently mux a loss that was never actually accepted.
-    let Some(claim_gen) = ripper::try_claim_active_checked(device, false) else {
+    if ripper::try_claim_active_checked(device, false).is_none() {
         json_response(request, 409, r#"{"ok":false,"error":"already ripping"}"#);
         return;
-    };
-    // Arm the one-shot override and move the dir off its terminal/abort
-    // state to the re-muxable hand-off state, so resume re-mux proceeds
-    // instead of being refused as failed.
-    ripper::staging::write_accept_loss_marker(dir);
-    // The write is best-effort and only logs; a rip spawned without the armed
-    // override would refuse the same loss again, so refuse the Accept instead.
-    if !ripper::staging::accept_loss_requested(dir) {
-        ripper::rollback_failed_spawn(device, claim_gen);
-        crate::server::log::device_log(
-            device,
-            "Accept-damage failed: the override could not be saved to the staging dir.",
-        );
-        return json_response(
-            request,
-            500,
-            r#"{"ok":false,"error":"could not save the accept-damage override (check staging permissions)"}"#,
-        );
     }
-    ripper::staging::mutate_state_if_present(dir, ripper::staging::apply_accept_loss_reopen);
-    // Legacy pre-migration dirs: strip the marker files the same way.
-    let _ = std::fs::remove_file(dir.join(ripper::staging::FAILED_MARKER));
-    ripper::staging::clear_aborted_loss_marker(dir);
-    ripper::staging::clear_restart_count(dir);
-    crate::server::log::device_log(
-        device,
-        "Accept-damage requested — re-muxing the existing ISO with the loss override.",
-    );
-    // Delegate to the already-claimed spawn path (resume_remux consumes
-    // `.accept-loss`); do NOT go through handle_rip, which would try to
-    // claim a second time and always lose against the claim just above.
-    if !spawn_rip_after_claim(request, cfg, device, ResumeMode::Require, claim_gen) {
-        // The OS refused the thread, so NOTHING will consume the override
-        // just armed — the same stale-override hazard the claim-before-write
-        // ordering above prevents, reached by the other door. Disarm.
-        ripper::staging::clear_accept_loss_marker(dir);
-        crate::server::log::device_log(
-            device,
-            "Accept-damage override disarmed: the rip thread could not be spawned, so no run will consume it.",
-        );
+    let accepted = ripper::staging::accept_loss(dir);
+    ripper::stand_down_idle(device, accepted.is_err());
+    match accepted {
+        Ok(()) => {
+            crate::server::log::device_log(device, "Loss accepted — delivering the staged rip.");
+            json_response(request, 200, r#"{"ok":true}"#);
+        }
+        Err(e) => {
+            crate::server::log::device_log(device, &format!("Accept-damage failed: {e}."));
+            let body = serde_json::json!({ "ok": false, "error": e.to_string() });
+            json_response(request, 500, &body.to_string());
+        }
     }
 }
 
@@ -3925,10 +3883,6 @@ mod stop_report_tests;
 #[cfg(test)]
 #[path = "web_worker_panic_tests.rs"]
 mod worker_panic_tests;
-
-#[cfg(test)]
-#[path = "web_accept_loss_spawn_failure_tests.rs"]
-mod accept_loss_spawn_failure_tests;
 
 #[cfg(test)]
 #[path = "web_dashboard_button_tests.rs"]

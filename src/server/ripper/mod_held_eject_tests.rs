@@ -35,6 +35,23 @@ fn eject_drive_uses_the_held_session_handle() {
     assert!(take_session(&dev).is_none());
 }
 
+// A drive that came back at another node during its rip: that node is the worker's, and the
+// eject goes there. Its old node may be another drive's by now.
+#[test]
+fn a_drive_that_moved_during_its_rip_is_held_and_ejected_where_it_is() {
+    use super::session::{drive_in_use, note_drive_path};
+    let dev = format!("moved_from_{}", std::process::id());
+    let node = format!("moved_to_{}", std::process::id());
+    let here = format!("/nonexistent/{node}");
+    assert!(!drive_in_use(&node));
+    note_drive_path(&dev, Some(&here));
+    assert!(drive_in_use(&node));
+    let refused = eject_drive(&format!("/nonexistent/{dev}")).unwrap_err();
+    assert!(format!("{refused:?}").contains(&node), "{refused:?}");
+    note_drive_path(&dev, None);
+    assert!(!drive_in_use(&node));
+}
+
 #[test]
 fn a_not_ready_reopen_after_a_failed_first_eject_counts_as_ejected() {
     use super::eject_verdict;

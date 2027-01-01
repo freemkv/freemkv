@@ -1490,6 +1490,18 @@ fn build_bad_ranges_locates_chapter_time_and_sector_count() {
         ranges.iter().all(|r| r.duration_ms == 0.0),
         "no bitrate means no duration, not inf"
     );
+
+    let bare = libfreemkv::DiscTitle {
+        chapters: Vec::new(),
+        ..title
+    };
+    let (ranges, ..) = build_bad_ranges(&mf, &bare, 2048.0);
+    let inside = ranges.iter().find(|r| r.lba == 1600).unwrap();
+    assert_eq!(inside.chapter, None);
+    assert!(
+        (inside.time_offset_secs.unwrap() - 12.0).abs() < 0.001,
+        "the time needs no chapters"
+    );
 }
 
 /// A scoped sweep (an MKV rip with keep ISO off reads only its titles and the disc's

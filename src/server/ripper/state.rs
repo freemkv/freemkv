@@ -841,18 +841,18 @@ pub(super) fn byte_offset_in_title(lba: u32, title: &libfreemkv::DiscTitle) -> O
     None
 }
 
+// The 1-based chapter and the movie time at `lba`; a title without chapters has the time alone.
 fn range_chapter(lba: u32, title: &libfreemkv::DiscTitle) -> (Option<u32>, Option<f64>) {
-    if let Some(byte_offset) = byte_offset_in_title(lba, title)
-        && let Some((ch, t)) = libfreemkv::disc::chapter_at_offset(
-            &title.chapters,
-            byte_offset,
-            title.duration_secs,
-            title.size_bytes,
-        )
-    {
-        return (Some(ch as u32), Some(t));
+    let Some(at) = byte_offset_in_title(lba, title) else {
+        return (None, None);
+    };
+    let (size, secs) = (title.size_bytes, title.duration_secs);
+    if title.chapters.is_empty() {
+        let timed = size > 0 && secs > 0.0;
+        return (None, timed.then_some(at as f64 / size as f64 * secs));
     }
-    (None, None)
+    libfreemkv::disc::chapter_at_offset(&title.chapters, at, secs, size)
+        .map_or((None, None), |(ch, t)| (Some(ch as u32), Some(t)))
 }
 
 /// Build the **terminal** bad-range list (`Unreadable` only) — the done-card /

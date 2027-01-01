@@ -552,6 +552,34 @@ pub(super) fn rip_thread_running(device: &str) -> bool {
         .is_some_and(|h| !h.is_finished())
 }
 
+// Where a rip found its drive again after a USB re-enumeration, while it runs.
+static MOVED_DRIVES: Mutex<std::collections::BTreeMap<String, String>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+// `device`'s rip goes on at `path`; `None` once it is over.
+pub(super) fn note_drive_path(device: &str, path: Option<&str>) {
+    let mut moved = MOVED_DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+    match path {
+        Some(path) => moved.insert(device.to_string(), path.to_string()),
+        None => moved.remove(device),
+    };
+}
+
+pub(super) fn moved_drive_path(device: &str) -> Option<String> {
+    let moved = MOVED_DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+    moved.get(device).cloned()
+}
+
+// Whether a worker holds the drive at node `device`, under this name or the one it had when
+// its rip began.
+pub(super) fn drive_in_use(device: &str) -> bool {
+    let moved_here = || {
+        let moved = MOVED_DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+        moved.values().any(|path| super::device_key(path) == device)
+    };
+    super::is_busy(device) || rip_thread_running(device) || moved_here()
+}
+
 // Evict per-device state on hot-unplug teardown: DISC_IDENTITY always, plus RIP_THREADS/HALTS
 // only once the rip thread has exited. Returns true if a finished handle was reaped.
 pub(super) fn forget_device_session_state(device: &str) -> bool {
@@ -636,9 +664,9 @@ pub(super) fn drop_session(device: &str) {
         .remove(device);
 }
 
-/// After a USB re-enumeration (bridge crash), the sg device number may
-/// change. Probe the original path and its neighbors to find the drive
-/// that still has the disc. Returns the new device path (e.g. "/dev/sg5").
+/// After a USB re-enumeration (bridge crash) the drive may have another device path. Probe
+/// the original and then the other drives of the machine that no worker holds, for the one
+/// that still has the disc. Returns its path.
 pub(super) fn rediscover_drive(
     device: &str,
     original_path: &str,
@@ -648,9 +676,17 @@ pub(super) fn rediscover_drive(
     if let Some(path) = REDISCOVERED.with(|slot| slot.borrow_mut().take()) {
         return Some(path);
     }
+    let others: Vec<String> = (super::poll_list_drives().into_iter())
+        .map(|d| d.path)
+        .filter(|p| {
+            let node = super::device_key(p);
+            p != original_path && (node == device || !drive_in_use(&node))
+        })
+        .collect();
     rediscover_drive_with(
         device,
         original_path,
+        &others,
         expected_volume_id(device).as_deref(),
         |p| libfreemkv::disc_presence(std::path::Path::new(p)),
         probe_volume_id,
@@ -686,86 +722,62 @@ const SETTLE_RETRIES: u32 = 10;
 fn rediscover_drive_with(
     device: &str,
     original_path: &str,
+    others: &[String],
     expected_vid: Option<&str>,
     mut presence: impl FnMut(&str) -> libfreemkv::Result<libfreemkv::DiscPresence>,
     mut volume_id: impl FnMut(&str) -> Option<String>,
     mut pause: impl FnMut() -> bool,
 ) -> Option<String> {
     use libfreemkv::DiscPresence::{Present, Settling};
-    // TODO(step1-followup): not moved into DiscSession — entangled with
-    // disc-identity/device_log/sg-shift logic; left per contract Q3. Only
-    // valid for /dev/sgN; bail rather than risk latching a wrong drive.
-    let sg_num = match original_path
-        .rsplit('/')
-        .next()
-        .and_then(|s| s.strip_prefix("sg"))
-        .and_then(|n| n.parse::<i32>().ok())
-    {
-        Some(n) => n,
-        None => {
-            tracing::warn!(
-                device = %device,
-                path = %original_path,
-                "rediscover_drive: path is not /dev/sgN, skipping rediscovery"
-            );
-            return None;
-        }
-    };
-
-    // Stable disc identifier from the last scan. A candidate at a SHIFTED sg
-    // number must carry the same disc before we accept it, else a neighbour
-    // with an unrelated disc could win; when absent, fall back unverified.
-    for delta in [0i32, -1, 1, -2, 2, -3, 3] {
-        let probe_num = sg_num + delta;
-        if probe_num < 0 {
-            continue;
-        }
-        let path = format!("/dev/sg{probe_num}");
+    // Stable disc identifier from the last scan. Another drive must carry the same disc
+    // before we accept it, else one with an unrelated disc could win.
+    for path in std::iter::once(original_path).chain(others.iter().map(String::as_str)) {
+        let original = path == original_path;
         // The original node settling is our drive spinning up (the re-open path waits
         // for it); a settling neighbour is re-probed, bounded, until it settles.
-        let mut answer = presence(&path);
+        let mut answer = presence(path);
         let mut retries = 0;
-        while !path_unchanged(delta) && matches!(answer, Ok(Settling)) && retries < SETTLE_RETRIES {
+        while !original && matches!(answer, Ok(Settling)) && retries < SETTLE_RETRIES {
             if !pause() {
                 return None;
             }
             retries += 1;
-            answer = presence(&path);
+            answer = presence(path);
         }
         let accept = match answer {
             Ok(Present) => true,
-            Ok(Settling) => path_unchanged(delta),
+            Ok(Settling) => original,
             _ => false,
         };
         if !accept {
             continue;
         }
 
-        // delta == 0: same physical device node, so it's by definition the
-        // same drive — accept without a disc-identity read, which would
-        // just be a redundant probe of a drive we already trust.
-        if path_unchanged(delta) {
+        // Same physical device node, so it's by definition the same drive: accept without
+        // a disc-identity read, a redundant probe of a drive we already trust.
+        if original {
             tracing::info!(
                 device = %device,
                 new_path = %path,
                 "rediscovered drive after USB re-enumeration (path unchanged)"
             );
-            return Some(path);
+            return Some(path.to_string());
         }
 
-        // Shifted sg number — could be the intended drive or a neighbour.
-        // Verify the candidate's disc identity if known; with no stored
-        // identity, keep the legacy disc-present behaviour but flag unverified.
+        // Without an identity to compare, only the one other drive there is can be ours.
         let Some(expected) = expected_vid else {
+            if others.len() > 1 {
+                continue;
+            }
             tracing::warn!(
                 device = %device,
                 new_path = %path,
                 "rediscovered drive after USB re-enumeration (UNVERIFIED — no stored disc identity to confirm it is the same disc)"
             );
-            return Some(path);
+            return Some(path.to_string());
         };
 
-        let probed = volume_id(&path);
+        let probed = volume_id(path);
         if candidate_identity_confirmed(probed.as_deref(), expected) {
             let vid = probed.as_deref().unwrap_or_default();
             tracing::info!(
@@ -774,7 +786,7 @@ fn rediscover_drive_with(
                 volume_id = %vid_for_log(vid),
                 "rediscovered drive after USB re-enumeration (disc identity confirmed)"
             );
-            return Some(path);
+            return Some(path.to_string());
         }
         match probed {
             Some(vid) => {
@@ -783,7 +795,7 @@ fn rediscover_drive_with(
                     candidate = %path,
                     candidate_volume_id = %vid_for_log(&vid),
                     expected_volume_id = %vid_for_log(expected),
-                    "skipping rediscovery candidate — disc identity mismatch (unrelated disc in a neighbouring drive)"
+                    "skipping rediscovery candidate — disc identity mismatch (unrelated disc in another drive)"
                 );
             }
             None => {
@@ -798,14 +810,7 @@ fn rediscover_drive_with(
     None
 }
 
-// True when a rediscovery probe's sg-number delta indicates the candidate
-// path is unchanged (same physical device node, no identity verification
-// needed). Extracted from `rediscover_drive` for unit-testability.
-fn path_unchanged(delta: i32) -> bool {
-    delta == 0
-}
-
-// Whether a shifted-sg candidate's probed volume id confirms it carries the
+// Whether another drive's probed volume id confirms it carries the
 // expected disc (`probed` is `None` if the identity read itself failed).
 // Extracted from `rediscover_drive` for unit-testability without hardware I/O.
 fn candidate_identity_confirmed(probed: Option<&str>, expected: &str) -> bool {

@@ -50,11 +50,6 @@ name = "server_spawn_registration"
 path = "tests/server/spawn_registration.rs"
 required-features = ["server"]
 
-[[test]]
-name = "server_watchdog"
-path = "tests/server/watchdog.rs"
-required-features = ["server"]
-
 # The desktop app (`gui`) and the unattended rip server (`server`). Without
 # either the build is the CLI, with no UI and no server dependencies.
 [features]

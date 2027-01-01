@@ -4,7 +4,7 @@
 //! disc state, dispatching each `state: Ripped` dir (`mux_dispatch_verdict`)
 //! through the resume-mux path, then transitioning to `Done`/`Review` via
 //! `staging::mark_handoff`. On failure it records a `MuxerError` and leaves
-//! the dir `Ripped` for next-tick retry / operator inspection. Single-pass
+//! the dir `Ripped` for a later retry / operator inspection. Single-pass
 //! live-disc rips (`cfg.max_retries == 0`) stay inline; this worker no-ops.
 
 use crate::server::config::Config;
@@ -190,15 +190,6 @@ fn record_error_announced(path: &str, reason: &str, hint: &str, announce: bool) 
     }
 }
 
-// Whether `path`'s current card carries `hint` (identifies a repeat of the same cause).
-fn error_hint_is(path: &str, hint: &str) -> bool {
-    MUX_ERRORS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(path)
-        .is_some_and(|e| e.hint == hint)
-}
-
 pub(crate) fn clear_error(path: &str) {
     MUX_ERRORS
         .lock()
@@ -209,8 +200,12 @@ pub(crate) fn clear_error(path: &str) {
 /// Clear `path`'s card only if its reason starts with `prefix` (a condition
 /// that has since resolved), leaving any other failure's card in place.
 pub(crate) fn clear_error_with_prefix(path: &str, prefix: &str) {
+    clear_error_if(path, |e| e.reason.starts_with(prefix));
+}
+
+fn clear_error_if(path: &str, resolved: impl Fn(&MuxerError) -> bool) {
     let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
-    if m.get(path).is_some_and(|e| e.reason.starts_with(prefix)) {
+    if m.get(path).is_some_and(resolved) {
         m.remove(path);
     }
 }
@@ -229,7 +224,6 @@ pub fn clear_mux_error(path: &str) -> bool {
         .get(path)
         .is_some_and(|e| !e.stopped);
     if !another_error && release_stop_hold(Path::new(path)) {
-        release_key_hold(Path::new(path));
         return true;
     }
     let mut m = MUX_ERRORS.lock().unwrap_or_else(|e| e.into_inner());
@@ -300,6 +294,7 @@ fn prune_stale_errors_with(absent: impl Fn(&str) -> bool) {
         }
     }
     stop_holds().retain(|dir| !stale.iter().any(|p| Path::new(p) == dir));
+    retry_holds().retain(|dir, _| !stale.iter().any(|p| Path::new(p) == dir));
     // Removal trusts the unlocked probe (re-probing here would be I/O under the lock). Worst
     // case, a dir recreated mid-prune loses its dismissal and its next error card shows once.
     let mut d = MUX_DISMISSED.lock().unwrap_or_else(|e| e.into_inner());
@@ -320,51 +315,79 @@ fn definitely_absent(path: &str) -> bool {
     )
 }
 
-/// How long a staged image that got no keys waits before the worker asks the key sources again.
-/// The tick is 10 seconds, and each dispatch can be a request to the key service.
-const KEY_RETRY_INTERVAL: Duration = Duration::from_secs(15 * 60);
+/// The longest pause between two muxes of a staged image that failed, and the pause of one
+/// that got no keys: each dispatch of that can be a request to the key service.
+const RETRY_MAX: Duration = Duration::from_secs(15 * 60);
+const RETRY_FIRST: Duration = Duration::from_secs(30);
 
-// A staged image the key sources had nothing for: not dispatched until `until`, unless the key
-// settings or the keydb changed since they were `asked`. Process memory only.
-struct KeyHold {
-    asked: crate::engine::KeySnapshot,
+// A staged image whose last mux failed in a way that may pass: not dispatched until `until`.
+// Kept past that, for the count, until the job moves on. Process memory only.
+struct RetryHold {
+    failures: u32,
     until: Instant,
+    reason: String,
+    // It got no keys: the wait also ends once the key settings or the keydb differ from these.
+    asked: Option<crate::engine::KeySnapshot>,
 }
 
-static KEY_HOLDS: Mutex<BTreeMap<std::path::PathBuf, KeyHold>> = Mutex::new(BTreeMap::new());
+static RETRY_HOLDS: Mutex<BTreeMap<std::path::PathBuf, RetryHold>> = Mutex::new(BTreeMap::new());
 
-fn key_holds() -> std::sync::MutexGuard<'static, BTreeMap<std::path::PathBuf, KeyHold>> {
-    KEY_HOLDS.lock().unwrap_or_else(|e| e.into_inner())
+fn retry_holds() -> std::sync::MutexGuard<'static, BTreeMap<std::path::PathBuf, RetryHold>> {
+    RETRY_HOLDS.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn hold_for_keys(dir: &Path, asked: crate::engine::KeySnapshot, until: Instant) {
-    key_holds().insert(dir.to_path_buf(), KeyHold { asked, until });
+// Hold `dir` after a failed mux that `took` so long: ever longer, as each one stops the
+// Library's remux, which needs a pause of its own length to finish. Whether it failed for
+// this `reason` the last time too.
+fn hold_failed(
+    dir: &Path,
+    asked: Option<crate::engine::KeySnapshot>,
+    reason: &str,
+    took: Duration,
+    now: Instant,
+) -> bool {
+    let mut holds = retry_holds();
+    let last = holds.get(dir);
+    let repeat = last.is_some_and(|h| h.reason == reason);
+    let failures = last.map_or(0, |h| h.failures).saturating_add(1);
+    let pause = match asked {
+        Some(_) => RETRY_MAX,
+        None => (RETRY_FIRST * (1u32 << (failures - 1).min(5))).min(RETRY_MAX),
+    };
+    let hold = RetryHold {
+        failures,
+        until: now + pause + took.saturating_mul(failures),
+        reason: reason.to_string(),
+        asked,
+    };
+    holds.insert(dir.to_path_buf(), hold);
+    repeat
 }
 
-/// Let the worker ask again for the image under `dir` at its next tick: it has keys now, or it
-/// is another capture.
-pub(crate) fn release_key_hold(dir: &Path) {
-    key_holds().retain(|held, _| !held.starts_with(dir) && !dir.starts_with(held));
+/// Let the worker mux the image under `dir` at its next tick: it has keys now, or it is
+/// another capture.
+pub(crate) fn release_retry_hold(dir: &Path) {
+    retry_holds().retain(|held, _| !held.starts_with(dir) && !dir.starts_with(held));
 }
 
-// Whether `dir` still waits at `now` for keys it would not get under `cfg`.
-fn waits_for_keys(cfg: &Config, dir: &Path, now: Instant) -> bool {
-    if !key_holds().contains_key(dir) {
-        return false;
-    }
+// Whether `dir` still waits at `now` after a failed mux, its keys looked up under `cfg`.
+fn waits_to_retry(cfg: &Config, dir: &Path, now: Instant) -> bool {
+    let keyless = match retry_holds().get(dir) {
+        Some(h) if now < h.until => h.asked.is_some(),
+        _ => return false,
+    };
     // A stat, so taken with no lock held.
-    let current = crate::server::keysource::key_snapshot(cfg);
-    let mut holds = key_holds();
+    let current = keyless.then(|| crate::server::keysource::key_snapshot(cfg));
     // A keydb share that is silent is no change, or each tick would ask the key service. One that
     // answers again is.
-    let waits = holds.get(dir).is_some_and(|h| {
-        let answers_again = current.answered() && !h.asked.answered();
-        now < h.until && !answers_again && h.asked.no_change_seen(&current)
-    });
-    if !waits {
-        holds.remove(dir);
-    }
-    waits
+    retry_holds().get(dir).is_some_and(|h| {
+        h.asked
+            .as_ref()
+            .zip(current)
+            .is_none_or(|(asked, current)| {
+                asked.no_change_seen(&current) && (asked.answered() || !current.answered())
+            })
+    })
 }
 
 const STOPPED_REASON: &str = "Stopped. The disc image is saved and has not been muxed.";
@@ -401,9 +424,10 @@ fn still_stopped(dir: &Path) -> bool {
     true
 }
 
-/// Let the worker mux the stopped image in `dir` again, and drop its card. Whether it was
-/// stopped.
+/// Let the worker mux the image in `dir` at its next tick, whatever held it, and drop the
+/// card of a stopped one. Whether it was stopped.
 pub(crate) fn release_stop_hold(dir: &Path) -> bool {
+    release_retry_hold(dir);
     let held = stop_holds().remove(dir);
     if held {
         clear_error(&dir.to_string_lossy());
@@ -542,7 +566,7 @@ pub(crate) fn stop_mux(staging_dir: &Path, image: Option<&Path>, wait: Duration)
 /// hand-off markers (`check_and_mux`) and dispatches each through the
 /// resume-mux path (`remux_from_ripped_marker`). On success the dir gets
 /// a `.done`/`.completed` marker (handed to the mover) and `.ripped` is
-/// deleted; on failure `.ripped` stays for next-tick retry and a
+/// deleted; on failure `.ripped` stays for a later retry and a
 /// `MuxerError` surfaces to the System page. SHUTDOWN-responsive.
 pub fn run(cfg: &Arc<RwLock<Config>>) {
     use std::sync::atomic::Ordering;
@@ -734,6 +758,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
     // The staging dir is readable again — clear any prior "cannot read"
     // error so the System page doesn't show a stale alarm.
     clear_error(&staging_root);
+    let mut all_read = true;
     for entry in entries {
         // A per-entry error (NFS stat hiccup, a racing rename) must not
         // silently drop a staged dir from the mux queue and strand a
@@ -747,6 +772,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                     &format!("unreadable staging entry: {e}"),
                     "a staging dir entry could not be read (NFS stat error / racing rename); it is skipped this tick and retried next tick",
                 );
+                all_read = false;
                 continue;
             }
         };
@@ -759,6 +785,10 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         // `snapshot_staging_disc`) still breaks the loop, per `mux_dispatch_verdict`.
         let snap = crate::server::ripper::staging::snapshot_staging_disc(&dir);
         let verdict = mux_dispatch_verdict(snap.as_ref());
+        // The job moved on: its next hand-off is no retry.
+        if !matches!(verdict, MuxVerdict::Dispatch | MuxVerdict::SkipUnknown) {
+            release_retry_hold(&dir);
+        }
         if !matches!(
             verdict,
             MuxVerdict::SkipUnreadableState | MuxVerdict::SkipUnknown
@@ -773,9 +803,9 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                 if still_stopped(&dir) {
                     continue;
                 }
-                // No keys a moment ago: the card stays up, and nothing asks for them yet.
+                // It failed a moment ago: the card stays up, and nothing is tried yet.
                 let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
-                if waits_for_keys(&cfg, &dir, Instant::now()) {
+                if waits_to_retry(&cfg, &dir, Instant::now()) {
                     continue;
                 }
                 // Another owner (the rip thread finishing its hand-off) still holds the
@@ -808,11 +838,16 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             }
             MuxVerdict::SkipNeedsDisc => {
                 // E7034: one de-duped card and no dispatch — the disc, not a retry, fixes it.
-                record_error(
-                    &dir.to_string_lossy(),
-                    &crate::server::ripper::vid_needs_disc_text(),
-                    NEEDS_DISC_HINT,
-                );
+                let corrected = crate::server::ripper::staging::read_state(&dir)
+                    .is_some_and(|st| st.replan_required);
+                let (reason, hint) = match corrected {
+                    true => (REPLAN_NEEDS_DISC.to_string(), REPLAN_NEEDS_DISC_HINT),
+                    false => (
+                        crate::server::ripper::vid_needs_disc_text(),
+                        NEEDS_DISC_HINT,
+                    ),
+                };
+                record_error(&dir.to_string_lossy(), &reason, hint);
                 continue;
             }
             MuxVerdict::SkipUnreadableState => {
@@ -823,9 +858,14 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                 }
                 continue;
             }
-            MuxVerdict::SkipTerminal | MuxVerdict::SkipNoMarker | MuxVerdict::SkipUnknown => {
+            MuxVerdict::SkipTerminal | MuxVerdict::SkipNoMarker => {
+                // A drive did what these cards ask for.
+                let path = dir.to_string_lossy();
+                let asks = [ABORTED_LOSS_HINT, NEEDS_DISC_HINT, REPLAN_NEEDS_DISC_HINT];
+                clear_error_if(&path, |e| asks.contains(&&*e.hint));
                 continue;
             }
+            MuxVerdict::SkipUnknown => continue,
         };
         // Own the `.muxing` lock (stamped at verdict-commit) for the rest of this
         // iteration. Created BEFORE `read_marker` so its Drop clears it on the
@@ -860,7 +900,6 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         // Exclusion lock for the mux duration (stamped at verdict-commit, owned
         // by `_guard`) blocks concurrent re-inserts/double-mux until `.completed`/
         // `.failed`/`.ripped` take over; also clear any stale error card now.
-        let prior_space_refusal = error_hint_is(&dir.to_string_lossy(), STAGING_SPACE_HINT);
         clear_error(&dir.to_string_lossy());
         // A fresh dispatch may produce a new/different error — lift any prior
         // operator dismissal so a genuinely new failure can surface again.
@@ -869,11 +908,10 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
         let halt = crate::server::ripper::adopt_halt(MUX_DEVICE);
         let asked = crate::server::keysource::key_snapshot_under(&cfg, &halt);
+        let started = Instant::now();
         let outcome = mux_marker(cfg_arc, &dir, &marker);
-        if outcome.failure_retryable {
-            hold_for_keys(&dir, asked, Instant::now() + KEY_RETRY_INTERVAL);
-        }
         if outcome.success {
+            release_retry_hold(&dir);
             clear_error(&dir.to_string_lossy());
             tracing::info!(staging = %dir.display(), title = %title, "mux worker: completed");
             crate::server::log::syslog(&format!("Muxed: {}", title));
@@ -936,12 +974,17 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                 has_worker_reason: outcome.failure_reason.is_some(),
                 is_finalize: outcome.failure_finalize,
             });
-            let repeat = outcome.failure_space && prior_space_refusal;
+            let asked = outcome.failure_retryable.then_some(asked);
+            let repeat = hold_failed(&dir, asked, &reason, started.elapsed(), Instant::now());
             if record_mux_failure(&path_str, &dir, &reason, &hint, terminal, !repeat) {
                 // Quarantined: no later mux of this ISO will use the rip's held keys.
                 crate::server::keysource::forget_rip_keys(Path::new(&marker.iso_path));
             }
         }
+    }
+    // The staging dir is whole again: a card dismissed for this outage must not hide the next.
+    if all_read {
+        undismiss(&staging_root);
     }
 }
 
@@ -982,6 +1025,7 @@ fn origin_done_state(
         codecs: outcome.codecs.clone(),
         duration: outcome.duration.clone(),
         output_file: outcome.output_file.clone(),
+        notice: outcome.notice.clone(),
         // Combined sweep + mux-time loss (see `errors` above);
         // `marker.rip_lost_video_secs` alone would understate
         // it on a disc with accepted mux-phase decrypt loss.
@@ -991,6 +1035,11 @@ fn origin_done_state(
 }
 
 pub(crate) const NEEDS_DISC_HINT: &str = "insert this disc into any drive: the mux finishes from the staged image without re-reading the disc; until then the mux is not retried";
+
+/// Why a corrected plan waits for its disc, and what the insert does.
+pub(crate) const REPLAN_NEEDS_DISC: &str = "the corrected episode plan needs sectors not captured yet; insert the same disc and resume to read them";
+const REPLAN_NEEDS_DISC_HINT: &str =
+    "insert this disc into any drive: the missing part of it is read, then the mux goes on";
 
 pub(crate) const STAGING_SPACE_HINT: &str = "staging is too full to hold this disc's mux outputs — free space on the staging volume or set Staging Directory in Settings to a larger volume; the disc image stays staged and the mux retries automatically";
 
@@ -1111,8 +1160,8 @@ fn pending_job(dir: std::path::PathBuf) -> Option<PendingMux> {
     })
 }
 
-// Mux one hand-off. Its resume takes the mux slot (which stops a Library remux) only once
-// the job's lease is its own, never while it waits for another owner.
+// Mux one hand-off. Its resume takes the mux slot (which stops a Library remux) only when
+// the mux itself starts, never while it waits for another owner or is refused.
 pub(crate) fn mux_marker(
     cfg: &std::sync::Arc<std::sync::RwLock<crate::server::config::Config>>,
     dir: &std::path::Path,
