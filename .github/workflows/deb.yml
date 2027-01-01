@@ -245,11 +245,12 @@ jobs:
           set -euo pipefail
           useradd --create-home tester
           runuser -u tester -- test -x "$GITHUB_WORKSPACE" || chmod 755 "$GITHUB_WORKSPACE"
-          status=0
+          # The app's own status: xvfb-run also fails when it cannot remove its folder afterwards.
           runuser -u tester -- xvfb-run --auto-servernum dbus-run-session -- \
-            timeout 15s env GDK_BACKEND=x11 /usr/bin/freemkv > gui-launch.log 2>&1 || status=$?
+            sh -c 'timeout 15s env GDK_BACKEND=x11 /usr/bin/freemkv; echo "app ended with $?"' \
+            > gui-launch.log 2>&1 || true
           cat gui-launch.log
-          test "$status" -eq 124
+          grep -Fxq 'app ended with 124' gui-launch.log
       - name: CLI package replaces the app and is static
         env:
           DEBIAN_FRONTEND: noninteractive
