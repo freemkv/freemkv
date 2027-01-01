@@ -188,9 +188,9 @@ impl Form {
         };
         btn.set_tooltip_text(Some(&title));
         let me = shell.clone();
-        let target = r.clone();
+        let target = r.downgrade();
         btn.connect_clicked(move |_| {
-            let t = target.clone();
+            let Some(t) = target.upgrade() else { return };
             let initial = if folder {
                 t.text().to_string()
             } else {
@@ -404,37 +404,46 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
         window.set_visible_page_name(&name);
     }
 
-    let (me, p) = (shell.clone(), prefs.clone());
-    keydb_row.connect_activated(move |_| p.update_keydb(&me));
-    let (me, p) = (shell.clone(), prefs.clone());
-    test_row.connect_activated(move |_| p.test_keyserver(&me));
+    // Weak: the form owns the rows that own these handlers.
+    let on = |f: fn(&Prefs, &Rc<Shell>)| {
+        let (me, p) = (shell.clone(), Rc::downgrade(&prefs));
+        move || {
+            if let Some(p) = p.upgrade() {
+                f(&p, &me);
+            }
+        }
+    };
+    let update = on(Prefs::update_keydb);
+    keydb_row.connect_activated(move |_| update());
+    let test = on(Prefs::test_keyserver);
+    test_row.connect_activated(move |_| test());
     // The form first, so a Log detail just picked counts.
-    let (me, p) = (shell.clone(), prefs.clone());
-    log_row.connect_activated(move |_| {
-        p.commit(&me);
+    let show_log = on(|p, me| {
+        p.commit(me);
         me.act(Cmd::ShowLogFile);
     });
-    let (me, p) = (shell.clone(), prefs.clone());
-    tmdb_row.connect_activated(move |_| {
+    log_row.connect_activated(move |_| show_log());
+    let test = on(|p, me| {
         p.awaiting_tmdb.set(true);
         me.act(Cmd::TestTmdb(p.field("tmdb_api_key")));
     });
+    tmdb_row.connect_activated(move |_| test());
     // A text field commits on Enter and when focus leaves it, through the
     // same `commit` as closing, which writes only when something changed.
     // Focus also leaves while the window is torn down; that is not an edit.
     for (_, r) in &prefs.entries {
-        let (me, p) = (shell.clone(), prefs.clone());
-        r.connect_entry_activated(move |_| {
-            p.commit(&me);
+        let entered = on(|p, me| {
+            p.commit(me);
             gtk::prelude::GtkWindowExt::set_focus(&p.window, None::<&gtk::Widget>);
         });
+        r.connect_entry_activated(move |_| entered());
         let focus = gtk::EventControllerFocus::new();
-        let (me, p) = (shell.clone(), prefs.clone());
-        focus.connect_leave(move |_| {
+        let left = on(|p, me| {
             if p.window.is_visible() {
-                p.commit(&me);
+                p.commit(me);
             }
         });
+        focus.connect_leave(move |_| left());
         r.add_controller(focus);
     }
     // Blank space has no focus target of its own. Finish editing there too,
@@ -464,10 +473,12 @@ pub(super) fn show(shell: &Rc<Shell>, st: &crate::settings::Settings, page_name:
             }
         });
     });
-    let (me, p) = (shell.clone(), prefs.clone());
-    window.connect_close_request(move |_| {
-        p.commit(&me);
+    let close = on(|p, me| {
+        p.commit(me);
         me.prefs.borrow_mut().take();
+    });
+    window.connect_close_request(move |_| {
+        close();
         glib::Propagation::Proceed
     });
 
@@ -535,7 +546,7 @@ impl Prefs {
 
     /// Commit the form to the core, which applies it at once and saves only
     /// what changed.
-    fn commit(&self, shell: &Rc<Shell>) {
+    pub(super) fn commit(&self, shell: &Rc<Shell>) {
         let mut edited = shell.app.borrow().settings_form().clone();
         self.read_form(&mut edited);
         shell.act(Cmd::CommitSettings(Box::new(edited)));

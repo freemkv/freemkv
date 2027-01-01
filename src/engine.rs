@@ -3433,7 +3433,7 @@ fn mux_opts(req: &RipRequest) -> libfreemkv::MuxOptions {
 // NOTE: per-track ticks are NOT honoured here yet (verified empirically);
 // the caller warns the user rather than silently writing deselected tracks.
 fn run_stream(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Result<String, String> {
-    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
+    make_dest_dir(req)?;
     let name = std::path::Path::new(&req.source)
         .file_stem()
         .and_then(|n| n.to_str())
@@ -3561,7 +3561,7 @@ fn mux_selected_titles(
     let multi = demux_needs_subdirs(indices.len());
     let naming = naming_plan(req, disc, &label, sink);
 
-    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
+    make_dest_dir(req)?;
 
     // The engine owns the per-title loop (skip/abort policy); we only supply
     // "mux one title".
@@ -3745,7 +3745,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
     // the disc as a whole, not on a selected title.
     match kind {
         OutKind::DecryptedFolder => {
-            std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
+            make_dest_dir(req)?;
             return run_extract_folder(req, &disc, reader.as_mut(), &label, &set, sink, state);
         }
         OutKind::IsoImage => {
@@ -3765,7 +3765,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
                      Choose a different output folder."
                     .into());
             }
-            std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
+            make_dest_dir(req)?;
             let ours = |map: &fe::Mapfile| unfinished_copy(map, &disc, req.raw);
             let source = std::path::Path::new(&req.source);
             let former = former_image(req, &disc);
@@ -4283,6 +4283,13 @@ pub(crate) fn coded_error(e: &libfreemkv::Error) -> String {
     format!("E{code} {msg}")
 }
 
+// The output folder, made where a rip can be kept (see [`crate::platform::check_dest`]).
+fn make_dest_dir(req: &RipRequest) -> Result<(), String> {
+    crate::platform::check_dest(std::path::Path::new(&req.dest_dir))
+        .and_then(|()| std::fs::create_dir_all(&req.dest_dir))
+        .map_err(io_failure)
+}
+
 // `coded_error` for a failure that came as an `io::Error`; an OS error says itself what it is.
 fn io_failure(e: std::io::Error) -> String {
     match fe::error_code(&e) {
@@ -4756,7 +4763,7 @@ fn run_disc_scanning(
 
     // Scan once (shared drive core, no key call): titles, label, per-disc name. Open's scan
     // when the drive Open held still has that disc.
-    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
+    make_dest_dir(req)?;
     let raw_copy = disc_raw_copy(kind, req.raw);
     let (mut session, disc, open_keys) = match reuse_held(held, req, raw_copy, sink) {
         Some(reused) => reused,
@@ -5173,7 +5180,7 @@ fn mux_staged_titles(
     // A staged image is muxed with the set Start resolved: no source is due a request here.
     log_walk(&trace, None, &req.keys, sink);
     let opened = opened.map_err(|e| key_refusal(&e, src.path(), state))?;
-    std::fs::create_dir_all(&req.dest_dir).map_err(io_failure)?;
+    make_dest_dir(req)?;
     let kind = out_kind(&req.format);
     let multi = demux_needs_subdirs(indices.len());
     let naming = naming_plan(req, &opened.disc, label, sink);

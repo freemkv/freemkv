@@ -39,20 +39,34 @@ const WEBSITE: &str = "https://freemkv.org";
 
 /// Entry point called from `linux_app::run`. Blocks until the window is
 /// closed. Returns 0 on normal exit, non-zero if GTK could not start.
-pub fn run() -> i32 {
+/// `start_log` runs only where the window is: a second launch hands over to it.
+pub fn run(start_log: impl Fn() + 'static) -> i32 {
     if let Err(e) = adw::init() {
         eprintln!(
-            "freemkv: cannot start the desktop app ({e}); the GTK4/libadwaita \
-             runtime libraries are not available. The CLI still works."
+            "freemkv: cannot start the desktop app ({e}): no display could be opened \
+             (see WAYLAND_DISPLAY and DISPLAY). The CLI still works."
         );
         return 1;
     }
-    let app = adw::Application::builder().application_id(APP_ID).build();
+    let app = adw::Application::builder()
+        .application_id(APP_ID)
+        .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
+        .build();
+    app.connect_startup(move |_| start_log());
     app.connect_activate(build_ui);
-    // Only argv[0]: GApplication would otherwise read `gui` as a file to open
-    // and refuse to start, since this app does not handle `open`.
+    app.connect_command_line(|app, line| {
+        app.activate();
+        // `build_ui` opens the first launch's own source, in place of the drive probe.
+        if line.is_remote()
+            && let Some(source) = line.arguments().get(1).and_then(|s| s.to_str())
+        {
+            app.activate_action(glue::OPEN_ACTION, Some(&source.to_variant()));
+        }
+        0
+    });
     let argv0 = std::env::args().next().unwrap_or_else(|| "freemkv".into());
-    app.run_with_args(&[argv0]).into()
+    let args = glue::launch_args(argv0, crate::app_entry::launch_source());
+    app.run_with_args(&args).into()
 }
 
 /// The GTK-side shell. Owns the widgets; the model is `app`, and nothing here
@@ -72,6 +86,8 @@ pub(crate) struct Shell {
     /// writes emit are not mistaken for the user.
     painting: Cell<bool>,
     prefs: RefCell<Option<Rc<prefs::Prefs>>>,
+    /// The lock on suspend held for the running rip; 0 where the desktop gave none.
+    awake: Cell<Option<u32>>,
     /// The TMDB search window while it is open.
     tmdb: RefCell<Option<Rc<tmdb_search::TmdbSearch>>>,
 }
@@ -210,6 +226,7 @@ impl Shell {
             let a = self.app.borrow();
             (a.view(), a.running(), a.opening())
         };
+        self.hold_awake(running);
         self.window
             .set_cursor_from_name(opening.then_some("progress"));
         let main = self.main.borrow().clone();
@@ -239,7 +256,26 @@ impl Shell {
             }
         }
         for (action, gate) in self.actions.borrow().iter() {
-            action.set_enabled(glue::action_enabled(gate.clone(), running, opening));
+            let blocked = gate.as_ref().is_some_and(|c| self.app.borrow().blocked(c));
+            action.set_enabled(!blocked);
+        }
+    }
+
+    // The engine asks logind, out of reach in the Flatpak and the Snap: GTK asks the portal.
+    fn hold_awake(&self, running: bool) {
+        match (running, self.awake.get()) {
+            (true, None) => self.awake.set(Some(self.gapp.inhibit(
+                Some(&self.window),
+                gtk::ApplicationInhibitFlags::SUSPEND,
+                Some(&crate::strings::get("gui.alert.rip_title")),
+            ))),
+            (false, Some(lock)) => {
+                if lock != 0 {
+                    self.gapp.uninhibit(lock);
+                }
+                self.awake.set(None);
+            }
+            _ => {}
         }
     }
 
@@ -348,9 +384,9 @@ impl Shell {
         on_pick: impl FnOnce(String) + 'static,
     ) {
         let dlg = gtk::FileDialog::builder().title(title).modal(true).build();
-        let start = std::path::Path::new(initial);
-        if !initial.is_empty() && start.is_dir() {
-            dlg.set_initial_folder(Some(&gio::File::for_path(start)));
+        // Not looked at here, as its share may not answer; GTK falls back to a parent.
+        if !initial.is_empty() {
+            dlg.set_initial_folder(Some(&gio::File::for_path(initial)));
         }
         if filter_source {
             let media = gtk::FileFilter::new();
@@ -374,15 +410,9 @@ impl Shell {
         }
         let me = self.clone();
         let done = move |r: Result<gio::File, glib::Error>| {
-            let msg = match r {
-                Ok(f) => match f.path() {
-                    Some(p) => return on_pick(p.to_string_lossy().into_owned()),
-                    None => crate::strings::fmt_or(
-                        "gui.log.pick_not_local",
-                        "Only local files and folders can be used: {p}",
-                        &[("p", &f.uri())],
-                    ),
-                },
+            let msg = match r.as_ref().map(local_path) {
+                Ok(Ok(p)) => return on_pick(p),
+                Ok(Err(msg)) => msg,
                 Err(e) if e.matches(gtk::DialogError::Dismissed) => return,
                 Err(e) => crate::strings::fmt_or(
                     "gui.log.pick_failed",
@@ -512,6 +542,15 @@ impl Shell {
         });
         self.gapp.add_action(&reveal);
 
+        let open = gio::SimpleAction::new(glue::OPEN_ACTION, Some(glib::VariantTy::STRING));
+        let me = self.clone();
+        open.connect_activate(move |_, p| {
+            if let Some(source) = p.and_then(|v| v.get::<String>()) {
+                me.open_path(&source);
+            }
+        });
+        self.gapp.add_action(&open);
+
         let shortcuts = gio::SimpleAction::new(SHORTCUTS_ACTION, None);
         let me = self.clone();
         shortcuts.connect_activate(move |_, _| me.show_shortcuts());
@@ -533,6 +572,11 @@ impl Shell {
     fn install_window_handlers(self: &Rc<Self>) {
         let me = self.clone();
         self.window.connect_close_request(move |_| {
+            // Settings goes with this window, without a close of its own.
+            let prefs = me.prefs.borrow().clone();
+            if let Some(p) = prefs {
+                p.commit(&me);
+            }
             // The core decides whether to ask; the answer comes back as a close.
             let fx = { me.app.borrow_mut() }.dispatch(Cmd::QuitRequested);
             if fx.contains(&Effect::ConfirmQuit) {
@@ -546,26 +590,21 @@ impl Shell {
         });
 
         // Dropping a file or folder on the window opens it, as on macOS and
-        // Windows. Refused mid-rip or mid-scan by the core's rule for Open.
+        // Windows. Refused mid-rip, mid-scan or mid-eject by the core's rule for Open.
         let drop = gtk::DropTarget::new(gdk::FileList::static_type(), gdk::DragAction::COPY);
         let me = self.clone();
         drop.connect_drop(move |_, value, _, _| {
-            let (running, opening) = {
-                let a = me.app.borrow();
-                (a.running(), a.opening())
-            };
-            if !glue::action_enabled(Some(Cmd::Open), running, opening) {
+            if me.app.borrow().blocked(&Cmd::Open) {
                 return false;
             }
-            let Some(path) = value
-                .get::<gdk::FileList>()
-                .ok()
-                .and_then(|l| l.files().first().and_then(|f| f.path()))
-            else {
+            let files = value.get::<gdk::FileList>().map(|l| l.files());
+            let Some(file) = files.ok().and_then(|f| f.into_iter().next()) else {
                 return false;
             };
-            let p = path.to_string_lossy().into_owned();
-            me.apply(|a| a.open_dropped(&p));
+            match local_path(&file) {
+                Ok(p) => me.apply(|a| a.open_dropped(&p)),
+                Err(msg) => me.say(LogKind::Notice, &msg),
+            }
             true
         });
         self.window.add_controller(drop);
@@ -636,6 +675,19 @@ impl Shell {
             me.window.close();
         });
     }
+}
+
+// The path of a picked or dropped file, or why it cannot be used. One that is not UTF-8 would
+// reach the core changed, and there name another file.
+fn local_path(f: &gio::File) -> Result<String, String> {
+    let path = f.path().and_then(|p| p.into_os_string().into_string().ok());
+    path.ok_or_else(|| {
+        crate::strings::fmt_or(
+            "gui.log.pick_not_local",
+            "Only local files and folders can be used: {p}",
+            &[("p", &f.uri())],
+        )
+    })
 }
 
 /// "Show in Folder" — the result page button, the toast and the notification.

@@ -42,6 +42,23 @@ pub const ACTIONS: &[(&str, MenuAction)] = &[
 /// reveals the folder its own rip wrote to.
 pub const REVEAL_ACTION: &str = "reveal-output";
 
+/// Opens its string parameter: the source a second `freemkv gui <source>` hands over.
+pub const OPEN_ACTION: &str = "open-source";
+
+/// What a launch hands to the instance that has the window: `argv[0]`, then the source, a file
+/// as an absolute path because that process has its own current folder.
+pub fn launch_args(argv0: String, source: Option<&str>) -> Vec<String> {
+    let absolute = |s: &str| {
+        let path = std::path::absolute(s).ok()?;
+        path.into_os_string().into_string().ok()
+    };
+    let source = source.map(|s| match crate::app_entry::is_url_token(s) {
+        true => s.to_string(),
+        false => absolute(s).unwrap_or_else(|| s.to_string()),
+    });
+    std::iter::once(argv0).chain(source).collect()
+}
+
 /// Cut/Copy/Paste/Select-All-text get no hamburger row on Linux: GTK text
 /// widgets carry their own context menu and standard key bindings.
 pub fn is_standard_text_action(a: &MenuAction) -> bool {
@@ -60,7 +77,7 @@ pub fn action_name_for(a: &MenuAction) -> Option<&'static str> {
     ACTIONS.iter().find(|(_, m)| m == a).map(|(n, _)| *n)
 }
 
-/// The `Cmd` whose running-rip rule gates this action. Open disc is an Open
+/// The `Cmd` whose `App::blocked` greys this action. Open disc is an Open
 /// for this purpose (the macOS and Windows shells map it the same way).
 pub fn gating_cmd(a: &MenuAction) -> Option<Cmd> {
     match a {
@@ -68,14 +85,6 @@ pub fn gating_cmd(a: &MenuAction) -> Option<Cmd> {
         MenuAction::OpenDisc => Some(Cmd::Open),
         _ => None,
     }
-}
-
-/// Whether an action gated by `gate` is live: the same rule `App::dispatch`
-/// applies first, so a greyed row is exactly a refused command. The drop
-/// target and the Open Disc button ask it for `Cmd::Open`.
-pub fn action_enabled(gate: Option<Cmd>, running: bool, opening: bool) -> bool {
-    let Some(cmd) = gate else { return true };
-    !(crate::ui::blocked_while_running(&cmd) && (running || (opening && cmd != Cmd::Close)))
 }
 
 /// Spell a shared `Accel` the way `gtk_accelerator_parse` reads it:
