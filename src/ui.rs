@@ -3641,17 +3641,10 @@ impl App {
                 }
                 // The check blocks on the network, so it runs off the UI thread.
                 let check = self.update_fn;
-                let (tx, rx) = std::sync::mpsc::channel();
-                let spawned = std::thread::Builder::new()
-                    .name("update-check".into())
-                    .spawn(move || {
-                        let _ = tx.send(check(env!("CARGO_PKG_VERSION")));
-                    });
-                if let Err(e) = spawned {
-                    self.say(LogKind::Notice, &e.to_string());
-                    return vec![Effect::Redraw];
+                match spawn_worker("update-check", move || check(env!("CARGO_PKG_VERSION"))) {
+                    Ok(rx) => self.update_check = Some(rx),
+                    Err(e) => return self.refused(&e.to_string()),
                 }
-                self.update_check = Some(rx);
                 vec![Effect::Redraw, Effect::StartTicking]
             }
             Cmd::SetFormat(f) => {
@@ -4047,8 +4040,7 @@ impl App {
             }
         };
         let path = path.as_str();
-        self.home_generation = self.home_generation.wrapping_add(1);
-        self.home_discovery = None;
+        self.drop_home_listing();
         self.resolving = None;
         self.opening = None;
         let hold = self.hold.take();
@@ -4098,8 +4090,7 @@ impl App {
                     self.say_opening(&name.map_or(path.into(), |n| n.to_string_lossy()));
                 }
                 // A drive listing still out is dropped, and a refusal starts another.
-                self.home_generation = self.home_generation.wrapping_add(1);
-                self.home_discovery = None;
+                self.drop_home_listing();
                 self.resolving = Some(rx);
                 vec![Effect::Redraw, Effect::StartTicking]
             }
@@ -4164,8 +4155,7 @@ impl App {
 
     // The background open of a source that passed its check.
     fn open_resolved(&mut self, path: &str) -> Vec<Effect> {
-        self.home_generation = self.home_generation.wrapping_add(1);
-        self.home_discovery = None;
+        self.drop_home_listing();
         if let Some(fx) = self.wait_for_probe(path, true) {
             return fx;
         }
@@ -4283,22 +4273,29 @@ impl App {
         }
     }
 
-    fn scan_not_started(&mut self, e: &std::io::Error) -> Vec<Effect> {
-        self.say(
-            LogKind::Notice,
-            &crate::strings::fmt_or(
-                "gui.log.scan_not_started",
-                "Could not start scanning the source: {detail}",
-                &[("detail", &e.to_string())],
-            ),
-        );
+    // Answer a request with why it was not carried out.
+    fn refused(&mut self, why: &str) -> Vec<Effect> {
+        self.say(LogKind::Notice, why);
         vec![Effect::Redraw]
+    }
+
+    // A drive listing still out answers for a state that has passed: `poll_home` drops it.
+    fn drop_home_listing(&mut self) {
+        self.home_generation = self.home_generation.wrapping_add(1);
+        self.home_discovery = None;
+    }
+
+    fn scan_not_started(&mut self, e: &std::io::Error) -> Vec<Effect> {
+        self.refused(&crate::strings::fmt_or(
+            "gui.log.scan_not_started",
+            "Could not start scanning the source: {detail}",
+            &[("detail", &e.to_string())],
+        ))
     }
 
     // Forget the open source (Close, or after its disc was ejected).
     fn close_source(&mut self) {
-        self.home_generation = self.home_generation.wrapping_add(1);
-        self.home_discovery = None;
+        self.drop_home_listing();
         self.home_drives.clear();
         self.stop_opens();
         // The drive Open held for Start is released now, not at its idle timeout.
@@ -4357,8 +4354,7 @@ impl App {
         }
         match self.home_drive_source(index) {
             Some(source) => {
-                self.home_generation = self.home_generation.wrapping_add(1);
-                self.home_discovery = None;
+                self.drop_home_listing();
                 self.eject_source(source)
             }
             None => Vec::new(),
@@ -4371,19 +4367,11 @@ impl App {
             LogKind::Detail,
             &crate::strings::get_or("gui.log.ejecting", "Ejecting the disc…"),
         );
-        let ejecting = source.clone();
-        let eject = self.eject_fn;
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("eject".into())
-            .spawn(move || {
-                let _ = tx.send(eject(&source));
-            });
-        if let Err(e) = spawned {
-            self.say(LogKind::Notice, &e.to_string());
-            return vec![Effect::Redraw];
+        let (ejecting, eject) = (source.clone(), self.eject_fn);
+        match spawn_worker("eject", move || eject(&source)) {
+            Ok(rx) => self.ejecting = Some((ejecting, rx)),
+            Err(e) => return self.refused(&e.to_string()),
         }
-        self.ejecting = Some((ejecting, rx));
         vec![Effect::Redraw, Effect::StartTicking]
     }
 
@@ -4481,14 +4469,9 @@ impl App {
     // Ask, off the UI thread, whether the open disc is still in its drive.
     fn spawn_presence(&mut self) {
         let (source, check) = (self.source.clone(), self.presence_fn);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let spawned = std::thread::Builder::new()
-            .name("disc-presence".into())
-            .spawn(move || {
-                let _ = tx.send(check(&source));
-            });
+        let spawned = spawn_worker("disc-presence", move || check(&source));
         self.presence_at = Some(std::time::Instant::now());
-        if spawned.is_ok() {
+        if let Ok(rx) = spawned {
             self.presence = Some((self.source.clone(), rx));
         }
     }
@@ -4831,8 +4814,7 @@ impl App {
         if self.probe.is_some() || self.opening() || self.running() || self.ejecting.is_some() {
             return vec![Effect::Redraw];
         }
-        self.home_generation = self.home_generation.wrapping_add(1);
-        self.home_discovery = None;
+        self.drop_home_listing();
         let state = Arc::new(ProbeState::new(path, self.probe_window));
         // Everything the scan needs is copied out HERE, on the UI thread. The
         // worker gets no reference to `App`.
@@ -5050,17 +5032,7 @@ impl App {
                 self.recheck = Some((path.to_owned(), halt, rx));
                 vec![Effect::Redraw, Effect::StartTicking]
             }
-            Err(e) => {
-                self.say(
-                    LogKind::Notice,
-                    &crate::strings::fmt_or(
-                        "gui.log.scan_not_started",
-                        "Could not start scanning the source: {detail}",
-                        &[("detail", &e.to_string())],
-                    ),
-                );
-                vec![Effect::Redraw]
-            }
+            Err(e) => self.scan_not_started(&e),
         }
     }
 
@@ -5091,13 +5063,7 @@ impl App {
                 }
                 self.say_preflight(verdict);
             }
-            None => self.say(
-                LogKind::Notice,
-                &crate::strings::get_or(
-                    "gui.log.scan_worker_stopped",
-                    "Source scan worker stopped before returning a result.",
-                ),
-            ),
+            None => self.say(LogKind::Notice, &scan_worker_stopped()),
         }
         vec![Effect::Redraw]
     }
@@ -5132,18 +5098,10 @@ impl App {
 
     fn start_run(&mut self) -> Vec<Effect> {
         if self.source.is_empty() {
-            self.say(
-                LogKind::Notice,
-                &crate::strings::get("gui.log.open_source_first"),
-            );
-            return vec![Effect::Redraw];
+            return self.refused(&crate::strings::get("gui.log.open_source_first"));
         }
         if self.output_dir.trim().is_empty() {
-            self.say(
-                LogKind::Notice,
-                &crate::strings::get("gui.log.choose_folder_first"),
-            );
-            return vec![Effect::Redraw];
+            return self.refused(&crate::strings::get("gui.log.choose_folder_first"));
         }
         // A number the engine would read as 0 ("single pass", "abort on any loss") is not
         // what the user typed; say so instead of starting a rip under a different rule.
@@ -5168,24 +5126,19 @@ impl App {
                 .trim_end()
                 .trim_end_matches([':', '：'])
                 .trim_end_matches(char::is_whitespace);
-            self.say(
-                LogKind::Notice,
-                &crate::strings::fmt_or(
+            return self.refused(&crate::strings::fmt_or(
                     "gui.log.bad_number_setting",
                     "“{name}” must be a whole number, not “{value}”. Fix it in Settings, then start again.",
                     &[("name", name), ("value", &value)],
-                ),
-            );
-            return vec![Effect::Redraw];
+                ));
         }
         if let Some((field, value)) = self.details.bad_number() {
             let label = detail_label(field);
-            self.say(LogKind::Notice, &crate::strings::fmt_or(
+            return self.refused(&crate::strings::fmt_or(
                 "gui.log.bad_number_detail",
                 "“{name}” must be a whole number, not “{value}”. Fix it in the disc details, then start again.",
                 &[("name", &label), ("value", &value.escape_debug().to_string())],
             ));
-            return vec![Effect::Redraw];
         }
         let titles = self.tree.ticked_titles();
         let whole = self.effective_format().starts_with("Whole disc");
@@ -5193,19 +5146,14 @@ impl App {
         // silently ripping the main title (the engine maps empty to main movie). A
         // container has no title rows, and a whole-disc output takes every title anyway.
         if !whole && self.tree.title_count() > 0 && titles.is_empty() {
-            self.say(
-                LogKind::Notice,
-                &crate::strings::get("gui.log.select_title_first"),
-            );
-            return vec![Effect::Redraw];
+            return self.refused(&crate::strings::get("gui.log.select_title_first"));
         }
         let now = Now {
             keys: KeyConfig::from_settings(&self.settings),
             taken: Default::default(),
         };
         if let Some(text) = self.refused_again(&titles, &now) {
-            self.say(LogKind::Notice, &text);
-            return vec![Effect::Redraw];
+            return self.refused(&text);
         }
         let (audio_pids, sub_pids, explicit_streams) = self.tree.ticked_streams();
         let title_pids = self.tree.ticked_streams_by_title();
