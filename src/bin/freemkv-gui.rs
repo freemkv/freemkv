@@ -27,7 +27,10 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[cfg(target_os = "windows")]
 fn main() {
     // The one argument it takes: a source handed on by `freemkv gui <file-or-url>`.
-    freemkv::app_entry::set_launch_source(std::env::args().nth(1));
+    // `args` would panic on a name that is not valid Unicode, before any window could say so.
+    let source = std::env::args_os().nth(1);
+    let source = source.map(|s| s.to_string_lossy().into_owned());
+    freemkv::app_entry::set_launch_source(source);
     freemkv::win_app::run();
 }
 

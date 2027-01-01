@@ -18,6 +18,7 @@
 - **A keydb.cfg that is not where the app looks for it** is named in the log with its full path. The log only said "no entry", the same as for a keydb without the disc. (app only: the CLI takes the path from `--keydb`, the server has its own message)
 - **A file dialog that cannot be opened** says so in the log; nothing happened at all. (app only: the Windows interface; Linux already did)
 - The Browse dialogs of Settings hold the Settings window while they are open, so a folder chosen after OK is no longer lost. (app only: the Windows interface)
+- **A file whose name is not valid Unicode** opened with the app no longer keeps it from starting: the window opens, and the log says that the source cannot be read. (app only: the Windows interface)
 
 ## [1.8.15] — 2026-12-30
 
