@@ -5141,10 +5141,11 @@ impl App {
             return vec![Effect::Redraw];
         }
         let titles = self.tree.ticked_titles();
+        let whole = self.effective_format().starts_with("Whole disc");
         // A disc/ISO scan has title rows; if all are unchecked, refuse rather than
-        // silently ripping the main title (the engine maps empty to main movie).
-        // A container source has no title rows, so this guard never fires there.
-        if self.tree.title_count() > 0 && titles.is_empty() {
+        // silently ripping the main title (the engine maps empty to main movie). A
+        // container has no title rows, and a whole-disc output takes every title anyway.
+        if !whole && self.tree.title_count() > 0 && titles.is_empty() {
             self.say(
                 LogKind::Notice,
                 &crate::strings::get("gui.log.select_title_first"),
@@ -5161,10 +5162,16 @@ impl App {
         }
         let (audio_pids, sub_pids, explicit_streams) = self.tree.ticked_streams();
         let title_pids = self.tree.ticked_streams_by_title();
-        // The user narrowed the tracks down to nothing (every audio AND subtitle
-        // unchecked): allowed — some want a video-only extract — but never
-        // silently. Surface it so an accidental result is caught before the rip.
-        if is_video_only_selection(explicit_streams, &audio_pids, &sub_pids) {
+        // A title whose every audio AND subtitle track is unchecked: allowed — some
+        // want a video-only extract — but never silently. Surface it so an accidental
+        // result is caught before the rip.
+        let bare = match &title_pids {
+            TitleStreams::PerTitle(per) if !per.is_empty() => per
+                .iter()
+                .any(|(t, a, s)| titles.contains(t) && a.is_empty() && s.is_empty()),
+            _ => is_video_only_selection(explicit_streams, &audio_pids, &sub_pids),
+        };
+        if bare && !whole {
             self.say(
                 LogKind::Notice,
                 &crate::strings::get("gui.log.video_only_warning"),
@@ -5199,7 +5206,6 @@ impl App {
         // The Retry after E7034 reads the disc's Volume ID from a drive (KU §4.2 Q4): the rip's
         // worker finds the one with a disc, as listing them here sends each a command. Where that
         // E7034 no longer answers, the sources are asked first, without the disc.
-        let whole = self.effective_format().starts_with("Whole disc");
         let vid_asked = self.vid_asked.as_ref();
         let vid_stands = self.vid_retry && vid_asked.is_none_or(|a| a.stands(&now, &titles, whole));
         let vid_from = (vid_stands && !drive_source).then(|| PROBE_SOURCE.to_string());
@@ -5461,6 +5467,10 @@ impl App {
             }
             return fx;
         };
+        // Asked before the log is drained: the last lines came in before it was set. `Acquire`
+        // pairs with the worker's `Release` store in `SignalDone::drop`, so `true` guarantees
+        // the `summary`/`outcome` writes are visible below too.
+        let finished = st.finished.load(std::sync::atomic::Ordering::Acquire);
         // Poison-recovering, like the verdict/summary below: a panicked worker
         // poisons the log buffer, and `unwrap_or_default()` would throw away the
         // WHOLE diagnostic, including the lines explaining the panic.
@@ -5507,18 +5517,19 @@ impl App {
                 }
             });
         }
-        // `Acquire`, pairing with the worker's `Release` store in
-        // `SignalDone::drop`: seeing `true` guarantees the `summary`/`outcome`
-        // writes are visible below, without relying on lock semantics alone.
-        if st.finished.load(std::sync::atomic::Ordering::Acquire) {
+        if finished {
             // Poison-recovering: a worker that PANICKED is exactly when the
             // verdict matters, and `unwrap_or_default()` turned that into
             // `RunOutcome::Completed` plus an empty summary.
             let sum = st.summary_now();
             self.vid_retry = st.needs_disc.load(std::sync::atomic::Ordering::SeqCst);
-            self.say(LogKind::Result, &sum);
-            self.result_summary = sum;
             self.result_outcome = st.outcome_now();
+            let kind = match self.result_outcome {
+                crate::engine::RunOutcome::Failed => LogKind::Notice,
+                _ => LogKind::Result,
+            };
+            self.say(kind, &sum);
+            self.result_summary = sum;
             // A Stop is no answer, whatever the lookup it ended said.
             let refusal = (st.refusal.lock().unwrap_or_else(|e| e.into_inner())).take();
             if refusal.is_some() && self.result_outcome == crate::engine::RunOutcome::Failed {

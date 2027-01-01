@@ -26,6 +26,10 @@
 - **Opening a disc after Close during the scan at startup** waits until the drive is free, as after any other Close, and gives up on a drive that never answers. Two scans could read one drive at once. (app only: the CLI and the server do not scan at startup)
 - **A disc found at startup that does not open** says why in the log. The app went back to its start screen without a word. (app only: the CLI and the server do not scan at startup)
 - **A disc image is scanned once when it is opened,** not twice, and a closed source no longer keeps its scan and keys in memory. (app only: the CLI and the server do not show a disc before the rip)
+- **A whole-disc output starts with no title ticked.** It asked for a title first, though it takes them all. (app only: the CLI takes the whole disc by the kind of output)
+- **The warning about a rip without audio and subtitles** also comes when only one of several titles has lost all its tracks. (app only: the CLI and the server have no track boxes)
+- The result of a failed rip is marked as a problem in the log, and the rip's last lines are no longer lost. (app only: the CLI and the server have their own logs)
+- A TMDB result without a year stays chosen when a year is typed. (app only: the CLI and the server have no such choice)
 
 ## [1.8.15] — 2026-12-30
 

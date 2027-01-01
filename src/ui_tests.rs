@@ -93,15 +93,19 @@ fn an_idle_tick_repaints_only_once_a_slow_read_answers() {
 }
 
 #[test]
-fn a_finished_rip_drops_the_free_space_measured_before_it() {
+fn a_failed_rip_is_logged_as_a_problem_and_measures_the_free_space_again() {
     let mut app = App::new();
     app.output_dir = "/out".into();
     app.free.0.lock().unwrap().known = Some(("/out".into(), "9 GB".into()));
     assert!(app.view().free_space_line.ends_with("9 GB"));
     let st = Arc::new(RunState::default());
+    *st.outcome.lock().unwrap() = crate::engine::RunOutcome::Failed;
+    st.lines.lock().unwrap().push("the reason".into());
     st.finished.store(true, Ordering::Release);
     app.run = Some(st);
     app.tick();
+    assert_eq!(app.log.last().map(|l| l.kind), Some(LogKind::Notice));
+    assert!(logged(&app, "the reason"));
     assert!(app.view().free_space_line.ends_with("—"));
 }
 
@@ -4136,6 +4140,32 @@ fn start_cancels_the_open_recheck_and_ignores_its_answer() {
     );
     if let Some(run) = &app.run {
         run.cancel.store(true, Ordering::SeqCst);
+    }
+}
+
+// Start's two looks at the ticks: a whole-disc output needs none, and of several titles one
+// left without audio and subtitles is enough for the warning.
+#[test]
+fn start_judges_the_ticks_by_output_and_by_title() {
+    let video_only = crate::strings::get("gui.log.video_only_warning");
+    for whole in [true, false] {
+        let out = tempfile::tempdir().unwrap();
+        let mut app = App::new();
+        app.output_dir = out.path().display().to_string();
+        app.apply_scan("/nonexistent/start.iso", Ok(episode_disc()), false);
+        app.tree.set_all(!whole);
+        app.format = match whole {
+            true => "Whole disc → ISO image".into(),
+            false => "Selected titles → MKV".into(),
+        };
+        let last = app.tree.arena.iter().rposition(|n| n.type_s == "Title");
+        for &track in &app.tree.arena[last.unwrap()].children {
+            app.tree.set_checked(track, false);
+        }
+        app.dispatch(Cmd::Run);
+        let run = app.run.clone().expect("the rip started");
+        run.cancel.store(true, Ordering::SeqCst);
+        assert_eq!(logged(&app, &video_only), !whole, "{:?}", app.log);
     }
 }
 

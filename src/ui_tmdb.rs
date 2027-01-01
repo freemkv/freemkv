@@ -402,7 +402,8 @@ impl App {
         let fits = |e: &&TmdbResult| crate::engine::tmdb_kind_fits(d.kind, e);
         let picked = self.tmdb.picked.as_ref().filter(|p| {
             let year = d.year.trim();
-            d.name.trim() == p.title.trim() && (year.is_empty() || year == p.year.to_string())
+            d.name.trim() == p.title.trim()
+                && (year.is_empty() || p.year == 0 || year == p.year.to_string())
         });
         let found = || match &self.tmdb.looked_up {
             Some((query, Outcome::Found(found))) if *query == self.tmdb_query() => Some(found),
