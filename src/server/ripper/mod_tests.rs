@@ -3714,7 +3714,7 @@ fn post_mux_durability_abort_releases_the_drive() {
     let device = "sg_post_mux_durability_abort_releases_drive_test";
     seed_ripping(device);
 
-    super::abort_post_mux_preserving_staging(
+    super::fail_keeping_cause(
         device,
         "Durability gate failed: could not fsync mux output to stable storage; \
              withholding .done/.completed and preserving staging for retry",
@@ -3749,7 +3749,7 @@ fn post_mux_marker_write_abort_releases_the_drive() {
     let device = "sg_post_mux_marker_abort_releases_drive_test";
     seed_ripping(device);
 
-    super::abort_post_mux_preserving_staging(
+    super::fail_keeping_cause(
         device,
         ".done marker write failed (disk full); MKV is staged but the mover cannot pick it up",
         "MKV staged but .done marker write failed: disk full",

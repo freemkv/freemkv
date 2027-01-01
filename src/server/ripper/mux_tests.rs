@@ -205,45 +205,32 @@ fn direct_mode_progress_matches_mux_pct() {
 
 // ── AutoripMuxEvents bridge feeds the watchdog byte atomics ──────────────
 
-fn test_shared_atomics() -> (
-    SharedAtomics,
-    Arc<AtomicU64>,
-    Arc<AtomicU64>,
-    Arc<AtomicU64>,
-) {
-    let wd_bytes = Arc::new(AtomicU64::new(0));
-    let wd_last_frame = Arc::new(AtomicU64::new(0));
-    let latest_bytes_read = Arc::new(AtomicU64::new(0));
-    let atomics = SharedAtomics {
-        latest_bytes_read: latest_bytes_read.clone(),
-        rip_last_lba: Arc::new(AtomicU64::new(0)),
-        rip_current_batch: Arc::new(AtomicU16::new(0)),
-        wd_last_frame: wd_last_frame.clone(),
-        wd_bytes: wd_bytes.clone(),
-        input_errors: Arc::new(AtomicU32::new(0)),
-    };
+fn test_shared_atomics() -> (MuxAtomics, Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicU64>) {
+    let atomics = MuxAtomics::new(0);
+    atomics.wd_last_frame.store(0, Ordering::Relaxed);
+    let wd_bytes = atomics.wd_bytes.clone();
+    let wd_last_frame = atomics.wd_last_frame.clone();
+    let latest_bytes_read = atomics.latest_bytes_read.clone();
     (atomics, wd_bytes, wd_last_frame, latest_bytes_read)
 }
 
-fn test_ui_state() -> UiState {
-    UiState {
-        device: "sr-test".to_string(),
-        display_name: String::new(),
-        disc_format: String::new(),
-        tmdb_title: String::new(),
-        tmdb_year: 0,
-        tmdb_poster: String::new(),
-        tmdb_overview: String::new(),
-        duration: String::new(),
-        codecs: String::new(),
-        filename: String::new(),
-        batch: 0,
+fn test_ui_state() -> MuxInputs {
+    MuxInputs {
+        card: Card {
+            device: "sr-test".to_string(),
+            ..Default::default()
+        },
         total_bytes: 1_000_000,
+        title_bytes_per_sec: 0.0,
         total_passes: 0,
         bytes_total_disc: 0,
         max_retries: 0,
         bytes_unreadable_at_mux: 0,
+        dest_url: String::new(),
+        batch: 0,
+        staging_disc_dir: PathBuf::new(),
         sweep_damage: SweepDamageSnapshot::default(),
+        default_audio_language: None,
     }
 }
 
@@ -253,7 +240,7 @@ fn test_ui_state() -> UiState {
 fn push_mux_state_reports_ripping_and_disc_present() {
     let device = "push_mux_state_test_device";
     let mut ui = test_ui_state();
-    ui.device = device.to_string();
+    ui.card.device = device.to_string();
     let (atomics, ..) = test_shared_atomics();
 
     push_mux_state(&ui, &atomics, 10, 5.0, "1:00".into(), 1000, 0.0, 0);
@@ -279,7 +266,7 @@ fn push_mux_state_carries_sweep_damage_else_live_counters() {
     let device = "push_mux_state_damage_test_device";
     let (atomics, ..) = test_shared_atomics();
     let mut ui = test_ui_state();
-    ui.device = device.to_string();
+    ui.card.device = device.to_string();
     ui.bytes_total_disc = 1_000;
     ui.max_retries = 3;
     ui.sweep_damage = SweepDamageSnapshot {
@@ -317,15 +304,17 @@ fn a_write_tick_past_the_throttle_reports_read_ahead_progress() {
     let device = "write_tick_progress_test_device";
     let (atomics, _wd, _lf, latest_bytes_read) = test_shared_atomics();
     let mut ui = test_ui_state();
-    ui.device = device.to_string();
+    ui.card.device = device.to_string();
     let long_ago = Instant::now() - std::time::Duration::from_secs(2);
     let events = AutoripMuxEvents {
-        ui,
-        atomics,
+        tile: MuxTile {
+            ui,
+            atomics,
+            last_update: Mutex::new(long_ago),
+            last_log: Mutex::new(Instant::now()),
+            opened: AtomicBool::new(false),
+        },
         progress: Mutex::new(freemkv_engine::SpeedEstimator::new()),
-        last_update: Mutex::new(long_ago),
-        last_log: Mutex::new(Instant::now()),
-        opened: AtomicBool::new(false),
     };
     latest_bytes_read.store(600_000, Ordering::Relaxed);
     events.event(&libfreemkv::Event::BytesWritten {
@@ -348,15 +337,17 @@ fn autorip_mux_events_feed_watchdog_byte_atomic() {
     use libfreemkv::Events as _;
     let (atomics, wd_bytes, wd_last_frame, latest_bytes_read) = test_shared_atomics();
     let events = AutoripMuxEvents {
-        ui: test_ui_state(),
-        atomics,
+        tile: MuxTile {
+            ui: test_ui_state(),
+            atomics,
+            // `now` → the 1 s throttle fires and `on_write_progress` returns
+            // early AFTER feeding the watchdog atomics: the feed must not be
+            // gated behind the UI throttle.
+            last_update: Mutex::new(Instant::now()),
+            last_log: Mutex::new(Instant::now()),
+            opened: AtomicBool::new(false),
+        },
         progress: Mutex::new(freemkv_engine::SpeedEstimator::new()),
-        // `now` → the 1 s throttle fires and `on_write_progress` returns
-        // early AFTER feeding the watchdog atomics: the feed must not be
-        // gated behind the UI throttle.
-        last_update: Mutex::new(Instant::now()),
-        last_log: Mutex::new(Instant::now()),
-        opened: AtomicBool::new(false),
     };
 
     // Reader side: feeds the UI read-ahead position + watchdog activity.
@@ -391,13 +382,13 @@ fn autorip_mux_events_feed_watchdog_byte_atomic() {
     );
 
     // The opened flag drives `output_opened` in the outcome mapping.
-    assert!(!events.opened.load(Ordering::Relaxed));
+    assert!(!events.tile.opened.load(Ordering::Relaxed));
     events.event(&libfreemkv::Event::OutputOpened {
         title: &libfreemkv::DiscTitle::empty(),
         file: None,
     });
     assert!(
-        events.opened.load(Ordering::Relaxed),
+        events.tile.opened.load(Ordering::Relaxed),
         "on_output_opened must set the opened flag"
     );
 }
@@ -412,12 +403,14 @@ fn on_sector_skipped_stores_lba_into_rip_last_lba() {
     let rip_last_lba = atomics.rip_last_lba.clone();
     let input_errors = atomics.input_errors.clone();
     let events = AutoripMuxEvents {
-        ui: test_ui_state(),
-        atomics,
+        tile: MuxTile {
+            ui: test_ui_state(),
+            atomics,
+            last_update: Mutex::new(Instant::now()),
+            last_log: Mutex::new(Instant::now()),
+            opened: AtomicBool::new(false),
+        },
         progress: Mutex::new(freemkv_engine::SpeedEstimator::new()),
-        last_update: Mutex::new(Instant::now()),
-        last_log: Mutex::new(Instant::now()),
-        opened: AtomicBool::new(false),
     };
 
     events.event(&libfreemkv::Event::SectorSkipped { lba: 4242 });
@@ -456,14 +449,16 @@ fn on_batch_size_changed_stores_batch_and_logs() {
     let (atomics, ..) = test_shared_atomics();
     let rip_current_batch = atomics.rip_current_batch.clone();
     let mut ui = test_ui_state();
-    ui.device = "batch_change_log_test_device".to_string();
+    ui.card.device = "batch_change_log_test_device".to_string();
     let events = AutoripMuxEvents {
-        ui,
-        atomics,
+        tile: MuxTile {
+            ui,
+            atomics,
+            last_update: Mutex::new(Instant::now()),
+            last_log: Mutex::new(Instant::now()),
+            opened: AtomicBool::new(false),
+        },
         progress: Mutex::new(freemkv_engine::SpeedEstimator::new()),
-        last_update: Mutex::new(Instant::now()),
-        last_log: Mutex::new(Instant::now()),
-        opened: AtomicBool::new(false),
     };
 
     events.event(&libfreemkv::Event::BatchSizeChanged {
@@ -708,7 +703,7 @@ fn engine_sink(
 ) {
     let (atomics, wd_bytes, wd_last_frame, latest) = test_shared_atomics();
     let mut ui = test_ui_state();
-    ui.device = device.to_string();
+    ui.card.device = device.to_string();
     let sink = EngineMuxSink::new(ui, atomics, libfreemkv::Halt::new());
     (sink, wd_bytes, wd_last_frame, latest)
 }
@@ -735,10 +730,10 @@ fn engine_sink_first_tick_opens_and_feeds_the_watchdog() {
     use freemkv_engine::Sink;
     let device = "engine_sink_first_tick";
     let (sink, wd_bytes, wd_last_frame, latest) = engine_sink(device);
-    assert!(!sink.opened.load(Ordering::Relaxed));
+    assert!(!sink.tile.opened.load(Ordering::Relaxed));
     sink.progress(&tick(4096, 8192, 0, None));
     assert!(
-        sink.opened.load(Ordering::Relaxed),
+        sink.tile.opened.load(Ordering::Relaxed),
         "a written frame means opened"
     );
     assert_eq!(wd_bytes.load(Ordering::Relaxed), 4096);
@@ -762,7 +757,7 @@ fn engine_sink_tick_maps_engine_progress_onto_rip_state() {
     let device = "engine_sink_tick_maps";
     let (sink, ..) = engine_sink(device);
     sink.progress(&tick(1, 1000, 0, None));
-    *sink.last_update.lock().unwrap() = Instant::now() - Duration::from_secs(2);
+    *sink.tile.last_update.lock().unwrap() = Instant::now() - Duration::from_secs(2);
     sink.progress(&tick(250, 1000, 2 * 1024 * 1024, Some(75)));
     let rs = state_of(device).expect("a tick past the throttle pushes state");
     assert_eq!(rs.status, "ripping");
@@ -781,7 +776,7 @@ fn engine_sink_percent_falls_back_to_the_caller_total() {
     let device = "engine_sink_pct_fallback";
     let (sink, ..) = engine_sink(device);
     sink.progress(&tick(1, 0, 0, None));
-    *sink.last_update.lock().unwrap() = Instant::now() - Duration::from_secs(2);
+    *sink.tile.last_update.lock().unwrap() = Instant::now() - Duration::from_secs(2);
     sink.progress(&tick(500_000, 0, 0, None));
     let rs = state_of(device).expect("state pushed");
     assert_eq!(rs.progress_pct, 50, "500k of the UI's 1M total");
@@ -920,18 +915,15 @@ fn image_of(path: &str) -> freemkv_engine::OpenedImage {
     image
 }
 
-fn inputs_for<'a>(device: &'a str, dest: &std::path::Path) -> MuxInputs<'a> {
+fn inputs_for(device: &str, dest: &std::path::Path) -> MuxInputs {
     MuxInputs {
-        device,
-        display_name: "Test".into(),
-        disc_format: "bluray".into(),
-        tmdb_title: String::new(),
-        tmdb_year: 0,
-        tmdb_poster: String::new(),
-        tmdb_overview: String::new(),
-        duration: String::new(),
-        codecs: String::new(),
-        filename: "Test.mkv".into(),
+        card: Card {
+            device: device.into(),
+            disc_name: "Test".into(),
+            disc_format: "bluray".into(),
+            output_file: "Test.mkv".into(),
+            ..Default::default()
+        },
         total_bytes: 0,
         title_bytes_per_sec: 0.0,
         total_passes: 0,
@@ -947,14 +939,7 @@ fn inputs_for<'a>(device: &'a str, dest: &std::path::Path) -> MuxInputs<'a> {
 }
 
 fn atomics() -> MuxAtomics {
-    MuxAtomics {
-        latest_bytes_read: Arc::new(AtomicU64::new(0)),
-        rip_last_lba: Arc::new(AtomicU64::new(0)),
-        rip_current_batch: Arc::new(AtomicU16::new(0)),
-        wd_last_frame: Arc::new(AtomicU64::new(crate::server::util::epoch_secs())),
-        wd_bytes: Arc::new(AtomicU64::new(0)),
-        input_errors: Arc::new(AtomicU32::new(0)),
-    }
+    MuxAtomics::new(0)
 }
 
 // An image the engine cannot open fails before any output: a setup failure the

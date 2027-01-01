@@ -41,8 +41,8 @@ fn rip_side_quarantines_log_when_not_persisted() {
     );
     assert_eq!(
         prod.matches("quarantine_or_log(").count(),
-        7,
-        "6 call sites + the fn"
+        6,
+        "5 call sites + the fn"
     );
     assert!(!prod.contains("UNREADABLE_STATE_ASIDE"));
     assert!(!prod.contains("staging::write_sweeping_marker("));

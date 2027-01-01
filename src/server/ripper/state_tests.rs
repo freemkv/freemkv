@@ -605,17 +605,14 @@ fn update_state_with_preserves_untouched_fields() {
 
 fn minimal_pass_ctx(device: &str) -> PassContext {
     PassContext {
-        device: device.to_string(),
-        display_name: "Test Disc".to_string(),
-        disc_format: "uhd".to_string(),
-        tmdb_title: String::new(),
-        tmdb_year: 0,
-        tmdb_poster: String::new(),
-        tmdb_overview: String::new(),
-        tmdb_media_type: Some(crate::server::planner::MediaKind::Movie),
-        duration: String::new(),
-        codecs: String::new(),
-        filename: "test.mkv".to_string(),
+        card: Card {
+            device: device.to_string(),
+            disc_name: "Test Disc".to_string(),
+            disc_format: "uhd".to_string(),
+            tmdb_media_type: Some(crate::server::planner::MediaKind::Movie),
+            output_file: "test.mkv".to_string(),
+            ..Default::default()
+        },
         bytes_total_disc: 50 * 1_073_741_824, // 50 GB
         bytes_sweep: 50 * 1_073_741_824,      // a whole-disc sweep
         batch: 32,
@@ -1170,13 +1167,13 @@ fn push_pass_state_preserves_every_damage_indicator_field() {
     // Non-default values for metadata pass-through fields, since
     // minimal_pass_ctx's empty/0 defaults are indistinguishable from
     // RipState::default() and would hide a field-deletion mutant.
-    ctx.tmdb_title = "Example Movie".to_string();
-    ctx.tmdb_year = 2024;
-    ctx.tmdb_poster = "https://example/poster.jpg".to_string();
-    ctx.tmdb_overview = "An example overview.".to_string();
-    ctx.tmdb_media_type = Some("movie".into());
-    ctx.duration = "2:15:00".to_string();
-    ctx.codecs = "HEVC/DTS-HD".to_string();
+    ctx.card.tmdb_title = "Example Movie".to_string();
+    ctx.card.tmdb_year = 2024;
+    ctx.card.tmdb_poster = "https://example/poster.jpg".to_string();
+    ctx.card.tmdb_overview = "An example overview.".to_string();
+    ctx.card.tmdb_media_type = Some("movie".into());
+    ctx.card.duration = "2:15:00".to_string();
+    ctx.card.codecs = "HEVC/DTS-HD".to_string();
     let pass_state = std::sync::Mutex::new(PassProgressState::new());
     // Mirrors what the real caller (mod.rs's sweep/patch progress
     // closures) does before invoking push_pass_state: seed the

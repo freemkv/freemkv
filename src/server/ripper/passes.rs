@@ -534,7 +534,7 @@ impl<'a> ServerPassSink<'a> {
     }
 
     fn device(&self) -> &str {
-        &self.ctx.device
+        &self.ctx.card.device
     }
 
     fn reset_pass(&self, pass: u32) {
@@ -762,7 +762,7 @@ impl freemkv_engine::Sink for ServerPassSink<'_> {
     // The engine's own pass lines go to the trace; the device log is narrated from the
     // milestones in the server's words.
     fn log(&self, _level: freemkv_engine::Level, msg: &str) {
-        tracing::debug!(target: "autorip::passes", device = %self.ctx.device, "{msg}");
+        tracing::debug!(target: "autorip::passes", device = %self.ctx.card.device, "{msg}");
     }
 
     fn event(&self, e: &freemkv_engine::Event<'_>) {
