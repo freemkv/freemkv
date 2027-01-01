@@ -586,7 +586,10 @@ fn a_restart_requeues_the_running_job_first_and_keeps_results() {
     let b = f.jobs.iter().find(|j| j.title == "b").unwrap();
     assert_eq!(b.state, JobState::Queued);
     assert_eq!(b.note, Some(JobNote::Restarted));
-    assert!(!partial_path(&target_b).exists(), "stale partial cleaned");
+    assert!(
+        partial_path(&target_b).exists(),
+        "the indexer sweeps it: a hung share must not block opening the queue"
+    );
     assert_eq!(
         std::fs::read(&target_b).unwrap(),
         b"old",

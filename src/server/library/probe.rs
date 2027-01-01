@@ -418,11 +418,9 @@ impl ProbeCache {
             .insert(path.to_path_buf(), Stamp { sig, writing_app });
     }
 
-    /// Forget the stamps of every path not in `keep`.
-    pub fn retain(&self, keep: &[(PathBuf, FileSig)]) {
-        let keep: std::collections::HashSet<&Path> =
-            keep.iter().map(|(p, _)| p.as_path()).collect();
-        self.lock_stamps().retain(|p, _| keep.contains(p.as_path()));
+    /// Forget the stamps of every path `keep` refuses.
+    pub fn retain(&self, keep: &dyn Fn(&Path) -> bool) {
+        self.lock_stamps().retain(|p, _| keep(p));
     }
 
     fn lock_stamps(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Stamp>> {

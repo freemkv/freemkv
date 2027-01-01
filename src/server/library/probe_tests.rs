@@ -94,7 +94,7 @@ fn stamps_of_vanished_files_are_forgotten() {
     };
     cache.record_at(&a, sig, None);
     cache.record_at(&b, sig, None);
-    cache.retain(&[(a.clone(), sig)]);
+    cache.retain(&|p| p == a);
     assert!(cache.cached_stamp(&a, sig).is_some());
     assert_eq!(cache.cached_stamp(&b, sig), None);
 }

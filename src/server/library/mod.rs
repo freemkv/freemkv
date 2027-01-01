@@ -310,7 +310,7 @@ fn folder_gate(views: &[FolderView], tv: bool) -> Option<Hold> {
 
 /// What the last scan of the library and ISO folders found. Built off the
 /// request path; `GET /api/library` only ever reads it.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Snapshot {
     /// The folders this snapshot describes; `None` before the first scan.
     pub dirs: Option<Dirs>,
@@ -322,22 +322,27 @@ pub struct Snapshot {
     /// Each ISO with a stamped saved match, as the scan saw it.
     pub iso_stamps: HashMap<PathBuf, Option<crate::server::util::Stamp>>,
     pub incomplete: bool,
-    /// The library folder listed with no entries at all (an unmounted share
-    /// looks exactly like this).
-    pub library_empty: bool,
+    /// The library and TV folders with no entries at all, or not there (an unmounted
+    /// share looks exactly like this): a file missing under one may still exist.
+    pub empty_roots: Vec<PathBuf>,
     pub scanned_at: Option<u64>,
     pub scan_ms: u64,
 }
 
 impl Snapshot {
-    /// A finished scan of `d` that read every folder and found the library populated:
-    /// only then does an MKV missing from `mkvs` mean the file is gone. An empty
-    /// library may be an unmounted share.
+    /// A finished scan of `d` that read every folder: only then does an MKV missing from
+    /// `mkvs` mean the file is gone, and only outside `empty_roots`.
     fn lists_everything(&self, d: &Dirs) -> bool {
-        self.dirs.as_ref() == Some(d)
-            && self.scanned_at.is_some()
-            && !self.incomplete
-            && !self.library_empty
+        self.dirs.as_ref() == Some(d) && self.scanned_at.is_some() && !self.incomplete
+    }
+
+    // Whether this scan found anything other than `old` did, its time apart.
+    fn differs(&mut self, old: &Snapshot) -> bool {
+        let time = (self.scanned_at, self.scan_ms);
+        (self.scanned_at, self.scan_ms) = (old.scanned_at, old.scan_ms);
+        let differs = self != old || old.scanned_at.is_none();
+        (self.scanned_at, self.scan_ms) = time;
+        differs
     }
 }
 
@@ -840,15 +845,20 @@ impl Library {
     // Swap `scan` in, with every remux that landed since `landed_at` folded into it: the scan
     // may predate those files.
     fn commit_scan(&self, mut scan: Snapshot, landed_at: u64) {
-        {
+        let differs = {
             let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
             let landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
             for (_, target, sig) in landings.iter().filter(|(seq, _, _)| *seq > landed_at) {
                 fold_landed(&mut scan, target, *sig);
             }
+            let differs = scan.differs(&guard);
             *guard = Arc::new(scan);
+            differs
+        };
+        // An open page fetches the whole listing at each change, so only for one.
+        if differs {
+            self.touch_index();
         }
-        self.touch_index();
     }
 
     fn scan(&self, d: &Dirs) -> Snapshot {
@@ -989,9 +999,16 @@ impl Library {
             .map(|i| (i.path.clone(), links::iso_stamp(&i.path)))
             .collect();
         let rows = index::classify(&d.library, &mkvs.files, &isos.files, &links);
-        let library_empty = std::fs::read_dir(&d.library).is_ok_and(|mut r| r.next().is_none());
+        let empty_roots = std::iter::once(&d.library)
+            .chain(d.tv.as_ref())
+            .filter(|root| match std::fs::read_dir(root) {
+                Ok(mut entries) => entries.next().is_none(),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+            })
+            .cloned()
+            .collect();
         Snapshot {
-            library_empty,
+            empty_roots,
             dirs: Some(d.clone()),
             mkvs: mkvs.files,
             isos: isos.files,
@@ -1083,16 +1100,18 @@ impl Library {
             }
             tick(self.probes.refresh_stamp(path, *sig));
         }
-        self.touch_index();
         if complete {
             // The list as of now: a remux may have landed during the header pass.
             let snap = self.snapshot();
             let files = self.mkv_files();
             self.fill_audits(&files);
             if snap.lists_everything(d) {
-                let present: HashSet<PathBuf> = snap.mkvs.iter().map(|m| m.path.clone()).collect();
-                self.audits.prune(&present);
-                self.probes.retain(&files);
+                let present: HashSet<&Path> = snap.mkvs.iter().map(|m| m.path.as_path()).collect();
+                let kept = |p: &Path| {
+                    present.contains(p) || snap.empty_roots.iter().any(|root| p.starts_with(root))
+                };
+                self.audits.prune(&kept);
+                self.probes.retain(&kept);
             }
         }
         self.busy.store(false, Ordering::SeqCst);
@@ -1229,41 +1248,18 @@ impl Library {
                 auditing += usize::from(audit_queued || audit_running);
                 let needs_remux =
                     r.remuxable() && (r.mkv.is_none() || (probed && muxed_with.out_of_date()));
-                // A row with an MKV shows it only while it is queued or running.
-                let by_source = r
-                    .iso
-                    .as_deref()
+                // A row with an MKV does not show it once it is done.
+                let by_source = (r.iso.as_deref())
                     .and_then(|iso| matched.get(iso))
-                    .filter(|m| {
-                        r.mkv.is_none()
-                            || matches!(m.state, queue::JobState::Queued | queue::JobState::Running)
-                    })
-                    .filter(|m| {
-                        let by_row = r.target.as_deref().and_then(|t| latest.get(t));
-                        by_row.is_none_or(|j| j.id < m.id)
-                    });
-                let (job, result) = match &r.target {
-                    _ if by_source.is_some() => {
-                        let j = by_source.map(|j| (*j).clone());
-                        let result = j
-                            .as_ref()
-                            .and_then(|j| q.results.get(&*j.target.to_string_lossy()))
-                            .cloned();
-                        (j, result)
-                    }
-                    Some(t) => (
-                        latest.get(t.as_path()).map(|j| (*j).clone()),
-                        q.results
-                            .get(&*t.to_string_lossy())
-                            .or_else(|| {
-                                latest
-                                    .get(t.as_path())
-                                    .and_then(|j| q.results.get(&*j.target.to_string_lossy()))
-                            })
-                            .cloned(),
-                    ),
-                    None => (None, None),
-                };
+                    .filter(|m| r.mkv.is_none() || m.state != queue::JobState::Done);
+                let by_row = r.target.as_deref().and_then(|t| latest.get(t));
+                // The newest job for this row, with its own result; an older one for the same
+                // file counts only when no job is left.
+                let job = by_source.into_iter().chain(by_row).max_by_key(|j| j.id);
+                let result_of = |t: &Path| q.results.get(&*t.to_string_lossy()).cloned();
+                let result = job.map(|j| &j.target).or(r.target.as_ref());
+                let result = result.and_then(|t| result_of(t));
+                let job = job.map(|j| (*j).clone());
                 // A match confirmed for an earlier disc filed at this path is not this row's.
                 let source_match = r.iso.as_deref().and_then(|iso| {
                     self.loaded_match(iso)
@@ -1343,7 +1339,7 @@ impl Library {
                     .into(),
             );
         }
-        if creates && snap.library_empty && !snap.isos.is_empty() {
+        if creates && snap.empty_roots.contains(&d.library) && !snap.isos.is_empty() {
             return Some(format!(
                 "The library folder {} is empty while the ISO folder is not. If the library share is not mounted, new MKVs would be written to the local disk. Nothing was queued; if the library really is empty, create any folder in it first.",
                 d.library.display()
@@ -1390,25 +1386,31 @@ impl Library {
     /// Hold the queue while its file could not be loaded; true when it is held so. The
     /// file is read again at most once a minute, and the hold clears once it loads.
     pub(crate) fn hold_for_unreadable_queue(&self, now: u64) -> bool {
-        if self.queue.unreadable().is_none() {
-            return false;
-        }
-        if self.queue.retry_unreadable(now) {
+        let held = self.queue.unreadable().is_some();
+        if held && self.queue.retry_unreadable(now) {
             self.set_hold(None);
-            return false;
         }
-        let Some(why) = self.queue.unreadable() else {
+        let (message, hint) = if let Some(why) = self.queue.unreadable() {
+            let hint = crate::strings::get_or(
+                "server.library.queue_held_hint",
+                "Nothing in the remux queue runs or changes until this file can be read.",
+            );
+            (why, hint)
+        } else if let Some(why) = self.queue.unsaved(now) {
+            let hint = crate::strings::get_or(
+                "server.library.queue_unsaved_hint",
+                "No remux starts until this file can be written. It is tried again every minute.",
+            );
+            (why, hint)
+        } else {
             return false;
         };
         self.set_hold(Some(Hold {
             role: QUEUE_FILE_ROLE,
             path: self.queue.path().to_path_buf(),
             state: health::State::Unhealthy,
-            message: why,
-            hint: crate::strings::get_or(
-                "server.library.queue_held_hint",
-                "Nothing in the remux queue runs or changes until this file can be read.",
-            ),
+            message,
+            hint,
             since: now,
             recheck_at: None,
         }));
@@ -1424,13 +1426,22 @@ impl Library {
     /// the old MKV kept) and drop every queued job. Leaves the queue unpaused.
     /// Returns whether a job was running and how many queued ones went.
     pub fn stop_all(&self) -> (bool, usize) {
-        let removed = self.queue.clear_queued();
+        // The running job first: one that a rip sends back to the queue meanwhile goes too.
         let running = self.queue.snapshot().running().map(|j| j.id);
         if let Some(id) = running {
             self.cancel_job.store(id, Ordering::SeqCst);
             self.touch_live();
         }
-        (running.is_some(), removed)
+        (running.is_some(), self.queue.clear_queued())
+    }
+
+    // Job `id` has ended, so a stop asked of it is spent: a later Retry of it runs. If it went
+    // back to the queue instead, the stop takes it out.
+    fn end_cancel(&self, id: u64) {
+        let ended = (self.cancel_job).compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
+        if ended.is_ok() {
+            self.queue.unqueue_job(id);
+        }
     }
 
     /// Whether "Stop all" cancelled job `id`.

@@ -489,3 +489,83 @@ fn a_tv_lookup_result_plans_a_real_image_or_says_why_not() {
     assert_eq!(outputs, [(0, None, "Show.mkv")]);
     assert!(!job.target.exists(), "planning writes no media");
 }
+
+#[test]
+fn a_stop_is_spent_once_its_job_has_ended() {
+    let (_t, lib, dirs) = library_with(&[]);
+    let job = queued(&lib, &dirs);
+    assert!(freeze_fixture_plan(&lib, job.id, plan_of("main", "A.mkv"), None).unwrap());
+    let job = lib.queue.snapshot().jobs[0].clone();
+    assert_eq!(lib.stop_all(), (true, 0));
+    assert!(lib.cancelled(job.id));
+    let arbiter = Arbiter::new();
+    run_job(
+        &lib,
+        &Config::default(),
+        &arbiter,
+        arbiter.epoch(),
+        job.clone(),
+    );
+    assert!(lib.queue.snapshot().jobs.is_empty());
+    assert!(!lib.cancelled(job.id), "a Retry of the same job must run");
+}
+
+#[test]
+fn a_row_shows_its_newest_job_with_that_jobs_result() {
+    let (_t, lib, dirs) = library_with(&["A"]);
+    lib.index_now(&dirs);
+    let new = |target: std::path::PathBuf| NewJob {
+        title: "A".into(),
+        iso: dirs.isos.as_ref().unwrap().join("A.iso"),
+        target,
+        replace: true,
+    };
+    let fail = |message: &str| {
+        let id = lib.queue.claim_next().unwrap().id;
+        lib.queue.finish(
+            id,
+            JobResult::Failed {
+                code: None,
+                message: message.into(),
+                finished_at: 1,
+            },
+        );
+    };
+    let shown = || match lib.listing(&dirs).rows[0].result.clone() {
+        Some(JobResult::Failed { message, .. }) => message,
+        other => panic!("{other:?}"),
+    };
+    lib.queue.add(vec![new(dirs.library.join("A/A.mkv"))]);
+    fail("plain");
+    assert_eq!(shown(), "plain");
+    lib.queue
+        .add_fresh(vec![new(dirs.library.join("match-1f.mkv"))], true);
+    fail("change match");
+    assert_eq!(shown(), "change match", "on the row of a title with an MKV");
+}
+
+#[test]
+fn a_job_waits_held_while_the_queue_file_cannot_be_written() {
+    let (t, lib, dirs) = library_with(&["A"]);
+    lib.index_now(&dirs);
+    // A folder in the way of the file: no write of it can land.
+    let file = t
+        .path()
+        .join("config")
+        .join(crate::server::library::queue::QUEUE_FILE);
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir_all(file.join("x")).unwrap();
+    lib.enqueue(&dirs, |_| true);
+    let now = crate::server::util::epoch_secs();
+    assert!(lib.hold_for_unreadable_queue(now));
+    let hold = lib.hold().unwrap();
+    assert!(
+        hold.message.contains("cannot be written"),
+        "{}",
+        hold.message
+    );
+    std::fs::remove_dir_all(&file).unwrap();
+    assert!(lib.hold_for_unreadable_queue(now), "tried once a minute");
+    assert!(!lib.hold_for_unreadable_queue(now + 120));
+    assert!(lib.queue.claim_next().is_some());
+}

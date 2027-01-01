@@ -1226,6 +1226,11 @@ fn storage_errors_are_told_from_content_errors() {
         Some(Fault::Unresponsive)
     );
     assert_eq!(storage_fault(&std::io::Error::other("E7013: aa")), None);
+    // As the engine codes a failed landing.
+    let stale = std::io::ErrorKind::StaleNetworkFileHandle;
+    let source = std::io::Error::from(stale);
+    let coded = std::io::Error::new(stale, libfreemkv::Error::IoError { source });
+    assert_eq!(storage_fault(&coded), Some(Fault::Stale));
     assert_eq!(
         storage_fault(&std::io::ErrorKind::TimedOut.into()),
         Some(Fault::Unresponsive)

@@ -24,6 +24,10 @@
 - **A failed TMDB search is shown as one,** with the cause (no connection, a rejected key, too many requests), in place of "No matches". (server only: the app said so already)
 - **Library audit: a cut-off MKV is called cut short,** and its tracks are shown; its header was said to be unreadable. A file without a video track no longer waits for a deep audit that never comes, 720p counts as high definition, a mono track shows its channel, and an XviD or DivX file is no longer listed as VC-1. (server only: the library page)
 - **Library audit: `audit.json` is smaller and survives a power cut.** The full header report is read from the file when it is opened. (server only: the library page)
+- **Remux queue: Stop, Retry and failures show what really happened.** Retry after a Stop runs again instead of stopping at once. A Change match that failed shows on its title, with its kept file. A row shows the result of its newest remux, not an older one. Stop also works while a remux is being planned, a crash on a bad disc image fails that remux and not the queue, and a computer that slept no longer ends a remux as stalled. (server only: the library page)
+- **Remux queue: a queue file that cannot be written is named as the reason nothing starts,** and a remux that fails at the last step because the share dropped is tried again. (server only: the library page)
+- **A share that hangs no longer blocks the server's start** when remuxes are queued. (server only: the library page)
+- **A TV folder that is not mounted no longer erases the audits of its episodes,** and an open page no longer downloads the whole list every minute when nothing changed. (server only: the library page)
 
 ## [1.8.15] — 2026-12-30
 

@@ -318,8 +318,8 @@ impl Audits {
             return 0;
         }
         if complete {
-            let present: HashSet<PathBuf> = files.iter().map(|(p, _)| p.clone()).collect();
-            prune_locked(self, &mut st, &present);
+            let present: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
+            prune_locked(self, &mut st, &|p| present.contains(p));
         }
         let (mut quick, mut deep) = (Vec::new(), Vec::new());
         for (p, sig) in files {
@@ -361,10 +361,10 @@ impl Audits {
         n
     }
 
-    /// Drop the verdicts and queued entries of every file not in `present`. The caller
-    /// guarantees `present` is a complete listing of the library.
-    pub(crate) fn prune(&self, present: &HashSet<PathBuf>) {
-        prune_locked(self, &mut self.lock(), present);
+    /// Drop the verdicts and queued entries of every file not `kept`. The caller guarantees
+    /// that a complete listing of the library decides it.
+    pub(crate) fn prune(&self, kept: &dyn Fn(&Path) -> bool) {
+        prune_locked(self, &mut self.lock(), kept);
     }
 
     /// Empty the deep lane (deep audit was turned off). A running decode stops on its own.
@@ -589,11 +589,11 @@ fn deep_due(r: &Record, now: u64) -> bool {
     }
 }
 
-fn prune_locked(a: &Audits, st: &mut State, present: &HashSet<PathBuf>) {
+fn prune_locked(a: &Audits, st: &mut State, kept: &dyn Fn(&Path) -> bool) {
     let before = (st.results.len(), st.queue.len(), st.deep_queue.len());
-    st.results.retain(|p, _| present.contains(p));
-    st.queue.retain(|p| present.contains(p));
-    st.deep_queue.retain(|p| present.contains(p));
+    st.results.retain(|p, _| kept(p));
+    st.queue.retain(|p| kept(p));
+    st.deep_queue.retain(|p| kept(p));
     if (st.results.len(), st.queue.len(), st.deep_queue.len()) != before {
         a.changed(st);
     }

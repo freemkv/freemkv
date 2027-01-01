@@ -142,6 +142,40 @@ fn an_empty_library_folder_does_not_erase_the_audits() {
 }
 
 #[test]
+fn an_unmounted_tv_folder_keeps_its_audits_and_an_idle_rescan_changes_nothing() {
+    let t = tempfile::tempdir().unwrap();
+    let d = Dirs {
+        tv: Some(t.path().join("tv")),
+        ..dirs_in(t.path())
+    };
+    let bytes = probe::testmkv::mkv("freemkv 1.0.0", Some(60.0), Some(58), true);
+    let film = d.library.join("A/A.mkv");
+    let gone = d.library.join("B/B.mkv");
+    let episode = t.path().join("tv/Show/Season 01/Show - S01E01.mkv");
+    for mkv in [&film, &gone, &episode] {
+        std::fs::create_dir_all(mkv.parent().unwrap()).unwrap();
+        std::fs::write(mkv, &bytes).unwrap();
+    }
+    std::fs::create_dir_all(d.isos.as_ref().unwrap()).unwrap();
+    let lib = Library::open(&t.path().join("cfg"), &t.path().join("logs"));
+    lib.index_now(&d);
+    let before = lib.index_generation();
+    lib.rescan(&d);
+    assert_eq!(lib.index_generation(), before, "nothing moved");
+    let sigs = [&gone, &episode].map(|mkv| {
+        let sig = FileSig::stat(mkv).unwrap();
+        let report = probe::audit_fast(mkv).unwrap();
+        lib.audits.record_fast(mkv, sig, report, 1);
+        sig
+    });
+    std::fs::remove_dir_all(t.path().join("tv")).unwrap();
+    std::fs::remove_dir_all(d.library.join("B")).unwrap();
+    lib.index_now(&d);
+    assert!(lib.audits.report(&episode, sigs[1]).is_some(), "unmounted");
+    assert!(lib.audits.report(&gone, sigs[0]).is_none(), "really gone");
+}
+
+#[test]
 fn a_restart_keeps_every_stored_audit_until_a_file_is_really_gone() {
     let t = tempfile::tempdir().unwrap();
     let d = Dirs {

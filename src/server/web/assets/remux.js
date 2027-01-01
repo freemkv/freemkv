@@ -309,7 +309,7 @@ export default {
       const sr = e.target.closest('button[data-staged-retry]');
       if (sr) {
         e.stopPropagation();
-        const res = await act(sr, () => api('POST', '/api/library/staged/retry', { target: r.target }), 'Retry now');
+        const res = await act(sr, () => api('POST', '/api/library/staged/retry', { target: r.job.target }), 'Retry now');
         if (res) { toast('Copying ' + r.title + ' in next', 'ok'); refreshNow(); }
         return;
       }
@@ -325,7 +325,7 @@ export default {
           action: 'Discard',
         });
         if (!ok) return;
-        const res = await act(sd, () => api('POST', '/api/library/staged/discard', { target: r.target }), 'Discard');
+        const res = await act(sd, () => api('POST', '/api/library/staged/discard', { target: r.job.target }), 'Discard');
         if (res) { toast('Discarded the finished file of ' + r.title, 'info'); refreshNow(); }
         return;
       }

@@ -3,7 +3,8 @@
 //! FIFO, one job at a time. Every change uses a phase-aware durable write
 //! (temp file, fsync, rename, folder fsync). A job found
 //! running at load was cut off by a restart: it goes back to the head of the
-//! queue, and its stale `.partial` is removed. The old MKV was never touched.
+//! queue, and the indexer's first pass removes its stale `.partial`, as only that may wait
+//! for a share that hangs. The old MKV was never touched.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -468,11 +469,6 @@ fn load(path: &Path) -> (QueueFile, Option<String>) {
             job.note = Some(JobNote::Restarted);
         }
     }
-    for job in file.jobs.iter().filter(|j| j.state == JobState::Queued) {
-        for target in std::iter::once(job.target.clone()).chain(job.output_targets()) {
-            let _ = std::fs::remove_file(partial_path(&target));
-        }
-    }
     (file, unreadable)
 }
 
@@ -488,8 +484,10 @@ pub struct Queue {
     durability_pending: AtomicBool,
     // Set when the file on disk could not be loaded: it is never written over.
     unreadable: Mutex<Option<String>>,
-    // When loading the unreadable file was last tried, in epoch seconds.
+    // When reading or writing the failing file was last tried, in epoch seconds.
     load_tried_at: AtomicU64,
+    // Why the last write failed.
+    write_error: Mutex<String>,
 }
 
 /// How long a queue file that could not be read waits before it is read again.
@@ -584,6 +582,7 @@ impl Queue {
             durability_pending: AtomicBool::new(true),
             unreadable: Mutex::new(unreadable),
             load_tried_at: AtomicU64::new(crate::server::util::epoch_secs()),
+            write_error: Mutex::default(),
         };
         q.persist_now();
         q
@@ -604,19 +603,42 @@ impl Queue {
             .is_some()
     }
 
+    // At most one try of the failing file a minute.
+    fn may_try(&self, now: u64) -> bool {
+        let tried = self.load_tried_at.load(Ordering::SeqCst);
+        now >= tried.saturating_add(UNREADABLE_RETRY_SECS)
+            && (self.load_tried_at)
+                .compare_exchange(tried, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
+
+    /// Why the last write of the queue failed; no job is claimed until one succeeds. Tries
+    /// again at most once a minute.
+    pub(crate) fn unsaved(&self, now: u64) -> Option<String> {
+        let pending = || self.durability_pending.load(Ordering::SeqCst);
+        if pending() && self.may_try(now) {
+            self.persist_now();
+        }
+        pending().then(|| {
+            let error = self.write_error.lock().unwrap_or_else(|e| e.into_inner());
+            crate::strings::fmt_or(
+                "server.library.queue_unsaved",
+                "{path} cannot be written ({error}).",
+                &[
+                    ("path", &self.path.display().to_string()),
+                    ("error", &error),
+                ],
+            )
+        })
+    }
+
     /// Read a queue file that could not be loaded again, at most once a minute (`now`, in
     /// epoch seconds). True once it is loaded; until then it is never written over.
     pub fn retry_unreadable(&self, now: u64) -> bool {
         if !self.is_unreadable() {
             return true;
         }
-        let tried = self.load_tried_at.load(Ordering::SeqCst);
-        if now < tried.saturating_add(UNREADABLE_RETRY_SECS)
-            || self
-                .load_tried_at
-                .compare_exchange(tried, now, Ordering::SeqCst, Ordering::SeqCst)
-                .is_err()
-        {
+        if !self.may_try(now) {
             return false;
         }
         let (file, still) = load(&self.path);
@@ -1441,6 +1463,11 @@ impl Queue {
         })
     }
 
+    /// Take job `id` out of the queue if it waits in it.
+    pub(crate) fn unqueue_job(&self, id: u64) {
+        self.mutate(|f| unqueue(f, |j| j.id == id));
+    }
+
     /// Remove a job.
     pub fn drop_job(&self, id: u64) {
         self.mutate(|f| f.jobs.retain(|j| j.id != id));
@@ -1546,6 +1573,7 @@ impl Queue {
                 .store(result.is_err(), Ordering::SeqCst);
         }
         if let Err((_, error)) = result {
+            self.write_failed(&error.to_string());
             return Err(std::io::Error::new(
                 error.kind(),
                 format!(
@@ -1562,8 +1590,16 @@ impl Queue {
             let g = self.lock();
             (self.generation(), serde_json::to_vec_pretty(&*g))
         };
-        let Ok(json) = json else { return };
-        self.persist_snapshot(generation, &json, write_queue_durable);
+        match json {
+            Ok(json) => self.persist_snapshot(generation, &json, write_queue_durable),
+            Err(e) => self.write_failed(&e.to_string()),
+        }
+    }
+
+    fn write_failed(&self, error: &str) {
+        self.durability_pending.store(true, Ordering::SeqCst);
+        *self.write_error.lock().unwrap_or_else(|e| e.into_inner()) = error.to_string();
+        tracing::warn!(path = %self.path.display(), error, "library queue write failed");
     }
 
     fn persist_snapshot(
@@ -1590,8 +1626,7 @@ impl Queue {
                 if published {
                     *saved = generation;
                 }
-                self.durability_pending.store(true, Ordering::SeqCst);
-                tracing::warn!(path = %self.path.display(), error = %e, "library queue write failed")
+                self.write_failed(&e.to_string());
             }
         }
     }

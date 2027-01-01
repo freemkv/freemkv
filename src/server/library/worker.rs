@@ -135,7 +135,6 @@ pub(crate) enum Ending {
 
 fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job) {
     let mut job = job;
-    let planning = maybe_attach_tv_plan(lib, cfg, &mut job);
     let debug = lib.queue.snapshot().debug_log;
     let log = JobLog::create(&lib.log_path(&job.title));
     lib.stall_cancel.store(false, Ordering::SeqCst);
@@ -162,9 +161,36 @@ fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job)
         term: Mutex::new(Term::default()),
         landing: Mutex::new(None),
     };
+    let (id, started) = (job.id, Instant::now());
+    let done = AtomicBool::new(false);
+    let ending = std::thread::scope(|scope| {
+        let _ = std::thread::Builder::new()
+            .name("library-watchdog".into())
+            .spawn_scoped(scope, || watchdog(lib, id, &sink, &done));
+        // A parser that panics on a bad disc image fails this job, not the worker.
+        let ending = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            plan_and_remux(lib, cfg, &mut job, &sink)
+        }));
+        done.store(true, Ordering::SeqCst);
+        ending.unwrap_or_else(|_| {
+            Ending::Failed(std::io::Error::other(crate::strings::get_or(
+                "server.library.panicked",
+                "Internal error: the remux crashed on this disc image.",
+            )))
+        })
+    });
+    sink.close_open_line();
+    finish(lib, &job, ending, started.elapsed(), &sink);
+    lib.end_cancel(id);
+    lib.set_running(|r| *r = None);
+}
+
+fn plan_and_remux(lib: &Library, cfg: &Config, job: &mut Job, sink: &JobSink<'_>) -> Ending {
+    let planning = maybe_attach_tv_plan(lib, cfg, job);
+    sink.alive();
     let cmd = match &job.staged {
-        Some(kept) => kept_line(&job, kept),
-        None => command_line(&job),
+        Some(kept) => kept_line(job, kept),
+        None => command_line(job),
     };
     sink.emit(LineKind::Cmd, cmd);
     sink.emit(
@@ -172,21 +198,12 @@ fn run_job(lib: &Library, cfg: &Config, arbiter: &Arbiter, epoch: u64, job: Job)
         format!("freemkv {}", crate::server::VERSION_LABEL),
     );
     sink.emit(LineKind::Out, String::new());
-    let started = Instant::now();
-    let done = AtomicBool::new(false);
-    let ending = after_tv_planning(planning, || {
-        std::thread::scope(|scope| {
-            let _ = std::thread::Builder::new()
-                .name("library-watchdog".into())
-                .spawn_scoped(scope, || watchdog(lib, job.id, &sink, &done));
-            let ending = remux(&job, cfg, &sink);
-            done.store(true, Ordering::SeqCst);
-            ending
-        })
-    });
-    sink.close_open_line();
-    finish(lib, &job, ending, started.elapsed(), &sink);
-    lib.set_running(|r| *r = None);
+    if planning.is_err()
+        && let Some(stopped) = cancelled_ending(sink)
+    {
+        return stopped;
+    }
+    after_tv_planning(planning, || remux(job, cfg, sink))
 }
 
 // The console's first line for a job that only copies in the file it kept: its ISO, and the
@@ -2812,12 +2829,20 @@ pub(crate) fn stall_action(stall_secs: u64, warned: bool, cancelled: bool) -> St
     }
 }
 
+const CLOCK_JUMP_SECS: u64 = 30;
+
 // Runs beside the remux until `done`; its only lever is the job's own cancel flag.
 fn watchdog(lib: &Library, job_id: u64, sink: &JobSink<'_>, done: &AtomicBool) {
     let (mut warned, mut cancelled) = (false, false);
+    let mut tick = crate::server::util::epoch_secs();
     while !done.load(Ordering::SeqCst) {
         std::thread::sleep(Duration::from_millis(500));
         let now = crate::server::util::epoch_secs();
+        // The machine slept or its clock was set: that time is no stall.
+        if now.abs_diff(tick) > CLOCK_JUMP_SECS {
+            sink.alive();
+        }
+        tick = now;
         let stall = now.saturating_sub(sink.last_activity.load(Ordering::Relaxed));
         if stall >= 60 {
             lib.set_running(|r| {
