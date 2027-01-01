@@ -132,6 +132,7 @@ fn build_ui(gapp: &adw::Application) {
         tick: RefCell::new(None),
         painting: Cell::new(false),
         prefs: RefCell::new(None),
+        awake: Cell::new(None),
         tmdb: RefCell::new(None),
         about: glib::WeakRef::new(),
     });

@@ -10,7 +10,7 @@ use super::{
     patch_pass_decision, plan_passes, pre_pass_converged, prune_intermediate_iso, recovery_line,
     register_halt, resumable_dir_blocked, resumable_for_job, resume_remaining_iso_bytes,
     scope_bad_bytes, scope_converged, skip_diskcheck_value, staging_disc_owned_by_worker,
-    staging_free_bytes,
+    staging_free_bytes, sweep_loss_text,
 };
 use crate::server::ripper::session::device_halt;
 use crate::server::ripper::staging;

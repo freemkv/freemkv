@@ -432,7 +432,7 @@ fn spawn_mux_watchdog_with(
             std::time::Instant::now(),
         );
         while active.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_secs(15));
+            std::thread::sleep(Duration::from_secs(15));
             if !active.load(Ordering::Relaxed) || crate::server::SHUTDOWN.load(Ordering::Acquire) {
                 break;
             }
