@@ -409,6 +409,25 @@ impl std::fmt::Debug for BankedRefusal {
 }
 
 impl BankedRefusal {
+    /// A scan's resolve as its session banks it: the key set, or the refusal.
+    pub(super) fn bank(
+        keys: super::KeyResult,
+        asked: crate::engine::KeySnapshot,
+        scope: libfreemkv::keys::KeyScope,
+    ) -> (Option<libfreemkv::keys::KeyRing>, Option<Self>) {
+        match keys {
+            Ok(set) => (Some(set), None),
+            Err(error) => (
+                None,
+                Some(Self {
+                    error,
+                    asked,
+                    scope,
+                }),
+            ),
+        }
+    }
+
     /// Whether the refusal still answers for a rip of `scope` under `cfg`: the key sources gave
     /// it for that scope, it is not one that may pass (an outage, a rate limit, a keydb that
     /// would not load, a Stop, a read failure), and neither the key settings nor the keydb file

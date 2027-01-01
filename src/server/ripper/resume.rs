@@ -1879,11 +1879,7 @@ fn resume_remux_within<S>(
     // Title-confidence gate — routes through the SAME `title_is_confident`
     // (mod.rs) the fresh-rip completion path uses (the Done/Review hand-off is
     // the same concept), so confidence is purely the match check.
-    let disc_label = disc
-        .meta_title
-        .as_deref()
-        .unwrap_or(&disc.volume_id)
-        .to_string();
+    let disc_label = super::disc_label(disc).to_string();
     let title_for_match = if card.tmdb_title.is_empty() {
         display_name.clone()
     } else {
