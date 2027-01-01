@@ -1,7 +1,6 @@
 use crate::server::config::{self, Config, WebhookEntry};
 use crate::server::planner::MediaKind;
 use crate::server::ripper;
-use once_cell::sync::Lazy;
 use std::io::Read as _;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,124 +8,56 @@ use std::sync::{Arc, RwLock};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 /// Runtime debug flag - toggled via /api/debug POST.
-pub static DEBUG_ENABLED: Lazy<Arc<RwLock<bool>>> = Lazy::new(|| Arc::new(RwLock::new(false)));
+pub static DEBUG_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Check if debug logging is enabled.
-///
-/// Poison-tolerant: this runs on the mux hot path, so a panic elsewhere
-/// while the write guard is held must not turn every later call into a
-/// panic (which would kill the mux thread). Recover the inner value
-/// instead of unwrapping.
+/// Check if debug logging is enabled. This runs on the mux hot path, so it takes no lock.
 pub fn debug_enabled() -> bool {
-    *DEBUG_ENABLED
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    DEBUG_ENABLED.load(Ordering::Relaxed)
 }
 
 // The web UI: real files under web/assets/, embedded at build time (no build
 // step). Plain ES modules; `app.js` routes between the page modules.
 const INDEX_HTML: &str = include_str!("web/assets/index.html");
+const CSS: &str = "text/css; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
+const SVG: &str = "image/svg+xml";
 const ASSETS: &[(&str, &str, &[u8])] = &[
-    (
-        "app.css",
-        "text/css; charset=utf-8",
-        include_bytes!("web/assets/app.css"),
-    ),
-    (
-        "app.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/app.js"),
-    ),
+    ("app.css", CSS, include_bytes!("web/assets/app.css")),
+    ("app.js", JS, include_bytes!("web/assets/app.js")),
     (
         "connection.js",
-        "text/javascript; charset=utf-8",
+        JS,
         include_bytes!("web/assets/connection.js"),
     ),
-    (
-        "bus.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/bus.js"),
-    ),
-    (
-        "ui.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/ui.js"),
-    ),
-    (
-        "chips.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/chips.js"),
-    ),
+    ("bus.js", JS, include_bytes!("web/assets/bus.js")),
+    ("ui.js", JS, include_bytes!("web/assets/ui.js")),
+    ("chips.js", JS, include_bytes!("web/assets/chips.js")),
     (
         "medialist.js",
-        "text/javascript; charset=utf-8",
+        JS,
         include_bytes!("web/assets/medialist.js"),
     ),
-    (
-        "libdata.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/libdata.js"),
-    ),
-    (
-        "details.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/details.js"),
-    ),
+    ("libdata.js", JS, include_bytes!("web/assets/libdata.js")),
+    ("details.js", JS, include_bytes!("web/assets/details.js")),
     (
         "auditview.js",
-        "text/javascript; charset=utf-8",
+        JS,
         include_bytes!("web/assets/auditview.js"),
     ),
-    (
-        "folders.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/folders.js"),
-    ),
-    (
-        "console.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/console.js"),
-    ),
-    (
-        "library.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/library.js"),
-    ),
-    (
-        "remux.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/remux.js"),
-    ),
-    (
-        "ripper.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/ripper.js"),
-    ),
-    (
-        "titles.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/titles.js"),
-    ),
-    (
-        "settings.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/settings.js"),
-    ),
-    (
-        "system.js",
-        "text/javascript; charset=utf-8",
-        include_bytes!("web/assets/system.js"),
-    ),
+    ("folders.js", JS, include_bytes!("web/assets/folders.js")),
+    ("console.js", JS, include_bytes!("web/assets/console.js")),
+    ("library.js", JS, include_bytes!("web/assets/library.js")),
+    ("remux.js", JS, include_bytes!("web/assets/remux.js")),
+    ("ripper.js", JS, include_bytes!("web/assets/ripper.js")),
+    ("titles.js", JS, include_bytes!("web/assets/titles.js")),
+    ("settings.js", JS, include_bytes!("web/assets/settings.js")),
+    ("system.js", JS, include_bytes!("web/assets/system.js")),
     (
         "freemkv-icon.svg",
-        "image/svg+xml",
+        SVG,
         include_bytes!("web/assets/freemkv-icon.svg"),
     ),
-    (
-        "favicon.svg",
-        "image/svg+xml",
-        include_bytes!("web/assets/favicon.svg"),
-    ),
+    ("favicon.svg", SVG, include_bytes!("web/assets/favicon.svg")),
 ];
 
 // This process image's id for the UI: a restart (exec keeps the pid) gets a new one.
@@ -3736,9 +3667,7 @@ fn handle_debug_toggle(request: &mut tiny_http::Request) -> Answer {
         serde_json::from_str(&read_body_capped(request)?).unwrap_or_default();
     let enabled = body["enabled"].as_bool().unwrap_or(false);
 
-    *DEBUG_ENABLED
-        .write()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = enabled;
+    DEBUG_ENABLED.store(enabled, Ordering::Relaxed);
 
     // Swap the EnvFilter so libfreemkv's `tracing::debug!` events actually
     // surface in docker logs while debug is on — without this the toggle only
