@@ -222,3 +222,61 @@ fn one_unreadable_subfolder_marks_the_listing_incomplete() {
     assert!(m.incomplete);
     assert_eq!(m.files.len(), 1);
 }
+
+#[test]
+fn an_extra_or_an_episode_alone_in_its_folder_is_not_the_feature() {
+    let t = tempfile::tempdir().unwrap();
+    let (lib, isos) = (t.path().join("movies"), t.path().join("isos"));
+    touch(&lib.join("Heat (1995)/Deleted Scenes.mkv"));
+    touch(&lib.join("Ran (1985)/Ran.mkv"));
+    touch(&isos.join("Heat (1995).iso"));
+    touch(&isos.join("Ran (1985).iso"));
+    let rows = classify(
+        &lib,
+        &list_mkvs(&lib).files,
+        &list_isos(&isos, false).files,
+        &HashMap::new(),
+    );
+    let heat: Vec<_> = rows.iter().filter(|r| r.key == "heat").collect();
+    assert_eq!(heat.len(), 2, "{heat:#?}");
+    let of = |kind| heat.iter().find(|r| r.kind == kind).unwrap();
+    assert!(of(RowKind::MkvOnly).target.is_none());
+    assert_eq!(
+        of(RowKind::IsoOnly).target,
+        Some(lib.join("Heat (1995)/Heat (1995).mkv"))
+    );
+    // Named after its folder but for the year: still the feature.
+    assert_eq!(by_title(&rows, "Ran (1985)").kind, RowKind::Remux);
+}
+
+#[test]
+fn system_entries_are_no_titles_and_never_make_a_listing_incomplete() {
+    let t = tempfile::tempdir().unwrap();
+    for name in [
+        "._Heat.iso",
+        "@eaDir/Heat.iso",
+        "#recycle/Heat.iso",
+        "lost+found/Heat.iso",
+        "#Alive.iso",
+        "Heat.iso",
+    ] {
+        touch(&t.path().join(name));
+        touch(&t.path().join(name.replace(".iso", ".mkv")));
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/nowhere/x.iso", t.path().join("gone.iso")).unwrap();
+    // A name this file system stores as it is, but no JSON can.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        let latin1 = std::ffi::OsStr::from_bytes(b"Am\xe9lie.iso");
+        std::fs::write(t.path().join(latin1), b"x").unwrap();
+    }
+    let isos = list_isos(t.path(), true);
+    assert!(!isos.incomplete);
+    let titles: Vec<_> = isos.files.iter().map(|f| f.title.as_str()).collect();
+    assert_eq!(titles, ["#Alive", "Heat"]);
+    let mkvs = list_mkvs(t.path());
+    assert!(!mkvs.incomplete);
+    assert_eq!(mkvs.files.len(), 2);
+}
