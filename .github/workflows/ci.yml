@@ -648,7 +648,7 @@ jobs:
         shell: bash
         run: |
           if [ "$RUNNER_OS" = "Linux" ]; then
-            bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg
+            bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg build-essential
           else
             brew install ffmpeg
           fi
@@ -774,6 +774,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: stable
+      - name: Install a C compiler where the runner image has none
+        run: command -v cc >/dev/null || bash freemkv/.github/scripts/install-linux-deps.sh build-essential
       # First, so that no dependency's build script runs beside a token.
       - name: Build the review tool
         run: cargo build --release --locked -q --manifest-path freemkv/tools/ui-review/Cargo.toml

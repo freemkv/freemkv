@@ -2231,7 +2231,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     let bus_encryption = disc
         .aacs
         .as_ref()
-        .map_or("", freemkv::engine::bus_encryption_word);
+        .map_or("", crate::engine::bus_encryption_word);
 
     crate::server::log::device_log(
         device,
