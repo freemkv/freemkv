@@ -2790,9 +2790,11 @@ pub fn audit_loop(lib: &Arc<Library>, cfg: &Arc<RwLock<Config>>, arbiter: &Arbit
         }
         let library = super::dirs(&cfg.read().unwrap_or_else(|e| e.into_inner())).library;
         if !quick_turn(lib, &library, remux_or_rip_busy(lib, arbiter)) {
+            lib.audits.flush();
             crate::server::sleep_unless_shutdown(Duration::from_secs(2));
         }
     }
+    lib.audits.flush();
 }
 
 /// The deep lane: one full decode at a time while deep audit is on, after rips and remuxes.
@@ -2864,13 +2866,15 @@ pub(crate) fn quick_one(lib: &Library, path: &Path, library: &Path, deep_on: boo
         lib.audits.finish();
         return;
     }
-    let now = crate::server::util::epoch_secs;
     // On a storage failure (no report) the next refill queues the file again, a minute on.
     if let Some(report) = super::probe::audit_fast(path) {
-        lib.audits.record_fast(path, sig, report, now());
-        if deep_on && lib.audits.deep_due_for(path, sig, now()) {
-            lib.audits.enqueue_deep(path);
-        }
+        lib.audits.record_quick(
+            path,
+            sig,
+            report,
+            crate::server::util::epoch_secs(),
+            deep_on,
+        );
     }
     lib.audits.finish();
 }
