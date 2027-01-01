@@ -23,6 +23,7 @@
 - **Stop ends the scan of a disc image,** when it is opened as well as at the start of a rip. (app only: it is the app's Stop button)
 - **Decrypt threads set back to automatic** applies to the next rip. The earlier number stayed in use until the app was started again. (app only: the CLI has no such setting, the server applies its own)
 - The disc information no longer shows "MKB v0" when the version of the MKB could not be read. (CLI, app only: the server does not show it)
+- **Ripping into a folder never replaces an earlier file.** When `disc_t1.mkv`, or another of the run's files, is there, all of them get the same free number: `disc_t1 (2).mkv`, `disc_t2 (2).mkv`. So do the files that several titles make beside a file name. A single file named on the command line is still written to as it is. (CLI only: the app already did, the server names its own files)
 
 ## [1.8.15] — 2026-12-30
 

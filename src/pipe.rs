@@ -1552,13 +1552,30 @@ fn build_jobs<'a>(
     // Lay out one file per selected title under a directory destination.
     // `disc_name` seeds the filename stem; falls back to "disc".
     let dir_jobs = |indices: &[usize], disc_name: &str| -> Option<Vec<(Option<usize>, String)>> {
-        let ext = parsed_dest.scheme();
         let dest_dir = std::path::Path::new(parsed_dest.path_str());
         // Fail fast with one clear message if the output directory can't be
         // created; swallowing it here makes every per-title `output()` fail
         // later with a cryptic StreamUrlInvalid/IO error instead.
         if let Err(e) = std::fs::create_dir_all(dest_dir) {
             out.raw(
+    // One `<stem>_<tag>.<ext>` per title in `dir`. When any of them is there, all of them take
+    // the first number that is free for every one, as the app's do: no earlier rip is replaced.
+    let title_files = |indices: &[usize], dir: &std::path::Path, stem: &str, ext: &str| {
+        let file = |idx: usize, n: u32| {
+            let number = if n > 1 {
+                format!(" ({n})")
+            } else {
+                String::new()
+            };
+            dir.join(format!("{stem}_{}{number}.{ext}", tag(indices, idx)))
+        };
+        let taken = |idx: usize, n: u32| std::fs::symlink_metadata(file(idx, n)).is_ok();
+        let free = |n: &u32| !indices.iter().any(|&idx| taken(idx, *n));
+        let n = (1..u32::MAX).find(free).unwrap_or(u32::MAX);
+        let url = |idx| format!("{}://{}", parsed_dest.scheme(), file(idx, n).display());
+        let jobs = indices.iter().map(|&idx| (Some(idx), url(idx)));
+        jobs.collect::<Vec<(Option<usize>, String)>>()
+    };
                 Always,
                 &strings::fmt(
                     "error.cannot_create_dir",
@@ -1570,16 +1587,8 @@ fn build_jobs<'a>(
             );
             return None;
         }
-        Some(
-            indices
-                .iter()
-                .map(|&idx| {
-                    let filename = format!("{}_{}.{}", disc_name, tag(indices, idx), ext);
-                    let url = format!("{}://{}", ext, dest_dir.join(filename).display());
-                    (Some(idx), url)
-                })
-                .collect(),
-        )
+        let ext = parsed_dest.scheme();
+        Some(title_files(indices, dest_dir, disc_name, ext))
     };
 
     // Several titles onto a single-file name: one `<stem>_t<N>.<ext>` per title beside it
@@ -1596,16 +1605,7 @@ fn build_jobs<'a>(
             .map(|e| e.to_string_lossy().into_owned())
             .unwrap_or_else(|| parsed_dest.scheme().to_string());
         let parent = path.parent().unwrap_or(std::path::Path::new(""));
-        indices
-            .iter()
-            .map(|&idx| {
-                let file = parent.join(format!("{stem}_{}.{ext}", tag(indices, idx)));
-                (
-                    Some(idx),
-                    format!("{}://{}", parsed_dest.scheme(), file.display()),
-                )
-            })
-            .collect()
+        title_files(indices, parent, &stem, &ext)
     };
 
     // A scheme-only sink (null://, stdio://) has no filesystem path, so it
