@@ -198,13 +198,30 @@ pub(crate) fn bd_image() -> Fx {
 /// [`bd_image`] whose title carries one audio track per entry of `langs`: the same disc
 /// hash, layout and title identity, so it stands in for another read of the same disc.
 pub(crate) fn bd_image_langs(langs: &[&[u8; 3]]) -> Fx {
-    let uk_ro = unit_key_ro();
+    build(langs, Vec::new())
+}
+
+/// [`bd_image`] with BD+ files, which are `Fx.img.files[4..]`: two, and a backup of the first
+/// that differs from it.
+pub(crate) fn bdplus_image() -> Fx {
+    let svm = |path: &str, sectors| BdFile::new(path, sectors, None);
     let files = vec![
+        svm("BDSVM/00000.svm", 3),
+        svm("BDSVM/00001.svm", 70),
+        svm("BDSVM/BACKUP/00000.svm", 3),
+    ];
+    build(&[b"eng"], files)
+}
+
+fn build(langs: &[&[u8; 3]], more: Vec<BdFile>) -> Fx {
+    let uk_ro = unit_key_ro();
+    let mut files = vec![
         BdFile::new(FILES[0], 1, None),
         BdFile::new(FILES[1], 1, None),
         BdFile::new(FILES[2], 1, None),
         BdFile::new(FILES[3], CLIP_UNITS * 3, Some(K1)),
     ];
+    files.extend(more);
     let mut img = encrypted_bd_image(&files, &uk_ro);
     let n_packets = CLIP_UNITS * 32;
     let (start, _) = img.files[3];

@@ -493,9 +493,6 @@ fn key_readiness(
             return status;
         }
         if let Some(reason) = key_service_no_key_reason(reach) {
-            if reach == crate::server::keysource::ServiceReachability::NoKey {
-                return format!("Missing keys — {reason} {CAPTURE_HINT}");
-            }
             return format!("Missing keys — {reason}");
         }
     }
@@ -508,7 +505,11 @@ fn key_readiness(
     } else {
         match error {
             Some(e) if matches!(e.code(), ec::E_NO_DISC_KEY | ec::E_WHOLE_DISC_KEY_MISSING) => {
-                "no key source has a key for this disc".to_string()
+                let reason = "no key source has a key for this disc";
+                match online {
+                    Some(_) => format!("{reason}. {CAPTURE_HINT}"),
+                    None => reason.to_string(),
+                }
             }
             Some(e) => strip_error_prefix(&aacs_failure_message(Some(e))).to_string(),
             // No refusal yet keyless (e.g. an encrypted disc with no readable key file).
@@ -589,21 +590,22 @@ const KEY_SERVICE_QUOTA_STATUS: &str = "Key service busy — the online key serv
     refusing requests for now because too many have been sent. It has not looked at this \
     disc yet. Waiting and trying again should work. (service replied HTTP 429)";
 
-/// `key_status` / `last_error` text for HTTP 404: the protocol gives a disc without a key
-/// and an access token that is not accepted the same reply, so name both.
-const KEY_SERVICE_NO_KEY_REASON: &str = "the online key service has no key for this disc, \
-    or did not accept the access token configured for it: it sends the same reply for both. \
-    Check the Keyserver URL and Keyserver API Secret in Settings; if they are right, try a \
-    different key source. (service replied HTTP 404)";
-
 /// `key_status` / `last_error` text for a key service we never asked, because
 /// the configured URL or token is unusable (an empty URL, a wrong scheme, a space in the token).
 const KEY_SERVICE_NOT_ASKED_REASON: &str = "the online key service was never contacted \
     because the address or the access token configured for it cannot be used. Fix them in \
     Settings. (no request was sent)";
 
-/// Reason text for HTTP 401 / 403: the service rejected the configured credentials.
+/// Reason text for HTTP 401 / 403 / 404: the service rejected the configured credentials. The
+/// protocol gives a service without keys the same 404 as a token that is not accepted.
 fn key_service_unauthorized_reason(code: u16) -> String {
+    if code == 404 {
+        return "the online key service does not accept the access token configured for it, or \
+            gives keys to nobody, so it never looked for a key for this disc. Check the \
+            Keyserver URL and Keyserver API Secret in Settings; if they are right, use a \
+            different key source. (service replied HTTP 404)"
+            .to_string();
+    }
     format!(
         "the online key service rejected the credentials configured for it, so it never \
          looked for a key for this disc. Fix the Keyserver API Secret in Settings — \
@@ -650,8 +652,7 @@ fn key_service_backoff(attempt: u32) -> Duration {
 
 /// Map a TRANSIENT reachability verdict — one where the service never gave a
 /// verdict about this disc — to its own standalone operator-facing status line.
-/// `None` for every verdict that IS an answer about this disc (including the
-/// 404 no-key): those are not outages and must not borrow outage
+/// `None` for every other verdict: those are not outages and must not borrow outage
 /// wording. See [`key_service_no_key_reason`] for their text.
 fn key_service_transient_status(
     reach: crate::server::keysource::ServiceReachability,
@@ -662,7 +663,6 @@ fn key_service_transient_status(
         ServiceReachability::ServerError(code) => Some(key_service_server_error_status(code)),
         ServiceReachability::RateLimited => Some(KEY_SERVICE_QUOTA_STATUS.to_string()),
         ServiceReachability::Answered
-        | ServiceReachability::NoKey
         | ServiceReachability::Unauthorized(_)
         | ServiceReachability::Unexpected(_)
         | ServiceReachability::NotAsked => None,
@@ -678,7 +678,6 @@ fn key_service_no_key_reason(
 ) -> Option<String> {
     use crate::server::keysource::ServiceReachability;
     match reach {
-        ServiceReachability::NoKey => Some(KEY_SERVICE_NO_KEY_REASON.to_string()),
         ServiceReachability::Unauthorized(code) => Some(key_service_unauthorized_reason(code)),
         ServiceReachability::Unexpected(code) => Some(key_service_unexpected_reason(code)),
         ServiceReachability::NotAsked => Some(KEY_SERVICE_NOT_ASKED_REASON.to_string()),
@@ -872,9 +871,8 @@ fn retry_keys_with(
         };
         if !last_reach.is_transient() {
             let line = match last_reach {
-                crate::server::keysource::ServiceReachability::NoKey => {
-                    "Key service is reachable again and has no key for this disc, or did not \
-                     accept the access token — not retrying."
+                crate::server::keysource::ServiceReachability::Answered => {
+                    "Key service is reachable again and has no key for this disc — not retrying."
                 }
                 _ => "Key service is reachable again but gave no key — not retrying.",
             };
@@ -921,7 +919,7 @@ fn seed_needs_reresolve(
     fresh_decode.is_none()
         && matches!(
             banked,
-            Some(R::Unauthorized(_) | R::NotAsked | R::NoKey | R::Unexpected(_))
+            Some(R::Unauthorized(_) | R::NotAsked | R::Unexpected(_))
         )
 }
 
@@ -3469,8 +3467,8 @@ fn rip_disc_inner(
             if cfg_read.capture_without_keys {
                 advice = ISO_NEEDS_KEYS;
             }
-            let no_key = crate::server::keysource::ServiceReachability::NoKey;
-            if cfg_read.capture_without_keys || key_verdict == Some(no_key) {
+            let answered = crate::server::keysource::ServiceReachability::Answered;
+            if cfg_read.capture_without_keys || key_verdict == Some(answered) {
                 error = format!("{error} {advice}");
             }
             device_log(device, &format!("{msg}\nNo keys — not ripping. {advice}"));

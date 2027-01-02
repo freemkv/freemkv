@@ -1581,7 +1581,7 @@ fn key_service_transient_status_mapping() {
     // Everything the service DID answer is not an outage.
     for answered in [
         ServiceReachability::Answered,
-        ServiceReachability::NoKey,
+        ServiceReachability::Unauthorized(404),
         ServiceReachability::Unexpected(400),
         ServiceReachability::NotAsked,
     ] {
@@ -1599,13 +1599,14 @@ fn key_service_transient_status_mapping() {
 fn terminal_key_service_verdicts_never_claim_an_outage() {
     use crate::server::keysource::ServiceReachability;
 
-    // A 404 is "no", for the disc or for the token: both are named, neither is promised.
-    let no_key = super::key_service_no_key_reason(ServiceReachability::NoKey)
+    // A 404 is a "no" to the token or to every disc: both are named, and nothing about this one.
+    let no_key = super::key_service_no_key_reason(ServiceReachability::Unauthorized(404))
         .expect("404 has its own wording");
     assert!(
-        no_key.contains("no key for this disc") && no_key.contains("Keyserver API Secret"),
+        no_key.contains("gives keys to nobody") && no_key.contains("Keyserver API Secret"),
         "{no_key}"
     );
+    assert!(!no_key.contains("has no key for this disc"), "{no_key}");
     assert!(no_key.contains("404"), "the status is needed for support");
     // The exact harm being fixed — none of the outage wording may appear.
     for banned in [
@@ -1659,9 +1660,9 @@ fn terminal_key_service_verdicts_never_claim_an_outage() {
 fn rip_seed_verdict_carries_the_scan_verdict_for_a_reused_session() {
     use crate::server::keysource::ServiceReachability as R;
     assert_eq!(
-        super::rip_seed_verdict(None, Some(R::NoKey)),
-        Some(R::NoKey),
-        "reused session: the scan's 404 must reach the rip classifier"
+        super::rip_seed_verdict(None, Some(R::Answered)),
+        Some(R::Answered),
+        "reused session: the scan's no-key must reach the rip classifier"
     );
     assert_eq!(
         super::rip_seed_verdict(Some(R::Unreachable), None),
@@ -1681,9 +1682,9 @@ fn deferred_keyless_texts_use_the_decode_verdict() {
         ..Default::default()
     };
     let disc = encrypted_keyless_disc();
-    let (_, msg) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKey), false);
+    let (_, msg) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unauthorized(404)), false);
     assert!(
-        msg.contains("HTTP 404") && msg.contains("has no key for this disc"),
+        msg.contains("HTTP 404") && msg.contains("does not accept the access token"),
         "the resume decode's 404 must be reported: {msg}"
     );
     let (_, down) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unreachable), false);
@@ -1749,9 +1750,10 @@ fn unauthorized_decode_verdict_names_the_credentials() {
 // last_error must not double the "No keys — " prefix.
 #[test]
 fn keyless_not_ripping_error_has_one_prefix() {
-    let reason =
-        super::key_service_no_key_reason(crate::server::keysource::ServiceReachability::NoKey)
-            .expect("404 reason");
+    let reason = super::key_service_no_key_reason(
+        crate::server::keysource::ServiceReachability::Unauthorized(404),
+    )
+    .expect("404 reason");
     let err = super::keyless_not_ripping_error(&format!("No keys — {reason}"));
     assert_eq!(err.matches("No keys").count(), 1, "doubled prefix: {err}");
     assert!(err.starts_with("No keys — not ripping"), "{err}");
@@ -1769,7 +1771,7 @@ fn config_class_seed_verdicts_reresolve_once() {
     for v in [
         R::Unauthorized(401),
         R::NotAsked,
-        R::NoKey,
+        R::Unauthorized(404),
         R::Unexpected(400),
     ] {
         assert!(super::seed_needs_reresolve(None, Some(v)), "{v:?}");
@@ -1838,7 +1840,7 @@ fn deferred_keyless_texts_match_the_verdict() {
         ..Default::default()
     };
     let disc = encrypted_keyless_disc();
-    for v in [R::Unauthorized(403), R::NoKey] {
+    for v in [R::Unauthorized(403), R::Unauthorized(404)] {
         let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(v), false);
         for t in [&log, &state] {
             assert_eq!(t.to_lowercase().matches("no keys").count(), 1, "{v:?}: {t}");
@@ -1867,16 +1869,16 @@ fn key_readiness_reports_the_key_service_verdict() {
     // reached") on a disc the service definitively answered about.
     disc.aacs_error = Some(libfreemkv::Error::KeyServiceUnavailable);
 
-    let tile = super::key_readiness(&disc, false, None, false, Some(ServiceReachability::NoKey));
+    let refused = Some(ServiceReachability::Unauthorized(404));
+    let tile = super::key_readiness(&disc, false, None, false, refused);
     assert!(
         tile.starts_with("Missing keys — "),
-        "a definitive no-key is still missing keys: {tile}"
+        "a definitive no is still missing keys: {tile}"
     );
     assert!(
-        tile.contains("404") && tile.contains("has no key for this disc"),
+        tile.contains("404") && tile.contains("does not accept the access token"),
         "the tile must report what the service said: {tile}"
     );
-    assert!(tile.contains("capture without keys"), "{tile}");
     assert!(
         !tile.contains("could not be reached"),
         "the E7028 outage wording must not survive a definitive answer: {tile}"
@@ -1894,13 +1896,26 @@ fn key_readiness_reports_the_key_service_verdict() {
     assert!(!down.starts_with("Missing keys"), "{down}");
     assert!(down.contains("could not connect"), "{down}");
 
+    // The service has no key for the disc: say so, and what can be done.
+    let none = libfreemkv::Error::NoDiscKey {
+        disc_hash: "0xabc".into(),
+    };
+    let answered = Some(ServiceReachability::Answered);
+    let keyless = encrypted_keyless_disc();
+    let no_key = super::key_readiness(&keyless, false, Some(&none), false, answered);
+    assert!(
+        no_key.contains("no key source has a key for this disc")
+            && no_key.contains("capture without keys"),
+        "{no_key}"
+    );
+
     // No online verdict → unchanged: fall back to the disc's own error.
     let local = super::key_readiness(&disc, false, None, false, None);
     assert!(local.starts_with("Missing keys — "), "{local}");
 
     // capture-without-keys still overrides every verdict.
     assert_eq!(
-        super::key_readiness(&disc, false, None, true, Some(ServiceReachability::NoKey)),
+        super::key_readiness(&disc, false, None, true, refused),
         "Capture without keys — no decryption"
     );
 }

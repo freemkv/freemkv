@@ -225,12 +225,12 @@ fn a_key_service_outcome_is_classified_by_reachability() {
         libfreemkv::Error::NoDiscKey {
             disc_hash: "0xabc".into(),
         },
-        Some(R::NoKey),
+        Some(R::Answered),
         Vec::new(),
         R::Unreachable,
         &calls,
     );
-    assert_eq!(verdict, Some(R::NoKey), "the decode's own answer wins");
+    assert_eq!(verdict, Some(R::Answered), "the decode's own answer wins");
     assert_eq!(calls.probes.get(), 0);
 }
 
@@ -424,7 +424,7 @@ fn only_a_no_key_answer_is_logged_as_a_missing_key() {
     let cases = [
         (
             "retry_no_key",
-            R::NoKey,
+            R::Answered,
             libfreemkv::Error::NoDiscKey {
                 disc_hash: "0xabc".into(),
             },

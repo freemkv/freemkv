@@ -609,10 +609,10 @@ pub(crate) fn online_url_unusable(cfg: &Config) -> bool {
 /// *no*" are DIFFERENT OUTCOMES and must never share a message: only
 /// [`Unreachable`](Self::Unreachable) / [`ServerError`](Self::ServerError) /
 /// [`RateLimited`](Self::RateLimited) are worth retrying, and only
-/// [`NoKey`](Self::NoKey) is an answer about the disc.
+/// [`Answered`](Self::Answered) can be an answer about the disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceReachability {
-    /// The service answered a key request with an empty list, or the connection test, which
+    /// The service has no key for this disc, or it answered the connection test, which
     /// proves the address and the token but says NOTHING about this particular disc. Either way
     /// the ordinary "no key source has a key for this disc" text applies.
     Answered,
@@ -625,11 +625,8 @@ pub enum ServiceReachability {
     /// HTTP 429 — reached, but refusing requests for now (rate limit / quota).
     /// It said nothing about this disc. Retryable, after a wait.
     RateLimited,
-    /// HTTP 404 — "no": the service has no key for this disc, or did not accept the access
-    /// token, and does not say which. Terminal: retrying unchanged cannot help.
-    NoKey,
-    /// HTTP 401 / 403 — the service rejected the configured credentials, so it
-    /// never looked for a key. Terminal until the access token is fixed.
+    /// HTTP 401 / 403 / 404 — the service rejected the configured credentials or, for a 404,
+    /// gives no keys at all, so it never looked for one. Terminal until that is fixed.
     Unauthorized(u16),
     /// Some other non-2xx status we have no specific meaning for. Terminal as
     /// far as automatic retry goes — report the status rather than guess.
@@ -643,7 +640,7 @@ pub enum ServiceReachability {
 impl ServiceReachability {
     /// True for the retryable verdicts — the ones where the service never
     /// delivered a verdict about this disc and a later attempt genuinely may.
-    /// A definitive no-key ([`NoKey`](Self::NoKey)) is NOT
+    /// A definitive no-key ([`Answered`](Self::Answered)) is NOT
     /// transient: retrying it is pointless work.
     pub fn is_transient(self) -> bool {
         matches!(
@@ -663,7 +660,7 @@ impl ServiceReachability {
             | ServiceReachability::Unauthorized(code)
             | ServiceReachability::Unexpected(code) => Some(code),
             ServiceReachability::RateLimited => Some(429),
-            ServiceReachability::NoKey => Some(404),
+
             ServiceReachability::Answered
             | ServiceReachability::Unreachable
             | ServiceReachability::NotAsked => None,
@@ -705,8 +702,8 @@ fn reachability_from_decode(
     match outcome {
         D::Transport => ServiceReachability::Unreachable,
         D::Status(429) => ServiceReachability::RateLimited,
-        D::Status(404) => ServiceReachability::NoKey,
-        D::Status(code @ (401 | 403)) => ServiceReachability::Unauthorized(code),
+        // A disc without a key is a 200 here, whatever the service sent for it.
+        D::Status(code @ (401 | 403 | 404)) => ServiceReachability::Unauthorized(code),
         D::Status(code @ (408 | 425 | 500..=599)) => ServiceReachability::ServerError(code),
         D::Status(200) => ServiceReachability::Answered,
         D::Status(code) => ServiceReachability::Unexpected(code),

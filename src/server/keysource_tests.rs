@@ -486,7 +486,7 @@ fn the_outcome_of_a_key_request_is_the_verdict() {
     use freemkv_keysources::DecodeReachability::{Status, Transport};
     for (outcome, verdict, retried) in [
         (Status(200), R::Answered, false),
-        (Status(404), R::NoKey, false),
+        (Status(404), R::Unauthorized(404), false),
         (Status(429), R::RateLimited, true),
         (Status(408), R::ServerError(408), true),
         (Status(425), R::ServerError(425), true),
@@ -505,12 +505,12 @@ fn the_outcome_of_a_key_request_is_the_verdict() {
     assert!(!R::NotAsked.is_transient());
 }
 
-// 401/403 is a credential rejection (keysources' KeyServiceUnauthorized),
+// 401/403/404 is a credential rejection (keysources' KeyServiceUnauthorized),
 // terminal, and must not collapse into the generic Unexpected(code).
 #[test]
-fn decode_401_403_is_unauthorized() {
+fn decode_401_403_404_is_unauthorized() {
     use freemkv_keysources::DecodeReachability::Status;
-    for code in [401u16, 403] {
+    for code in [401u16, 403, 404] {
         let v = reachability_from_decode(Status(code));
         assert_ne!(v, ServiceReachability::Unexpected(code), "{code}");
         assert_eq!(v.http_status(), Some(code));
@@ -565,7 +565,10 @@ fn resolve_drains_a_stale_decode_verdict() {
 /// only where there genuinely was no HTTP answer.
 #[test]
 fn http_status_is_carried_where_one_exists() {
-    assert_eq!(ServiceReachability::NoKey.http_status(), Some(404));
+    assert_eq!(
+        ServiceReachability::Unauthorized(404).http_status(),
+        Some(404)
+    );
     assert_eq!(ServiceReachability::RateLimited.http_status(), Some(429));
     assert_eq!(
         ServiceReachability::ServerError(503).http_status(),
