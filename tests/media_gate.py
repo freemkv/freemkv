@@ -740,27 +740,37 @@ def _dep_ref(dep):
     return parts[0], (parts[1] if len(parts) > 1 else None)
 
 
+def first_party(packages):
+    """Names of the first-party crates in a lock: each repo's own, and the crates inside such a repo.
+    Those come from its git source, or, in a workspace of sibling checkouts, have no source."""
+    ours = f'git+https://github.com/{OWNER}/'
+    return set(FIRST_PARTY) | {p['name'] for p in packages if p.get('source', ours).startswith(ours)}
+
+
 def normalize_lock(packages):
     """Sorted third-party + version-stripped first-party entries, for comparison."""
+    ours = first_party(packages)
     out = []
     for p in packages:
         p = dict(p)
-        if p['name'] in FIRST_PARTY:
+        if p['name'] in ours:
             for field in ('version', 'source', 'checksum'):
                 p.pop(field, None)
         if 'dependencies' in p:
-            p['dependencies'] = sorted(_dep_ref(d)[0] if _dep_ref(d)[0] in FIRST_PARTY else d
+            p['dependencies'] = sorted(_dep_ref(d)[0] if _dep_ref(d)[0] in ours else d
                                        for d in p['dependencies'])
         out.append(p)
     return sorted(out, key=canonical)
 
 
 def third_party(packages):
-    return [p for p in normalize_lock(packages) if p['name'] not in FIRST_PARTY]
+    ours = first_party(packages)
+    return [p for p in normalize_lock(packages) if p['name'] not in ours]
 
 
 def closure(packages, policy):
     """K(L): third-party packages reachable from the libraries and closure roots (not via unlock/i18n)."""
+    ours = first_party(packages)
     by_name = {}
     for p in packages:
         by_name.setdefault(p['name'], []).append(p)
@@ -774,7 +784,7 @@ def closure(packages, policy):
         if key in seen or p['name'] in skip:
             continue
         seen.add(key)
-        if p['name'] not in FIRST_PARTY:
+        if p['name'] not in ours:
             out.add((p['name'], p.get('version', ''), p.get('source', ''), p.get('checksum', '')))
         for dep in p.get('dependencies', []):
             name, version = _dep_ref(dep)

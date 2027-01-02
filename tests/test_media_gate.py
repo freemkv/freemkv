@@ -79,6 +79,15 @@ def lock_text(packages=LOCK_PACKAGES, edit=None):
     return '\n'.join(out)
 
 
+def split_lock(tag='v1.8.0', checkout=False):
+    """The lock when libfreemkv's repo holds a second crate; `checkout`: from a sibling checkout."""
+    source = None if checkout else f'git+https://github.com/freemkv/libfreemkv?tag={tag}#aaaa'
+    packages = [(n, v, source, d + ['freemkv-aacs']) if n == 'libfreemkv' else (n, v, s, d)
+                for n, v, s, d in LOCK_PACKAGES]
+    return lock_text(packages + [('freemkv-aacs', '0.1.0', source, ['aes', 'tracing']),
+                                 ('aes', '0.9.1', 'reg', [])])
+
+
 def bump(target, version):
     def edit(name, v, source, deps):
         return name, (version if name == target else v), source, deps
@@ -1076,6 +1085,20 @@ class LockTests(unittest.TestCase):
                                                        s.replace('v1.8.0', 'v1.8.1') if s and n in mg.FIRST_PARTY
                                                        else s, d))
         self.assertEqual(mg.lock_assert(base, released), [])
+
+    def test_a_crate_inside_a_first_party_repo_is_first_party(self):
+        for checkout in (False, True):
+            with self.subTest(checkout=checkout):
+                packages = mg.parse_lock(split_lock(checkout=checkout))
+                k = [e[0] for e in mg.closure(packages, POLICY)]
+                self.assertNotIn('freemkv-aacs', k)
+                self.assertIn('aes', k, 'what the crate itself depends on still counts')
+                third = [p['name'] for p in mg.third_party(packages)]
+                self.assertNotIn('freemkv-aacs', third)
+                self.assertIn('aes', third)
+        for k_only in (False, True):
+            self.assertEqual(mg.lock_assert(split_lock(), split_lock('v1.9.0'), k_only, POLICY), [])
+            self.assertEqual(mg.lock_assert(split_lock(), split_lock(checkout=True), k_only, POLICY), [])
 
     def test_k_only_predictive_check(self):
         base = lock_text()
