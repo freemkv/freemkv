@@ -1,0 +1,325 @@
+name: app-bench
+
+# What a user notices of this branch against a release: memory, CPU, speed, start time and size
+# of the command line, the server and the desktop app. Both versions run in turn on one
+# machine. Its numbers are for reading: it never gates anything.
+on:
+  push:
+    branches: ['bench/**']
+  workflow_dispatch:
+    inputs:
+      old: { description: 'Release to compare with', default: v1.8.15 }
+      new: { description: 'Release to measure; empty builds this branch', default: '' }
+      rounds: { description: 'Rounds for each measurement', default: '5' }
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-bench-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OLD: ${{ inputs.old || 'v1.8.15' }}
+  NEW: ${{ inputs.new }}
+  ROUNDS: ${{ inputs.rounds || '5' }}
+  BENCH: ${{ github.workspace }}/bench
+  OUT: ${{ github.workspace }}/results
+  GH_REPO: ${{ github.repository }}
+  GH_TOKEN: ${{ github.token }}
+
+# Always GitHub's machines: our own run several jobs at once.
+jobs:
+  # The program that makes the disc images, and this branch's Linux files as the release makes them.
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cli, app, server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: freemkv, persist-credentials: false }
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v2
+        if: env.NEW == '' && matrix.part != 'server'
+        with:
+          checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+          patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+          self: freemkv
+      - name: Exact toolchain
+        if: matrix.part != 'server'
+        run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: matrix.part != 'server'
+        with:
+          workspaces: |
+            freemkv
+            freemkv/tools/bench-image
+          key: app-bench-${{ matrix.part }}
+
+      - name: The maker of the disc images
+        if: matrix.part == 'cli'
+        run: |
+          mkdir -p dist
+          cargo build --release --manifest-path freemkv/tools/bench-image/Cargo.toml
+          cp freemkv/tools/bench-image/target/release/bench-image dist/
+          cp freemkv/tools/bench-image/Cargo.lock dist/
+
+      # As cli-binaries in release.yml.
+      - name: Command line
+        if: env.NEW == '' && matrix.part == 'cli'
+        working-directory: freemkv
+        run: |
+          bash .github/scripts/install-linux-deps.sh build-essential musl-tools
+          bash .github/scripts/exact-toolchain.sh assert-env x86_64-unknown-linux-musl
+          cargo build --release --target x86_64-unknown-linux-musl --bin freemkv
+          cp target/x86_64-unknown-linux-musl/release/freemkv ../dist/freemkv-cli-x86_64-linux
+
+      # As appimage.yml.
+      - name: Desktop app
+        if: env.NEW == '' && matrix.part == 'app'
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+          LINUXDEPLOY: https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage
+          GTK_PLUGIN: https://raw.githubusercontent.com/linuxdeploy/linuxdeploy-plugin-gtk/7a3fbc31a9e5075073ff8790f26effbac5f84453/linuxdeploy-plugin-gtk.sh
+        run: |
+          bash freemkv/.github/scripts/install-linux-deps.sh \
+            libgtk-4-dev libadwaita-1-dev build-essential desktop-file-utils wget
+          wget -q "$LINUXDEPLOY" "$GTK_PLUGIN"
+          sha256sum -c - <<'SUMS'
+          c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d  linuxdeploy-x86_64.AppImage
+          b0f4cbc684a0103a9651f0955b635eaea0096b3a66c0f5a2c2aa337960375171  linuxdeploy-plugin-gtk.sh
+          SUMS
+          chmod +x linuxdeploy-x86_64.AppImage linuxdeploy-plugin-gtk.sh
+          bash freemkv/.github/scripts/exact-toolchain.sh assert-env x86_64-unknown-linux-gnu freemkv
+          (cd freemkv && cargo build --release --features gui --bin freemkv)
+          share=AppDir/usr/share id=org.freemkv.FreeMKV
+          install -D freemkv/target/release/freemkv AppDir/usr/bin/freemkv
+          install -Dm644 "freemkv/packaging/flatpak/$id.desktop" "$share/applications/$id.desktop"
+          install -Dm644 "freemkv/packaging/flatpak/$id.metainfo.xml" "$share/metainfo/$id.metainfo.xml"
+          install -Dm644 freemkv/res/freemkv-icon.svg "$share/icons/hicolor/scalable/apps/$id.svg"
+          ./linuxdeploy-x86_64.AppImage --appdir AppDir --plugin gtk --output appimage \
+            --desktop-file "$share/applications/$id.desktop" \
+            --icon-file "$share/icons/hicolor/scalable/apps/$id.svg"
+          mkdir -p dist && mv freemkv-x86_64.AppImage dist/freemkv-x86_64-linux.AppImage
+
+      # As server-image.yml.
+      - name: Server
+        if: env.NEW == '' && matrix.part == 'server'
+        working-directory: freemkv
+        run: |
+          bash .github/scripts/docker-here.sh
+          bash .github/scripts/docker-here.sh builder
+          bash .github/scripts/server-image.sh build linux/amd64 dev dev
+          bash .github/scripts/app-bench.sh from_image new freemkv-library:check
+          mkdir -p ../dist
+          cp "$BENCH/new/freemkv-server" ../dist/
+          cp "$OUT/data.tsv" ../dist/image.tsv
+
+      - name: What it was built from
+        if: env.NEW == '' && matrix.part != 'server'
+        run: |
+          for r in freemkv libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock; do
+            echo "$r $(git -C "$r" rev-parse HEAD)"
+          done | tee "dist/built-from-${{ matrix.part }}.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.NEW == '' || matrix.part == 'cli'
+        with: { name: 'new-${{ matrix.part }}', path: dist, if-no-files-found: error, retention-days: 14 }
+
+  # As macos-app in release.yml, without Apple's signature.
+  mac:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.NEW == ''
+        with: { path: freemkv, persist-credentials: false }
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v2
+        if: env.NEW == ''
+        with:
+          checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+          patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+          self: freemkv
+      - name: Exact toolchain
+        if: env.NEW == ''
+        run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.NEW == ''
+        with: { workspaces: freemkv, key: app-bench }
+      - name: Build
+        if: env.NEW == ''
+        working-directory: freemkv
+        run: |
+          bash .github/scripts/exact-toolchain.sh assert-env aarch64-apple-darwin
+          bash macos/bundle.sh release aarch64-apple-darwin
+          ditto -c -k --keepParent target/freemkv.app freemkv-aarch64-macos.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.NEW == ''
+        with: { name: new-mac, path: freemkv/freemkv-aarch64-macos.zip, if-no-files-found: error, retention-days: 14 }
+
+  # As windows-app.yml.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: env.NEW == ''
+        with: { path: freemkv, persist-credentials: false }
+      - uses: freemkv/.github/.github/actions/checkout-siblings@v2
+        if: env.NEW == ''
+        with:
+          checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+          patch: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
+          self: freemkv
+      - name: Exact toolchain
+        if: env.NEW == ''
+        shell: bash
+        run: bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        if: env.NEW == ''
+        with: { workspaces: freemkv, key: app-bench }
+      - name: Build
+        if: env.NEW == ''
+        shell: bash
+        working-directory: freemkv
+        run: |
+          bash .github/scripts/exact-toolchain.sh assert-env x86_64-pc-windows-msvc
+          cargo build --release --target x86_64-pc-windows-msvc --features gui
+      - name: Zip and installer
+        if: env.NEW == ''
+        shell: pwsh
+        run: |
+          $bins = 'freemkv/target/x86_64-pc-windows-msvc/release'
+          New-Item -ItemType Directory -Force stage, dist | Out-Null
+          Copy-Item "$bins/freemkv-gui.exe" stage/freemkv.exe
+          Copy-Item "$bins/freemkv.exe" stage/freemkv.com
+          Compress-Archive -Path stage/* -DestinationPath dist/freemkv-x86_64-windows.zip
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            $setup = "$env:RUNNER_TEMP\innosetup-6.4.3.exe"
+            Invoke-WebRequest -Uri https://github.com/jrsoftware/issrc/releases/download/is-6_4_3/innosetup-6.4.3.exe -OutFile $setup
+            if ((Get-FileHash -Algorithm SHA256 $setup).Hash -ne 'F3C42116542C4CC57263C5BA6C4FEABFC49FE771F2F98A79D2F7628B8762723B') { throw 'innosetup-6.4.3.exe hash mismatch' }
+            Start-Process -Wait $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-'
+          }
+          & $iscc /DAppVersion=0.0.0 /DArch=x86_64 "/DBinDir=$((Resolve-Path stage).Path)" "/O$PWD\dist" freemkv/packaging/windows/freemkv.iss
+          if ($LASTEXITCODE -ne 0) { throw "iscc exited $LASTEXITCODE" }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: env.NEW == ''
+        with: { name: new-windows, path: dist, if-no-files-found: error, retention-days: 14 }
+
+  measure:
+    needs: linux
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cli, server, app]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: new-cli, path: tools-bin }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.NEW == ''
+        with: { name: 'new-${{ matrix.part }}', path: bench/new }
+      - name: Tools
+        run: |
+          packages=(ffmpeg time)
+          if [ '${{ matrix.part }}' = app ]; then
+            packages+=(xvfb xdotool openbox imagemagick dbus libglib2.0-bin libgtk-4-1 libadwaita-1-0)
+          fi
+          bash .github/scripts/install-linux-deps.sh "${packages[@]}"
+      - name: Both versions
+        run: |
+          install -D tools-bin/bench-image bench/bench-image
+          bash .github/scripts/app-bench.sh fetch old "$OLD" ${{ matrix.part }}
+          bash .github/scripts/app-bench.sh fetch new "$NEW" ${{ matrix.part }}
+      - name: Disc images, in memory
+        run: |
+          sudo mkdir -p /mnt/bench
+          sudo mount -t tmpfs -o "size=13g,uid=$(id -u)" tmpfs /mnt/bench
+          bash .github/scripts/app-bench.sh image bluray 3072
+          if [ '${{ matrix.part }}' = cli ]; then bash .github/scripts/app-bench.sh image dvd 2048; fi
+      - name: Measure
+        run: |
+          sudo systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer man-db.timer || true
+          case ${{ matrix.part }} in
+            app)
+              # A window manager, without which no window gets the focus it has on a desktop.
+              xvfb-run -a -s '-screen 0 1600x1000x24' dbus-run-session -- bash -c \
+                'openbox & sleep 2; bash .github/scripts/app-bench.sh app' ;;
+            *) bash .github/scripts/app-bench.sh ${{ matrix.part }} ;;
+          esac
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with: { name: 'results-${{ matrix.part }}', path: results, retention-days: 30 }
+
+  desktop:
+    needs: [mac, windows]
+    if: ${{ !cancelled() }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: mac, os: macos-latest, file: freemkv-aarch64-macos.zip }
+          - { part: windows, os: windows-latest, file: freemkv-x86_64-windows.zip }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.NEW == ''
+        with: { name: 'new-${{ matrix.part }}', path: bench/new }
+      - name: Both versions
+        shell: bash
+        env:
+          FILE: ${{ matrix.file }}
+        run: |
+          gh release download "$OLD" -p "$FILE" -D bench/old
+          [ -z "$NEW" ] || gh release download "$NEW" -p "$FILE" -D bench/new
+          for side in old new; do unzip -q "bench/$side/$FILE" -d "bench/$side"; done
+      - name: Measure
+        if: runner.os == 'macOS'
+        run: bash .github/scripts/app-bench-mac.sh
+      - name: Measure
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: .github/scripts/app-bench-windows.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with: { name: 'results-${{ matrix.part }}', path: results, retention-days: 30 }
+
+  summary:
+    needs: [measure, desktop]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { pattern: 'results-*', path: all }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: env.NEW == ''
+        with: { pattern: 'new-*', path: bench/new, merge-multiple: true }
+      - name: Sizes
+        run: OUT=$PWD/all/sizes bash .github/scripts/app-bench.sh sizes "$OLD" "$NEW"
+      - name: Table
+        run: |
+          {
+            echo "# ${NEW:-$GITHUB_REF_NAME at ${GITHUB_SHA::8}} against $OLD"
+            echo
+            bash .github/scripts/app-bench.sh report all
+          } | tee summary.md >> "$GITHUB_STEP_SUMMARY"
+          cat summary.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app-bench-summary
+          path: |
+            summary.md
+            all/**/data.tsv
+          retention-days: 90

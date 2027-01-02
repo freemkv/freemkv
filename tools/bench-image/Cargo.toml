@@ -1,0 +1,22 @@
+[package]
+name = "freemkv-bench-image"
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Makes the encrypted disc images that app-bench.yml measures with (CI only)"
+
+# Its own workspace: a CI tool, never part of the freemkv build or its dependency graph.
+[workspace]
+
+[[bin]]
+name = "bench-image"
+path = "src/main.rs"
+
+# Fixed commits, so that every run of the benchmark makes the same images.
+[dependencies]
+libfreemkv = { git = "https://github.com/freemkv/libfreemkv", rev = "7b2ae245dd94950c0ae5ec7f8475e6b164b14eff", features = ["test-util", "bench-internals"] }
+titles = { package = "freemkv-titles", git = "https://github.com/freemkv/libfreemkv", rev = "7b2ae245dd94950c0ae5ec7f8475e6b164b14eff", features = ["test-util"] }
+
+[patch.crates-io]
+freemkv-unlock = { git = "https://github.com/freemkv/freemkv-unlock", rev = "968e2d399c1743179509cb7ea73c36b762e3ebf8" }
