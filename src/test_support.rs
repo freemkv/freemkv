@@ -127,6 +127,7 @@ pub fn all_error_variants() -> Vec<libfreemkv::Error> {
         Error::AacsNoUsableHostCert,
         Error::WholeDiscKeyMissing,
         Error::AacsBusKeyUnavailable,
+        Error::AacsDriveIncompatible,
         Error::FmtsKeyMissing,
         Error::KeydbConnect { host: p() },
         Error::KeydbHttp { status: 0 },
