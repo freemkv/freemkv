@@ -95,10 +95,8 @@ fn row(device: &str, status: &str, job: &str) {
     ripper::update_state(
         device,
         ripper::RipState {
-            device: device.to_string(),
-            status: status.to_string(),
             job_id: job.to_string(),
-            ..Default::default()
+            ..ripper::RipState::new(device, status)
         },
     );
 }
@@ -439,10 +437,8 @@ fn a_stop_leaves_a_row_reclaimed_while_it_drained() {
     ripper::update_state(
         device,
         ripper::RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
             claim_gen: 7,
-            ..Default::default()
+            ..ripper::RipState::new(device, "ripping")
         },
     );
     assert!(apply_stop_to_state(device, Some(6), &stop_report(true)));

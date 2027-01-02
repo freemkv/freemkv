@@ -8,6 +8,7 @@
 //! bound is killed and judged; a timeout, a signal or a dropped share is inconclusive
 //! and retried with backoff. [`super::audit`] queues the files and keeps the verdicts.
 
+use crate::server::util::locked;
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
@@ -572,12 +573,12 @@ pub fn full_decode(
 ) -> Option<Verdict> {
     let reached = std::sync::Mutex::new(0f64);
     let heard = |stage: &'static str, t: f64| {
-        let mut r = reached.lock().unwrap_or_else(|e| e.into_inner());
+        let mut r = locked(&reached);
         *r = r.max(t);
         progress(stage, t);
     };
     let mut v = decode_stages(ffmpeg, mkv, library, stop, &heard)?;
-    let secs = *reached.lock().unwrap_or_else(|e| e.into_inner());
+    let secs = *locked(&reached);
     v.reached_secs = (secs > 0.0).then_some(secs);
     if v.completed
         && !v.clean

@@ -1,11 +1,15 @@
 use crate::server::config::{self, Config, WebhookEntry};
+use crate::server::log::device_log;
 use crate::server::planner::MediaKind;
-use crate::server::ripper;
 use crate::server::util::locked;
+use crate::server::{SHUTDOWN, VERSION_LABEL, ripper};
+use std::io::ErrorKind;
 use std::io::Read as _;
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 /// Runtime debug flag - toggled via /api/debug POST.
@@ -80,7 +84,7 @@ const PAGES: &[&str] = &[
 /// Take the web port; `None`, logged, when that fails: without a UI the daemon is no use, and the
 /// restart policy tries again.
 pub fn bind(cfg: &RwLock<Config>) -> Option<Server> {
-    let port = cfg.read().unwrap_or_else(|e| e.into_inner()).port;
+    let port = config::read(cfg).port;
     let addr = format!("0.0.0.0:{}", port);
     match Server::http(&addr) {
         Ok(server) => {
@@ -97,20 +101,20 @@ pub fn bind(cfg: &RwLock<Config>) -> Option<Server> {
 }
 
 pub fn run(cfg: &Arc<RwLock<Config>>, server: &Server) {
-    let _ = STARTED.set(std::time::Instant::now());
+    let _ = STARTED.set(Instant::now());
     serve(cfg, |timeout| server.recv_timeout(timeout));
     tracing::info!("web server stopping");
 }
 
 fn serve(
     cfg: &Arc<RwLock<Config>>,
-    mut recv: impl FnMut(std::time::Duration) -> std::io::Result<Option<tiny_http::Request>>,
+    mut recv: impl FnMut(Duration) -> std::io::Result<Option<tiny_http::Request>>,
 ) {
     loop {
-        let request = match recv(std::time::Duration::from_secs(1)) {
+        let request = match recv(Duration::from_secs(1)) {
             Ok(Some(request)) => request,
             Ok(None) => {
-                if crate::server::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
+                if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
                     break;
                 }
                 continue;
@@ -123,11 +127,11 @@ fn serve(
                 ));
                 tracing::error!(error = %e, "web listener stopped receiving requests; signalling shutdown");
                 crate::server::WEB_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
-                crate::server::SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+                SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
                 break;
             }
         };
-        if crate::server::SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
+        if SHUTDOWN.load(std::sync::atomic::Ordering::Acquire) {
             break;
         }
         // Bound concurrent handlers so a flood can't fork the container.
@@ -337,13 +341,8 @@ fn config_poisoned() -> Reply {
     fail(500, "config lock poisoned")
 }
 
-// The running config, and the lock freed: nothing may hold it across I/O, which can hang on NFS.
-fn config_of(cfg: &RwLock<Config>) -> Config {
-    cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
-}
-
 fn staging_dir(cfg: &RwLock<Config>) -> String {
-    let c = cfg.read().unwrap_or_else(|e| e.into_inner());
+    let c = config::read(cfg);
     c.staging_dir.clone()
 }
 
@@ -376,7 +375,7 @@ fn json_route(request: &mut tiny_http::Request, cfg: &Arc<RwLock<Config>>, url: 
     match (&method, url) {
         (Method::Get, "/api/state") => Ok((200, get_state_json(&staging_dir(cfg)))),
         (Method::Get, "/api/version") => answer(serde_json::json!({
-            "version": crate::server::VERSION_LABEL,
+            "version": VERSION_LABEL,
             "boot": BOOT_ID.as_str(),
         })),
         (Method::Get, "/api/settings") => {
@@ -570,7 +569,7 @@ fn handle_title_override(
         s.publish_user_metadata(expected_job, revision, metadata);
     });
     ripper::card_plan::replan(
-        config_of(cfg),
+        config::snapshot(cfg),
         expected_job,
         revision,
         crate::server::planner::MediaMetadata {
@@ -593,7 +592,7 @@ fn exact_name_match(
     kind: MediaKind,
     year: u16,
 ) -> Option<crate::server::tmdb::TmdbResult> {
-    let key = config_of(cfg).tmdb_api_key;
+    let key = config::snapshot(cfg).tmdb_api_key;
     let results = crate::server::tmdb::search(name, &key, 8).unwrap_or_default();
     crate::server::tmdb::exact_match(&results, name, kind, year).cloned()
 }
@@ -710,7 +709,7 @@ fn handle_titles_list(cfg: &RwLock<Config>, device: &str) -> Answer {
     let scan = ripper::scanned_titles(&row.job_id)
         .filter(|_| !row.job_id.is_empty())
         .ok_or_else(titles_unscanned)?;
-    let c = config_of(cfg);
+    let c = config::snapshot(cfg);
     let request_plan = crate::server::planner::TitleRequest {
         media: ripper::card_media(&row),
         pick: row.plan.title_pick.clone(),
@@ -776,11 +775,7 @@ fn handle_titles_pick(
 }
 
 fn live_row(device: &str) -> Option<ripper::RipState> {
-    ripper::STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .cloned()
+    locked(&ripper::STATE).get(device).cloned()
 }
 
 fn titles_unscanned() -> Reply {
@@ -795,8 +790,8 @@ fn titles_unscanned() -> Reply {
 
 // A held rip's staging dir from the operator's `dir`: one plain name inside staging, never a
 // symlink. `None` for anything else.
-fn review_dir(staging: &str, dir: &str) -> Option<std::path::PathBuf> {
-    let name = std::path::Path::new(dir);
+fn review_dir(staging: &str, dir: &str) -> Option<PathBuf> {
+    let name = Path::new(dir);
     if dir.is_empty()
         || name.components().count() != 1
         || !name
@@ -805,13 +800,13 @@ fn review_dir(staging: &str, dir: &str) -> Option<std::path::PathBuf> {
     {
         return None;
     }
-    let path = std::path::Path::new(staging).join(dir);
+    let path = Path::new(staging).join(dir);
     (!std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink())).then_some(path)
 }
 
 // A held capture's dir, state, and its saved image's titles with what the sweep read.
 type HeldCapture = (
-    std::path::PathBuf,
+    PathBuf,
     ripper::staging::DiscState,
     Vec<libfreemkv::DiscTitle>,
     Vec<bool>,
@@ -832,7 +827,7 @@ fn held_capture(cfg: &RwLock<Config>, dir: &str) -> Result<HeldCapture, Reply> {
 fn handle_review_titles(cfg: &RwLock<Config>, url: &str) -> Answer {
     let dir = parse_query(url).remove("dir").unwrap_or_default();
     let (_, st, titles, swept) = held_capture(cfg, &dir)?;
-    let c = config_of(cfg);
+    let c = config::snapshot(cfg);
     let plan = st.title_request(&titles);
     let mut list =
         crate::server::titles::list(&c, &titles, &plan, crate::server::planner::ScopeMode::Mux);
@@ -998,7 +993,7 @@ fn handle_tmdb_search(cfg: &RwLock<Config>, url: &str) -> Answer {
     }
     // Without a key every search is empty; say so rather than answering as if
     // TMDB had no matches.
-    let key = config_of(cfg).tmdb_api_key;
+    let key = config::snapshot(cfg).tmdb_api_key;
     if key.is_empty() {
         let body = r#"{"error":"no TMDB API key set; add one in Settings"}"#;
         return Err((400, body.into()));
@@ -1007,8 +1002,6 @@ fn handle_tmdb_search(cfg: &RwLock<Config>, url: &str) -> Answer {
     // TMDB through this proxy. Gate on the time since the last forwarded
     // search; reply 429 if a request arrived too recently.
     {
-        use std::sync::Mutex;
-        use std::time::{Duration, Instant};
         static LAST_TMDB_SEARCH: Mutex<Option<Instant>> = Mutex::new(None);
         const TMDB_MIN_INTERVAL: Duration = Duration::from_millis(500);
         let mut last = locked(&LAST_TMDB_SEARCH);
@@ -1043,7 +1036,7 @@ fn tmdb_answer(
 fn serve_html(request: tiny_http::Request) {
     let header =
         Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..]).unwrap();
-    let html = INDEX_HTML.replace("{VERSION}", crate::server::VERSION_LABEL);
+    let html = INDEX_HTML.replace("{VERSION}", VERSION_LABEL);
     // The shell is never cached, so a deploy is picked up on the next load.
     let response = Response::from_string(html).with_header(header).with_header(
         Header::from_bytes(
@@ -1061,10 +1054,7 @@ fn serve_asset(request: tiny_http::Request, name: &str) {
     let Some((_, ctype, body)) = ASSETS.iter().find(|(n, _, _)| *n == name) else {
         return json_response(request, 404, r#"{"error":"not found"}"#);
     };
-    let etag = format!(
-        "\"{}\"",
-        crate::server::VERSION_LABEL.replace(['"', ' '], "")
-    );
+    let etag = format!("\"{}\"", VERSION_LABEL.replace(['"', ' '], ""));
     if header_value(&request, "If-None-Match") == Some(etag.as_str()) {
         let _ = request.respond(Response::empty(304));
         return;
@@ -1325,7 +1315,6 @@ pub(crate) fn is_transient_resolve_error(msg: &str) -> bool {
 // a short deadline.
 pub(crate) fn resolve_with_timeout(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     use std::sync::mpsc;
-    use std::time::Duration;
     const DNS_TIMEOUT: Duration = Duration::from_secs(4);
     // A timed-out resolver thread can't be cancelled — it lingers until
     // `to_socket_addrs` returns. Cap detached resolvers in flight so repeated
@@ -1457,9 +1446,9 @@ pub(crate) use freemkv_engine::metadata::transport_error_kind as ureq_error_kind
 // `response` bounds header arrival and the TOTAL body transfer; `idle` is the rolling stall bound.
 pub(crate) fn guarded_agent_with_timeouts(
     pinned: Vec<SocketAddr>,
-    connect: std::time::Duration,
-    response: std::time::Duration,
-    idle: std::time::Duration,
+    connect: Duration,
+    response: Duration,
+    idle: Duration,
 ) -> ureq::Agent {
     crate::keydb_fetch::pinned_agent(pinned, connect, response, Some(response), idle)
 }
@@ -1470,8 +1459,8 @@ pub(crate) fn guarded_agent_with_timeouts(
 pub(crate) fn webhook_agent() -> ureq::Agent {
     let config = ureq::config::Config::builder()
         .max_redirects(0)
-        .timeout_connect(Some(std::time::Duration::from_secs(5)))
-        .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
+        .timeout_connect(Some(Duration::from_secs(5)))
+        .timeout_recv_response(Some(Duration::from_secs(30)))
         .timeout_recv_body(Some(STALL_TIMEOUT))
         .build();
     ureq::Agent::new_with_config(config)
@@ -1480,17 +1469,17 @@ pub(crate) fn webhook_agent() -> ureq::Agent {
 // End-to-end ceiling on the unauthenticated /api KEYDB update; tighter than
 // KEYDB_TRANSFER_BUDGET because this path holds an in-flight handler slot and the update flag
 // that 429s everyone else.
-pub(crate) const KEYDB_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const KEYDB_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 
 // The /api/update-keydb fetch: guarded agent plus a request-level end-to-end ceiling, which
 // keeps this LAN-facing path at KEYDB_FETCH_TIMEOUT rather than KEYDB_TRANSFER_BUDGET.
 pub(crate) fn keydb_update_call(
     pinned: Vec<SocketAddr>,
     url: &str,
-    ceiling: std::time::Duration,
-    idle: std::time::Duration,
+    ceiling: Duration,
+    idle: Duration,
 ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
-    guarded_agent_with_timeouts(pinned, std::time::Duration::from_secs(5), ceiling, idle)
+    guarded_agent_with_timeouts(pinned, Duration::from_secs(5), ceiling, idle)
         .get(url)
         .config()
         .timeout_global(Some(ceiling))
@@ -1500,7 +1489,7 @@ pub(crate) fn keydb_update_call(
 
 // How long a KEYDB body may take IN TOTAL once headers are in — sized to a real single-digit-MB
 // keydb export, not to KEYDB_MAX_BYTES's defensive 100 MiB DoS cap.
-pub(crate) const KEYDB_TRANSFER_BUDGET: std::time::Duration = std::time::Duration::from_secs(120);
+pub(crate) const KEYDB_TRANSFER_BUDGET: Duration = Duration::from_secs(120);
 
 // ── Connection caps: run() spawns one OS thread per connection and /events holds its thread
 // until disconnect, so without a cap a LAN client can pin N threads and exhaust the container.
@@ -1537,10 +1526,10 @@ pub(crate) static INFLIGHT_HANDLERS: AtomicUsize = AtomicUsize::new(0);
 // Open /events streams, oldest first, each with a stop flag. A client that
 // vanished can leave its stream blocked, so a new one over the cap evicts the
 // oldest, and every stream ends after SSE_MAX_LIFETIME (the browser reconnects).
-static SSE_STREAMS: std::sync::Mutex<std::collections::VecDeque<(u64, Arc<AtomicBool>)>> =
-    std::sync::Mutex::new(std::collections::VecDeque::new());
+static SSE_STREAMS: Mutex<std::collections::VecDeque<(u64, Arc<AtomicBool>)>> =
+    Mutex::new(std::collections::VecDeque::new());
 static SSE_NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-const SSE_MAX_LIFETIME: std::time::Duration = std::time::Duration::from_secs(600);
+const SSE_MAX_LIFETIME: Duration = Duration::from_secs(600);
 
 // Admit a stream, evicting the oldest past the cap. Returns its id and stop flag.
 fn sse_admit() -> (u64, Arc<AtomicBool>) {
@@ -1580,14 +1569,14 @@ impl Drop for ConnGuard {
 
 /// Wait up to `timeout` for every request `counter` counts (an HTTP handler, the reboot response
 /// itself included, or a webhook) to finish; whether they all did.
-pub(crate) fn wait_for_zero(counter: &AtomicUsize, timeout: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + timeout;
+pub(crate) fn wait_for_zero(counter: &AtomicUsize, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
     while counter.load(Ordering::SeqCst) != 0 {
-        if std::time::Instant::now() >= deadline {
+        if Instant::now() >= deadline {
             tracing::warn!("HTTP requests still running at shutdown; stopping without them");
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        std::thread::sleep(Duration::from_millis(25));
     }
     true
 }
@@ -1614,7 +1603,7 @@ fn text_response(request: tiny_http::Request, body: &str) {
 // /events (SSE) client and /api/state poller — trades a small, bounded
 // staleness window for turning N concurrent directory scans into one.
 struct QueueViewSnapshot {
-    computed_at: std::time::Instant,
+    computed_at: Instant,
     views: QueueViews,
 }
 
@@ -1649,7 +1638,7 @@ struct QueueViewCache {
     // When each scan running for this key started, oldest first. The newest is the single-flight
     // marker, trusted for the refresh deadline; their number is capped at
     // QUEUE_VIEW_MAX_REFRESHERS. RefreshGuard takes a scan's own entry out.
-    scans: Vec<std::time::Instant>,
+    scans: Vec<Instant>,
 }
 
 // RAII owner of a key's single-flight marker: Drop (not the happy path)
@@ -1657,7 +1646,7 @@ struct QueueViewCache {
 // instead of stranding it until the deadline.
 struct RefreshGuard {
     key: String,
-    claimed_at: std::time::Instant,
+    claimed_at: Instant,
 }
 
 impl Drop for RefreshGuard {
@@ -1674,8 +1663,8 @@ impl Drop for RefreshGuard {
 
 // Keyed by staging_dir rather than a single slot, since the path can change at runtime and two
 // different staging dirs must not evict each other's cached scan.
-static QUEUE_VIEW_CACHE: std::sync::Mutex<std::collections::BTreeMap<String, QueueViewCache>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static QUEUE_VIEW_CACHE: Mutex<std::collections::BTreeMap<String, QueueViewCache>> =
+    Mutex::new(std::collections::BTreeMap::new());
 
 // Signalled when an in-flight scan completes; only the cold-start case (no
 // snapshot at all) waits on it — any stale snapshot is served immediately.
@@ -1683,11 +1672,11 @@ static QUEUE_VIEW_REFRESHED: std::sync::Condvar = std::sync::Condvar::new();
 
 // Safety valve for the cold-start wait: gives up after this long rather than parking forever.
 // Deliberately does NOT scan for itself (that abandons single-flight).
-const QUEUE_VIEW_COLD_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+const QUEUE_VIEW_COLD_WAIT: Duration = Duration::from_secs(5);
 
 // How long the per-key single-flight marker is TRUSTED before a refresher is presumed dead
 // (panicked/wedged) and the next caller may take it over.
-const QUEUE_VIEW_REFRESH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+const QUEUE_VIEW_REFRESH_DEADLINE: Duration = Duration::from_secs(30);
 
 // Hard ceiling on threads inside queue_views for ONE key: the original
 // plus one retry, so a takeover that also wedges cannot pile up unboundedly.
@@ -1695,11 +1684,11 @@ const QUEUE_VIEW_MAX_REFRESHERS: usize = 2;
 
 // How long a cached queue view is served before the next caller triggers a
 // fresh scan; kept under the ~1s SSE tick so staleness stays invisible.
-const QUEUE_VIEW_CACHE_TTL: std::time::Duration = std::time::Duration::from_millis(750);
+const QUEUE_VIEW_CACHE_TTL: Duration = Duration::from_millis(750);
 
 // How long an idle key is RETAINED, far longer than QUEUE_VIEW_CACHE_TTL, so the Phase-3 prune
 // doesn't evict a still-active key mid-stale-while-revalidate.
-const QUEUE_VIEW_CACHE_RETAIN: std::time::Duration = std::time::Duration::from_secs(300);
+const QUEUE_VIEW_CACHE_RETAIN: Duration = Duration::from_secs(300);
 
 // Test-only seam around the staging-dir scan a cache miss performs, keyed by staging dir so
 // tests stay isolated. Lets a test slow one dir's scan and count how many scans it received.
@@ -1709,15 +1698,15 @@ pub(crate) mod queue_scan_probe;
 
 /// How long `dir`'s newest scan is trusted to be alive, and how long a cold caller parks for it.
 #[cfg(not(test))]
-fn queue_view_limits(_dir: &str) -> (std::time::Duration, std::time::Duration) {
+fn queue_view_limits(_dir: &str) -> (Duration, Duration) {
     (QUEUE_VIEW_REFRESH_DEADLINE, QUEUE_VIEW_COLD_WAIT)
 }
 
 #[cfg(test)]
-fn queue_view_limits(dir: &str) -> (std::time::Duration, std::time::Duration) {
+fn queue_view_limits(dir: &str) -> (Duration, Duration) {
     let or = |ms, production| match ms {
         0 => production,
-        ms => std::time::Duration::from_millis(ms),
+        ms => Duration::from_millis(ms),
     };
     let (deadline, cold_wait) = queue_scan_probe::overrides(dir);
     (
@@ -1740,7 +1729,7 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
     // dir must not park `/api/state`, which `--healthcheck` probes.
     let (deadline, cold_wait) = queue_view_limits(staging_dir);
     let mut map = locked(&QUEUE_VIEW_CACHE);
-    let waited_from = std::time::Instant::now();
+    let waited_from = Instant::now();
     let claimed_at = loop {
         let entry = map.entry(staging_dir.to_string()).or_default();
         // Past the deadline the newest scan is presumed dead (panicked or wedged in `read_dir`)
@@ -1757,7 +1746,7 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
             return s.views.clone();
         }
         if may_scan {
-            let claimed_at = std::time::Instant::now();
+            let claimed_at = Instant::now();
             entry.scans.push(claimed_at);
             break claimed_at;
         }
@@ -1777,7 +1766,7 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
             return QueueViews::default();
         }
         (map, _) = QUEUE_VIEW_REFRESHED
-            .wait_timeout(map, std::time::Duration::from_millis(50))
+            .wait_timeout(map, Duration::from_millis(50))
             .unwrap_or_else(|e| e.into_inner());
     };
     drop(map);
@@ -1812,7 +1801,7 @@ fn queue_views_cached(staging_dir: &str) -> QueueViews {
         .is_some_and(|s| s.computed_at > claimed_at);
     if !superseded {
         entry.snapshot = Some(QueueViewSnapshot {
-            computed_at: std::time::Instant::now(),
+            computed_at: Instant::now(),
             views: views.clone(),
         });
     }
@@ -1829,10 +1818,7 @@ fn get_state_json_with_cards(
 ) -> String {
     // Recover poisoned STATE locks; returning "{}" left a blank dashboard
     // with a permanently green HEALTHCHECK.
-    let state = ripper::STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+    let state = locked(&ripper::STATE).clone();
     // Snapshot card/job associations under the progress lock; clone per-artifact
     // move bars and serialize after releasing the lock. Recover on poison as
     // MOVE_STATE does—dropping live bars would hide active moves.
@@ -1883,7 +1869,7 @@ fn queue_views(staging_dir: &str) -> QueueViews {
     // minus the one actively being moved (shown as live bars, not a queue row).
     let staging_entries = std::fs::read_dir(staging_dir)
         .inspect_err(|e| {
-            if e.kind() != std::io::ErrorKind::NotFound {
+            if e.kind() != ErrorKind::NotFound {
                 tracing::warn!(dir = %staging_dir, error = %e, "staging dir unreadable; queues show empty");
             }
         })
@@ -1910,7 +1896,7 @@ fn queue_views(staging_dir: &str) -> QueueViews {
         .unwrap_or_default();
     // Mux queue: staging dirs with a `.ripped` hand-off and no terminal /
     // move-queue / in-flight marker (see `pending_jobs`).
-    let mut jobs = crate::server::muxer::pending_jobs(std::path::Path::new(staging_dir));
+    let mut jobs = crate::server::muxer::pending_jobs(Path::new(staging_dir));
     // Uncapped totals captured before truncation so "+N more" math shares this
     // one snapshot with the displayed lists.
     let (mux_full, move_full) = (jobs.len(), move_queue.len());
@@ -1970,7 +1956,7 @@ fn handle_system_info(cfg: &RwLock<Config>) -> Answer {
     let syslog_path = format!("{}/device_system.log", c.log_dir());
     let syslog = match tail_file(&syslog_path, SYSLOG_TAIL_BYTES) {
         Ok(text) => last_lines(&text, 50),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) if e.kind() == ErrorKind::NotFound => String::new(),
         Err(e) => {
             tracing::warn!(path = %syslog_path, error = %e, "system log unreadable");
             format!("(system log unreadable: {})", e.kind())
@@ -1978,7 +1964,7 @@ fn handle_system_info(cfg: &RwLock<Config>) -> Answer {
     };
 
     answer(serde_json::json!({
-        "version_label": crate::server::VERSION_LABEL,
+        "version_label": VERSION_LABEL,
         "libfreemkv": libfreemkv::VERSION_LABEL,
         "mounts": crate::server::health::mounts(),
         "keys": key_status(&c),
@@ -2034,7 +2020,7 @@ fn key_status(c: &Config) -> serde_json::Value {
 
 // Every drive the ripper knows, in device order, without the bulky fields.
 fn drive_summary() -> Vec<serde_json::Value> {
-    let state = ripper::STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let state = locked(&ripper::STATE);
     let mut devs: Vec<serde_json::Value> = state
         .iter()
         .filter(|(k, _)| !k.starts_with('_'))
@@ -2066,7 +2052,7 @@ fn natural_key(name: &str) -> (&str, u64, &str) {
 
 // POST /api/system/keyserver-test: ask the keyserver whether it answers.
 fn handle_keyserver_test(cfg: &RwLock<Config>) -> Answer {
-    let c = config_of(cfg);
+    let c = config::snapshot(cfg);
     if c.keyserver_url.trim().is_empty() {
         return Err(bad("no keyserver URL is set"));
     }
@@ -2089,7 +2075,7 @@ const BUNDLE_NOTES: &str = "bundle-notes.txt";
 // Zip the tail of each file. A file that cannot be read or written, or that
 // is past BUNDLE_MAX_FILES, is named in BUNDLE_NOTES so the bundle never
 // looks complete when it is not.
-fn build_log_bundle(files: Vec<(String, std::path::PathBuf)>) -> zip::result::ZipResult<Vec<u8>> {
+fn build_log_bundle(files: Vec<(String, PathBuf)>) -> zip::result::ZipResult<Vec<u8>> {
     use std::io::Write as _;
     let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     let opts = zip::write::SimpleFileOptions::default()
@@ -2126,9 +2112,9 @@ fn build_log_bundle(files: Vec<(String, std::path::PathBuf)>) -> zip::result::Zi
 
 // GET /api/logs/download: every log as one zip, each file capped to its tail.
 fn handle_logs_download(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
-    let log_dir = cfg.read().unwrap_or_else(|e| e.into_inner()).log_dir();
-    let mut files: Vec<(String, std::path::PathBuf)> = Vec::new();
-    let mut dirs = vec![(String::new(), std::path::PathBuf::from(&log_dir))];
+    let log_dir = config::read(cfg).log_dir();
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    let mut dirs = vec![(String::new(), PathBuf::from(&log_dir))];
     while let Some((prefix, dir)) = dirs.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -2144,7 +2130,7 @@ fn handle_logs_download(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) 
             }
         }
     }
-    let json_log = std::path::PathBuf::from(crate::server::observe::json_log_path());
+    let json_log = PathBuf::from(crate::server::observe::json_log_path());
     if !json_log.starts_with(&log_dir) {
         files.push(("events.jsonl".into(), json_log));
     }
@@ -2230,7 +2216,7 @@ fn handle_debug_log(request: tiny_http::Request, url: &str) {
     let path = crate::server::observe::json_log_path();
     let content = match tail_file(&path, DEBUG_TAIL_BYTES) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             // The non-rolling jsonl file may not exist on a fresh boot
             // before the first event flushes. Return empty rather than 404
             // — UI can poll without alerting.
@@ -2370,7 +2356,7 @@ fn handle_webhook_test(request: &mut tiny_http::Request, cfg: &RwLock<Config>) -
         .ok()
         .and_then(|v| WebhookEntry::parse(0, &v).ok())
         .ok_or_else(|| refuse("Invalid webhook URL or API key"))?;
-    let hooks = resolve_webhook_entries(&[hook], &config_of(cfg).webhook_urls)
+    let hooks = resolve_webhook_entries(&[hook], &config::snapshot(cfg).webhook_urls)
         .map_err(|_| refuse("Re-enter the webhook URL and API key"))?;
     let hook = hooks.first().ok_or_else(|| refuse("Enter a webhook URL"))?;
     let status = crate::server::webhook::test(hook).map_err(|error| refuse(&error))?;
@@ -2429,7 +2415,7 @@ fn handle_settings_post(request: &mut tiny_http::Request, cfg: &Arc<RwLock<Confi
         roll_back();
         fail(500, "settings save failed: could not spawn save thread")
     })?;
-    match rx.recv_timeout(std::time::Duration::from_secs(SETTINGS_SAVE_DEADLINE_SECS)) {
+    match rx.recv_timeout(Duration::from_secs(SETTINGS_SAVE_DEADLINE_SECS)) {
         Ok(Ok(())) => done(),
         Ok(Err(e)) => {
             tracing::error!(
@@ -2486,7 +2472,7 @@ fn handle_reboot() -> Answer {
             ),
         ));
     }
-    if !claim_reboot(std::time::Instant::now()) {
+    if !claim_reboot(Instant::now()) {
         return Err(fail(
             429,
             get_or(
@@ -2496,7 +2482,7 @@ fn handle_reboot() -> Answer {
         ));
     }
     crate::server::REBOOT.store(true, Ordering::Release);
-    crate::server::SHUTDOWN.store(true, Ordering::Release);
+    SHUTDOWN.store(true, Ordering::Release);
     let message = get_or(
         "server.reboot.restarting",
         "Restarting: running work stops at its next safe point, then the server restarts.",
@@ -2513,14 +2499,14 @@ fn handle_reboot() -> Answer {
 /// The least time between reboots, and after a start: the routes have no authentication
 /// and DNS rebinding defeats the Origin check, so a hostile page could else keep the
 /// server restarting.
-const REBOOT_SPACING: std::time::Duration = std::time::Duration::from_secs(60);
+const REBOOT_SPACING: Duration = Duration::from_secs(60);
 
 /// When this process image started serving (set by [`run`]; exec in place resets it).
-static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-static LAST_REBOOT: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static LAST_REBOOT: Mutex<Option<Instant>> = Mutex::new(None);
 
 // Take the reboot slot at `now`, unless a start or the last request is too recent.
-fn claim_reboot(now: std::time::Instant) -> bool {
+fn claim_reboot(now: Instant) -> bool {
     let mut last = locked(&LAST_REBOOT);
     if !reboot_allowed(now, STARTED.get().copied(), *last) {
         return false;
@@ -2529,11 +2515,7 @@ fn claim_reboot(now: std::time::Instant) -> bool {
     true
 }
 
-fn reboot_allowed(
-    now: std::time::Instant,
-    started: Option<std::time::Instant>,
-    last: Option<std::time::Instant>,
-) -> bool {
+fn reboot_allowed(now: Instant, started: Option<Instant>, last: Option<Instant>) -> bool {
     [started, last]
         .into_iter()
         .flatten()
@@ -2744,7 +2726,7 @@ fn launchd_job(xpc_service_name: Option<&std::ffi::OsStr>, ppid: i32) -> bool {
 }
 
 fn handle_sse(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
-    if crate::server::SHUTDOWN.load(Ordering::Acquire) {
+    if SHUTDOWN.load(Ordering::Acquire) {
         return json_response(request, 503, r#"{"ok":false,"status":"draining"}"#);
     }
     // /events holds its thread for the whole client session (1s poll
@@ -2757,7 +2739,7 @@ fn handle_sse(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
         }
     }
     let _leave = Leave(id);
-    let opened = std::time::Instant::now();
+    let opened = Instant::now();
     // Same-origin only, matching every other route — no ACAO. The service
     // is unauthenticated, so a wildcard would let any page the operator
     // visits cross-origin subscribe and read the full RipState.
@@ -2782,15 +2764,12 @@ fn handle_sse(request: tiny_http::Request, cfg: &Arc<RwLock<Config>>) {
 }
 
 /// How long one write to an SSE client may block before the stream is dropped.
-pub(crate) const SSE_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+pub(crate) const SSE_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
 // tiny_http hides the socket: find the connection to `peer` among this process's
 // descriptors and set its write timeout. Unix only; elsewhere TCP's own timers apply.
 #[cfg(unix)]
-pub(crate) fn set_write_timeout_for_peer(
-    peer: std::net::SocketAddr,
-    timeout: std::time::Duration,
-) -> bool {
+pub(crate) fn set_write_timeout_for_peer(peer: SocketAddr, timeout: Duration) -> bool {
     let Ok(dir) = std::fs::read_dir("/dev/fd").or_else(|_| std::fs::read_dir("/proc/self/fd"))
     else {
         return false;
@@ -2826,7 +2805,7 @@ pub(crate) fn set_write_timeout_for_peer(
 
 // The remote address of socket `fd`, or None for anything else.
 #[cfg(unix)]
-fn socket_peer(fd: i32) -> Option<std::net::SocketAddr> {
+fn socket_peer(fd: i32) -> Option<SocketAddr> {
     // SAFETY: sockaddr_storage is plain data, valid all-zero.
     let mut ss: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
     let mut len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
@@ -2846,13 +2825,13 @@ fn socket_peer(fd: i32) -> Option<std::net::SocketAddr> {
             // SAFETY: the family says `ss` holds a sockaddr_in, which it is large enough for.
             let a = unsafe { &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in>() };
             let ip = std::net::Ipv4Addr::from(u32::from_be(a.sin_addr.s_addr));
-            Some(std::net::SocketAddr::from((ip, u16::from_be(a.sin_port))))
+            Some(SocketAddr::from((ip, u16::from_be(a.sin_port))))
         }
         libc::AF_INET6 => {
             // SAFETY: as above, for sockaddr_in6.
             let a =
                 unsafe { &*(&ss as *const libc::sockaddr_storage).cast::<libc::sockaddr_in6>() };
-            Some(std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
                 std::net::Ipv6Addr::from(a.sin6_addr.s6_addr),
                 u16::from_be(a.sin6_port),
                 a.sin6_flowinfo,
@@ -2864,7 +2843,7 @@ fn socket_peer(fd: i32) -> Option<std::net::SocketAddr> {
 }
 
 #[cfg(not(unix))]
-pub(crate) fn set_write_timeout_for_peer(_: std::net::SocketAddr, _: std::time::Duration) -> bool {
+pub(crate) fn set_write_timeout_for_peer(_: SocketAddr, _: Duration) -> bool {
     false
 }
 
@@ -2872,36 +2851,28 @@ fn sse_session<W: std::io::Write>(
     mut stream: W,
     cfg: &Arc<RwLock<Config>>,
     stop: &AtomicBool,
-    opened: std::time::Instant,
+    opened: Instant,
 ) {
-    // Re-read the staging dir each tick (cheap) so a Settings change to
-    // the staging path is reflected without restarting the SSE stream.
-    let staging_dir = || {
-        cfg.read()
-            .unwrap_or_else(|e| e.into_inner())
-            .staging_dir
-            .clone()
-    };
-
-    if crate::server::SHUTDOWN.load(Ordering::Acquire) {
+    // The staging dir is read at each tick, so a change in Settings shows without a new stream.
+    if SHUTDOWN.load(Ordering::Acquire) {
         return;
     }
-    let initial = format!("data: {}\n\n", get_state_json(&staging_dir()));
+    let initial = format!("data: {}\n\n", get_state_json(&staging_dir(cfg)));
     if stream.write_all(initial.as_bytes()).is_err() || stream.flush().is_err() {
         return;
     }
 
     let mut library = crate::server::library::api::SseCursor::default();
     loop {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        if crate::server::SHUTDOWN.load(Ordering::Acquire)
+        std::thread::sleep(Duration::from_secs(1));
+        if SHUTDOWN.load(Ordering::Acquire)
             || stop.load(Ordering::SeqCst)
             || opened.elapsed() > SSE_MAX_LIFETIME
         {
             break;
         }
-        let mut frame = format!("data: {}\n\n", get_state_json(&staging_dir()));
-        let dirs = crate::server::library::dirs(&cfg.read().unwrap_or_else(|e| e.into_inner()));
+        let mut frame = format!("data: {}\n\n", get_state_json(&staging_dir(cfg)));
+        let dirs = crate::server::library::dirs(&config::read(cfg));
         if let Some(lib) = crate::server::library::api::sse_frame(&mut library, Some(&dirs)) {
             frame.push_str(&lib);
         }
@@ -2927,10 +2898,8 @@ fn handle_scan(cfg: &Arc<RwLock<Config>>, device: &str) -> Answer {
     ripper::update_state(
         device,
         ripper::RipState {
-            device: device.to_string(),
-            status: "scanning".to_string(),
             disc_present: true,
-            ..Default::default()
+            ..ripper::RipState::new(device, "scanning")
         },
     );
     let cfg = Arc::clone(cfg);
@@ -2957,15 +2926,13 @@ fn start_worker(
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
             let scan = role == "scan";
             let worker = if scan { "Scan" } else { "Rip" };
-            crate::server::log::device_log(&dev, &format!("{worker} thread panicked"));
+            device_log(&dev, &format!("{worker} thread panicked"));
             ripper::update_state(
                 &dev,
                 ripper::RipState {
-                    device: dev.clone(),
-                    status: "error".to_string(),
                     disc_present: scan,
                     last_error: "Internal error (panic)".to_string(),
-                    ..Default::default()
+                    ..ripper::RipState::new(&dev, "error")
                 },
             );
         }
@@ -3019,15 +2986,13 @@ enum AcceptLossEntry {
 // Only NotFound is "gone" (metadata follows links, so a dangling symlink is
 // 404); any other stat/read error, including on the .muxing state, fails
 // closed as StagingUnreadable (503, retry).
-fn accept_loss_entry_for(dir: &std::path::Path) -> AcceptLossEntry {
+fn accept_loss_entry_for(dir: &Path) -> AcceptLossEntry {
     match std::fs::metadata(dir) {
         Ok(_) => match crate::server::ripper::staging::muxing_status(dir) {
             Ok(muxing) => accept_loss_entry_verdict(true, muxing),
             Err(_) => AcceptLossEntry::StagingUnreadable,
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            accept_loss_entry_verdict(false, false)
-        }
+        Err(e) if e.kind() == ErrorKind::NotFound => accept_loss_entry_verdict(false, false),
         Err(_) => AcceptLossEntry::StagingUnreadable,
     }
 }
@@ -3049,8 +3014,8 @@ fn handle_accept_loss(cfg: &RwLock<Config>, device: &str) -> Answer {
     // The scan's staging job, never the title: a boxset sibling shares it.
     let job = ripper::staging_job_for_device(device)
         .ok_or_else(|| fail(404, "no disc state for device"))?;
-    let staging = config_of(cfg).staging_device_dir(&job);
-    let dir = std::path::Path::new(&staging);
+    let staging = config::snapshot(cfg).staging_device_dir(&job);
+    let dir = Path::new(&staging);
     // Ownership gates factored into pure accept_loss_entry_verdict above;
     // refusing on .muxing avoids clobbering a just-written quarantine, since
     // this handler isn't otherwise serialized against the mux worker's RMWs.
@@ -3074,11 +3039,11 @@ fn handle_accept_loss(cfg: &RwLock<Config>, device: &str) -> Answer {
     ripper::stand_down_idle(device, accepted.is_err());
     match accepted {
         Ok(()) => {
-            crate::server::log::device_log(device, "Loss accepted — delivering the staged rip.");
+            device_log(device, "Loss accepted — delivering the staged rip.");
             done()
         }
         Err(e) => {
-            crate::server::log::device_log(device, &format!("Accept-damage failed: {e}."));
+            device_log(device, &format!("Accept-damage failed: {e}."));
             Err(fail(500, e.to_string()))
         }
     }
@@ -3163,7 +3128,7 @@ fn handle_update_keydb(cfg: &RwLock<Config>) -> Answer {
     let _in_flight = ConnGuard::try_acquire(&KEYDB_UPDATES, 1)
         .ok_or_else(|| fail(429, "A KEYDB update is already in progress."))?;
 
-    let keydb_url = config_of(cfg).keydb_url;
+    let keydb_url = config::snapshot(cfg).keydb_url;
     if keydb_url.is_empty() {
         return Err(bad("No KEYDB URL configured. Set it in Settings."));
     }
@@ -3217,10 +3182,8 @@ fn eject_outcome(device: &str, result: Result<(), libfreemkv::Error>) -> Reply {
     ripper::update_state(
         device,
         ripper::RipState {
-            device: device.to_string(),
-            status: "idle".to_string(),
             disc_present: result.is_err(),
-            ..Default::default()
+            ..ripper::RipState::new(device, "idle")
         },
     );
     match result {
@@ -3230,11 +3193,7 @@ fn eject_outcome(device: &str, result: Result<(), libfreemkv::Error>) -> Reply {
 }
 
 fn prepare_stop(device: &str) -> Option<u64> {
-    let entry_gen = ripper::STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .map(|rs| rs.claim_gen);
+    let entry_gen = locked(&ripper::STATE).get(device).map(|rs| rs.claim_gen);
     if entry_gen.is_some() {
         ripper::hold_stopped_disc(device);
         ripper::set_stop_cooldown(device);
@@ -3247,11 +3206,11 @@ fn prepare_stop(device: &str) -> Option<u64> {
 // own).
 fn handle_stop_mux(cfg: &RwLock<Config>, url: &str) -> Answer {
     use crate::server::muxer::MuxStop;
-    let image = path_param(url).map(std::path::PathBuf::from);
+    let image = path_param(url).map(PathBuf::from);
     let stop = crate::server::muxer::stop_mux(
-        std::path::Path::new(&staging_dir(cfg)),
+        Path::new(&staging_dir(cfg)),
         image.as_deref(),
-        std::time::Duration::from_secs(60),
+        Duration::from_secs(60),
     );
     match stop {
         MuxStop::Stopped => Ok((200, r#"{"ok":true,"stopped":true}"#.into())),
@@ -3276,7 +3235,7 @@ fn handle_stop(device: &str) -> Answer {
     // Cancel the halt and drain (ripper::stop_and_drain). A timed-out drain
     // is not a stop — the worker still owns the drive — so report what
     // actually happened instead of the old "reset to idle either way".
-    let drained = ripper::stop_and_drain(device, std::time::Duration::from_secs(60));
+    let drained = ripper::stop_and_drain(device, Duration::from_secs(60));
     if !drained {
         tracing::error!(
             device = %device,
@@ -3284,7 +3243,7 @@ fn handle_stop(device: &str) -> Answer {
              running and this device stays held until it exits (a worker wedged \
              in a blocking drive ioctl needs a container restart)"
         );
-        crate::server::log::device_log(
+        device_log(
             device,
             "Stop: the rip thread did not exit within 60s. It is still running, so \
              this drive stays busy until it does — scan/rip/eject will be refused. \
@@ -3310,7 +3269,7 @@ fn handle_stop(device: &str) -> Answer {
 fn apply_stop_to_state(device: &str, entry_gen: Option<u64>, report: &StopReport) -> bool {
     // Recover-and-proceed on poison (house convention): a poisoned STATE must
     // not turn a Stop into a silent 404.
-    let mut state = ripper::STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut state = locked(&ripper::STATE);
     let Some(rs) = state.get_mut(device) else {
         return false;
     };
@@ -3324,12 +3283,10 @@ fn apply_stop_to_state(device: &str, entry_gen: Option<u64>, report: &StopReport
     // Full reset: keep device id + disc_present, drop everything else.
     let disc_still_in = rs.disc_present;
     *rs = ripper::RipState {
-        device: device.to_string(),
-        status: report.status.to_string(),
         disc_present: disc_still_in,
         last_error: report.last_error.to_string(),
         claim_gen: rs.claim_gen,
-        ..Default::default()
+        ..ripper::RipState::new(device, report.status)
     };
     true
 }

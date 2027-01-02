@@ -30,7 +30,7 @@ impl Default for Activity {
 
 impl Activity {
     pub fn set(&self, operation: &'static str) {
-        *super::lock(&self.0) = operation;
+        *super::locked(&self.0) = operation;
     }
     pub fn beat(&self) {
         self.1.fetch_add(1, Ordering::Relaxed);
@@ -39,7 +39,7 @@ impl Activity {
         self.1.load(Ordering::Relaxed)
     }
     fn operation(&self) -> &'static str {
-        *super::lock(&self.0)
+        *super::locked(&self.0)
     }
 }
 
@@ -150,12 +150,12 @@ impl Monitor<'_> {
             "Cancellation requested; an already-entered publication may still finish. Cannot retry while the filesystem call is active; restore/remount the filesystem and wait for the worker to return. Sources and ownership are retained.",
             |_| {},
         );
-        if let Some(error) = super::lock(&super::MOVE_ERRORS).get_mut(key.as_ref()) {
+        if let Some(error) = super::locked(&super::MOVE_ERRORS).get_mut(key.as_ref()) {
             error.worker_active = true;
             error.copy_stalled = true;
             error.retry_at(None);
         }
-        for state in super::lock(&super::MOVE_STATE).iter_mut() {
+        for state in super::locked(&super::MOVE_STATE).iter_mut() {
             if matches!(
                 state.phase,
                 super::MovePhase::Copying | super::MovePhase::Finalizing
@@ -169,7 +169,7 @@ impl Monitor<'_> {
 
     fn worker_returned(&self) {
         if let Some(error) =
-            super::lock(&super::MOVE_ERRORS).get_mut(self.job.to_string_lossy().as_ref())
+            super::locked(&super::MOVE_ERRORS).get_mut(self.job.to_string_lossy().as_ref())
             && error.copy_stalled
         {
             error.worker_active = false;

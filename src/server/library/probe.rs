@@ -5,6 +5,7 @@
 //! muxed-with read is header-only; the audit also follows the SeekHead to the
 //! Cues, never reading a cluster.
 
+use crate::server::util::locked;
 use std::collections::HashMap;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -388,7 +389,7 @@ impl ProbeCache {
     }
 
     fn lock_stamps(&self) -> std::sync::MutexGuard<'_, HashMap<PathBuf, Stamp>> {
-        self.stamps.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.stamps)
     }
 }
 

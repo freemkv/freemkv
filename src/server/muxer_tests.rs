@@ -547,12 +547,10 @@ fn mux_worker_does_not_revert_done_origin_device() {
     crate::server::ripper::update_state(
         device,
         crate::server::ripper::RipState {
-            device: device.to_string(),
-            status: "done".to_string(),
             progress_pct: 100,
             disc_name: "Border Town".to_string(),
             disc_format: "uhd".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(device, "done")
         },
     );
     let tile = crate::server::ripper::STATE
@@ -578,11 +576,9 @@ fn mux_worker_reverts_ripping_origin_on_inline_fallback() {
     crate::server::ripper::update_state(
         device,
         crate::server::ripper::RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
             disc_name: "Border Town".to_string(),
             disc_format: "uhd".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(device, "ripping")
         },
     );
     let tile = crate::server::ripper::STATE
@@ -1630,10 +1626,8 @@ fn a_worker_tick_muxes_a_hand_off_and_holds_loss_and_disc_waits() {
     crate::server::ripper::update_state(
         "Worker_Film-drive",
         crate::server::ripper::RipState {
-            device: "Worker_Film-drive".into(),
-            status: "ripping".into(),
             disc_name: "Worker_Film".into(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new("Worker_Film-drive", "ripping")
         },
     );
     let lossy = root.join("Lossy_Film");

@@ -17,11 +17,9 @@ fn seed_scanned(device: &str) {
     STATE.lock().unwrap().insert(
         device.to_string(),
         RipState {
-            device: device.to_string(),
-            status: "scanning".into(),
             disc_name: "Held Disc".into(),
             job_id: "Held_Disc".into(),
-            ..Default::default()
+            ..RipState::new(device, "scanning")
         },
     );
 }

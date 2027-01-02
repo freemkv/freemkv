@@ -451,10 +451,8 @@ fn full_lifecycle_queue_and_status_consistent() {
     crate::server::ripper::update_state(
         device,
         crate::server::ripper::RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
             disc_name: "Mercy".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(device, "ripping")
         },
     );
     let (mux, mv, _, _) = build_queue_views(&staging);
@@ -471,12 +469,10 @@ fn full_lifecycle_queue_and_status_consistent() {
     crate::server::ripper::update_state(
         device,
         crate::server::ripper::RipState {
-            device: device.to_string(),
-            status: "done".to_string(),
             progress_pct: 100,
             disc_name: "Mercy".to_string(),
             output_file: "Mercy.mkv".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(device, "done")
         },
     );
     let (mux, mv, _, _) = build_queue_views(&staging);
@@ -584,11 +580,9 @@ fn abort_failed_leaves_both_queues_and_marks_error() {
     crate::server::ripper::update_state(
         device,
         crate::server::ripper::RipState {
-            device: device.to_string(),
-            status: "error".to_string(),
             disc_name: "Lossy Disc".to_string(),
             last_error: "mux finalize failed (unseekable output)".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(device, "error")
         },
     );
     let (mux, mv, _, _) = build_queue_views(&staging);
@@ -621,11 +615,9 @@ fn concurrent_devices_no_cross_contamination() {
     crate::server::ripper::update_state(
         dev_a,
         crate::server::ripper::RipState {
-            device: dev_a.to_string(),
-            status: "done".to_string(),
             progress_pct: 100,
             disc_name: "Alpha".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(dev_a, "done")
         },
     );
 
@@ -638,11 +630,9 @@ fn concurrent_devices_no_cross_contamination() {
     crate::server::ripper::update_state(
         dev_b,
         crate::server::ripper::RipState {
-            device: dev_b.to_string(),
-            status: "done".to_string(),
             progress_pct: 100,
             disc_name: "Beta".to_string(),
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(dev_b, "done")
         },
     );
 
@@ -2349,7 +2339,7 @@ fn get_state_json_recovers_a_poisoned_state_lock() {
         .join("\n");
     let code: String = code.split_whitespace().collect();
     assert!(
-        code.contains("ripper::STATE.lock().unwrap_or_else(|e|e.into_inner())"),
+        code.contains("locked(&ripper::STATE)"),
         "get_state_json must recover a poisoned STATE guard, like every \
              other STATE consumer in the crate"
     );
@@ -2919,11 +2909,9 @@ pub(crate) mod http {
         ripper::update_state(
             device,
             ripper::RipState {
-                device: device.to_string(),
-                status: "ripping".to_string(),
                 disc_present: true,
                 last_error: "old".to_string(),
-                ..Default::default()
+                ..ripper::RipState::new(device, "ripping")
             },
         );
         let (code, body) = roundtrip(&cfg, "POST", &format!("/api/stop/{device}"), None, &[]);
@@ -3493,11 +3481,9 @@ pub(crate) mod http {
         ripper::update_state(
             device,
             ripper::RipState {
-                device: device.to_string(),
-                status: "ripping".to_string(),
                 disc_name: disc_name.to_string(),
                 job_id: crate::server::util::sanitize_path_compact(disc_name),
-                ..Default::default()
+                ..ripper::RipState::new(device, "ripping")
             },
         );
 
@@ -3538,11 +3524,9 @@ pub(crate) mod http {
         ripper::update_state(
             device,
             ripper::RipState {
-                device: device.to_string(),
-                status: "idle".to_string(),
                 disc_name: disc_name.to_string(),
                 job_id: crate::server::util::sanitize_path_compact(disc_name),
-                ..Default::default()
+                ..ripper::RipState::new(device, "idle")
             },
         );
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
@@ -3849,11 +3833,9 @@ pub(crate) mod http {
         ripper::update_state(
             device,
             ripper::RipState {
-                device: device.to_string(),
-                status: "idle".into(),
                 disc_present: true,
                 job_id: "job".into(),
-                ..Default::default()
+                ..ripper::RipState::new(device, "idle")
             },
         );
         let post = |job: &str| {
@@ -3899,12 +3881,10 @@ pub(crate) mod http {
             ripper::update_state(
                 device,
                 ripper::RipState {
-                    device: device.to_string(),
-                    status: "ripping".into(),
                     disc_present: true,
                     job_id: "job".into(),
                     tmdb_media_type: Some(current_type.into()),
-                    ..Default::default()
+                    ..ripper::RipState::new(device, "ripping")
                 },
             );
             let result = roundtrip(
@@ -4819,13 +4799,11 @@ pub(crate) mod http {
         let titles = crate::server::titles::tests::play_all_disc();
         ripper::remember_titles_for_test(device, &titles);
         let mut row = ripper::RipState {
-            device: device.to_string(),
-            status: "idle".into(),
             disc_present: true,
             disc_name: "Show".into(),
             job_id: device.into(),
             episode_start,
-            ..Default::default()
+            ..ripper::RipState::new(device, "idle")
         };
         row.plan.media_kind = Some(kind);
         ripper::update_state(device, row);

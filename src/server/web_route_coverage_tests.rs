@@ -225,14 +225,7 @@ fn per_device_routes_reject_invalid_and_unknown_devices() {
 fn title_override_validates_its_body_before_saving() {
     let cfg = Arc::new(RwLock::new(Config::default()));
     let device = "sgcovtitle7";
-    ripper::update_state(
-        device,
-        ripper::RipState {
-            device: device.to_string(),
-            status: "idle".to_string(),
-            ..Default::default()
-        },
-    );
+    ripper::update_state(device, ripper::RipState::new(device, "idle"));
     let url = format!("/api/title/{device}");
     let cases = [
         ("not json", "invalid json"),
@@ -263,10 +256,8 @@ fn accept_loss_gates_on_the_staging_dir() {
     ripper::update_state(
         device,
         ripper::RipState {
-            device: device.to_string(),
-            status: "error".to_string(),
             job_id: job.to_string(),
-            ..Default::default()
+            ..ripper::RipState::new(device, "error")
         },
     );
     let url = format!("/api/accept-loss/{device}");
@@ -571,10 +562,8 @@ fn state_json_carries_a_cards_episode_list() {
     ripper::update_state(
         device,
         ripper::RipState {
-            device: device.to_string(),
-            status: "idle".to_string(),
             job_id: "covcardsjob6".to_string(),
-            ..Default::default()
+            ..ripper::RipState::new(device, "idle")
         },
     );
     let out = get_state_json_with_cards(&tmp.path().to_string_lossy(), |job: &str| {

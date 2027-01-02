@@ -7,10 +7,12 @@
 //! the dir `Ripped` for a later retry / operator inspection. Single-pass
 //! live-disc rips (`cfg.max_retries == 0`) stay inline; this worker no-ops.
 
-use crate::server::config::Config;
+use crate::server::config::{self, Config};
+use crate::server::log::syslog;
 use crate::server::util::locked;
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -100,10 +102,10 @@ pub fn read_marker(staging_dir: &Path) -> std::io::Result<RippedMarker> {
     let path = staging_dir.join(RIPPED_MARKER_NAME);
     let bytes = std::fs::read(path)?;
     let marker: RippedMarker = serde_json::from_slice(&bytes)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
     if marker.schema_version != RIPPED_MARKER_SCHEMA {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             format!(
                 "unsupported .ripped schema_version {} (expected {})",
                 marker.schema_version, RIPPED_MARKER_SCHEMA
@@ -120,7 +122,7 @@ pub fn delete_marker(staging_dir: &Path) -> std::io::Result<()> {
     let path = staging_dir.join(RIPPED_MARKER_NAME);
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
     }
 }
@@ -145,8 +147,8 @@ pub static MUX_ERRORS: once_cell::sync::Lazy<Mutex<BTreeMap<String, MuxerError>>
 /// suppressed from re-recording, so a persistently-erroring dir stays cleared instead of
 /// reappearing every tick. Lifted when the dir is freshly DISPATCHED (a new mux attempt may
 /// produce a new error worth showing) or when the dir is pruned (gone from staging).
-pub static MUX_DISMISSED: once_cell::sync::Lazy<Mutex<std::collections::BTreeSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::BTreeSet::new()));
+pub static MUX_DISMISSED: once_cell::sync::Lazy<Mutex<BTreeSet<String>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(BTreeSet::new()));
 
 // Operator hint for a loss-abort error card: deterministic media damage
 // that won't clear on its own, so point at the two real resolutions
@@ -183,7 +185,7 @@ fn record_error_announced(path: &str, reason: &str, hint: &str, announce: bool) 
         same_reason
     };
     if announce && !same_reason {
-        crate::server::log::syslog(&format!("Mux blocked: {} — {}", path, reason));
+        syslog(&format!("Mux blocked: {} — {}", path, reason));
     }
 }
 
@@ -284,7 +286,7 @@ fn prune_stale_errors_with(absent: impl Fn(&str) -> bool) {
 fn definitely_absent(path: &str) -> bool {
     matches!(
         std::fs::symlink_metadata(path),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        Err(e) if e.kind() == ErrorKind::NotFound
     )
 }
 
@@ -303,9 +305,9 @@ struct RetryHold {
     asked: Option<crate::engine::KeySnapshot>,
 }
 
-static RETRY_HOLDS: Mutex<BTreeMap<std::path::PathBuf, RetryHold>> = Mutex::new(BTreeMap::new());
+static RETRY_HOLDS: Mutex<BTreeMap<PathBuf, RetryHold>> = Mutex::new(BTreeMap::new());
 
-fn retry_holds() -> std::sync::MutexGuard<'static, BTreeMap<std::path::PathBuf, RetryHold>> {
+fn retry_holds() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, RetryHold>> {
     locked(&RETRY_HOLDS)
 }
 
@@ -369,10 +371,9 @@ const STOPPED_HINT: &str =
 
 // Staged images whose mux the operator stopped: not dispatched until started again, or until
 // the disc is captured anew. Process memory only.
-static STOP_HOLDS: Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
-    Mutex::new(std::collections::BTreeSet::new());
+static STOP_HOLDS: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
-fn stop_holds() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<std::path::PathBuf>> {
+fn stop_holds() -> std::sync::MutexGuard<'static, BTreeSet<PathBuf>> {
     locked(&STOP_HOLDS)
 }
 
@@ -411,7 +412,7 @@ pub(crate) fn release_stop_hold(dir: &Path) -> bool {
 // The image the worker is at. A Stop is given under this lock and only while a job runs, so a
 // cancelled `_mux` token never waits for the next image.
 struct Worker {
-    running: Option<std::path::PathBuf>,
+    running: Option<PathBuf>,
     // Counts the jobs, so a Stop can tell its own from the next.
     job: u64,
     // The last job a Stop ended.
@@ -660,7 +661,7 @@ pub(crate) fn persist_terminal_mux_quarantine(path_str: &str, dir: &Path, reason
             record_error(path_str, &u.held_reason(), u.hint());
             return false;
         }
-        crate::server::log::syslog(&format!(
+        syslog(&format!(
             "Mux quarantine FAILED to persist (state.json write error) — {path_str} will keep re-dispatching until the staging mount recovers"
         ));
         record_error(
@@ -698,11 +699,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
     // Recover from a poisoned config lock rather than returning (which,
     // combined with the per-tick loop, would silently wedge the worker
     // forever). This borrow only reads the staging path.
-    let staging_root = cfg_arc
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .staging_dir
-        .clone();
+    let staging_root = config::read(cfg_arc).staging_dir.clone();
     // Clear out error cards for staging dirs that have since been delivered,
     // deleted, or moved away — otherwise they linger on the System page.
     prune_stale_errors();
@@ -770,7 +767,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
                     continue;
                 }
                 // It failed a moment ago: the card stays up, and nothing is tried yet.
-                let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let cfg = config::snapshot(cfg_arc);
                 if waits_to_retry(&cfg, &dir, Instant::now()) {
                     continue;
                 }
@@ -842,7 +839,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             // TOCTOU: the `.exists()` check and this read race a concurrent
             // cleanup. A vanished marker isn't malformed — skip silently rather
             // than recording a spurious "No such file" error that sticks around.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => {
                 let path_str = dir.to_string_lossy().to_string();
                 record_error(
@@ -862,7 +859,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             title = %title,
             "mux worker: dispatching .ripped marker"
         );
-        crate::server::log::syslog(&format!("Muxing: {} (worker)", title));
+        syslog(&format!("Muxing: {} (worker)", title));
         // Exclusion lock for the mux duration (stamped at verdict-commit, owned
         // by `_guard`) blocks concurrent re-inserts/double-mux until `.completed`/
         // `.failed`/`.ripped` take over; also clear any stale error card now.
@@ -871,7 +868,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
         // operator dismissal so a genuinely new failure can surface again.
         undismiss(&dir.to_string_lossy());
         // Taken before the lookup: a change during it makes the worker ask again.
-        let cfg = cfg_arc.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let cfg = config::snapshot(cfg_arc);
         let halt = crate::server::ripper::adopt_halt(MUX_DEVICE);
         let asked = crate::server::keysource::key_snapshot_under(&cfg, &halt);
         let started = Instant::now();
@@ -880,7 +877,7 @@ fn check_and_mux(cfg_arc: &Arc<RwLock<Config>>) {
             release_retry_hold(&dir);
             clear_error(&dir.to_string_lossy());
             tracing::info!(staging = %dir.display(), title = %title, "mux worker: completed");
-            crate::server::log::syslog(&format!("Muxed: {}", title));
+            syslog(&format!("Muxed: {}", title));
             // Defensive: drive the origin device to "done" ONLY if it's still
             // "ripping" (a no-op on the normal path; fires for the inline-mux
             // fallback). Never reverts a real "done" tile or a reused device.
@@ -1041,7 +1038,7 @@ pub(crate) struct PendingMux {
     /// The title and its state, as the page shows them.
     pub(crate) label: String,
     /// The staging dir of an image that waits for the worker; none for a stopped or broken one.
-    pub(crate) queued_dir: Option<std::path::PathBuf>,
+    pub(crate) queued_dir: Option<PathBuf>,
 }
 
 /// The images waiting for the mux worker, stopped ones included.
@@ -1082,7 +1079,7 @@ pub(crate) fn pending_jobs(staging_dir: &Path) -> Vec<PendingMux> {
 }
 
 // The queue's row for the staging dir `dir`, if it has one.
-fn pending_job(dir: std::path::PathBuf) -> Option<PendingMux> {
+fn pending_job(dir: PathBuf) -> Option<PendingMux> {
     if !dir.is_dir() {
         return None;
     }

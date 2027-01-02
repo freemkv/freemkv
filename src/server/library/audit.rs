@@ -9,6 +9,7 @@
 use super::deep::Verdict;
 use super::probe::{AuditReport, FileSig};
 use crate::server::ripper::staging::write_marker_durable;
+use crate::server::util::locked;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -100,7 +101,7 @@ struct Slot {
 
 impl Slot {
     fn lock(&self) -> std::sync::MutexGuard<'_, Option<Live>> {
-        self.live.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.live)
     }
 
     fn path(&self) -> Option<PathBuf> {
@@ -160,7 +161,7 @@ impl Audits {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
-        self.st.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.st)
     }
 
     // Persist and tell the page. The caller still holds `st`.

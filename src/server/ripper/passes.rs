@@ -10,8 +10,10 @@ use super::state::{
     self, PassContext, PassProgressState, push_pass_state, set_pass_progress, update_state_with,
 };
 use super::{log_init_recovery_failure, open_drive_with_backoff};
-use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB};
+use crate::server::log::device_log;
+use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, locked};
 use freemkv_engine::RecoveryEvent;
+use libfreemkv::Disc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,7 +45,7 @@ pub(super) struct ServerPassHost<'a> {
 /// bus-encrypted with no error. libfreemkv fails its reads (E1000) until it is initialised;
 /// after that only a scan sets up a new session, and shows whether it is the same disc.
 pub(super) struct DriveSetup<'a> {
-    disc: &'a libfreemkv::Disc,
+    disc: &'a Disc,
     /// An unlock or a session of the drive removes this disc's bus encryption.
     bus_encrypted: bool,
     /// The drive reads the disc only after a scan's handshake: bus encryption, or a DVD's CSS.
@@ -68,7 +70,7 @@ enum Rescan {
 impl<'a> DriveSetup<'a> {
     /// The setup of `drive`, on which `disc` was scanned.
     pub(super) fn of(
-        disc: &'a libfreemkv::Disc,
+        disc: &'a Disc,
         drive: &libfreemkv::Drive,
         opts: &'a dyn Fn() -> libfreemkv::ScanOptions,
         lost: Arc<AtomicBool>,
@@ -93,7 +95,7 @@ impl<'a> DriveSetup<'a> {
             halt: Some(halt.clone()),
             ..(self.opts)()
         };
-        let scanned = libfreemkv::Disc::scan(drive, &opts);
+        let scanned = Disc::scan(drive, &opts);
         if halt.is_cancelled() {
             return Rescan::Stopped;
         }
@@ -105,9 +107,9 @@ impl<'a> DriveSetup<'a> {
 
     // Whether the drive that scanned as `again`, its bus barrier removed by `route`, holds the
     // same disc and reads it as well as before.
-    fn verdict(&self, again: &libfreemkv::Disc, route: Option<libfreemkv::BusRoute>) -> Rescan {
+    fn verdict(&self, again: &Disc, route: Option<libfreemkv::BusRoute>) -> Rescan {
         use libfreemkv::BusRoute::{Firmware, HostCert};
-        let hash = |disc: &libfreemkv::Disc| disc.aacs.as_ref().map(|a| a.disc_hash.clone());
+        let hash = |disc: &Disc| disc.aacs.as_ref().map(|a| a.disc_hash.clone());
         let (was, is) = (self.disc.capacity_sectors, again.capacity_sectors);
         let same = match (hash(self.disc), hash(again)) {
             (Some(was), Some(is)) => was == is,
@@ -168,7 +170,7 @@ impl freemkv_engine::PassHost for ServerPassHost<'_> {
             // The next attempt; past `MAX_PASS1_ATTEMPTS` the engine stops sweeping.
             self.attempt = attempt + 1;
             if self.attempt > MAX_PASS1_ATTEMPTS {
-                crate::server::log::device_log(self.device, "Pass 1: max attempts reached");
+                device_log(self.device, "Pass 1: max attempts reached");
                 self.gave_up = true;
             }
         }
@@ -183,7 +185,7 @@ impl freemkv_engine::PassHost for ServerPassHost<'_> {
             // spin_cycle's SCSI command failed (dead bus / file-backed resume). Fall back to
             // a short passive idle for SOME recovery time — a bridge transport fault
             // self-recovers in ~15s of idle.
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!("drive spin-cycle before pass {pass} failed ({e}); settling 15 s instead"),
             );
@@ -195,7 +197,7 @@ impl freemkv_engine::PassHost for ServerPassHost<'_> {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
         } else {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!("drive spin-cycled (soft un-wedge, no eject) before pass {pass}"),
             );
@@ -226,7 +228,7 @@ fn log_patch_failure(device: &str, user_halt: &AtomicBool, pass: u32, e: &libfre
     });
 
     if user_halt.load(Ordering::Relaxed) {
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!(
                 "PASS {} CANCELLED: user halt category={} error_code={}",
@@ -237,10 +239,10 @@ fn log_patch_failure(device: &str, user_halt: &AtomicBool, pass: u32, e: &libfre
         );
 
         if let Some(info) = sense_info {
-            crate::server::log::device_log(device, &info);
+            device_log(device, &info);
         }
     } else {
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!(
                 "PASS {} FAILED: strategy=patch_recovery category={} error_code={} {}",
@@ -252,7 +254,7 @@ fn log_patch_failure(device: &str, user_halt: &AtomicBool, pass: u32, e: &libfre
         );
 
         // Log which recovery phase failed
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!(
                 "STRATEGY_FAILURE: patch_recovery FAILED at disc.patch() with category={} (sense_key={:?}, ASC={:?})",
@@ -264,17 +266,17 @@ fn log_patch_failure(device: &str, user_halt: &AtomicBool, pass: u32, e: &libfre
 
         // Provide actionable guidance based on error type
         if e.is_scsi_transport_failure() {
-            crate::server::log::device_log(
+            device_log(
                 device,
                 "ACTION_REQUIRED: Transport failure detected — USB bridge crashed. Eject disc and power-cycle drive before retrying.",
             );
         } else if e.scsi_sense().is_some_and(|s| s.is_hardware_error()) {
-            crate::server::log::device_log(
+            device_log(
                 device,
                 "ACTION_REQUIRED: Drive hardware error detected — drive may be failing. Consider replacing optical drive.",
             );
         } else if e.scsi_sense().is_some_and(|s| s.asc == 0x20) {
-            crate::server::log::device_log(
+            device_log(
                 device,
                 "ACTION_REQUIRED: ILLEGAL REQUEST (ASC=0x20) — drive firmware wedged. Power-cycle USB drive to clear state.",
             );
@@ -302,7 +304,7 @@ impl ServerPassHost<'_> {
         if !needed {
             return;
         }
-        crate::server::log::device_log(
+        device_log(
             self.device,
             &format!("PASS {pass}: the drive was lost; setting it up again first"),
         );
@@ -315,7 +317,7 @@ impl ServerPassHost<'_> {
         self.setup.refused = match set_up {
             Rescan::Ready | Rescan::Stopped => None,
             Rescan::Refused(why) => {
-                crate::server::log::device_log(
+                device_log(
                     self.device,
                     &format!(
                         "PASS {pass}: {why}, so no more is read from the drive; the rip goes on with what was read"
@@ -331,7 +333,7 @@ impl ServerPassHost<'_> {
     fn recover(&mut self, attempt: u32) -> bool {
         // Transport failure — bridge crashed: drop the stale drive, wait for the USB
         // re-enumeration, re-open on the new path.
-        crate::server::log::device_log(
+        device_log(
             self.device,
             &format!(
                 "Pass 1 attempt {attempt}: transport failure (bridge crash), waiting for USB re-enumeration"
@@ -355,7 +357,7 @@ impl ServerPassHost<'_> {
             None
         };
         if recovery_halt.is_cancelled() {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 "Pass 1 cancelled (halt) during transport-failure recovery",
             );
@@ -363,11 +365,11 @@ impl ServerPassHost<'_> {
             return false;
         }
         let Some(p) = new_path.as_deref() else {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 "Pass 1: could not re-discover drive after transport failure strategy=usb_re_enumeration FAILED",
             );
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!(
                     "STRATEGY_FAILURE: usb_re_enumeration FAILED — no valid drive path found from {current} or among the other drives"
@@ -376,12 +378,12 @@ impl ServerPassHost<'_> {
             return false;
         };
         if p == current {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!("Pass 1 attempt {attempt}: drive still at {p}, attempting re-open"),
             );
         } else {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!(
                     "Pass 1 attempt {attempt}: drive rediscovered at {p} (was {current}, original={}), attempting re-open",
@@ -398,7 +400,7 @@ impl ServerPassHost<'_> {
         };
 
         if let Err(e) = drive.wait_ready() {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!(
                     "Pass 1 attempt {attempt}: Drive::wait_ready({}) failed strategy=transport_failure_recovery error={} — recovery path exhausted",
@@ -413,7 +415,7 @@ impl ServerPassHost<'_> {
                 &format!("ERROR_CODE_{}", e.code())
             };
 
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!(
                     "STRATEGY_FAILURE: transport_failure_recovery FAILED at Drive::wait_ready category={} error_code={}",
@@ -426,7 +428,7 @@ impl ServerPassHost<'_> {
         }
 
         if let Err(e) = drive.init() {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!(
                     "Pass 1 attempt {attempt}: Drive::init({}) failed strategy=transport_failure_recovery error={} sense_key={:?} ASC={:?} — recovery path exhausted",
@@ -451,7 +453,7 @@ impl ServerPassHost<'_> {
         }
 
         if self.setup.needs_scan {
-            crate::server::log::device_log(
+            device_log(
                 self.device,
                 &format!(
                     "Pass 1 attempt {attempt}: scanning the disc again, to check it and to have the drive read it"
@@ -460,7 +462,7 @@ impl ServerPassHost<'_> {
             match self.setup.rescan(&mut drive, &recovery_halt) {
                 Rescan::Ready => {}
                 Rescan::Stopped => {
-                    crate::server::log::device_log(
+                    device_log(
                         self.device,
                         "Pass 1 cancelled (halt) during transport-failure recovery",
                     );
@@ -468,7 +470,7 @@ impl ServerPassHost<'_> {
                     return false;
                 }
                 Rescan::Refused(why) => {
-                    crate::server::log::device_log(
+                    device_log(
                         self.device,
                         &format!(
                             "STRATEGY_FAILURE: transport_failure_recovery FAILED: {why}, so no more is read from the drive and pass 1 ends here; press Resume to go on from what was read."
@@ -483,7 +485,7 @@ impl ServerPassHost<'_> {
         self.session.device_path = p.to_string();
         session::note_drive_path(self.device, Some(p));
 
-        crate::server::log::device_log(
+        device_log(
             self.device,
             &format!(
                 "Pass 1 attempt {attempt}: transport_failure_recovery SUCCESS — resuming from mapfile at {p}"
@@ -540,14 +542,14 @@ impl<'a> ServerPassSink<'a> {
     fn reset_pass(&self, pass: u32) {
         self.pass
             .store(pass.min(u8::MAX as u32) as u8, Ordering::Relaxed);
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = PassProgressState::new();
+        *locked(&self.state) = PassProgressState::new();
     }
 
     // Runs every read block (~64 KB); throttled to a 250 ms UI push (libfreemkv's snapshot
     // republish cadence). Tracks the last sample for ETA.
     fn pass_progress(&self, p: &libfreemkv::progress::PassProgress) {
         {
-            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let mut s = locked(&self.state);
             s.last_work_done = p.work_done;
             s.last_work_total = p.work_total;
             if s.last_update.elapsed().as_millis() < 250 {
@@ -564,10 +566,7 @@ impl<'a> ServerPassSink<'a> {
         match *e {
             RecoveryEvent::PassStart { pass: 1, .. } => {
                 // Pass 1: disc → ISO (fast sweep, skip-forward on failure).
-                crate::server::log::device_log(
-                    device,
-                    &format!("Pass 1/{total_passes}: disc → ISO"),
-                );
+                device_log(device, &format!("Pass 1/{total_passes}: disc → ISO"));
                 set_pass_progress(self.ctx, 1, total_passes, 0, 0, 0);
                 self.reset_pass(1);
             }
@@ -593,7 +592,7 @@ impl<'a> ServerPassSink<'a> {
                 ) {
                     push_pass_state(self.ctx, &snap, self.bps, p, total_passes, &self.state);
                 }
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "PASS {pass}/{total_passes}: retrying bad ranges (bpt=1) bytes_pending={pending}"
@@ -606,7 +605,7 @@ impl<'a> ServerPassSink<'a> {
                 unreadable,
                 pending,
                 ..
-            } => crate::server::log::device_log(
+            } => device_log(
                 device,
                 &format!(
                     "Pass 1 done: {:.2} GB good, {:.2} MB unreadable, {:.2} MB pending",
@@ -636,7 +635,7 @@ impl<'a> ServerPassSink<'a> {
                 };
                 // All three buckets: recovered this pass, still-pending, and given-up
                 // unreadable (0 until the promotion).
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "Pass {pass} done: recovered {:.2} MB this pass; {:.2} MB still bad, {:.2} MB unreadable{exit_str}",
@@ -646,7 +645,7 @@ impl<'a> ServerPassSink<'a> {
                     ),
                 );
             }
-            RecoveryEvent::PatchesStart { max, pending } => crate::server::log::device_log(
+            RecoveryEvent::PatchesStart { max, pending } => device_log(
                 device,
                 // Patch passes are 2..=max+1 (pass 1 is the sweep).
                 &format!(
@@ -654,11 +653,11 @@ impl<'a> ServerPassSink<'a> {
                     max + 1
                 ),
             ),
-            RecoveryEvent::Stopped { pass } => crate::server::log::device_log(
+            RecoveryEvent::Stopped { pass } => device_log(
                 device,
                 &format!("PASS {pass} STOPPED: user halt before retry pass"),
             ),
-            RecoveryEvent::MapUnreadable { pass, error } => crate::server::log::device_log(
+            RecoveryEvent::MapUnreadable { pass, error } => device_log(
                 device,
                 &format!("PASS {pass}: could not read the mapfile ({error}); running it"),
             ),
@@ -669,7 +668,7 @@ impl<'a> ServerPassSink<'a> {
                 } else {
                     "muxed title"
                 };
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "PASS {pass} SKIPPED: {scope_label} is 100% recovered in mapfile — proceeding to mux"
@@ -677,18 +676,18 @@ impl<'a> ServerPassSink<'a> {
                 );
             }
             RecoveryEvent::NoProgress { pass, recovered } => {
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "PASS {pass} STOPPED: strategy=patch_recovery exhausted — no progress (recovered={} MB) after all retry attempts",
                         recovered as f64 / BYTES_PER_MIB
                     ),
                 );
-                crate::server::log::device_log(
+                device_log(
                     device,
                     "STRATEGY_FAILURE: patch_recovery exhausted — drive cannot recover more data from bad sectors with current settings",
                 );
-                crate::server::log::device_log(
+                device_log(
                     device,
                     "RECOVERY_GUIDANCE: Consider increasing max_retries or abort_on_lost_secs if tolerating some data loss is acceptable.",
                 );
@@ -699,7 +698,7 @@ impl<'a> ServerPassSink<'a> {
             }
             RecoveryEvent::LossUnmeasured { .. } => {
                 // The engine's verdict aborts: the loss can't be measured without the mapfile.
-                crate::server::log::device_log(
+                device_log(
                     device,
                     "Recovery mapfile could not be loaded to verify loss — forcing abort (cannot confirm a clean rip)",
                 );

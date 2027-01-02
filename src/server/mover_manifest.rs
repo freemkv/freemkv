@@ -6,16 +6,18 @@
 //! needs its first and last 64 KiB to match the staged source, while that exists.
 //! Every destination folder must still resolve to the path recorded at freeze, so a
 //! folder swapped for a link (into staging, say) never passes for the destination.
+use libfreemkv::io::ArtifactLock;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::server::util::Stamp;
 
 pub(super) const FILE: &str = crate::server::ripper::staging::DELIVERY_JOURNAL;
-const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 // Serializes every journal read-modify-write: the stall monitor commits an attempt while the
 // copy worker may be checkpointing. Held only around staging I/O, never a destination's.
@@ -78,7 +80,7 @@ pub(super) struct RetryState {
 }
 
 // A lock set being taken: whatever it holds when dropped is deleted, not just released.
-pub(super) struct Held(pub Vec<libfreemkv::io::ArtifactLock>);
+pub(super) struct Held(pub Vec<ArtifactLock>);
 
 impl Drop for Held {
     fn drop(&mut self) {
@@ -245,7 +247,7 @@ impl Manifest {
 
     // Load, change and save the journal in `dir` as one step against other updates.
     fn update(dir: &Path, change: impl FnOnce(&mut Self) -> io::Result<()>) -> io::Result<()> {
-        let _serial = super::lock(&UPDATE);
+        let _serial = super::locked(&UPDATE);
         let mut manifest = Self::saved(dir)?;
         change(&mut manifest)?;
         manifest.save()
@@ -257,7 +259,7 @@ impl Manifest {
 
     /// Persist (or clear) the retry state of the plan in `dir`; no journal, nothing to do.
     pub fn record_retry(dir: &Path, state: Option<RetryState>) -> io::Result<()> {
-        let _serial = super::lock(&UPDATE);
+        let _serial = super::locked(&UPDATE);
         let Some(mut manifest) = Self::load(dir)? else {
             return Ok(());
         };
@@ -450,16 +452,13 @@ impl Manifest {
 
     /// Cooperating library writers use these same sidecars. Hold the complete
     /// set in deterministic order through verification, linkage and cleanup.
-    pub fn lock_targets(&self) -> io::Result<Vec<libfreemkv::io::ArtifactLock>> {
+    pub fn lock_targets(&self) -> io::Result<Vec<ArtifactLock>> {
         self.lock_targets_within(LOCK_WAIT)
     }
 
     // Give up after `wait` with ResourceBusy so one busy target cannot starve every other
     // finished rip on the single mover thread; the next tick tries again.
-    pub fn lock_targets_within(
-        &self,
-        wait: std::time::Duration,
-    ) -> io::Result<Vec<libfreemkv::io::ArtifactLock>> {
+    pub fn lock_targets_within(&self, wait: Duration) -> io::Result<Vec<ArtifactLock>> {
         let mut targets = Vec::new();
         for entry in &self.entries {
             verify_parent(&entry.destination)?;
@@ -485,7 +484,7 @@ impl Manifest {
                 let mut held = Held(Vec::new());
                 for target in owned {
                     held.0.push(
-                        libfreemkv::io::ArtifactLock::acquire(&target, &[], &waiting_halt)
+                        ArtifactLock::acquire(&target, &[], &waiting_halt)
                             .map_err(io::Error::other)?,
                     );
                 }
@@ -496,7 +495,7 @@ impl Manifest {
                     return result.map(|mut held| std::mem::take(&mut held.0));
                 }
                 crate::server::health::Bounded::Busy => {
-                    std::thread::sleep(std::time::Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(25));
                 }
                 crate::server::health::Bounded::TimedOut => break,
             }

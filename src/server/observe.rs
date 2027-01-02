@@ -14,6 +14,7 @@
 //! `freemkv::server` (see [`with_server_targets`]). Explicit
 //! `target: "autorip::…"` events are unchanged.
 
+use crate::server::util::locked;
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::reload;
 use tracing_subscriber::{EnvFilter, Registry, fmt, layer::SubscriberExt, util::SubscriberInitExt};
@@ -204,7 +205,7 @@ pub fn init() {
 /// events logged afterwards are dropped. A second call does nothing.
 pub fn flush_before_exit() {
     if let Some(guards) = GUARDS.get() {
-        let taken = std::mem::take(&mut *guards.lock().unwrap_or_else(|e| e.into_inner()));
+        let taken = std::mem::take(&mut *locked(guards));
         drop(taken);
     }
 }

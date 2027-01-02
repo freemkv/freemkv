@@ -138,10 +138,8 @@ fn resume_remux_aborts_when_scanned_iso_has_no_usable_title() {
     crate::server::ripper::update_state(
         &dev,
         crate::server::ripper::RipState {
-            device: dev.clone(),
-            status: "scanning".to_string(),
             disc_present: true,
-            ..Default::default()
+            ..crate::server::ripper::RipState::new(&dev, "scanning")
         },
     );
 

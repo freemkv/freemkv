@@ -231,11 +231,9 @@ fn single_pass_done_card_total_lost_ms_drives_severity() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "done".to_string(),
             errors,
             total_lost_ms: single_pass,
-            ..Default::default()
+            ..RipState::new(&dev, "done")
         },
     );
     let snap = STATE
@@ -328,7 +326,7 @@ fn the_stop_cooldown_is_not_measured_on_the_wall_clock() {
         );
     }
     assert!(
-        region.contains("std::time::Instant>"),
+        region.contains("Instant>"),
         "the cooldown deadline must be STORED as a monotonic Instant, so a \
              wall-clock value cannot be put in the map at all"
     );
@@ -761,24 +759,10 @@ fn spawn_failure_reset_to_idle_clears_busy() {
     // is_busy so the next scan/rip isn't rejected with 409.
     let dev = format!("test-spawnfail-{}", std::process::id());
     // Pre-state set by the handler before spawn.
-    update_state(
-        &dev,
-        RipState {
-            device: dev.clone(),
-            status: "scanning".to_string(),
-            ..Default::default()
-        },
-    );
+    update_state(&dev, RipState::new(&dev, "scanning"));
     assert!(is_busy(&dev), "scanning device must read as busy");
     // The exact rollback the handlers perform on spawn failure.
-    update_state(
-        &dev,
-        RipState {
-            device: dev.clone(),
-            status: "idle".to_string(),
-            ..Default::default()
-        },
-    );
+    update_state(&dev, RipState::new(&dev, "idle"));
     assert!(
         !is_busy(&dev),
         "after spawn-failure reset the device must no longer be busy \
@@ -855,14 +839,7 @@ fn try_claim_active_checked_allows_unknown_flag_once_device_already_present() {
     // it (poll loop pushes one per tick), so known=false must not block a
     // second legitimate claim on a device already known to STATE.
     let dev = format!("test-known-existing-{}", std::process::id());
-    update_state(
-        &dev,
-        RipState {
-            device: dev.clone(),
-            status: "idle".to_string(),
-            ..Default::default()
-        },
-    );
+    update_state(&dev, RipState::new(&dev, "idle"));
     assert!(
         try_claim_active_checked(&dev, false).is_some(),
         "a device already present in STATE must remain claimable even \
@@ -880,10 +857,8 @@ fn try_claim_active_refuses_a_device_whose_worker_is_still_unwinding() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "done".to_string(),
             disc_present: true,
-            ..Default::default()
+            ..RipState::new(&dev, "done")
         },
     );
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -942,10 +917,8 @@ fn a_drain_in_flight_never_makes_a_live_worker_claimable() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "done".to_string(),
             disc_present: true,
-            ..Default::default()
+            ..RipState::new(&dev, "done")
         },
     );
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -1029,14 +1002,7 @@ fn update_state_carries_forward_zero_claim_gen() {
     );
     // A normal mid-rip push, exactly as push_pass_state/set_pass_progress
     // build it: claim_gen defaults to 0 via ..Default::default().
-    update_state(
-        &dev,
-        RipState {
-            device: dev.clone(),
-            status: "ripping".to_string(),
-            ..Default::default()
-        },
-    );
+    update_state(&dev, RipState::new(&dev, "ripping"));
     let snap = STATE.lock().unwrap().get(&dev).cloned().unwrap();
     assert_eq!(
         snap.claim_gen, 1,
@@ -1053,10 +1019,8 @@ fn update_state_does_not_clobber_explicit_nonzero_claim_gen() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "ripping".to_string(),
             claim_gen: 99,
-            ..Default::default()
+            ..RipState::new(&dev, "ripping")
         },
     );
     let snap = STATE.lock().unwrap().get(&dev).cloned().unwrap();
@@ -1073,14 +1037,7 @@ fn device_known_reflects_state_membership() {
         !device_known(&dev),
         "unclaimed device must not read as known"
     );
-    update_state(
-        &dev,
-        RipState {
-            device: dev.clone(),
-            status: "idle".to_string(),
-            ..Default::default()
-        },
-    );
+    update_state(&dev, RipState::new(&dev, "idle"));
     assert!(
         device_known(&dev),
         "device with a STATE entry must read as known"
@@ -1095,11 +1052,9 @@ fn update_state_carries_the_disc_label_but_never_onto_another_disc() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "scanning".to_string(),
             disc_name: "Boxset Movie".to_string(),
             disc_label: "BOXSET_DISC_2".to_string(),
-            ..Default::default()
+            ..RipState::new(&dev, "scanning")
         },
     );
 
@@ -1107,10 +1062,8 @@ fn update_state_carries_the_disc_label_but_never_onto_another_disc() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "ripping".to_string(),
             disc_name: "Boxset Movie".to_string(),
-            ..Default::default()
+            ..RipState::new(&dev, "ripping")
         },
     );
     let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1125,10 +1078,8 @@ fn update_state_carries_the_disc_label_but_never_onto_another_disc() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "scanning".to_string(),
             disc_name: "Some Other Film".to_string(),
-            ..Default::default()
+            ..RipState::new(&dev, "scanning")
         },
     );
     let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1143,10 +1094,8 @@ fn update_state_carries_the_disc_label_but_never_onto_another_disc() {
     update_state(
         &dev,
         RipState {
-            device: dev.clone(),
-            status: "idle".to_string(),
             disc_name: String::new(),
-            ..Default::default()
+            ..RipState::new(&dev, "idle")
         },
     );
     let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
@@ -1347,16 +1296,7 @@ fn push_pass_state_preserves_every_damage_indicator_field() {
 #[test]
 fn update_state_keeps_started_epoch_across_active_pushes_only() {
     let dev = format!("test-started-epoch-{}", std::process::id());
-    let push = |status: &str| {
-        update_state(
-            &dev,
-            RipState {
-                device: dev.clone(),
-                status: status.to_string(),
-                ..Default::default()
-            },
-        )
-    };
+    let push = |status: &str| update_state(&dev, RipState::new(&dev, status));
     let started = || STATE.lock().unwrap().get(&dev).unwrap().started_epoch_secs;
 
     push("idle");
@@ -1729,13 +1669,11 @@ fn a_new_scan_never_inherits_the_previous_discs_job() {
     update_state(
         device,
         RipState {
-            device: device.into(),
-            status: "done".into(),
             disc_present: true,
             disc_label: "DVD_VIDEO".into(),
             job_id: "disc-a".into(),
             disc_identity: "identity-a".into(),
-            ..Default::default()
+            ..RipState::new(device, "done")
         },
     );
     update_state_with(device, |s| {
@@ -1746,11 +1684,9 @@ fn a_new_scan_never_inherits_the_previous_discs_job() {
         update_state(
             device,
             RipState {
-                device: device.into(),
-                status: "scanning".into(),
                 disc_present: true,
                 disc_label: label.into(),
-                ..Default::default()
+                ..RipState::new(device, "scanning")
             },
         );
     }

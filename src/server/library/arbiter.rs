@@ -7,6 +7,8 @@
 //! and only renames over the old MKV once verified, and the worker re-queues
 //! a preempted job at the head of the queue.
 
+#[cfg(test)]
+use crate::server::util::locked;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 /// Shared state between rip workers and the remux worker.
@@ -29,7 +31,7 @@ impl Drop for RipSlot<'_> {
     fn drop(&mut self) {
         #[cfg(test)]
         {
-            let mut holders = self.0.holders.lock().unwrap_or_else(|e| e.into_inner());
+            let mut holders = locked(&self.0.holders);
             if let Some(at) = holders.iter().position(|t| *t == self.1) {
                 holders.swap_remove(at);
             }
@@ -55,10 +57,7 @@ impl Arbiter {
         #[cfg(test)]
         {
             let id = std::thread::current().id();
-            self.holders
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push(id);
+            locked(&self.holders).push(id);
             RipSlot(self, id)
         }
         #[cfg(not(test))]
@@ -68,10 +67,7 @@ impl Arbiter {
     // Whether `thread` holds a slot: a test's own worker, whatever other tests hold.
     #[cfg(test)]
     pub(crate) fn held_by(&self, thread: std::thread::ThreadId) -> bool {
-        self.holders
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(&thread)
+        locked(&self.holders).contains(&thread)
     }
 
     /// True while any rip or ripper-side mux holds the slot.

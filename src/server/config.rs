@@ -1,5 +1,9 @@
+use crate::server::util::locked;
 use serde::{Deserialize, Serialize};
-use std::sync::{Arc, RwLock};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard};
 
 /// `output_format` value that means "deliver the whole-disc ISO image" rather
 /// than a muxed title. The one place this literal lives — compare through it
@@ -25,8 +29,8 @@ fn default_true() -> bool {
 #[derive(Clone, Serialize, PartialEq, Eq)]
 pub struct WebhookEntry {
     pub url: String,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub headers: std::collections::BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: BTreeMap<String, String>,
     /// Fire when the disc read finishes and the drive is free (the
     /// `rip_complete` payload).
     pub post_rip: bool,
@@ -85,7 +89,7 @@ impl WebhookEntry {
             post_mux: flag("post_mux")?,
             post_move: flag("post_move")?,
             headers: {
-                let mut headers: std::collections::BTreeMap<String, String> = obj
+                let mut headers: BTreeMap<String, String> = obj
                     .get("headers")
                     .map(|v| serde_json::from_value(v.clone()).map_err(|_| malformed()))
                     .transpose()?
@@ -374,7 +378,7 @@ impl Config {
 
 /// True if `p` is an existing directory we can create a file in.
 fn dir_is_writable(p: &str) -> bool {
-    let probe = std::path::Path::new(p).join(".autorip-write-probe");
+    let probe = Path::new(p).join(".autorip-write-probe");
     match std::fs::File::create(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
@@ -399,7 +403,7 @@ pub fn default_autorip_dir() -> String {
     {
         return d;
     }
-    if std::path::Path::new("/config").is_dir() && dir_is_writable("/config") {
+    if Path::new("/config").is_dir() && dir_is_writable("/config") {
         return "/config".to_string();
     }
     if let Ok(exe) = std::env::current_exe()
@@ -441,6 +445,16 @@ fn should_relocate_bare_run_dir(dir: &str, default_path: &str, default_path_exis
     dir == default_path && !default_path_exists
 }
 
+/// The running config. Nothing may hold this guard across I/O, which can hang on NFS.
+pub(crate) fn read(cfg: &RwLock<Config>) -> RwLockReadGuard<'_, Config> {
+    cfg.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A copy of the running config, for work that does I/O.
+pub(crate) fn snapshot(cfg: &RwLock<Config>) -> Config {
+    read(cfg).clone()
+}
+
 pub fn load() -> Arc<RwLock<Config>> {
     // Only the two bootstrap-only env vars are read here. Everything
     // else comes from settings.json (or Config::default if it's a
@@ -468,24 +482,17 @@ pub fn load() -> Arc<RwLock<Config>> {
     // Bare-run (no container): relocate default staging/output under the config
     // dir if those root paths don't exist, so the binary runs unmounted. Checks
     // existence (not writability) so transient NFS issues in Docker don't relocate.
-    if should_relocate_bare_run_dir(
-        &cfg.staging_dir,
-        "/staging",
-        std::path::Path::new("/staging").exists(),
-    ) {
+    if should_relocate_bare_run_dir(&cfg.staging_dir, "/staging", Path::new("/staging").exists()) {
         // Native join keeps the platform separator (no mixed-slash path on Windows).
-        cfg.staging_dir = std::path::Path::new(&cfg.autorip_dir)
+        cfg.staging_dir = Path::new(&cfg.autorip_dir)
             .join("staging")
             .to_string_lossy()
             .into_owned();
     }
-    let output_relocated = should_relocate_bare_run_dir(
-        &cfg.output_dir,
-        "/output",
-        std::path::Path::new("/output").exists(),
-    );
+    let output_relocated =
+        should_relocate_bare_run_dir(&cfg.output_dir, "/output", Path::new("/output").exists());
     if output_relocated {
-        cfg.output_dir = std::path::Path::new(&cfg.autorip_dir)
+        cfg.output_dir = Path::new(&cfg.autorip_dir)
             .join("output")
             .to_string_lossy()
             .into_owned();
@@ -521,20 +528,18 @@ fn boot_dirs(cfg: &Config, output_relocated: bool) -> Vec<String> {
         cfg.staging_dir.clone(),
     ];
     // The relocated default is ours to create, also once Settings has persisted it.
-    let default_output = std::path::Path::new(&cfg.autorip_dir).join("output");
-    if output_relocated || std::path::Path::new(&cfg.output_dir) == default_output {
+    let default_output = Path::new(&cfg.autorip_dir).join("output");
+    if output_relocated || Path::new(&cfg.output_dir) == default_output {
         dirs.push(cfg.output_dir.clone());
     }
     dirs
 }
 
 // How startup creates one of `boot_dirs`; the staging folder only as `staging_root_ready` does.
-fn boot_create(
-    cfg: &Config,
-) -> impl Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync + 'static {
+fn boot_create(cfg: &Config) -> impl Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static {
     let cfg = cfg.clone();
-    move |p: &std::path::Path| {
-        if p != std::path::Path::new(&cfg.staging_dir) {
+    move |p: &Path| {
+        if p != Path::new(&cfg.staging_dir) {
             return std::fs::create_dir_all(p);
         }
         staging_root_ready(&cfg)
@@ -547,19 +552,17 @@ fn boot_create(
 /// configured one never is, as it may be a share's mount point not mounted yet (a folder made
 /// there lands on the local disk). A configured one that is missing is a `Problem` whose
 /// `message` names it; work holds until it appears.
-pub(crate) fn staging_root_ready(
-    cfg: &Config,
-) -> Result<std::path::PathBuf, crate::server::health::Problem> {
+pub(crate) fn staging_root_ready(cfg: &Config) -> Result<PathBuf, crate::server::health::Problem> {
     staging_ready(
-        std::path::Path::new(&cfg.staging_dir),
-        &std::path::Path::new(&cfg.autorip_dir).join("staging"),
+        Path::new(&cfg.staging_dir),
+        &Path::new(&cfg.autorip_dir).join("staging"),
     )
 }
 
 fn staging_ready(
-    staging: &std::path::Path,
-    default: &std::path::Path,
-) -> Result<std::path::PathBuf, crate::server::health::Problem> {
+    staging: &Path,
+    default: &Path,
+) -> Result<PathBuf, crate::server::health::Problem> {
     use crate::server::health::{Fault, NOT_A_FOLDER, Problem};
     let problem = |fault, detail: String| Problem::new("Staging", staging, fault, detail);
     if staging == default {
@@ -587,7 +590,7 @@ fn staging_ready(
 /// A Settings save that sets a new staging folder creates it (on a live parent): the
 /// operator asked for that folder, unlike startup or a rip finding it missing.
 pub(crate) fn create_new_staging_root(previous: &Config, saved: &Config) {
-    let staging = std::path::PathBuf::from(&saved.staging_dir);
+    let staging = PathBuf::from(&saved.staging_dir);
     if saved.staging_dir == previous.staging_dir || staging.as_os_str().is_empty() {
         return;
     }
@@ -615,12 +618,12 @@ fn ensure_dirs_bounded<F>(
     create: F,
 ) -> Vec<(String, Result<(), String>)>
 where
-    F: Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync + 'static,
+    F: Fn(&Path) -> std::io::Result<()> + Send + Sync + 'static,
 {
     use crate::server::health::{Bounded, bounded_each};
     let items = dirs
         .iter()
-        .map(|d| (std::path::PathBuf::from(d), std::path::PathBuf::from(d)))
+        .map(|d| (PathBuf::from(d), PathBuf::from(d)))
         .collect();
     let results = bounded_each(items, limit, move |p| create(&p));
     dirs.into_iter()
@@ -648,7 +651,7 @@ pub fn apply_decrypt_threads(n: usize) {
 
 // Remove `save`'s temp files (`settings.json.tmp.<pid>.<n>`) older than an hour next to
 // `settings`.
-fn remove_stale_temps(settings: &std::path::Path) {
+fn remove_stale_temps(settings: &Path) {
     let (Some(dir), Some(leaf)) = (
         settings.parent(),
         settings.file_name().and_then(|n| n.to_str()),
@@ -667,11 +670,10 @@ fn remove_stale_temps(settings: &std::path::Path) {
 
 // Per settings file that could not be used at start: what to tell the operator, and whether
 // the file is still in place, where a save would replace it.
-static LOAD_PROBLEMS: std::sync::Mutex<std::collections::BTreeMap<String, (String, bool)>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static LOAD_PROBLEMS: Mutex<BTreeMap<String, (String, bool)>> = Mutex::new(BTreeMap::new());
 
 fn load_problem_of(path: &str) -> Option<(String, bool)> {
-    let problems = LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+    let problems = locked(&LOAD_PROBLEMS);
     problems.get(path).cloned()
 }
 
@@ -682,7 +684,7 @@ pub(crate) fn load_problem(cfg: &Config) -> Option<String> {
 
 fn load_saved(mut cfg: Config) -> Config {
     let path = cfg.settings_file();
-    remove_stale_temps(std::path::Path::new(&path));
+    remove_stale_temps(Path::new(&path));
     let read = match std::fs::read(&path) {
         // First start.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return cfg,
@@ -700,7 +702,7 @@ fn load_saved(mut cfg: Config) -> Config {
         Ok(saved) => saved,
         Err((reason, damaged)) => {
             let aside = damaged
-                .then(|| crate::server::library::set_aside(std::path::Path::new(&path)).ok())
+                .then(|| crate::server::library::set_aside(Path::new(&path)).ok())
                 .flatten();
             let kept = aside.as_ref().map_or(
                 "It is left as it is, and settings cannot be saved until it is readable and the server was restarted.".to_string(),
@@ -710,7 +712,7 @@ fn load_saved(mut cfg: Config) -> Config {
                 "{path} could not be read ({reason}), so the default settings are in use. {kept}"
             );
             crate::server::log::syslog(&text);
-            let mut problems = LOAD_PROBLEMS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut problems = locked(&LOAD_PROBLEMS);
             problems.insert(path, (text, aside.is_none()));
             return cfg;
         }
@@ -741,7 +743,7 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
     // Write atomically (temp file + fsync + rename) so a SIGKILL/OOM mid-write
     // can't truncate settings.json and reset all fields to defaults on restart.
     // Temp name includes pid + counter so concurrent saves never collide.
-    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
     let tmp = format!(
         "{path}.tmp.{}.{}",
         std::process::id(),
@@ -780,7 +782,7 @@ pub fn save(cfg: &Config) -> std::io::Result<()> {
 /// Allocate the generation for a settings snapshot. Take it while holding the
 /// config write guard so generation order matches in-memory mutation order.
 pub fn next_save_generation() -> u64 {
-    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static GEN: AtomicU64 = AtomicU64::new(1);
     GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -800,8 +802,7 @@ struct SaveSlot {
 }
 
 // Per settings file: the newest snapshot not yet written, plus writer state.
-static SAVE_SLOTS: std::sync::Mutex<std::collections::BTreeMap<String, SaveSlot>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static SAVE_SLOTS: Mutex<BTreeMap<String, SaveSlot>> = Mutex::new(BTreeMap::new());
 
 fn copy_io_result(r: &std::io::Result<()>) -> std::io::Result<()> {
     match r {
@@ -823,7 +824,7 @@ pub fn save_coalesced(
 ) -> std::io::Result<std::sync::mpsc::Receiver<std::io::Result<()>>> {
     let (tx, rx) = std::sync::mpsc::channel();
     let path = cfg.settings_file();
-    let mut slots = SAVE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slots = locked(&SAVE_SLOTS);
     let slot = slots.entry(path.clone()).or_default();
     if generation <= slot.persisted {
         let _ = tx.send(Ok(()));
@@ -861,7 +862,7 @@ pub fn save_coalesced(
 fn run_save_writer(path: &str) {
     loop {
         let job = {
-            let mut slots = SAVE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = locked(&SAVE_SLOTS);
             let slot = slots.entry(path.to_string()).or_default();
             match slot.pending.take() {
                 Some(job) if job.generation <= slot.persisted => {
@@ -879,7 +880,7 @@ fn run_save_writer(path: &str) {
         };
         let result = save(&job.cfg);
         if result.is_ok() {
-            let mut slots = SAVE_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut slots = locked(&SAVE_SLOTS);
             let slot = slots.entry(path.to_string()).or_default();
             slot.persisted = slot.persisted.max(job.generation);
         }

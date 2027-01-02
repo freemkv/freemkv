@@ -22,15 +22,18 @@ mod retire;
 pub mod transcript;
 pub mod worker;
 
-use crate::server::config::Config;
+use crate::server::config::{self, Config};
 use crate::server::health;
+use crate::server::util::{Stamp, locked};
 use index::{Row, RowKind, RowNote};
 use probe::{AuditReport, FileSig, MuxedWith, ProbeCache};
 use queue::{Job, JobResult, NewJob, Queue};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 /// Where the Library looks, resolved from the settings.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -141,7 +144,7 @@ pub struct Running {
 
 const CONSOLE_LINES: usize = 2000;
 /// How long the Change match dialog waits on the share before listing from the links alone.
-const MATCH_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const MATCH_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
 struct Live {
@@ -209,14 +212,14 @@ impl FolderView {
 type CaptureInput = (HashMap<PathBuf, links::Link>, PathBuf, Vec<PathBuf>);
 
 // How a matched ISO is stamped; tests stand in a hung or a watched share.
-type IsoStat = Arc<dyn Fn(&Path) -> Option<crate::server::util::Stamp> + Send + Sync>;
+type IsoStat = Arc<dyn Fn(&Path) -> Option<Stamp> + Send + Sync>;
 
 fn iso_stamp_within(
     d: &Dirs,
     iso: &Path,
-    limit: std::time::Duration,
-    stat: impl FnOnce(&Path) -> Option<crate::server::util::Stamp> + Send + 'static,
-) -> std::io::Result<Option<crate::server::util::Stamp>> {
+    limit: Duration,
+    stat: impl FnOnce(&Path) -> Option<Stamp> + Send + 'static,
+) -> std::io::Result<Option<Stamp>> {
     let key = d
         .isos
         .clone()
@@ -227,7 +230,7 @@ fn iso_stamp_within(
     match health::bounded(&key, limit, move || stat(&owned)) {
         health::Bounded::Done(stamp) => Ok(stamp),
         health::Bounded::TimedOut | health::Bounded::Busy => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
+            ErrorKind::TimedOut,
             crate::strings::fmt_or(
                 "server.library.nothing_queued",
                 "{reason} Nothing was queued.",
@@ -320,7 +323,7 @@ pub struct Snapshot {
     /// Size and mtime of each MKV as the scan saw it.
     pub sigs: HashMap<PathBuf, FileSig>,
     /// Each ISO with a stamped saved match, as the scan saw it.
-    pub iso_stamps: HashMap<PathBuf, Option<crate::server::util::Stamp>>,
+    pub iso_stamps: HashMap<PathBuf, Option<Stamp>>,
     pub incomplete: bool,
     /// The library and TV folders with no entries at all, or not there (an unmounted
     /// share looks exactly like this): a file missing under one may still exist.
@@ -352,7 +355,7 @@ pub struct Library {
     // Opened on first good read, never under this lock: listing readers never wait on it.
     source_matches: Mutex<Option<Arc<matches::MatchStore>>>,
     // The last open failure: when (epoch seconds) and its error; tried again a minute later.
-    matches_failed: Mutex<Option<(u64, std::io::ErrorKind, String)>>,
+    matches_failed: Mutex<Option<(u64, ErrorKind, String)>>,
     match_gate: Mutex<()>,
     iso_stat: IsoStat,
     pub probes: ProbeCache,
@@ -383,9 +386,7 @@ static INSTANCE: Mutex<Option<Arc<Library>>> = Mutex::new(None);
 
 /// The daemon's Library, opened on first use from the settings' config folder.
 pub fn instance(cfg: &Config) -> Arc<Library> {
-    INSTANCE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    locked(&INSTANCE)
         .get_or_insert_with(|| {
             Arc::new(Library::open(
                 Path::new(&cfg.autorip_dir),
@@ -397,7 +398,7 @@ pub fn instance(cfg: &Config) -> Arc<Library> {
 
 /// The Library if something has opened it.
 pub fn get() -> Option<Arc<Library>> {
-    INSTANCE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    locked(&INSTANCE).clone()
 }
 
 /// Ask the indexer to rescan now (settings changed, a rip landed, a button).
@@ -410,7 +411,7 @@ pub fn wake() {
 /// Start the remux worker, the background indexer and both audit lanes.
 /// `None` when the service group thread could not be started; shutdown is then requested.
 pub fn start(cfg: &Arc<RwLock<Config>>) -> Option<std::thread::JoinHandle<()>> {
-    let lib = instance(&cfg.read().unwrap_or_else(|e| e.into_inner()));
+    let lib = instance(&config::read(cfg));
     let mut tasks: Vec<LibraryTask> = Vec::new();
     type Run = fn(&Arc<Library>, &Arc<RwLock<Config>>);
     let workers: [(&str, Run); 4] = [
@@ -540,11 +541,7 @@ impl Library {
 
     // The ISO's stamp, read under the ISO folder's probe slot within the Change match check's
     // limit: a request thread never waits on a hung share, and is refused instead.
-    fn iso_stamp_bounded(
-        &self,
-        d: &Dirs,
-        iso: &Path,
-    ) -> std::io::Result<Option<crate::server::util::Stamp>> {
+    fn iso_stamp_bounded(&self, d: &Dirs, iso: &Path) -> std::io::Result<Option<Stamp>> {
         let stat = self.iso_stat.clone();
         iso_stamp_within(d, iso, MATCH_CHECK_TIMEOUT, move |p| stat(p))
     }
@@ -564,11 +561,7 @@ impl Library {
             (now < at.saturating_add(MATCHES_RETRY_SECS))
                 .then(|| std::io::Error::new(kind, message))
         };
-        let last = self
-            .matches_failed
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let last = locked(&self.matches_failed).clone();
         if let Some((at, kind, why)) = &last
             && let Some(e) = failed(*at, *kind, why)
         {
@@ -576,19 +569,10 @@ impl Library {
         }
         match matches::MatchStore::open(&self.config_dir) {
             Ok(store) => {
-                if self
-                    .matches_failed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .take()
-                    .is_some()
-                {
+                if locked(&self.matches_failed).take().is_some() {
                     tracing::info!("saved source matches are readable again");
                 }
-                let mut slot = self
-                    .source_matches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
+                let mut slot = locked(&self.source_matches);
                 Ok(slot.get_or_insert_with(|| Arc::new(store)).clone())
             }
             Err(e) => {
@@ -596,20 +580,14 @@ impl Library {
                     tracing::error!(error = %e, dir = %self.config_dir.display(), "library-matches.json cannot be read; remuxes wait until it is repaired");
                 }
                 let why = e.to_string();
-                *self
-                    .matches_failed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = Some((now, e.kind(), why.clone()));
+                *locked(&self.matches_failed) = Some((now, e.kind(), why.clone()));
                 Err(failed(now, e.kind(), &why).unwrap_or(e))
             }
         }
     }
 
     fn loaded_store(&self) -> Option<Arc<matches::MatchStore>> {
-        self.source_matches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        locked(&self.source_matches).clone()
     }
 
     /// Unreadable saved corrections are an error, never an automatic lookup.
@@ -637,7 +615,7 @@ impl Library {
             || !snapshot.isos.iter().any(|iso| iso.path == source)
         {
             return Err(std::io::Error::new(
-                std::io::ErrorKind::NotFound,
+                ErrorKind::NotFound,
                 "source ISO is not in the complete current library scan",
             ));
         }
@@ -661,7 +639,7 @@ impl Library {
         &self,
         cfg: &Config,
         source: &Path,
-        limit: std::time::Duration,
+        limit: Duration,
         capture: F,
     ) -> std::io::Result<(Option<matches::SavedMatch>, Vec<PathBuf>, bool)>
     where
@@ -733,7 +711,7 @@ impl Library {
                 source.display()
             ))
         })?;
-        let _gate = self.match_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = locked(&self.match_gate);
         self.require_indexed_source(&d, source)?;
         if let Some(reason) = self.queue_block(&d, true) {
             return Err(std::io::Error::other(reason));
@@ -745,9 +723,7 @@ impl Library {
             .iter()
             .find(|iso| iso.path == source)
             .map(|iso| iso.title.clone())
-            .ok_or_else(|| {
-                std::io::Error::new(std::io::ErrorKind::NotFound, "source ISO is not indexed")
-            })?;
+            .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "source ISO is not indexed"))?;
         let saved = self.queue.with_idle_source(source, || {
             store.save_with_pick(source, expected_revision, media, title_pick, Some(disc))
         })?;
@@ -814,14 +790,14 @@ impl Library {
 
     pub fn wake_indexer(&self) {
         let (flag, cv) = &self.wake;
-        *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *locked(flag) = true;
         cv.notify_all();
     }
 
     // Sleep up to `d` unless woken; true if woken.
-    fn wait_for_wake(&self, d: std::time::Duration) -> bool {
+    fn wait_for_wake(&self, d: Duration) -> bool {
         let (flag, cv) = &self.wake;
-        let g = flag.lock().unwrap_or_else(|e| e.into_inner());
+        let g = locked(flag);
         let (mut g, _) = cv
             .wait_timeout_while(g, d, |woken| !*woken)
             .unwrap_or_else(|e| e.into_inner());
@@ -829,7 +805,7 @@ impl Library {
     }
 
     fn take_wake(&self) -> bool {
-        std::mem::take(&mut *self.wake.0.lock().unwrap_or_else(|e| e.into_inner()))
+        std::mem::take(&mut *locked(&self.wake.0))
     }
 
     /// Scan the folders and swap in a new snapshot. Filesystem work only; no
@@ -847,7 +823,7 @@ impl Library {
     fn commit_scan(&self, mut scan: Snapshot, landed_at: u64) {
         let differs = {
             let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
-            let landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let landings = locked(&self.landings);
             for (_, target, sig) in landings.iter().filter(|(seq, _, _)| *seq > landed_at) {
                 fold_landed(&mut scan, target, *sig);
             }
@@ -862,14 +838,13 @@ impl Library {
     }
 
     fn scan(&self, d: &Dirs) -> Snapshot {
-        let started = std::time::Instant::now();
+        let started = Instant::now();
         let mut mkvs = index::list_mkvs(&d.library);
         if let Some(tv) = &d.tv
             && !tv.starts_with(&d.library)
         {
             // A not-yet-created TV directory is empty, not an inaccessible scan.
-            if !matches!(std::fs::symlink_metadata(tv), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
-            {
+            if !matches!(std::fs::symlink_metadata(tv), Err(e) if e.kind() == ErrorKind::NotFound) {
                 let extra = index::list_mkvs(tv);
                 mkvs.incomplete |= extra.incomplete;
                 let mut seen: HashSet<_> =
@@ -969,7 +944,7 @@ impl Library {
                     sigs.insert(m.path.clone(), FileSig::of(&meta));
                     true
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
                 Err(_) => {
                     if let Some(s) = prev.sigs.get(&m.path) {
                         sigs.insert(m.path.clone(), *s);
@@ -991,7 +966,7 @@ impl Library {
             .chain(d.tv.as_ref())
             .filter(|root| match std::fs::read_dir(root) {
                 Ok(mut entries) => entries.next().is_none(),
-                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+                Err(e) => e.kind() == ErrorKind::NotFound,
             })
             .cloned()
             .collect();
@@ -1073,11 +1048,11 @@ impl Library {
         self.rescan(d);
         let files = self.mkv_files();
         let mut complete = true;
-        let mut last = std::time::Instant::now();
+        let mut last = Instant::now();
         let mut tick = |changed: bool| {
-            if changed && last.elapsed() >= std::time::Duration::from_millis(400) {
+            if changed && last.elapsed() >= Duration::from_millis(400) {
                 self.touch_index();
-                last = std::time::Instant::now();
+                last = Instant::now();
             }
         };
         for (path, sig) in &files {
@@ -1133,7 +1108,7 @@ impl Library {
         {
             let mut guard = self.index.write().unwrap_or_else(|e| e.into_inner());
             let seq = self.landed.fetch_add(1, Ordering::SeqCst) + 1;
-            let mut landings = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut landings = locked(&self.landings);
             if landings.len() == LANDINGS_KEPT {
                 landings.pop_front();
             }
@@ -1338,13 +1313,13 @@ impl Library {
 
     /// Why the queue is holding its next job, if it is.
     pub fn hold(&self) -> Option<Hold> {
-        self.hold.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        locked(&self.hold).clone()
     }
 
     // A hold on the same folder keeps the time it began; any change reaches the stream.
     pub(crate) fn set_hold(&self, next: Option<Hold>) {
         let changed = {
-            let mut h = self.hold.lock().unwrap_or_else(|e| e.into_inner());
+            let mut h = locked(&self.hold);
             let next = next.map(|mut n| {
                 if let Some(old) = h.as_ref().filter(|o| o.path == n.path) {
                     n.since = n.since.min(old.since);
@@ -1494,7 +1469,7 @@ impl Library {
                 stamps.insert(iso, stamp);
             }
         }
-        let _gate = self.match_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = locked(&self.match_gate);
         let jobs: Vec<NewJob> = self
             .listing(d)
             .rows
@@ -1591,7 +1566,7 @@ impl Library {
     }
 
     fn live(&self) -> std::sync::MutexGuard<'_, Live> {
-        self.live.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.live)
     }
 
     fn touch_live(&self) {
@@ -1742,7 +1717,7 @@ fn fold_landed(next: &mut Snapshot, target: &Path, sig: FileSig) {
 }
 
 /// How long all recorded targets together may take to stat in one scan.
-const INJECT_STAT_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+const INJECT_STAT_LIMIT: Duration = Duration::from_secs(2);
 
 /// What a bounded look at a recorded target found.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1762,10 +1737,10 @@ const TARGET_PROBES: usize = 16;
 // pin more threads on a dead share. Only NotFound drops a row.
 fn check_targets(
     paths: Vec<PathBuf>,
-    limit: std::time::Duration,
+    limit: Duration,
     stat: fn(&Path) -> std::io::Result<()>,
 ) -> HashMap<PathBuf, Target> {
-    let deadline = std::time::Instant::now() + limit;
+    let deadline = Instant::now() + limit;
     let mut folders: HashMap<PathBuf, Vec<PathBuf>> = HashMap::new();
     for p in paths {
         let folder = p.parent().map(Path::to_path_buf).unwrap_or_default();
@@ -1775,7 +1750,7 @@ fn check_targets(
     let mut out = HashMap::new();
     let mut answering = true;
     for batch in items.chunks(TARGET_PROBES) {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         if !answering || left.is_zero() {
             out.extend(
                 batch
@@ -1788,7 +1763,7 @@ fn check_targets(
             files
                 .into_iter()
                 .map(|p| match stat(&p) {
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (p, Target::Gone),
+                    Err(e) if e.kind() == ErrorKind::NotFound => (p, Target::Gone),
                     _ => (p, Target::Present),
                 })
                 .collect::<Vec<_>>()
@@ -1824,7 +1799,7 @@ fn stat_unless_unverified(
 
 // A file a scan did not list is gone only when a stat says NotFound.
 fn gone(p: &Path) -> bool {
-    matches!(std::fs::metadata(p), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+    matches!(std::fs::metadata(p), Err(e) if e.kind() == ErrorKind::NotFound)
 }
 
 /// Move the damaged file `path` to `<name>.unreadable` (`.unreadable.N` when that is taken),
@@ -1837,7 +1812,7 @@ pub(crate) fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
             n => format!("{name}.unreadable.{n}"),
         });
         match std::fs::symlink_metadata(&aside) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 std::fs::rename(path, &aside)?;
                 return Ok(aside);
             }
@@ -1846,7 +1821,7 @@ pub(crate) fn set_aside(path: &Path) -> std::io::Result<PathBuf> {
         }
     }
     Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
+        ErrorKind::AlreadyExists,
         format!("too many copies of {name} are already set aside"),
     ))
 }

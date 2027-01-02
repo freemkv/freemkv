@@ -2598,11 +2598,9 @@ fn handoff_status_is_done_read_complete() {
     super::update_state(
         device,
         super::RipState {
-            device: device.to_string(),
-            status: "done".to_string(),
             progress_pct: 100,
             disc_present: true,
-            ..Default::default()
+            ..super::RipState::new(device, "done")
         },
     );
     let (status, pct) = super::STATE
@@ -2802,14 +2800,12 @@ fn handoff_update_state_carries_damage_fields() {
     super::update_state(
         device,
         super::RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
             errors: 42,
             total_lost_ms: 1500.0,
             main_lost_ms: 800.0,
             num_bad_ranges: 3,
             largest_gap_ms: 600.0,
-            ..Default::default()
+            ..super::RipState::new(device, "ripping")
         },
     );
 
@@ -3713,10 +3709,8 @@ fn seed_ripping(device: &str) {
     super::update_state(
         device,
         super::RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
             disc_present: true,
-            ..Default::default()
+            ..super::RipState::new(device, "ripping")
         },
     );
     assert!(
@@ -4566,14 +4560,7 @@ fn hot_unplug_teardown_keeps_the_double_rip_guard_for_a_busy_drive() {
     let device = "sg_hotplug_busy_double_rip_guard_test";
     forget_device(device);
 
-    super::update_state(
-        device,
-        super::RipState {
-            device: device.to_string(),
-            status: "ripping".to_string(),
-            ..Default::default()
-        },
-    );
+    super::update_state(device, super::RipState::new(device, "ripping"));
     assert!(
         super::is_busy(device),
         "test setup: the device must be busy before the reconcile"
@@ -4593,14 +4580,7 @@ fn hot_unplug_teardown_keeps_the_double_rip_guard_for_a_busy_drive() {
     );
 
     // An idle drive that really went away is still torn down.
-    super::update_state(
-        device,
-        super::RipState {
-            device: device.to_string(),
-            status: "idle".to_string(),
-            ..Default::default()
-        },
-    );
+    super::update_state(device, super::RipState::new(device, "idle"));
     assert!(
         super::forget_removed_device(device),
         "an idle removed device must still be torn down"
@@ -4628,7 +4608,7 @@ fn the_completion_tail_logs_and_notifies_before_ejecting() {
         .expect("should_auto_eject must still be documented below the tail");
     let tail = &src[start..end];
     let log_line = tail
-        .find(r#"crate::server::log::device_log(device, "Mux complete");"#)
+        .find(r#"device_log(device, "Mux complete");"#)
         .expect("the inline-mux completion tail must log \"Mux complete\"");
     let webhook = tail
         .find("crate::server::webhook::send_rich(")
@@ -4676,14 +4656,7 @@ fn hot_unplug_teardown_defers_while_the_rip_thread_is_still_unwinding() {
 
     // The worker's own tail: terminal status already written, thread
     // still executing.
-    super::update_state(
-        device,
-        super::RipState {
-            device: device.to_string(),
-            status: "done".to_string(),
-            ..Default::default()
-        },
-    );
+    super::update_state(device, super::RipState::new(device, "done"));
     assert!(
         !super::is_busy(device),
         "test setup: the unwinding tail is exactly the window is_busy \
@@ -4805,14 +4778,7 @@ fn a_held_capture_records_its_suggestion_and_clears_a_stale_pick() {
     st.title_pick = Some(vec![crate::title_identity::TitleIdentity::of(&titles[1])]);
     staging::try_write_state(dir.path(), &st).unwrap();
     let device = "a_held_capture_records_its_suggestion";
-    super::update_state(
-        device,
-        super::RipState {
-            device: device.into(),
-            status: "scanning".into(),
-            ..Default::default()
-        },
-    );
+    super::update_state(device, super::RipState::new(device, "scanning"));
     let mut request = TitleRequest {
         pick: Some(vec![1]),
         ..TitleRequest::default()

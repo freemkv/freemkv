@@ -6,6 +6,7 @@
 //! shared core, when both should call one formatter.
 
 use crate::strings;
+use libfreemkv::LabelPurpose;
 
 /// `  Streams: N` and one line per stream, as `pipe.rs` `print_stream_info`.
 pub fn stream_lines(t: &libfreemkv::DiscTitle) -> Vec<String> {
@@ -71,13 +72,13 @@ pub fn stream_lines(t: &libfreemkv::DiscTitle) -> Vec<String> {
     out
 }
 
-fn purpose_key(p: libfreemkv::LabelPurpose) -> Option<&'static str> {
+fn purpose_key(p: LabelPurpose) -> Option<&'static str> {
     match p {
-        libfreemkv::LabelPurpose::Commentary => Some("stream.purpose.commentary"),
-        libfreemkv::LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
-        libfreemkv::LabelPurpose::Score => Some("stream.purpose.score"),
-        libfreemkv::LabelPurpose::Ime => Some("stream.purpose.ime"),
-        libfreemkv::LabelPurpose::Normal => None,
+        LabelPurpose::Commentary => Some("stream.purpose.commentary"),
+        LabelPurpose::Descriptive => Some("stream.purpose.descriptive"),
+        LabelPurpose::Score => Some("stream.purpose.score"),
+        LabelPurpose::Ime => Some("stream.purpose.ime"),
+        LabelPurpose::Normal => None,
     }
 }
 

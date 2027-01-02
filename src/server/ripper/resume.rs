@@ -8,11 +8,15 @@
 //! `classify_resume` is a pure classifier; `resume_remux` is the actor that performs the side
 //! effects.
 
+use libfreemkv::{Disc, DiscTitle};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use crate::server::config::Config;
-use crate::server::planner::MediaKind;
+use crate::server::log::{device_log, syslog};
+use crate::server::planner::{MediaKind, PlanError};
+use crate::server::util::{MILLIS_PER_SEC, locked};
 
 use super::mux::{IsoMuxSource, MuxAtomics, MuxInputs, SweepDamageSnapshot};
 use super::staging::{self, ResumeAction, StagingResumeHint};
@@ -299,14 +303,12 @@ fn reset_status_after_ripping(
     super::update_state(
         device,
         super::RipState {
-            device: device.to_string(),
-            status: terminal_status.to_string(),
             disc_present: true,
             disc_name: display_name.to_string(),
             disc_format: disc_format.to_string(),
             duration: duration.to_string(),
             last_error: err,
-            ..Default::default()
+            ..super::RipState::new(device, terminal_status)
         },
     );
 }
@@ -395,7 +397,7 @@ impl Ending<'_> {
 
     // `end`, with the reason in the device log too.
     fn abort(&self, status: &str, reason: String) {
-        crate::server::log::device_log(self.device, &format!("Auto-resume aborted: {reason}"));
+        device_log(self.device, &format!("Auto-resume aborted: {reason}"));
         self.end(status, Some(reason));
     }
 
@@ -408,7 +410,7 @@ impl Ending<'_> {
             "(fsync failed); preserved for retry"
         };
         let detail = format!("{what} not durable {fate}");
-        crate::server::log::device_log(
+        device_log(
             self.device,
             &format!("Auto-resume: durability gate failed (could not fsync {what}); {detail}."),
         );
@@ -428,10 +430,7 @@ impl Ending<'_> {
 
 // Every identity-proved title this resume muxes, in image-scan coordinates.
 // Missing proof never authorizes title zero, even for legacy single outputs.
-pub(super) fn resume_titles(
-    disc: &libfreemkv::Disc,
-    plan: &[staging::Output],
-) -> Result<Vec<usize>, String> {
+pub(super) fn resume_titles(disc: &Disc, plan: &[staging::Output]) -> Result<Vec<usize>, String> {
     let mut titles: Vec<usize> = rebind_resume_outputs(&disc.titles, plan)?
         .iter()
         .map(|o| o.title_index)
@@ -455,7 +454,7 @@ pub(super) fn resume_primary_output(
 }
 
 pub(super) fn validate_resume_outputs(
-    titles: &[libfreemkv::DiscTitle],
+    titles: &[DiscTitle],
     plan: &[staging::Output],
 ) -> Result<(), String> {
     if let Some(output) = plan.iter().find(|output| !is_plain_leaf(&output.filename)) {
@@ -477,7 +476,7 @@ pub(super) fn validate_resume_outputs(
 }
 
 fn rebind_resume_outputs(
-    titles: &[libfreemkv::DiscTitle],
+    titles: &[DiscTitle],
     plan: &[staging::Output],
 ) -> Result<Vec<staging::Output>, String> {
     if plan.is_empty() {
@@ -510,7 +509,7 @@ enum ReplanRefusal {
 }
 
 fn validate_replanned_capture(
-    disc: &libfreemkv::Disc,
+    disc: &Disc,
     outputs: &[staging::Output],
     iso: &Path,
     mapfile: &Path,
@@ -526,7 +525,7 @@ fn validate_replanned_capture(
 // Whether the capture read every sector `titles` mux from: an MKV capture that discards its
 // ISO sweeps only its plan's titles (`mkv_staging_scope`).
 fn titles_captured(
-    disc: &libfreemkv::Disc,
+    disc: &Disc,
     titles: &[usize],
     iso: &Path,
     mapfile: &Path,
@@ -554,7 +553,7 @@ fn titles_captured(
 pub(crate) fn held_titles(
     dir: &Path,
     st: &staging::DiscState,
-) -> Result<(Vec<libfreemkv::DiscTitle>, Vec<bool>), String> {
+) -> Result<(Vec<DiscTitle>, Vec<bool>), String> {
     let (iso, mapfile) = if st.iso_path.is_empty() || st.mapfile_path.is_empty() {
         find_iso_and_mapfile(dir).ok_or_else(|| {
             crate::strings::get_or(
@@ -577,7 +576,7 @@ pub(crate) fn held_titles(
 // A held capture's episode suggestion, limited to titles its sweep captured: anything else
 // needs the disc. A suggestion that cannot be checked against the image is kept whole.
 pub(super) fn swept_confirm(
-    disc: &libfreemkv::Disc,
+    disc: &Disc,
     confirm: crate::server::planner::EpisodeConfirm,
     iso: &Path,
     mapfile: &Path,
@@ -609,7 +608,7 @@ const MUX_STOPPED: &str = "Auto-resume mux stopped by user; staging preserved.";
 
 // A resume a Stop ended before its mux: `line` in the device log, idle, no error.
 fn end_stopped(device: &str, display_name: &str, line: &str) {
-    crate::server::log::device_log(device, line);
+    device_log(device, line);
     reset_status_after_ripping(device, "idle", display_name, "", "", None);
 }
 
@@ -635,7 +634,7 @@ fn refuse_resume_open(
     from_drive: bool,
     e: &libfreemkv::Error,
 ) {
-    let log = |line: &str| crate::server::log::device_log(device, line);
+    let log = |line: &str| device_log(device, line);
     match e {
         libfreemkv::Error::Halted => {
             let line = "Auto-resume stopped by user while resolving keys; staging preserved.";
@@ -731,7 +730,7 @@ fn handle_resume_fsync_failure(device: &str, staging_dir: &Path, output_desc: &s
     if count >= staging::RESTART_LIMIT {
         let reason =
             format!("{output_desc} fsync failed repeatedly ({count} attempts); giving up",);
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!("Auto-resume: {reason} — quarantining staging (.failed)."),
         );
@@ -739,11 +738,11 @@ fn handle_resume_fsync_failure(device: &str, staging_dir: &Path, output_desc: &s
         // staging), do NOT tear down the restart cap and do NOT drop `.ripped`:
         // preserved-for-retry, which is what it actually is.
         if !staging::write_failed_marker(staging_dir, &reason) {
-            crate::server::log::syslog(&format!(
+            syslog(&format!(
                 "Auto-resume fsync-failure quarantine FAILED to persist (state.json write error) — {} will keep retrying until the staging mount recovers",
                 staging_dir.display()
             ));
-            crate::server::log::device_log(
+            device_log(
                 device,
                 &format!(
                     "Auto-resume: {reason}, but the terminal quarantine could NOT be written (staging unwritable) — restart cap preserved; will retry until the mount recovers."
@@ -786,7 +785,7 @@ fn abort_on_loss(
     lost: &str,
 ) {
     let reason = format!("aborted: {lost}");
-    crate::server::log::device_log(device, &format!("Auto-resume {reason}. A loss is a loss."));
+    device_log(device, &format!("Auto-resume {reason}. A loss is a loss."));
     if !staging::mark_aborted_on_loss_reporting_landed(staging_dir, &reason) {
         record_loss_abort_write_failure(device, staging_dir, &reason);
     }
@@ -799,7 +798,7 @@ fn abort_on_loss(
 // dropped terminal-write, on a dropped `.aborted-loss` write — so a
 // persistent write failure can't cause silent infinite re-dispatch.
 fn record_loss_abort_write_failure(device: &str, staging_dir: &Path, reason: &str) {
-    crate::server::log::syslog(&format!(
+    syslog(&format!(
         "Auto-resume loss-abort quarantine FAILED to persist (state.json write error) — {} will keep retrying until the staging mount recovers",
         staging_dir.display()
     ));
@@ -822,7 +821,7 @@ fn hold_unreadable_plan(
     why: &staging::StateUnreadable,
 ) {
     let reason = why.held_reason();
-    crate::server::log::device_log(
+    device_log(
         device,
         &format!(
             "{}{} — not re-muxing, since the deliverable plan (movie vs. TV episodes) is unknown. Staging and the ISO are kept ({}).",
@@ -838,7 +837,7 @@ fn hold_unreadable_plan(
 }
 
 // How long a resume waits for another rip, mux or delivery to release its job.
-const LEASE_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+const LEASE_WAIT: Duration = Duration::from_secs(30);
 
 // The outcome of waiting for a job's lease.
 pub(super) enum LeaseWait<'a> {
@@ -857,7 +856,7 @@ pub(super) enum LeaseWait<'a> {
 pub(super) fn wait_for_job_lease<'a>(
     device: &str,
     lease: &'a std::sync::Mutex<()>,
-    max: std::time::Duration,
+    max: Duration,
 ) -> LeaseWait<'a> {
     let deadline = std::time::Instant::now() + max;
     let mut waited = false;
@@ -935,13 +934,13 @@ pub(super) fn hold_in_review(
     reason: &str,
     hint: &str,
 ) -> std::io::Result<()> {
-    crate::server::log::device_log(device, reason);
+    device_log(device, reason);
     let held = staging::hold_title_identity_review(staging_dir, iso, mapfile, reason);
     let hint = match &held {
         Ok(()) => hint.to_string(),
         Err(error) => {
-            crate::server::log::device_log(device, &review_unsaved(error));
-            crate::server::log::syslog(&format!(
+            device_log(device, &review_unsaved(error));
+            syslog(&format!(
                 "Review hold for {} did not persist: {error}",
                 staging_dir.display()
             ));
@@ -979,7 +978,7 @@ fn hold_resume_selection(
     device: &str,
     paths: (&Path, &Path, &Path),
     display_name: &str,
-    (disc, error): (&libfreemkv::Disc, &crate::server::planner::PlanError),
+    (disc, error): (&Disc, &PlanError),
 ) {
     let (staging_dir, iso, mapfile) = paths;
     hold_plan_for_review(
@@ -988,7 +987,7 @@ fn hold_resume_selection(
         display_name,
         super::selection_review_message(error),
     );
-    if *error == crate::server::planner::PlanError::PickMismatch {
+    if *error == PlanError::PickMismatch {
         staging::mutate_state_if_present(staging_dir, |s| s.title_pick = None);
     }
     let confirm = (error.confirm().cloned()).map(|c| swept_confirm(disc, c, iso, mapfile));
@@ -1036,7 +1035,7 @@ pub(super) fn remove_superseded_outputs(
         {
             match std::fs::remove_file(staging_dir.join(&old.filename)) {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    crate::server::log::device_log(
+                    device_log(
                         device,
                         &format!("superseded output {} was not removed: {e}", old.filename),
                     );
@@ -1136,7 +1135,7 @@ fn remux_space_shortfall(
 fn remux_space_refusal(
     cfg: &Config,
     staging_dir: &Path,
-    titles: &[libfreemkv::DiscTitle],
+    titles: &[DiscTitle],
     plan_outputs: &[staging::Output],
 ) -> Option<String> {
     let fanout: Vec<usize> = if !plan_outputs.is_empty() {
@@ -1203,13 +1202,12 @@ fn resume_destination(cfg: &Config, output_path: &str) -> String {
 }
 
 pub(super) fn check_resume_selection(
-    titles: &[libfreemkv::DiscTitle],
+    titles: &[DiscTitle],
     cfg: &Config,
     request: &crate::server::planner::TitleRequest,
     has_plan: bool,
     replan_required: bool,
-) -> Result<(), crate::server::planner::PlanError> {
-    use crate::server::planner::PlanError;
+) -> Result<(), PlanError> {
     // A saved deliverable plan is already explicit. Do not replace it using
     // newly scanned evidence; only a missing or invalidated plan is selected.
     if has_plan && !replan_required {
@@ -1226,7 +1224,7 @@ pub(super) fn check_resume_selection(
 // drive's `label` too; a legacy dir without `state.json` has only the scan's TMDB `kind`.
 pub(super) fn resume_request(
     saved: Option<&staging::DiscState>,
-    titles: &[libfreemkv::DiscTitle],
+    titles: &[DiscTitle],
     kind: MediaKind,
     label: &str,
 ) -> crate::server::planner::TitleRequest {
@@ -1266,7 +1264,7 @@ fn resume_remux_within<S>(
     cfg: &Arc<RwLock<Config>>,
     device: &str,
     classification: ResumeClass,
-    lease_wait: std::time::Duration,
+    lease_wait: Duration,
     claim_slot: impl FnOnce() -> S,
 ) {
     let ResumeClass::Remux {
@@ -1308,7 +1306,7 @@ fn resume_remux_within<S>(
             // status="ripping" is not set yet here so there is no stuck
             // gate, but leave a trace so the silently-vanished resume is
             // diagnosable instead of disappearing with zero explanation.
-            crate::server::log::device_log(device, "Auto-resume aborted: config lock poisoned");
+            device_log(device, "Auto-resume aborted: config lock poisoned");
             let msg =
                 "internal error: the settings lock is poisoned — restart the server".to_string();
             end.end("idle", Some(msg));
@@ -1337,7 +1335,7 @@ fn resume_remux_within<S>(
             guard
         }
         LeaseWait::Stopped => {
-            crate::server::log::device_log(
+            device_log(
                 device,
                 "Auto-resume stopped while waiting for this disc's staging job; staging preserved.",
             );
@@ -1346,7 +1344,7 @@ fn resume_remux_within<S>(
         }
         LeaseWait::Busy => {
             let msg = lease_busy_message(device);
-            crate::server::log::device_log(device, &msg);
+            device_log(device, &msg);
             end.end("error", Some(msg));
             return;
         }
@@ -1393,13 +1391,13 @@ fn resume_remux_within<S>(
     // only at the hand-off (not at entry) so a transient failure doesn't lose it.
     let accept_loss = staging::accept_loss_requested(&staging_dir);
     if accept_loss {
-        crate::server::log::device_log(
+        device_log(
             device,
             "Operator accepted the recorded loss — delivering the existing rip despite over-threshold damage.",
         );
     }
 
-    crate::server::log::device_log(
+    device_log(
         device,
         &format!(
             "Auto-resume: re-muxing ISO from staging ({})",
@@ -1548,7 +1546,7 @@ fn resume_remux_within<S>(
                     return;
                 }
                 Err(ReplanRefusal::Unusable(e)) => {
-                    crate::server::log::device_log(device, &format!("Auto-resume aborted: {e}"));
+                    device_log(device, &format!("Auto-resume aborted: {e}"));
                     crate::server::muxer::record_error(
                         &staging_dir.to_string_lossy(),
                         &e,
@@ -1727,8 +1725,7 @@ fn resume_remux_within<S>(
             cfg_read.abort_on_lost_secs,
         );
         // The engine's one loss verdict, the same the fresh rip gets.
-        let planned: Vec<&libfreemkv::DiscTitle> =
-            titles.iter().filter_map(|&i| disc.titles.get(i)).collect();
+        let planned: Vec<&DiscTitle> = titles.iter().filter_map(|&i| disc.titles.get(i)).collect();
         let verdict =
             freemkv_engine::loss_verdict(output_is_iso, &planned, &bad_ranges, effective_abort);
         if verdict.aborts {
@@ -1763,7 +1760,7 @@ fn resume_remux_within<S>(
         let decode_reach = crate::server::keysource::take_online_decode_reachability();
         let (log_line, reason) =
             super::deferred_keyless_texts(&cfg_read, disc, decode_reach, is_queued(&staging_dir));
-        crate::server::log::device_log(device, &log_line);
+        device_log(device, &log_line);
         // status="ripping" is not set yet (the update_state further below); record
         // the deferral reason without flagging a hard failure.
         end.defer(reason);
@@ -1812,7 +1809,7 @@ fn resume_remux_within<S>(
     };
     let blank = super::blank_packs(&mapfile_path);
     if !blank.notice.is_empty() {
-        crate::server::log::device_log(device, &blank.notice);
+        device_log(device, &blank.notice);
     }
     // Sweep damage snapshot, re-derived from the mapfile and scoped to the
     // title being muxed.
@@ -1928,7 +1925,7 @@ fn resume_remux_within<S>(
                 ..Default::default()
             }];
         }) {
-            crate::server::log::device_log(
+            device_log(
                 device,
                 &format!(
                     "Auto-resume: {} state write failed ({}). Preserving staging for retry.",
@@ -1950,7 +1947,7 @@ fn resume_remux_within<S>(
             staging::clear_accept_loss_marker(&staging_dir);
         }
         let iso_name = iso_leaf();
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!("Auto-resume: ISO output complete — disc image staged as {iso_name}"),
         );
@@ -2013,17 +2010,14 @@ fn resume_remux_within<S>(
             // the next resume retries, without flagging a spurious error.
             if super::is_halt_error(&e) {
                 drop_stopped_output();
-                crate::server::log::device_log(device, MUX_STOPPED);
+                device_log(device, MUX_STOPPED);
                 return;
             }
             // E7034 from the mux's top-up: hold for the disc, like a refused open.
             if super::io_key_refusal(&e) == Some(libfreemkv::error::E_AACS_VID_NEEDS_DISC) {
                 staging::set_needs_disc(&staging_dir, true);
                 let msg = super::vid_needs_disc_text();
-                crate::server::log::device_log(
-                    device,
-                    &format!("Auto-resume waiting for the disc: {msg}"),
-                );
+                device_log(device, &format!("Auto-resume waiting for the disc: {msg}"));
                 end.end("error", Some(msg));
                 return;
             }
@@ -2031,7 +2025,7 @@ fn resume_remux_within<S>(
             // forensic index keys did not (`Error::FmtsKeyMissing`). Defer; the mux
             // worker re-attempts once a keydb/online update supplies keys.
             if super::is_fmts_key_missing_error(&e) {
-                crate::server::log::device_log(
+                device_log(
                     device,
                     "Auto-resume: FMTS forensic keys unavailable — mux deferred. Staging \
                      preserved; will mux automatically once keys are available.",
@@ -2044,7 +2038,7 @@ fn resume_remux_within<S>(
                 let reach = crate::server::keysource::take_online_decode_reachability();
                 let (log_line, reason) =
                     super::deferred_keyless_texts(&cfg_read, disc, reach, is_queued(&staging_dir));
-                crate::server::log::device_log(device, &log_line);
+                device_log(device, &log_line);
                 end.defer(reason);
                 return;
             }
@@ -2067,7 +2061,7 @@ fn resume_remux_within<S>(
             mux_outcome.finalize_error.as_deref(),
             mux_outcome.read_error.as_deref(),
         );
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!(
                 "Auto-resume mux did not complete ({log_prefix}) — preserving partial state for next restart",
@@ -2080,7 +2074,7 @@ fn resume_remux_within<S>(
         let landed = quarantine_incomplete_mux(&staging_dir, mux_outcome.finalize_error.as_deref());
         if let Some(finalize) = mux_outcome.finalize_error.as_deref() {
             if landed {
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "Auto-resume mux finalize failed ({finalize}) — quarantined (state → Failed); staging preserved for inspection",
@@ -2090,11 +2084,11 @@ fn resume_remux_within<S>(
                 // Terminal write dropped (staging full / unwritable). Surface it the
                 // same LOUD way the worker site does; the dir keeps its prior state
                 // and retries until the mount recovers.
-                crate::server::log::syslog(&format!(
+                syslog(&format!(
                     "Auto-resume mux quarantine FAILED to persist (state.json write error) — {} will keep re-dispatching until the staging mount recovers",
                     staging_dir.display()
                 ));
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "Auto-resume mux finalize failed ({finalize}) but the terminal quarantine could NOT be written (staging unwritable) — the mux will retry until the mount recovers",
@@ -2120,7 +2114,7 @@ fn resume_remux_within<S>(
 
     let is_network = staging::is_network_output(&output_format, &cfg_read.network_target);
     if !staging::durability_gate_passes(is_network, || {
-        staging::fsync_output_file(std::path::Path::new(&output_path))
+        staging::fsync_output_file(Path::new(&output_path))
     }) {
         end.not_durable(&staging_dir, "mux output", "mux output");
         return;
@@ -2133,7 +2127,7 @@ fn resume_remux_within<S>(
     // files and there's no mover step to relocate local ones, so don't fan out
     // for a network target: deliver the primary episode only.
     if is_fanout && is_network {
-        crate::server::log::device_log(
+        device_log(
             device,
             "TV disc with network output — delivering the first episode only (a network sink takes a single stream).",
         );
@@ -2156,7 +2150,7 @@ fn resume_remux_within<S>(
             // so a failed episode is never left on disk for the mover to file.
             let drop_partial = |reason: &str| {
                 let _ = std::fs::remove_file(&ep_output_path);
-                crate::server::log::device_log(
+                device_log(
                     device,
                     &format!(
                         "TV episode E{:02} {reason} — no file made",
@@ -2189,7 +2183,7 @@ fn resume_remux_within<S>(
                     // Durability gate, same standard as the primary output: only
                     // an episode that fsync'd to stable storage is delivered. A
                     // possibly-truncated episode to the mover.
-                    if staging::fsync_output_file(std::path::Path::new(&ep_output_path)) {
+                    if staging::fsync_output_file(Path::new(&ep_output_path)) {
                         delivered.push(extra.clone());
                         mux_outcome.errors = mux_outcome.errors.saturating_add(o.errors);
                         mux_outcome.lost_video_secs += o.lost_video_secs;
@@ -2197,7 +2191,7 @@ fn resume_remux_within<S>(
                             let note = format!("{}: {} ", extra.filename, o.notice);
                             mux_outcome.notice.push_str(&note);
                         }
-                        crate::server::log::device_log(
+                        device_log(
                             device,
                             &format!(
                                 "TV episode E{:02} muxed → {}",
@@ -2230,7 +2224,7 @@ fn resume_remux_within<S>(
         if matches!(episodes_outcome, freemkv_engine::RipOutcome::Halted)
             || super::device_halt(device).is_some_and(|h| h.is_cancelled())
         {
-            crate::server::log::device_log(device, MUX_STOPPED);
+            device_log(device, MUX_STOPPED);
             return;
         }
     }
@@ -2251,8 +2245,7 @@ fn resume_remux_within<S>(
     // Operator-facing loss for a resume = sweep loss (mapfile Unreadable) + demux
     // loss (decrypt/codec skips at mux); they are disjoint, so they add.
     let done_errors = done_sweep_damage.errors.saturating_add(mux_outcome.errors);
-    let done_lost_video_secs =
-        done_sweep_damage.main_lost_ms / crate::server::util::MILLIS_PER_SEC + demux_lost_secs;
+    let done_lost_video_secs = done_sweep_damage.main_lost_ms / MILLIS_PER_SEC + demux_lost_secs;
     let mut notice = format!("{} {}", mux_outcome.notice, blank.notice);
     if !not_made.is_empty() {
         let names: Vec<&str> = not_made.iter().map(|o| o.filename.as_str()).collect();
@@ -2273,7 +2266,7 @@ fn resume_remux_within<S>(
     {
         let lost = format!(
             "{} lost at mux ({}). {notice}",
-            super::fmt_loss(done_lost_video_secs * crate::server::util::MILLIS_PER_SEC),
+            super::fmt_loss(done_lost_video_secs * MILLIS_PER_SEC),
             super::fmt_threshold(effective_abort)
         );
         let row = (&*display_name, &*disc_format, &*duration);
@@ -2304,7 +2297,7 @@ fn resume_remux_within<S>(
         // The hand-off marker is what the mover / review UI keys on. If it
         // fails to write (NFS / perms), do NOT write .completed or clear
         // staging: that would strand an output the mover never sees.
-        crate::server::log::device_log(
+        device_log(
             device,
             &format!(
                 "Auto-resume: {} state write failed ({}). \
@@ -2326,7 +2319,7 @@ fn resume_remux_within<S>(
         staging::clear_accept_loss_marker(&staging_dir);
     }
     if !title_confident {
-        crate::server::log::device_log(
+        device_log(
             device,
             "Auto-resume: title match not confident — held for operator review (.review)",
         );
@@ -2368,10 +2361,8 @@ fn resume_remux_within<S>(
             // actually in the MKV.
             errors: done_errors,
             lost_video_secs: done_lost_video_secs,
-            total_lost_ms: done_sweep_damage.total_lost_ms
-                + demux_lost_secs * crate::server::util::MILLIS_PER_SEC,
-            main_lost_ms: done_sweep_damage.main_lost_ms
-                + demux_lost_secs * crate::server::util::MILLIS_PER_SEC,
+            total_lost_ms: done_sweep_damage.total_lost_ms + demux_lost_secs * MILLIS_PER_SEC,
+            main_lost_ms: done_sweep_damage.main_lost_ms + demux_lost_secs * MILLIS_PER_SEC,
             bad_ranges: done_sweep_damage.bad_ranges.clone(),
             num_bad_ranges: done_sweep_damage.num_bad_ranges,
             bad_ranges_truncated: done_sweep_damage.bad_ranges_truncated,
@@ -2379,7 +2370,7 @@ fn resume_remux_within<S>(
             ..card.row("done")
         },
     );
-    crate::server::log::device_log(device, "Auto-resume complete");
+    device_log(device, "Auto-resume complete");
 
     // Fire the mux-stage webhook, mirroring rip_disc's terminal branch, for
     // both the cold auto-resume (`?resume=yes`) path and the `.ripped`
@@ -2478,7 +2469,7 @@ pub(crate) struct MuxHandoffOutcome {
 
 // Whether resume_remux finished this staging dir cleanly (.completed written). Probes via
 // snapshot_staging_disc, not a bare Path::exists(), to avoid an NFS cold-cache false-negative.
-pub(crate) fn mux_handoff_success(staging_dir: &std::path::Path) -> bool {
+pub(crate) fn mux_handoff_success(staging_dir: &Path) -> bool {
     // Review usually follows a completed mux, but an identity hold precedes it.
     if staging::read_state(staging_dir).is_some_and(|s| s.title_identity_review) {
         return false;
@@ -2499,7 +2490,7 @@ fn build_mux_handoff_outcome(success: bool) -> MuxHandoffOutcome {
 
 pub(crate) fn remux_from_ripped_marker(
     cfg: &Arc<RwLock<Config>>,
-    staging_dir: &std::path::Path,
+    staging_dir: &Path,
     marker: &crate::server::muxer::RippedMarker,
 ) -> MuxHandoffOutcome {
     // A staging folder that was moved or mounted elsewhere still holds what its state names.
@@ -2570,7 +2561,7 @@ pub(crate) fn remux_from_ripped_marker(
     // Read the synthetic `_mux` state BEFORE removing the entry (success carries
     // the mux-derived display fields; failure applies the failure fields). Recover
     // on poison — a guarded `.ok()` would leak the ghost `_mux` entry and skip cleanup.
-    let mut s = super::STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = locked(&super::STATE);
     {
         if let Some(rs) = s.get(mux_device) {
             if success {
@@ -2721,10 +2712,7 @@ pub(crate) static LEASE_WAITERS: std::sync::Mutex<std::collections::BTreeSet<Str
 
 #[cfg(test)]
 fn note_lease_waiter(device: &str) {
-    LEASE_WAITERS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(device.to_string());
+    locked(&LEASE_WAITERS).insert(device.to_string());
 }
 
 #[cfg(test)]
@@ -2732,7 +2720,7 @@ fn note_lease_waiter(device: &str) {
 mod output_format_tests;
 
 #[cfg(test)]
-type PreparedResumeObserver = Box<dyn FnOnce(&Config, &libfreemkv::Disc, &[staging::Output])>;
+type PreparedResumeObserver = Box<dyn FnOnce(&Config, &Disc, &[staging::Output])>;
 
 #[cfg(test)]
 thread_local! {
@@ -2740,11 +2728,7 @@ thread_local! {
 }
 
 #[cfg(test)]
-fn observe_prepared_resume(
-    cfg: &Config,
-    disc: &libfreemkv::Disc,
-    outputs: &[staging::Output],
-) -> bool {
+fn observe_prepared_resume(cfg: &Config, disc: &Disc, outputs: &[staging::Output]) -> bool {
     let observer = PREPARED_RESUME_OBSERVER.with(|slot| slot.borrow_mut().take());
     if let Some(observer) = observer {
         observer(cfg, disc, outputs);

@@ -1098,14 +1098,7 @@ fn a_stalled_mux_is_shown_stalled_and_then_recovered() {
     let dest = tempfile::tempdir().unwrap();
     let mut inputs = inputs_for(device, &dest.path().join("Test.mkv"));
     inputs.total_bytes = 4 << 20;
-    update_state(
-        device,
-        RipState {
-            device: device.into(),
-            status: "ripping".into(),
-            ..Default::default()
-        },
-    );
+    update_state(device, RipState::new(device, "ripping"));
     let a = atomics();
     let active = Arc::new(AtomicBool::new(true));
     a.wd_bytes.store(1 << 20, Ordering::Relaxed);

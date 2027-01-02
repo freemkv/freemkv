@@ -9,15 +9,17 @@
 //! [`pending`], [`orphans`], [`discard`], [`expired`] and [`over_budget`] keep the staging
 //! folder bounded.
 
-use crate::server::util::epoch_secs;
+use crate::server::util::{epoch_secs, locked};
 use freemkv_engine::{Event, Level, Progress, Sink};
-use libfreemkv::Halt;
 use libfreemkv::halt::{Liveness, Stall, StallTimer, WAIT_SLICE};
 use libfreemkv::io::ArtifactLock;
+use libfreemkv::{Halt, MkvProbe};
 use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -84,9 +86,7 @@ pub(crate) trait CopyWriter: Write + Send {
     fn set_modified(&mut self, t: SystemTime) -> io::Result<()>;
 }
 
-impl<F: FnMut(&mut std::fs::File) -> io::Result<()> + Send> CopyWriter
-    for CheckpointWriter<std::fs::File, F>
-{
+impl<F: FnMut(&mut File) -> io::Result<()> + Send> CopyWriter for CheckpointWriter<File, F> {
     fn set_modified(&mut self, t: SystemTime) -> io::Result<()> {
         self.writer.set_modified(t)
     }
@@ -100,10 +100,7 @@ impl<T: Read + Seek + Send> ReadSeek for T {}
 pub(crate) trait DeliverIo: Sync {
     /// Create `path` for the copy; an existing file is refused, never truncated.
     fn create_new(&self, path: &Path) -> io::Result<Box<dyn CopyWriter>> {
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
         Ok(Box::new(CheckpointWriter {
             writer: file,
             pending: 0,
@@ -114,7 +111,7 @@ pub(crate) trait DeliverIo: Sync {
     /// Make `file` durable: stall-based, `halt`-aware, reporting `(bytes_done, total)`.
     fn sync(
         &self,
-        file: &std::fs::File,
+        file: &File,
         halt: &Halt,
         on_progress: &mut dyn FnMut(u64, u64),
     ) -> io::Result<()> {
@@ -122,7 +119,7 @@ pub(crate) trait DeliverIo: Sync {
     }
     /// Open `path` for the verify reads.
     fn open_read(&self, path: &Path) -> io::Result<Box<dyn ReadSeek>> {
-        Ok(Box::new(std::fs::File::open(path)?))
+        Ok(Box::new(File::open(path)?))
     }
     /// Move the verified `partial` onto `target` (see [`land`]).
     fn land(&self, partial: &Path, target: &Path, replace: bool) -> io::Result<()> {
@@ -139,7 +136,7 @@ pub(crate) struct OsIo;
 impl DeliverIo for OsIo {}
 
 /// Make what a copy wrote so far durable.
-pub(crate) fn sync_copy_checkpoint(file: &mut std::fs::File) -> io::Result<()> {
+pub(crate) fn sync_copy_checkpoint(file: &mut File) -> io::Result<()> {
     // Rust's macOS sync_data requests F_FULLFSYNC, which SMB may reject.
     // The shared flusher retains durability via fsync on that specific error.
     #[cfg(target_os = "macos")]
@@ -402,8 +399,8 @@ fn bounded_cleanup(cleanup: impl FnOnce() + Send + 'static, limit: Duration) -> 
         }) {
         Ok(_) => match rx.recv_timeout(limit) {
             Ok(()) => Ok(true),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(false),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RecvTimeoutError::Timeout) => Ok(false),
+            Err(RecvTimeoutError::Disconnected) => {
                 Err(io::Error::other("cleanup worker stopped unexpectedly"))
             }
         },
@@ -453,7 +450,7 @@ impl Drop for LocalGuard {
 }
 
 fn drop_file(path: &Path) {
-    if let Ok(f) = std::fs::OpenOptions::new().write(true).open(path) {
+    if let Ok(f) = OpenOptions::new().write(true).open(path) {
         let _ = f.set_len(0);
     }
     let _ = std::fs::remove_file(path);
@@ -552,13 +549,13 @@ impl Activity {
 // A lock waiter sees the holder live only while `<target>.partial` changes: sync and verify
 // change nothing, so their progress bumps its mtime, at most once per `every`.
 struct LockBeat {
-    file: Option<std::fs::File>,
+    file: Option<File>,
     every: Duration,
     last: Option<Instant>,
 }
 
 impl LockBeat {
-    fn new(file: Option<std::fs::File>, every: Duration) -> Self {
+    fn new(file: Option<File>, every: Duration) -> Self {
         Self {
             file,
             every,
@@ -624,10 +621,10 @@ fn watch_worker<T>(
         }
         match done {
             Ok(result) => return Ok(result),
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(RecvTimeoutError::Disconnected) => {
                 return Err(libfreemkv::Error::WorkerLost { op }.into());
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Timeout) => {}
         }
         if stop.is_cancelled() {
             return Err(halted());
@@ -648,7 +645,7 @@ fn copy_to(
     io: &dyn DeliverIo,
 ) -> io::Result<Option<SystemTime>> {
     let timing = io.timing();
-    let mut src = std::fs::File::open(source)?;
+    let mut src = File::open(source)?;
     let meta = src.metadata()?;
     let total = meta.len();
     let pinned = meta.modified().map(crate::server::util::pinned_mtime);
@@ -702,7 +699,7 @@ fn copy_to(
 // Set the pinned time again once the sync and verify beats are over, so the file lands with it.
 fn repin(path: &Path, pinned: Option<SystemTime>) {
     let Some(t) = pinned else { return };
-    let set = std::fs::OpenOptions::new()
+    let set = OpenOptions::new()
         .write(true)
         .open(path)
         .and_then(|f| f.set_modified(t));
@@ -712,7 +709,7 @@ fn repin(path: &Path, pinned: Option<SystemTime>) {
 }
 
 fn copy_all(
-    src: &mut std::fs::File,
+    src: &mut File,
     dst: &mut dyn Write,
     copied: &AtomicU64,
     quit: &AtomicBool,
@@ -740,10 +737,7 @@ fn sync_file(path: &Path, stop: &Stop<'_>, io: &dyn DeliverIo) -> io::Result<()>
     let timing = io.timing();
     stop.sink.event(&Event::Phase { name: "sync" });
     // Read-write: Windows' FlushFileBuffers needs a handle with GENERIC_WRITE.
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)?;
+    let file = OpenOptions::new().read(true).write(true).open(path)?;
     let mut every = Activity::new(timing.activity_every);
     let mut beat = LockBeat::new(file.try_clone().ok(), timing.lock_beat);
     stop.linked(|h| {
@@ -765,7 +759,7 @@ fn sync_parent(path: &Path, stop: &Stop<'_>, io: &dyn DeliverIo) -> io::Result<(
         } else {
             dir
         };
-        let dir = std::fs::File::open(dir)?;
+        let dir = File::open(dir)?;
         stop.linked(|h| io.sync(&dir, h, &mut |_, _| {}))?;
     }
     #[cfg(not(unix))]
@@ -780,7 +774,7 @@ struct Expect {
     runtime: Option<f64>,
 }
 
-fn muxed_runtime(probe: &libfreemkv::MkvProbe) -> Option<f64> {
+fn muxed_runtime(probe: &MkvProbe) -> Option<f64> {
     probe.last_cue_secs.or(probe.duration_secs)
 }
 
@@ -791,12 +785,7 @@ fn verify_failed(path: &Path, kind: libfreemkv::RemuxVerifyKind) -> io::Error {
 
 // One verify, its own `"verify"` phase and verdict: the size, then a probe of the header and
 // Cues on a stall-watched worker, which must carry tracks and the expected runtime.
-fn verify(
-    path: &Path,
-    want: Expect,
-    stop: &Stop<'_>,
-    io: &dyn DeliverIo,
-) -> io::Result<libfreemkv::MkvProbe> {
+fn verify(path: &Path, want: Expect, stop: &Stop<'_>, io: &dyn DeliverIo) -> io::Result<MkvProbe> {
     stop.sink.event(&Event::Phase { name: "verify" });
     let verified = verify_inner(path, want, stop, io);
     if !verified.as_ref().is_err_and(libfreemkv::is_halt) {
@@ -815,7 +804,7 @@ fn verify_inner(
     want: Expect,
     stop: &Stop<'_>,
     io: &dyn DeliverIo,
-) -> io::Result<libfreemkv::MkvProbe> {
+) -> io::Result<MkvProbe> {
     use libfreemkv::RemuxVerifyKind;
     let timing = io.timing();
     let have = std::fs::metadata(path)?.len();
@@ -837,7 +826,7 @@ fn verify_inner(
         .spawn(move || {
             let _ = tx.send(libfreemkv::probe_mkv_with_cues(reader));
         })?;
-    let beat_file = std::fs::OpenOptions::new().write(true).open(path).ok();
+    let beat_file = OpenOptions::new().write(true).open(path).ok();
     let beat = LockBeat::new(beat_file, timing.lock_beat);
     let report = |done| progress("verify", done, have);
     let probe = watch_worker(&rx, &read, "verify", stop, timing, beat, &report)??;
@@ -973,7 +962,7 @@ pub(crate) struct Finished<'a> {
     pub title: Option<usize>,
     /// The title's declared runtime, when it declares one.
     pub expected_secs: Option<f64>,
-    pub verified: &'a libfreemkv::MkvProbe,
+    pub verified: &'a MkvProbe,
     pub target_before: TargetStamp,
     pub loss: Option<String>,
 }
@@ -1071,7 +1060,7 @@ fn folder_of(path: &Path) -> &Path {
 // Best effort: the staging folder is local, and the files in it are already durable.
 fn sync_folder(dir: &Path) {
     #[cfg(unix)]
-    if let Ok(f) = std::fs::File::open(dir) {
+    if let Ok(f) = File::open(dir) {
         let _ = f.sync_all();
     }
     #[cfg(not(unix))]
@@ -1083,7 +1072,7 @@ fn write_sidecar(path: &Path, record: &Sidecar) -> io::Result<()> {
     let bytes = serde_json::to_vec_pretty(record).map_err(io::Error::other)?;
     let tmp = tmp_of(path);
     let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = File::create(&tmp)?;
         f.write_all(&bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -1182,7 +1171,7 @@ fn staging_invalid() -> io::Error {
 fn read_pair(path: &Path) -> Result<KeptInfo, ReadError> {
     let (staged, sidecar) = pair_of(path).ok_or(ReadError::NotOurs)?;
     let mut bytes = Vec::new();
-    let file = std::fs::File::open(&sidecar).map_err(ReadError::Io)?;
+    let file = File::open(&sidecar).map_err(ReadError::Io)?;
     file.take(SIDECAR_MAX + 1)
         .read_to_end(&mut bytes)
         .map_err(ReadError::Io)?;
@@ -1438,7 +1427,7 @@ impl Sink for Capture<'_> {
     }
 
     fn title_opened(&self, title: &libfreemkv::DiscTitle) {
-        self.title.lock().unwrap_or_else(|e| e.into_inner()).1 = Some(title.duration_secs);
+        locked(&self.title).1 = Some(title.duration_secs);
         self.inner.title_opened(title);
     }
 
@@ -1453,7 +1442,7 @@ impl Sink for Capture<'_> {
     fn event(&self, e: &Event<'_>) {
         match e {
             Event::TitleStart { idx, .. } => {
-                self.title.lock().unwrap_or_else(|e| e.into_inner()).0 = Some(*idx);
+                locked(&self.title).0 = Some(*idx);
             }
             // The engine's landing into the stage; the sink's "replace" is the library landing.
             Event::Phase { name: "replace" } => return,
@@ -1511,7 +1500,7 @@ pub(crate) fn remux_via_stage(
         title: Mutex::new((None, None)),
     };
     let mut report = engine(&staged, &capture)?;
-    let (title, expected_secs) = *capture.title.lock().unwrap_or_else(|e| e.into_inner());
+    let (title, expected_secs) = *locked(&capture.title);
     let finished = Finished {
         file: &local,
         target: &request.target,

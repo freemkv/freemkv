@@ -16,11 +16,11 @@ fn forget_removed_device_recovers_a_poisoned_state_lock() {
     assert!(
         !body.contains("if let Ok("),
         "forget_removed_device must not skip its teardown on a poisoned \
-             lock — recover the guard (`unwrap_or_else(|e| e.into_inner())`) \
+             lock — recover the guard (`locked`) \
              like every other lock site in this crate"
     );
     assert!(
-        body.contains("unwrap_or_else(|e| e.into_inner())"),
+        body.contains("locked(&STATE)"),
         "the STATE removal must poison-recover, or a panicked worker leaves \
              a phantom drive row that nothing ever clears"
     );

@@ -6,10 +6,10 @@
 
 use super::queue::{Job, JobState, Untaken};
 use super::{Library, dirs, instance};
-use crate::server::config::Config;
+use crate::server::config::{self, Config};
 use crate::server::web::{json_response, percent_decode, read_json_body};
 use serde_json::json;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 // Operator edits of the remux queue; adding jobs refuses through `queue_block`.
@@ -24,10 +24,6 @@ const QUEUE_EDITS: &[&str] = &[
     "/api/library/staged/discard",
     "/api/library/debug",
 ];
-
-fn snapshot(cfg: &Arc<RwLock<Config>>) -> Config {
-    cfg.read().unwrap_or_else(|e| e.into_inner()).clone()
-}
 
 fn query_param(url: &str, name: &str) -> Option<String> {
     let query = url.split_once('?')?.1;
@@ -93,7 +89,7 @@ pub fn handle(
     let path = url.split('?').next().unwrap_or("").to_string();
     let get = *request.method() == tiny_http::Method::Get;
     let post = *request.method() == tiny_http::Method::Post;
-    let c = snapshot(cfg);
+    let c = config::snapshot(cfg);
     let lib = instance(&c);
     let d = dirs(&c);
     let not_ready = |lib: &Library| lib.snapshot().dirs.as_ref() != Some(&d);
@@ -386,22 +382,18 @@ fn body_flag(body: &str, key: &str) -> bool {
 }
 
 // Clear staging deletes only what holds nothing undelivered; staging owns the rule.
-fn clear_idle_staging(root: &std::path::Path) -> (usize, usize) {
+fn clear_idle_staging(root: &Path) -> (usize, usize) {
     crate::server::ripper::staging::clear_abandoned_staging(root)
 }
 
 // Delete the finished remuxes kept for Library jobs that failed or finished; one still
 // queued to be copied in is not abandoned. Returns how many went and how many could not.
-fn clear_kept_remuxes(lib: &Library, stage: &std::path::Path) -> (usize, usize) {
+fn clear_kept_remuxes(lib: &Library, stage: &Path) -> (usize, usize) {
     clear_kept_remuxes_with(lib, stage, |_| {})
 }
 
 // `clear_kept_remuxes`, calling `picked` with each target between the snapshot and its take.
-fn clear_kept_remuxes_with(
-    lib: &Library,
-    stage: &std::path::Path,
-    picked: impl Fn(&std::path::Path),
-) -> (usize, usize) {
+fn clear_kept_remuxes_with(lib: &Library, stage: &Path, picked: impl Fn(&Path)) -> (usize, usize) {
     let abandoned =
         |j: &&Job| j.staged.is_some() && matches!(j.state, JobState::Failed | JobState::Done);
     let targets: Vec<PathBuf> =
@@ -426,8 +418,8 @@ fn clear_kept_remuxes_with(
 // finished, checked as it is taken; `Ok(false)` when its job waits to copy it in again.
 fn discard_kept(
     lib: &Library,
-    target: &std::path::Path,
-    stage: Option<&std::path::Path>,
+    target: &Path,
+    stage: Option<&Path>,
     abandoned: bool,
 ) -> Result<bool, (u16, String)> {
     let kept = lib.queue.read(|q| {

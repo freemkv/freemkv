@@ -4,6 +4,7 @@
 //! resulting plan and must never redo TMDB lookup or episode assignment.
 
 use crate::server::config::Config;
+use freemkv_engine::{SelectionReviewReason, StreamFilter};
 use libfreemkv::DiscTitle;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -111,7 +112,7 @@ impl std::fmt::Display for PlanError {
 pub struct EpisodeConfirm {
     /// Why the disc does not prove its episodes (`SelectionReviewReason::key`).
     #[serde(with = "review_reason")]
-    pub reason: freemkv_engine::SelectionReviewReason,
+    pub reason: SelectionReviewReason,
     /// The one qualifying cluster, pre-ticked; empty when none or several qualify.
     #[serde(default)]
     pub suggested: Vec<usize>,
@@ -222,7 +223,7 @@ pub fn resolve_titles(
     let tv = media.kind == Some(MediaKind::Tv);
     let main = || {
         let titles = model
-            .main_title(&freemkv_engine::StreamFilter::All, presentation(cfg))
+            .main_title(&StreamFilter::All, presentation(cfg))
             .into_iter()
             .collect();
         Resolved::Run {
@@ -257,7 +258,7 @@ pub fn resolve_titles(
                 episodes: tv,
             },
             None if tv && cfg.tv_auto => model.resolve_episodes(
-                &freemkv_engine::StreamFilter::All,
+                &StreamFilter::All,
                 presentation(cfg),
                 cfg.min_length_secs as f64,
             ),
@@ -433,7 +434,7 @@ pub fn plan_request(
 /// The main feature under `cfg`'s presentation language (never a review).
 pub(crate) fn main_title(cfg: &Config, titles: &[DiscTitle]) -> Result<usize, PlanError> {
     freemkv_engine::SelectionModel::from_titles(titles)
-        .main_title(&freemkv_engine::StreamFilter::All, presentation(cfg))
+        .main_title(&StreamFilter::All, presentation(cfg))
         .ok_or(PlanError::NoTitles)
 }
 
@@ -537,7 +538,7 @@ fn leaf(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libfreemkv::disc::{ContentFormat, Extent};
+    use libfreemkv::disc::{ContentFormat, EpisodeEvidence, Extent};
 
     fn title(duration_secs: f64, start_lba: u32) -> DiscTitle {
         DiscTitle {
@@ -650,7 +651,7 @@ mod tests {
     fn movie_planner_preserves_shared_selection_and_empty_source_error() {
         for titles in [vec![], vec![title(120.0, 5), title(5000.0, 100)]] {
             let selected = freemkv_engine::SelectionModel::from_titles(&titles)
-                .main_title(&freemkv_engine::StreamFilter::All, None);
+                .main_title(&StreamFilter::All, None);
             let planned = plan(
                 &Config::default(),
                 &titles,
@@ -669,7 +670,7 @@ mod tests {
         let mut titles = vec![title(1800.0, 100), title(2700.0, 200), title(2100.0, 300)];
         for (ordinal, title) in titles.iter_mut().enumerate() {
             title.playlist_id = ordinal as u16;
-            title.selection_evidence.episodes = libfreemkv::disc::EpisodeEvidence::Authored {
+            title.selection_evidence.episodes = EpisodeEvidence::Authored {
                 roster: "test-menu".into(),
                 title_count: 3,
                 ordinal: Some(ordinal),
@@ -722,7 +723,7 @@ mod tests {
         let title_count = titles.len();
         for (index, title) in titles.iter_mut().enumerate() {
             title.playlist_id = index as u16;
-            title.selection_evidence.episodes = libfreemkv::disc::EpisodeEvidence::Authored {
+            title.selection_evidence.episodes = EpisodeEvidence::Authored {
                 roster: "test-menu".into(),
                 title_count,
                 ordinal: (1..=6).contains(&index).then(|| (index - 1) / 2),
@@ -776,7 +777,7 @@ mod tests {
             let mut titles = vec![title(5700.0, 1000), title(90.0, 5)];
             for (index, title) in titles.iter_mut().enumerate() {
                 title.playlist_id = index as u16;
-                title.selection_evidence.episodes = libfreemkv::disc::EpisodeEvidence::Authored {
+                title.selection_evidence.episodes = EpisodeEvidence::Authored {
                     roster: "test-menu".into(),
                     title_count: 2,
                     ordinal: (index < members).then_some(index),
@@ -791,7 +792,7 @@ mod tests {
         assert!(matches!(
             plan(&cfg, &disc(0), &media, Path::new("Show.mkv")),
             Err(PlanError::Selection(confirm))
-                if confirm.reason == freemkv_engine::SelectionReviewReason::IncompleteEpisodeRoster
+                if confirm.reason == SelectionReviewReason::IncompleteEpisodeRoster
         ));
     }
 
@@ -799,7 +800,7 @@ mod tests {
         let mut titles = vec![title(2700.0, 100), title(2700.0, 200)];
         for (index, t) in titles.iter_mut().enumerate() {
             t.playlist_id = index as u16;
-            t.selection_evidence.episodes = libfreemkv::disc::EpisodeEvidence::Authored {
+            t.selection_evidence.episodes = EpisodeEvidence::Authored {
                 roster: "test-menu".into(),
                 title_count: 2,
                 ordinal: Some(index),
@@ -836,7 +837,7 @@ mod tests {
             PlanError::NoOutputs,
             PlanError::DuplicateOutput("a.mkv".into()),
             PlanError::Selection(EpisodeConfirm {
-                reason: freemkv_engine::SelectionReviewReason::MissingEpisodeRoster,
+                reason: SelectionReviewReason::MissingEpisodeRoster,
                 suggested: vec![0, 1],
                 clusters: vec![vec![0, 1]],
                 alternates: Vec::new(),

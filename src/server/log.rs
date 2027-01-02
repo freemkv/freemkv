@@ -1,3 +1,4 @@
+use crate::server::util::locked;
 use std::collections::{HashMap, VecDeque};
 use std::io::Write;
 use std::sync::Mutex;
@@ -78,13 +79,13 @@ pub fn device_log(device: &str, msg: &str) {
     let ts = crate::server::util::format_iso_datetime();
     let line = format!("[{}] {}", ts, msg);
 
-    let _io = FILE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let _io = locked(&FILE_IO);
 
     // In-memory ring (last RING_CAP lines/device, O(1) VecDeque eviction).
     // `new_session` = first line since the ring was empty; the file gets a
     // build banner then so redeploy mid-session doesn't mix builds' lines.
     let new_session = {
-        let mut logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut logs = locked(&LOGS);
         let log = logs.entry(device.to_string()).or_default();
         let was_empty = log.is_empty();
         let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -132,7 +133,7 @@ pub fn device_log(device: &str, msg: &str) {
 
 /// Get the most recent `lines` log lines for a device, oldest-first.
 pub fn get_device_log(device: &str, lines: usize) -> Vec<String> {
-    let logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let logs = locked(&LOGS);
     logs.get(device)
         .map(|log| {
             let start = log.len().saturating_sub(lines);
@@ -144,7 +145,7 @@ pub fn get_device_log(device: &str, lines: usize) -> Vec<String> {
 /// A device's ring lines with a sequence number above `since`, oldest-first,
 /// and the newest sequence number handed out so far (the next `since`).
 pub fn get_device_log_since(device: &str, since: u64) -> (u64, Vec<(u64, String)>) {
-    let logs = LOGS.lock().unwrap_or_else(|e| e.into_inner());
+    let logs = locked(&LOGS);
     let newest = NEXT_SEQ.load(std::sync::atomic::Ordering::Relaxed) - 1;
     // A number from before a restart, which starts the count again: all lines are new.
     let since = if since > newest { 0 } else { since };
@@ -176,7 +177,7 @@ fn unique_archive_path(rips_dir: &str, device: &str, ts: &str) -> String {
 /// No-op if the current log is empty or missing. Archive failures are
 /// logged to stderr but never propagated — logging must never break a rip.
 pub fn archive_device_log(device: &str) {
-    let _io = FILE_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let _io = locked(&FILE_IO);
     let current = device_log_path(device);
     let should_archive = std::fs::metadata(&current)
         .map(|m| m.len() > 0)
@@ -219,9 +220,7 @@ pub fn archive_device_log(device: &str) {
     // (or there was nothing to archive). On a rename failure we leave the
     // ring so the live view still reflects the on-disk log.
     if archived_ok {
-        LOGS.lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(device);
+        locked(&LOGS).remove(device);
     }
 }
 
@@ -234,9 +233,7 @@ pub fn archive_device_log(device: &str) {
 /// on the next scan's `archive_device_log` if the device returns; this
 /// only evicts the live UI ring for a device that is gone.
 pub fn forget_device(device: &str) {
-    LOGS.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device);
+    locked(&LOGS).remove(device);
 }
 
 /// Log to system log (not device-specific).
@@ -292,7 +289,7 @@ impl Drop for EnvGuard {
 /// restored when the returned guard drops. Hold it for the WHOLE test.
 #[cfg(test)]
 pub(crate) fn env_guard() -> EnvGuard {
-    let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock = locked(&ENV_LOCK);
     EnvGuard {
         _lock: lock,
         prev: std::env::var_os("AUTORIP_DIR"),

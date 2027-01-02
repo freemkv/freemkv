@@ -6,12 +6,13 @@
 //! queue, and the indexer's first pass removes its stale `.partial`, as only that may wait
 //! for a share that hangs. The old MKV was never touched.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::server::planner::RemuxPlan;
+use crate::server::util::{Stamp, locked};
 
 /// The queue file's name in the config folder.
 pub const QUEUE_FILE: &str = "library-queue.json";
@@ -65,7 +66,7 @@ pub struct OutputProgress {
     pub staged: Option<PathBuf>,
     /// The new file as it was about to land: found at the target, it landed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub landing: Option<crate::server::util::Stamp>,
+    pub landing: Option<Stamp>,
     /// The retained artifact's source could not be proven. Copying it never grants
     /// ownership or permission to retire the source's old files.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -104,7 +105,7 @@ pub struct Job {
     /// Source proof captured around the scan that froze this plan. Absent legacy proof
     /// cannot be reconstructed by scanning the file at this pathname today.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_stamp: Option<crate::server::util::Stamp>,
+    pub source_stamp: Option<Stamp>,
     /// Selected title identity keyed by frozen output ID; rescans may change indices only.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub title_identities: BTreeMap<String, crate::title_identity::TitleIdentity>,
@@ -608,7 +609,7 @@ impl Queue {
         let Some((lock, existed)) = partial_target(path).and_then(|t| try_artifact_lock(&t)) else {
             return false;
         };
-        let _gate = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = locked(&self.saved);
         let f = self.lock();
         let running = f
             .jobs
@@ -650,17 +651,11 @@ impl Queue {
 
     /// Why the queue file could not be loaded: nothing is claimed or written until it is.
     pub fn unreadable(&self) -> Option<String> {
-        self.unreadable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
+        locked(&self.unreadable).clone()
     }
 
     fn is_unreadable(&self) -> bool {
-        self.unreadable
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some()
+        locked(&self.unreadable).is_some()
     }
 
     // At most one try of the failing file a minute.
@@ -680,7 +675,7 @@ impl Queue {
             self.persist_now();
         }
         pending().then(|| {
-            let error = self.write_error.lock().unwrap_or_else(|e| e.into_inner());
+            let error = locked(&self.write_error);
             crate::strings::fmt_or(
                 "server.library.queue_unsaved",
                 "{path} cannot be written ({error}).",
@@ -703,16 +698,16 @@ impl Queue {
         }
         let (file, still) = load(&self.path);
         if still.is_some() {
-            *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = still;
+            *locked(&self.unreadable) = still;
             return false;
         }
         {
-            let _gate = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = locked(&self.saved);
             let mut state = self.lock();
             *state = file;
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.durability_pending.store(true, Ordering::SeqCst);
-            *self.unreadable.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *locked(&self.unreadable) = None;
         }
         tracing::info!(path = %self.path.display(), "library queue readable again; loaded");
         self.persist_now();
@@ -780,7 +775,7 @@ impl Queue {
         save: impl FnOnce() -> std::io::Result<T>,
     ) -> std::io::Result<T> {
         // The gate excludes every mutation and claim; readers stay free during the save.
-        let _gate = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let _gate = locked(&self.saved);
         let busy = (self.lock().jobs.iter()).any(|j| j.iso == source && j.holds_source());
         if busy {
             return Err(std::io::Error::new(
@@ -802,7 +797,7 @@ impl Queue {
         // each target's jobs in queue order, and the sources a job holds.
         let mut by_target: std::collections::HashMap<PathBuf, Vec<usize>> =
             std::collections::HashMap::new();
-        let mut held: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut held: HashSet<PathBuf> = HashSet::new();
         for (i, j) in f.jobs.iter().enumerate() {
             for target in std::iter::once(&j.target).chain(j.outputs.iter().map(|o| &o.target)) {
                 let at = by_target.entry(target.clone()).or_default();
@@ -815,7 +810,7 @@ impl Queue {
             }
         }
         let existing = f.jobs.len();
-        let mut replaced: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+        let mut replaced: HashSet<PathBuf> = HashSet::new();
         let mut added = Vec::new();
         for item in items {
             if !reuse_saved_plans && held.contains(&item.iso) {
@@ -959,7 +954,7 @@ impl Queue {
         id: u64,
         plan: RemuxPlan,
         targets: Option<Vec<PathBuf>>,
-        source_stamp: Option<crate::server::util::Stamp>,
+        source_stamp: Option<Stamp>,
         title_identities: BTreeMap<String, crate::title_identity::TitleIdentity>,
     ) -> std::io::Result<bool> {
         self.mutate_durable(|f| {
@@ -1038,7 +1033,7 @@ impl Queue {
         &self,
         id: u64,
         output_id: &str,
-        landing: crate::server::util::Stamp,
+        landing: Stamp,
     ) -> std::io::Result<()> {
         self.mutate_durable(|f| {
             if let Some(output) = f.output_mut(id, output_id) {
@@ -1064,7 +1059,7 @@ impl Queue {
     }
 
     /// The user chose to replace the files of `isos` even by ones with loss: their active jobs may.
-    pub(crate) fn accept_loss(&self, isos: &std::collections::HashSet<PathBuf>) {
+    pub(crate) fn accept_loss(&self, isos: &HashSet<PathBuf>) {
         self.mutate(|f| {
             for job in f.jobs.iter_mut().filter(|j| isos.contains(&j.iso)) {
                 job.accept_loss |= matches!(job.state, JobState::Queued | JobState::Running);
@@ -1280,8 +1275,7 @@ impl Queue {
     pub fn adopt_staged(&self, kept: Vec<(NewJob, StagedFile, Failure)>) -> usize {
         let now = crate::server::util::epoch_secs();
         self.mutate(|f| {
-            let found: std::collections::HashSet<PathBuf> =
-                kept.iter().map(|(_, s, _)| s.path.clone()).collect();
+            let found: HashSet<PathBuf> = kept.iter().map(|(_, s, _)| s.path.clone()).collect();
             for j in f.jobs.iter_mut() {
                 for output in &mut j.outputs {
                     if output.staged.as_ref().is_some_and(|p| !found.contains(p)) {
@@ -1415,7 +1409,7 @@ impl Queue {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, QueueFile> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        locked(&self.state)
     }
 
     fn mutate<T: Default>(&self, f: impl FnOnce(&mut QueueFile) -> T) -> T {
@@ -1436,7 +1430,7 @@ impl Queue {
 
     fn change<T>(&self, held: T, f: impl FnOnce(&mut QueueFile) -> (T, bool)) -> T {
         let (out, changed) = {
-            let _gate = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = locked(&self.saved);
             let mut g = self.lock();
             if self.is_unreadable() {
                 return held;
@@ -1473,7 +1467,7 @@ impl Queue {
     ) -> std::io::Result<T> {
         // Serialize candidate construction through reconciliation, excluding all
         // other mutations without holding state across the filesystem write.
-        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = locked(&self.saved);
         if let Some(why) = self.unreadable() {
             return Err(std::io::Error::other(why));
         }
@@ -1524,7 +1518,7 @@ impl Queue {
 
     fn write_failed(&self, error: &str) {
         self.durability_pending.store(true, Ordering::SeqCst);
-        *self.write_error.lock().unwrap_or_else(|e| e.into_inner()) = error.to_string();
+        *locked(&self.write_error) = error.to_string();
         tracing::warn!(path = %self.path.display(), error, "library queue write failed");
     }
 
@@ -1534,7 +1528,7 @@ impl Queue {
         json: &[u8],
         write: impl FnOnce(&Path, &[u8]) -> Result<(), (bool, std::io::Error)>,
     ) {
-        let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
+        let mut saved = locked(&self.saved);
         if self.is_unreadable() {
             return;
         }

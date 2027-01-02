@@ -8,10 +8,8 @@ fn a_stop_does_not_wipe_a_claim_made_while_it_drained() {
     STATE.lock().unwrap().insert(
         dev.into(),
         RipState {
-            device: dev.into(),
-            status: "scanning".into(),
             claim_gen: 5,
-            ..Default::default()
+            ..RipState::new(dev, "scanning")
         },
     );
     assert!(apply_stop_to_state(dev, Some(4), &stop_report(true)));
