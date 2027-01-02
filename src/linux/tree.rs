@@ -7,7 +7,6 @@ use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 
-use crate::linux_glue as glue;
 use crate::ui::{Check, Row};
 
 use std::cell::{Cell, RefCell};

@@ -10,7 +10,7 @@
 //! name a `MenuAction` rides on, how a shared `Accel` is spelled for GTK, which
 //! stack page a `Page` is. Anything that decides what the product DOES stays in `ui.rs`.
 
-use crate::ui::{Accel, Cmd, MenuAction, Page, Row};
+use crate::ui::{Accel, Cmd, MenuAction, Page};
 
 /// Every `gio` action the hamburger menu and the accelerators ride on, with
 /// the `MenuAction` it performs. One table so the action map, the menu model

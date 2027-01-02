@@ -1,5 +1,5 @@
 use super::*;
-use crate::ui::{Check, MenuEntry, menu_layout};
+use crate::ui::{Check, MenuEntry, Row, menu_layout};
 
 #[test]
 fn every_menu_row_the_layout_names_has_an_action_or_is_standard_text() {
