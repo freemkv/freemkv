@@ -42,6 +42,7 @@ pub fn run(lib: &Arc<Library>, cfg: &Arc<RwLock<Config>>, arbiter: &Arbiter) {
             continue;
         };
         run_job(lib, &snapshot, arbiter, epoch, job);
+        crate::memory::give_back();
     }
     tracing::info!("library worker stopping");
 }

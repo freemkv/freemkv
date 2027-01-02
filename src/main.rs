@@ -69,6 +69,8 @@ mod unlocker;
 // the lib (`freemkv::win_app`) instead, reused by the windowed image.
 #[cfg(all(feature = "gui", target_os = "macos"))]
 mod engine;
+#[cfg(all(feature = "gui", target_os = "macos"))]
+mod memory;
 // The KU fixture `engine`'s tests use.
 #[cfg(all(test, feature = "gui", target_os = "macos"))]
 // Shared fixture: the GUI binary uses a subset. Without `server` the file allows it itself.

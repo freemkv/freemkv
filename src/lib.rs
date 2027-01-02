@@ -40,6 +40,7 @@ mod ku_fixtures;
 /// shells use for a completed-but-lossy export. Declared here as well as in
 /// `main.rs`, same reason as `title_identity`.
 pub mod lossy;
+pub mod memory;
 /// The Level↔code messaging standard. Declared here as well as in `main.rs`
 /// (same reason as `keydb_fetch` above) so `tests/messaging_contract.rs` can
 /// call the REAL `level_for` instead of keeping its own copy-pasted stub —

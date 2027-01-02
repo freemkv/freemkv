@@ -2934,6 +2934,7 @@ fn start_rip_with(
             // before reading `summary`/`outcome`. `Release` guarantees the
             // mutex writes above are visible to any `Acquire`-load of `finished`.
             self.0.finished.store(true, Ordering::Release);
+            crate::memory::give_back();
         }
     }
 
