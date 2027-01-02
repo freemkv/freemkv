@@ -1014,16 +1014,7 @@ fn a_stall_is_shown_before_its_attempt_is_written() {
         Duration::from_millis(40),
         // Blocked until the stall has been declared and committed (or 10 s).
         std::sync::Arc::new(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline
-                && !test_hooks::STALL_COMMITS
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .any(|(k, ..)| *k == hook_key)
-            {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            test_hooks::wait_until(|| test_hooks::stall_declared(&hook_key));
         }),
     );
     check_and_move(&cfg);
