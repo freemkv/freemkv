@@ -600,7 +600,7 @@ fn parse_flags(args: &[String]) -> Result<ParsedFlags, String> {
                 Some(u) if u.contains("://") => {
                     return Err(strings::fmt("error.key_url_bad_scheme", &[("value", u)]));
                 }
-                _ => return Err(needs_value(&args[i], "--key-url https://keys.example/keys")),
+                _ => return Err(needs_value(&args[i], "--key-url https://keys.example")),
             },
             // `--key-auth TOKEN` — bearer token for the key service, an opaque string.
             "--key-auth" => {

@@ -160,11 +160,10 @@ jobs:
           if json.load(open('canary.json')).get('ok'):
               raise SystemExit(0)
           # Type only: no host, address, port, path or token detail in public logs.
-          url = os.environ['FMKV_KEY_URL']
+          base = os.environ['FMKV_KEY_URL'].strip().rstrip('/').removesuffix('/decode').rstrip('/')
           auth = os.environ['FMKV_KEY_AUTH'].strip()
           try:
-              request = urllib.request.Request(url, data=b'{}', method='POST', headers={
-                  'Content-Type': 'application/json', 'Authorization': 'Bearer ' + auth})
+              request = urllib.request.Request(base + '/v1/status', headers={'Authorization': 'Bearer ' + auth})
               with urllib.request.urlopen(request, timeout=8) as response:
                   print('key-service probe: HTTP', response.status)
           except urllib.error.HTTPError as error:

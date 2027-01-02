@@ -358,7 +358,7 @@ pub static FIELDS: &[Field] = &[
     field("update_keydb", "", G::Keys, Kind::Action { endpoint: "/api/update-keydb", button: "Download keys now" }, Def::None,
         "Download the keys file from the address above now.").show_if("key_source", "local"),
     field("keyserver_url", "Key service address", G::Keys, Kind::Url(UrlRule::Keyserver), S(""),
-        "The key service's full address.").show_if("key_source", "online"),
+        "The key service's base address, such as https://keys.example.").show_if("key_source", "online"),
     field("keyserver_secret", "Key service password", G::Keys, Kind::Secret, S(""),
         "The password or token, if the key service needs one.").show_if("key_source", "online"),
     field("test_keyserver", "", G::Keys, Kind::Action { endpoint: "/api/system/keyserver-test", button: "Test the keyserver" }, Def::None,

@@ -183,8 +183,13 @@ def rec(rtype, body):
     return bytes([rtype]) + (4 + len(body)).to_bytes(3, 'big') + body
 
 
+def answer(*keys):
+    """An answer of the key service with these Unit Keys."""
+    return {'keys': [{'key': k.hex()} for k in keys]}
+
+
 class Service:
-    """A fake /decode endpoint: records the request, returns a canned answer."""
+    """A fake key service: records the request, returns a canned answer."""
 
     def __init__(self, answer):
         self.answer, self.requests = answer, []
@@ -251,9 +256,9 @@ class UdfTests(unittest.TestCase):
         inf, mkb, _ = mc.disc_inputs(udf)
         self.assertEqual(mkb, records, 'the MKB is trimmed to its record stream')
         self.assertEqual(inf, d.inf + bytes((64 << 10) - 80), 'Unit_Key_RO.inf is sent whole')
-        mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service({'UK': UK.hex()}))
+        mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service(answer(UK)))
         with self.assertRaises(mc.CanaryError):
-            mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service({'UK': bytes(16).hex()}))
+            mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service(answer(bytes(16))))
 
     def test_mkb_prefix_mirrors_read_mkb_content(self):
         d = Disc(mkb=rec(0x10, bytes(8)) + rec(0x81, bytes(16)), mkb_pad=1000)
@@ -285,43 +290,44 @@ class UdfTests(unittest.TestCase):
 
 
 class ProbeTests(unittest.TestCase):
-    def test_uk_answer_that_decrypts_the_fixture_passes(self):
+    def test_an_answer_that_decrypts_the_fixture_passes(self):
         d = Disc()
-        svc = Service({'UK': UK.hex()})
+        svc = Service(answer(UK))
         got = mc.probe(mc.Udf(d.read), 'https://keys.example/decode', 'tok', svc)
         self.assertGreaterEqual(got['scrambled'], mc.MIN_SAMPLE_UNITS)
         url, auth, body = svc.requests[0]
-        self.assertEqual((url, auth), ('https://keys.example/decode', 'tok'))
-        self.assertEqual(set(body), {'inf_b64', 'mkb_b64', 'units_b64'}, 'what OnlineSource sends from an image')
-        self.assertEqual(base64.b64decode(body['inf_b64']), d.inf)
-        self.assertEqual(base64.b64decode(body['mkb_b64']), d.mkb)
-        self.assertGreaterEqual(len(body['units_b64']), mc.MIN_SAMPLE_UNITS)
-        self.assertLessEqual(len(body['units_b64']), mc.SAMPLES)
+        self.assertEqual((url, auth), ('https://keys.example/v1/keys', 'tok'))
+        self.assertEqual(set(body), {'type', 'key_file', 'mkb', 'samples'}, 'what OnlineSource sends from an image')
+        self.assertEqual(body['type'], 'unit')
+        self.assertEqual(base64.b64decode(body['key_file']), d.inf)
+        self.assertEqual(base64.b64decode(body['mkb']), d.mkb)
+        self.assertGreaterEqual(len(body['samples']), mc.MIN_SAMPLE_UNITS)
+        self.assertLessEqual(len(body['samples']), mc.SAMPLES)
 
-    def test_uk_list_and_0x_prefix(self):
-        d = Disc()
-        mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service({'UK': [VUK.hex(), '0x' + UK.hex()]}))
+    def test_any_key_of_the_answer_may_open_the_fixture(self):
+        mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', Service(answer(VUK, UK)))
 
-    def test_vuk_answer_derives_the_unit_key_from_the_disc(self):
-        d = Disc()
-        mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service({'VUK': VUK.hex()}))
-        d = Disc(inf=Disc.unit_key_ro([bytes(16), mc.encrypt_block(mc.expand_key(VUK), UK)], stride=64))
-        mc.probe(mc.Udf(d.read), 'https://k/d', 't', Service({'VUK': VUK.hex()}))
+    def test_the_address_is_read_as_the_client_reads_it(self):
+        for url in ('https://k/my', 'https://k/my/', 'https://k/my/decode', ' https://k/my/decode/\n'):
+            self.assertEqual(mc.keys_url(url), 'https://k/my/v1/keys', url)
 
     def test_every_wrong_answer_fails(self):
         wrong = bytes(16)
         cases = {
-            'wrong UK': {'UK': wrong.hex()},
-            'wrong VUK': {'VUK': wrong.hex()},
-            'no key': {},
-            'malformed UK': {'UK': 'zz' * 16},
-            'not an object': ['UK'],
+            'wrong key': answer(wrong),
+            'no key': answer(),
+            'no list': {},
+            'malformed key': {'keys': [{'key': 'zz' * 16}]},
+            'one malformed key': {'keys': [{'key': UK.hex()}, {'key': '0x' + UK.hex()}]},
+            'a bare string': {'keys': [UK.hex()]},
+            'the old answer': {'UK': UK.hex()},
+            'not an object': ['keys'],
             'unreachable': mc.CanaryError('the key service is unreachable (URLError)'),
         }
-        for name, answer in cases.items():
+        for name, reply in cases.items():
             with self.subTest(name=name):
                 with self.assertRaises(mc.CanaryError):
-                    mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', Service(answer))
+                    mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', Service(reply))
 
     def test_a_key_for_part_of_the_disc_fails(self):
         d = Disc()
@@ -603,21 +609,21 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(sleeps, [])
                 if name == 'no key':
                     with self.assertRaises(mc.CanaryError):
-                        mc.answer_keys(got, b'')
+                        mc.answer_keys(got)
 
 
 class RunTests(unittest.TestCase):
     POLICY = {'canary': {'probes': [{'fixture': 'uhd.iso'}]}}
     PINS = {'uhd.iso': {'etag': '"e-9"', 'size': 1, 'version_id': None}}
 
-    def run_canary(self, answer, url='https://k/d', auth='tok', pins=PINS, disc=None):
+    def run_canary(self, reply, url='https://k/d', auth='tok', pins=PINS, disc=None):
         d = disc or Disc()
         lines = []
-        result = mc.run(self.POLICY, pins, url, auth, lambda key, pin: d.read, Service(answer), log=lines.append)
+        result = mc.run(self.POLICY, pins, url, auth, lambda key, pin: d.read, Service(reply), log=lines.append)
         return result, lines
 
     def test_pass(self):
-        result, lines = self.run_canary({'UK': UK.hex()})
+        result, lines = self.run_canary(answer(UK))
         self.assertTrue(result['ok'])
         self.assertEqual(result['probes'][0]['fixture'], 'uhd.iso')
         text = json.dumps(result) + '\n'.join(lines)
@@ -626,11 +632,11 @@ class RunTests(unittest.TestCase):
 
     def test_failures_are_recorded_not_raised(self):
         cases = {
-            'wrong key': dict(answer={'UK': VUK.hex()}),
-            'no secrets': dict(answer={'UK': UK.hex()}, url='', auth=''),
-            'no pin': dict(answer={'UK': UK.hex()}, pins={'uhd.iso': {'error': 'AccessDenied'}}),
-            'service down': dict(answer=mc.CanaryError('the key service answered HTTP 503')),
-            'unexpected error': dict(answer=KeyError('boom')),
+            'wrong key': dict(reply=answer(VUK)),
+            'no secrets': dict(reply=answer(UK), url='', auth=''),
+            'no pin': dict(reply=answer(UK), pins={'uhd.iso': {'error': 'AccessDenied'}}),
+            'service down': dict(reply=mc.CanaryError('the key service answered HTTP 503')),
+            'unexpected error': dict(reply=KeyError('boom')),
         }
         for name, kw in cases.items():
             with self.subTest(name=name):

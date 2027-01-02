@@ -17,10 +17,6 @@ fn setting(name: &str) -> String {
 #[ignore = "asks the real key server, which costs quota; needs FMKV_KEY_URL and FMKV_KEY_AUTH"]
 fn the_key_server_gives_one_valid_host_certificate() {
     let (url, token) = (setting("FMKV_KEY_URL"), setting("FMKV_KEY_AUTH"));
-    assert!(
-        freemkv_keysources::clean_pasted(&url).ends_with("/decode"),
-        "FMKV_KEY_URL does not end in /decode, so the app asks no host certificate of it"
-    );
     // For a failure: only the events with an HTTP status or an error code, which hold no secret.
     tracing_subscriber::fmt()
         .with_env_filter(

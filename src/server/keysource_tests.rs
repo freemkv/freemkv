@@ -478,89 +478,31 @@ fn open_staged_image_reports_a_missing_image() {
     assert!(open_staged_image(&cfg, missing, disc(), &[0], resolve, None).is_err());
 }
 
-// The PROBE is disc-less (empty POST), so its classification stays coarse:
-// transport/5xx/429 are transient and EVERY other status means only "the
-// service is up" — never a per-disc no-key verdict.
+// The key request carried the disc, so its status IS a verdict on it. The operator's message is
+// written from this mapping.
 #[test]
-fn classify_reachability_down_vs_no_key() {
-    use ProbeOutcome::{Status, Transport};
-    for code in [500u16, 502, 503, 504] {
-        assert_eq!(
-            classify_reachability(Status(code)),
-            ServiceReachability::ServerError(code),
-            "HTTP {code} is the service failing on its own side"
-        );
-    }
-    // transport failure (timeout / connect refused) → never reached
-    assert_eq!(
-        classify_reachability(Transport),
-        ServiceReachability::Unreachable
-    );
-    // quota → RATE-LIMITED
-    assert_eq!(
-        classify_reachability(Status(429)),
-        ServiceReachability::RateLimited
-    );
-    // Everything else proves only reachability — the probe carried no disc.
-    for code in [200u16, 404, 405, 422] {
-        assert_eq!(
-            classify_reachability(Status(code)),
-            ServiceReachability::Answered,
-            "a disc-less probe must not produce a per-disc verdict from {code}"
-        );
-    }
-}
-
-// The REAL decode POST carried the disc, so its status IS a per-disc
-// verdict. This is the mapping the operator-facing message is written from:
-// every outcome in the bug report gets its own arm and none of them share.
-#[test]
-fn decode_outcome_drives_the_down_vs_no_key_verdict() {
+fn the_outcome_of_a_key_request_is_the_verdict() {
+    use ServiceReachability as R;
     use freemkv_keysources::DecodeReachability::{Status, Transport};
-    // The bug's exact case: 422 "licensed but unresolved" is a DEFINITIVE
-    // no-key for this disc — reached, licensed, all candidates exhausted.
-    assert_eq!(
-        reachability_from_decode(Status(422)),
-        ServiceReachability::NoKeyForDisc
-    );
-    // 404 is a licence/wall verdict, NOT the same thing as 422.
-    assert_eq!(
-        reachability_from_decode(Status(404)),
-        ServiceReachability::NotLicensed
-    );
-    assert_eq!(
-        reachability_from_decode(Status(200)),
-        ServiceReachability::Answered
-    );
-    // A wait or a busy service passes too, as its E7040 does.
-    for code in [408u16, 425] {
-        assert_eq!(
-            reachability_from_decode(Status(code)),
-            ServiceReachability::ServerError(code)
-        );
+    for (outcome, verdict, retried) in [
+        (Status(200), R::Answered, false),
+        (Status(404), R::NoKey, false),
+        (Status(429), R::RateLimited, true),
+        (Status(408), R::ServerError(408), true),
+        (Status(425), R::ServerError(425), true),
+        (Status(500), R::ServerError(500), true),
+        (Status(503), R::ServerError(503), true),
+        (Transport, R::Unreachable, true),
+        // No key service answers like this. A redirect is not followed.
+        (Status(204), R::Unexpected(204), false),
+        (Status(302), R::Unexpected(302), false),
+        (Status(400), R::Unexpected(400), false),
+        (Status(422), R::Unexpected(422), false),
+    ] {
+        assert_eq!(reachability_from_decode(outcome), verdict);
+        assert_eq!(verdict.is_transient(), retried, "{verdict:?}");
     }
-    // A transport failure is the ONLY "we never reached it" outcome.
-    assert_eq!(
-        reachability_from_decode(Transport),
-        ServiceReachability::Unreachable
-    );
-    // 5xx / 429 remain transient, each with its own verdict.
-    assert_eq!(
-        reachability_from_decode(Status(503)),
-        ServiceReachability::ServerError(503)
-    );
-    assert_eq!(
-        reachability_from_decode(Status(429)),
-        ServiceReachability::RateLimited
-    );
-    // Anything else keeps its status rather than being guessed at, a redirect included: it is
-    // never followed, so the service itself did not answer.
-    for code in [302u16, 304, 400, 418, 451] {
-        assert_eq!(
-            reachability_from_decode(Status(code)),
-            ServiceReachability::Unexpected(code)
-        );
-    }
+    assert!(!R::NotAsked.is_transient());
 }
 
 // 401/403 is a credential rejection (keysources' KeyServiceUnauthorized),
@@ -619,53 +561,11 @@ fn resolve_drains_a_stale_decode_verdict() {
     );
 }
 
-// No two of these outcomes may collapse to the same verdict — that
-// collapse is the bug (a 422 reported as "the service was down").
-#[test]
-fn every_key_service_outcome_is_distinct() {
-    use freemkv_keysources::DecodeReachability::{Status, Transport};
-    let verdicts = [
-        reachability_from_decode(Transport),
-        reachability_from_decode(Status(503)),
-        reachability_from_decode(Status(429)),
-        reachability_from_decode(Status(422)),
-        reachability_from_decode(Status(404)),
-        reachability_from_decode(Status(400)),
-        reachability_from_decode(Status(401)),
-        reachability_from_decode(Status(200)),
-    ];
-    for (i, a) in verdicts.iter().enumerate() {
-        for b in &verdicts[i + 1..] {
-            assert_ne!(a, b, "distinct key-service outcomes share a verdict");
-        }
-    }
-}
-
-/// Only the "never got an answer about this disc" verdicts are
-/// transient/retryable. A definitive 422 no-key is terminal — retrying it
-/// is pointless work, and the 29-second server-side exhaustion behind it
-/// makes that retry expensive. Regression guard both ways.
-#[test]
-fn reachability_transient_partition() {
-    assert!(ServiceReachability::Unreachable.is_transient());
-    assert!(ServiceReachability::ServerError(502).is_transient());
-    assert!(ServiceReachability::RateLimited.is_transient());
-    assert!(
-        !ServiceReachability::NoKeyForDisc.is_transient(),
-        "a definitive no-key must never be retried"
-    );
-    assert!(!ServiceReachability::NotLicensed.is_transient());
-    assert!(!ServiceReachability::Unexpected(400).is_transient());
-    assert!(!ServiceReachability::NotAsked.is_transient());
-    assert!(!ServiceReachability::Answered.is_transient());
-}
-
 /// The status is carried on the verdict so support can quote it — `None`
 /// only where there genuinely was no HTTP answer.
 #[test]
 fn http_status_is_carried_where_one_exists() {
-    assert_eq!(ServiceReachability::NoKeyForDisc.http_status(), Some(422));
-    assert_eq!(ServiceReachability::NotLicensed.http_status(), Some(404));
+    assert_eq!(ServiceReachability::NoKey.http_status(), Some(404));
     assert_eq!(ServiceReachability::RateLimited.http_status(), Some(429));
     assert_eq!(
         ServiceReachability::ServerError(503).http_status(),
@@ -678,61 +578,6 @@ fn http_status_is_carried_where_one_exists() {
     assert_eq!(ServiceReachability::Unreachable.http_status(), None);
     assert_eq!(ServiceReachability::NotAsked.http_status(), None);
     assert_eq!(ServiceReachability::Answered.http_status(), None);
-}
-
-// Permanent verdicts from the REAL keysources producer: the online source is
-// dropped for these, so a no-key is genuine and must NOT be retried as an outage.
-#[test]
-fn keysources_config_rejections_are_not_asked() {
-    for url in [
-        "http://8.8.8.8/keys",
-        "https:///keys",
-        "https://8.8.8.8:notaport/keys",
-        "https://[::1/keys",
-        "https://0.0.0.0/keys",
-        "https://240.0.0.1/latest/meta-data",
-    ] {
-        let err = freemkv_keysources::validate_keyserver_url(url)
-            .expect_err("keysources must reject this URL outright");
-        assert_eq!(
-            reachability_for_unprobeable_url(&err),
-            ServiceReachability::NotAsked,
-            "{url:?} -> {err:?} is a config verdict, not an outage"
-        );
-    }
-}
-
-// keysources' GuardFail::Unreachable texts (online.rs resolve_and_guard). They need
-// live DNS to produce, so are pinned verbatim until keysources exports a typed kind.
-#[test]
-fn keysources_lookup_failures_are_unreachable() {
-    for msg in [
-        "too many concurrent DNS resolutions in flight for this host",
-        "could not resolve host: failed to lookup address information",
-        "DNS resolution timed out",
-        "host did not resolve to any address",
-    ] {
-        assert_eq!(
-            reachability_for_unprobeable_url(msg),
-            ServiceReachability::Unreachable,
-            "{msg:?} is a DNS failure, not a config verdict"
-        );
-    }
-}
-
-// web's own resolver failures (the probe's pinning step) stay transient.
-#[test]
-fn web_resolve_failures_are_unreachable() {
-    for msg in [
-        crate::server::web::RESOLVE_TIMEOUT_MSG.to_string(),
-        crate::server::web::RESOLVE_NO_ADDRS_MSG.to_string(),
-        format!("{}EAI_AGAIN", crate::server::web::RESOLVE_FAILED_PREFIX),
-    ] {
-        assert_eq!(
-            reachability_for_unprobeable_url(&msg),
-            ServiceReachability::Unreachable
-        );
-    }
 }
 
 // A stored pre-upgrade http:// keyserver URL is named at boot in online mode;
@@ -970,29 +815,29 @@ fn matched_no_material_and_true_miss_render_distinctly() {
     );
 }
 
-// `probe_online_reachability`'s two non-network arms: an EMPTY keyserver URL
-// and an SSRF-blocked one both mean the service was never ASKED — a config
-// verdict, terminal like before, never an outage. Neither touches the network.
+// A URL or a token that cannot be used is a fault of the settings, never an outage: nothing is
+// sent, and no retry is worth it. A host that does not answer is an outage.
 #[test]
-fn probe_online_reachability_unprobeable_urls_report_up() {
-    let empty = Config {
-        keyserver_url: String::new(),
-        ..Default::default()
+fn a_probe_tells_unusable_settings_from_an_outage() {
+    let probe = |url: &str, token: &str| {
+        probe_online_reachability(&Config {
+            keyserver_url: url.into(),
+            keyserver_secret: token.into(),
+            ..Default::default()
+        })
     };
+    for (url, token) in [
+        ("", "tok"),
+        ("http://8.8.8.8/keys", "tok"),
+        ("https:///keys", "tok"),
+        ("https://0.0.0.0:9/keys", "tok"),
+        ("https://127.0.0.1:1", "two words"),
+    ] {
+        assert_eq!(probe(url, token), ServiceReachability::NotAsked, "{url:?}");
+    }
     assert_eq!(
-        probe_online_reachability(&empty),
-        ServiceReachability::NotAsked
-    );
-    assert!(!probe_online_reachability(&empty).is_transient());
-
-    let blocked = Config {
-        keyserver_url: "https://0.0.0.0:9/keys".into(),
-        ..Default::default()
-    };
-    assert_eq!(
-        probe_online_reachability(&blocked),
-        ServiceReachability::NotAsked,
-        "an invalid-address URL is a permanent config verdict, not an outage"
+        probe("https://127.0.0.1:1/decode", "tok"),
+        ServiceReachability::Unreachable
     );
 }
 
