@@ -2,8 +2,9 @@
 //! made from, and the MKV and ISO as they were then, so later work can tell the file at a
 //! linked path is still the one freemkv wrote, from the disc now at that ISO path.
 
-use crate::server::util::Stamp;
+use crate::server::util::{Stamp, locked};
 use std::collections::HashMap;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -75,7 +76,7 @@ pub(crate) fn probe_iso_stamp(iso: &Path) -> std::io::Result<Option<Stamp>> {
             modified: meta.modified()?,
         })),
         Ok(_) => Ok(None),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -111,7 +112,7 @@ pub(crate) fn read_entries(config_dir: &Path) -> std::io::Result<HashMap<PathBuf
         Ok(links) => Ok(links),
         Err(Unreadable::Io(e)) => Err(e),
         Err(Unreadable::Damaged(e)) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             format!("{LINKS_FILE} is damaged: {e}"),
         )),
     }
@@ -127,7 +128,7 @@ fn parse(config_dir: &Path) -> Result<HashMap<PathBuf, Link>, Unreadable> {
         Ok(b) => serde_json::from_slice::<HashMap<PathBuf, Wire>>(&b)
             .map(|m| m.into_iter().map(|(k, w)| (k, w.into())).collect())
             .map_err(Unreadable::Damaged),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
         Err(e) => Err(Unreadable::Io(e)),
     }
 }
@@ -145,7 +146,7 @@ fn read_for_write(config_dir: &Path, set_aside: bool) -> std::io::Result<HashMap
             Ok(HashMap::new())
         }
         Err(Unreadable::Damaged(e)) => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            ErrorKind::InvalidData,
             format!("{LINKS_FILE} is damaged: {e}"),
         )),
     }
@@ -167,7 +168,7 @@ pub fn record(config_dir: &Path, mkv: &Path, iso: &Path) -> std::io::Result<()> 
 
 /// Forget that `mkv` was made from `iso`; a link to another ISO is left alone.
 pub(super) fn forget(config_dir: &Path, mkv: &Path, iso: &Path) -> std::io::Result<()> {
-    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = locked(&WRITE);
     let mut links = read_for_write(config_dir, true)?;
     if links.get(mkv).map(|l| l.iso.as_path()) != Some(iso) {
         return Ok(());
@@ -184,7 +185,7 @@ pub(super) fn forget_gone(
     if gone.is_empty() {
         return Ok(0);
     }
-    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = locked(&WRITE);
     let mut links = read_for_write(config_dir, true)?;
     let before = links.len();
     links.retain(|mkv, link| gone.get(mkv) != Some(link));
@@ -226,7 +227,7 @@ fn record_many_from(
     iso_now: Option<Stamp>,
     prune_earlier_sources: bool,
 ) -> std::io::Result<()> {
-    let _g = WRITE.lock().unwrap_or_else(|e| e.into_inner());
+    let _g = locked(&WRITE);
     let mut links = read_for_write(config_dir, set_aside)?;
     let before = links.clone();
     // Links from an earlier disc filed at this ISO path name files that disc made.

@@ -9,12 +9,17 @@
 //! its reads kept in [`KeyReads`] for a retry);
 //! a staged image opens through the engine ([`open_staged_image`]).
 
+use libfreemkv::keys::KeyRing;
+use libfreemkv::{Disc, Halt, SectorSource};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use freemkv_keysources::KeydbSource;
 use libfreemkv::aacs::trace::ResolutionTrace;
 
-use crate::server::config::Config;
+use crate::engine::KeySnapshot;
+use crate::server::config::{self, Config};
+use crate::server::util::locked;
 
 // The keyserver URL's rule is keysources' own: https, and an address a request can go to. A rip
 // applies it with no DNS lookup (`key_url_rejection`); only the settings save
@@ -89,7 +94,7 @@ pub fn save_keydb(
     // Copy the inputs out under the guard; resolving (stats) and the save
     // (decompress + parse + fsync, up to 100 MiB) run after it is dropped.
     let (configured, autorip_dir) = {
-        let c = cfg.read().unwrap_or_else(|e| e.into_inner());
+        let c = config::read(cfg);
         (c.keydb_path.clone(), c.autorip_dir.clone())
     };
     let path = resolve_keydb(
@@ -149,7 +154,7 @@ impl std::fmt::Display for KeydbError {
 pub fn refresh_keydb(
     cfg: &std::sync::RwLock<Config>,
     url: &str,
-    limit: std::time::Duration,
+    limit: Duration,
 ) -> std::result::Result<SaveReport, KeydbError> {
     use crate::server::web;
     let started = std::time::Instant::now();
@@ -258,19 +263,16 @@ pub fn key_settings(cfg: &Config) -> crate::plan_core::KeySettings {
 
 /// What a key lookup under `cfg` is asked with: the key settings and the keydb file as it is
 /// now. A refusal given under one snapshot says nothing once this one differs.
-pub(crate) fn key_snapshot(cfg: &Config) -> crate::engine::KeySnapshot {
+pub(crate) fn key_snapshot(cfg: &Config) -> KeySnapshot {
     snapshot(cfg, None)
 }
 
 /// [`key_snapshot`] for a job: its Stop ends the wait for the keydb's mount.
-pub(crate) fn key_snapshot_under(
-    cfg: &Config,
-    halt: &libfreemkv::Halt,
-) -> crate::engine::KeySnapshot {
+pub(crate) fn key_snapshot_under(cfg: &Config, halt: &Halt) -> KeySnapshot {
     snapshot(cfg, Some(halt))
 }
 
-fn snapshot(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> crate::engine::KeySnapshot {
+fn snapshot(cfg: &Config, halt: Option<&Halt>) -> KeySnapshot {
     let online = uses_online(cfg);
     let keys = crate::engine::KeyConfig {
         keydb_path: keydb_path(cfg).to_string_lossy().into_owned(),
@@ -279,7 +281,7 @@ fn snapshot(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> crate::engine::Key
         online_only: online,
         local_only: !online,
     };
-    crate::engine::KeySnapshot::within(&keys, crate::engine::LOOK_WAIT, halt)
+    KeySnapshot::within(&keys, crate::engine::LOOK_WAIT, halt)
 }
 
 /// Resolve a live drive's key set for `scope`, once, right after its scan (KU §2.1): every
@@ -289,12 +291,12 @@ fn snapshot(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> crate::engine::Key
 /// first, so only what it does not cover is asked for. `Err` refuses before any output.
 pub fn resolve_drive_keys(
     cfg: &Config,
-    disc: &libfreemkv::Disc,
-    drive: &mut dyn libfreemkv::SectorSource,
+    disc: &Disc,
+    drive: &mut dyn SectorSource,
     scope: libfreemkv::keys::KeyScope,
-    seed: Option<&libfreemkv::keys::KeyRing>,
-    halt: Option<&libfreemkv::Halt>,
-) -> Result<libfreemkv::keys::KeyRing, libfreemkv::Error> {
+    seed: Option<&KeyRing>,
+    halt: Option<&Halt>,
+) -> Result<KeyRing, libfreemkv::Error> {
     warn_if_no_key_source(cfg, halt);
     let factory = freemkv_engine::key_source_factory(&key_params(cfg));
     resolve_with(disc, drive, scope, &factory, seed, halt)
@@ -302,13 +304,13 @@ pub fn resolve_drive_keys(
 
 // `resolve_drive_keys` over given sources (the tests inject counting ones).
 fn resolve_with(
-    disc: &libfreemkv::Disc,
-    reader: &mut dyn libfreemkv::SectorSource,
+    disc: &Disc,
+    reader: &mut dyn SectorSource,
     scope: libfreemkv::keys::KeyScope,
     factory: &libfreemkv::KeySourceFactory,
-    seed: Option<&libfreemkv::keys::KeyRing>,
-    halt: Option<&libfreemkv::Halt>,
-) -> Result<libfreemkv::keys::KeyRing, libfreemkv::Error> {
+    seed: Option<&KeyRing>,
+    halt: Option<&Halt>,
+) -> Result<KeyRing, libfreemkv::Error> {
     // Drain an earlier decode verdict so the caller's take sees only this resolve's.
     let _ = take_online_decode_reachability();
     let (set, trace) =
@@ -346,7 +348,7 @@ pub struct KeyReads {
 
 impl KeyReads {
     /// `reader` with these reads in front of it.
-    pub fn over<'a>(&'a mut self, reader: &'a mut dyn libfreemkv::SectorSource) -> CachedReads<'a> {
+    pub fn over<'a>(&'a mut self, reader: &'a mut dyn SectorSource) -> CachedReads<'a> {
         CachedReads {
             reader,
             reads: self,
@@ -356,11 +358,11 @@ impl KeyReads {
 
 /// A raw reader behind a scan's [`KeyReads`]: a read it already holds is served from memory.
 pub struct CachedReads<'a> {
-    reader: &'a mut dyn libfreemkv::SectorSource,
+    reader: &'a mut dyn SectorSource,
     reads: &'a mut KeyReads,
 }
 
-impl libfreemkv::SectorSource for CachedReads<'_> {
+impl SectorSource for CachedReads<'_> {
     fn capacity_sectors(&self) -> u32 {
         self.reader.capacity_sectors()
     }
@@ -416,7 +418,7 @@ impl libfreemkv::SectorSource for CachedReads<'_> {
 
 // A keydb that does not exist and no usable online URL leave every disc at NO KEY: say so
 // loudly (issue #46). A Stop ends the look for the keydb.
-fn warn_if_no_key_source(cfg: &Config, halt: Option<&libfreemkv::Halt>) {
+fn warn_if_no_key_source(cfg: &Config, halt: Option<&Halt>) {
     let params = key_params(cfg);
     if params.online_only {
         if freemkv_engine::key_sources(&params).is_empty() {
@@ -435,7 +437,7 @@ fn warn_if_no_key_source(cfg: &Config, halt: Option<&libfreemkv::Halt>) {
 }
 
 // Whether there is no keydb at `path`. A mount that does not answer has not said so.
-fn no_keydb(path: &Path, halt: Option<&libfreemkv::Halt>) -> bool {
+fn no_keydb(path: &Path, halt: Option<&Halt>) -> bool {
     crate::engine::file_state(path, crate::engine::LOOK_WAIT, halt)
         == crate::engine::FileState::Found(None)
 }
@@ -443,22 +445,21 @@ fn no_keydb(path: &Path, halt: Option<&libfreemkv::Halt>) -> bool {
 // A fresh rip's key set, from its `.ripped` hand-off to the mux worker's open of the same
 // ISO (the worker has no drive). Process memory only (J6): a restart forgets it.
 static RIP_KEYS: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, libfreemkv::keys::KeyRing>>,
+    std::sync::Mutex<std::collections::HashMap<PathBuf, KeyRing>>,
 > = std::sync::LazyLock::new(Default::default);
 
-fn rip_keys_map()
--> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, libfreemkv::keys::KeyRing>> {
-    RIP_KEYS.lock().unwrap_or_else(|e| e.into_inner())
+fn rip_keys_map() -> std::sync::MutexGuard<'static, std::collections::HashMap<PathBuf, KeyRing>> {
+    locked(&RIP_KEYS)
 }
 
 /// Keep the rip's key set for the staged `iso` until its mux is done (memory only).
-pub fn hold_rip_keys(iso: &Path, keys: libfreemkv::keys::KeyRing) {
+pub fn hold_rip_keys(iso: &Path, keys: KeyRing) {
     rip_keys_map().insert(iso.to_path_buf(), keys);
     crate::server::muxer::release_retry_hold(iso);
 }
 
 /// The key set held for `iso`, if this process ripped it.
-pub fn rip_keys_for(iso: &Path) -> Option<libfreemkv::keys::KeyRing> {
+pub fn rip_keys_for(iso: &Path) -> Option<KeyRing> {
     rip_keys_map().get(iso).cloned()
 }
 
@@ -478,7 +479,7 @@ pub enum StagedKeys {
     /// The rip's up-front set (from its drive, or the inserted disc's scan): used as-is
     /// where it covers the titles, with no key-service call; the sources are asked only
     /// for what it lacks (e.g. forensic keys it left Pending, asked once from the image).
-    Rip(libfreemkv::keys::KeyRing),
+    Rip(KeyRing),
     /// No set in hand (a resume after a restart): the key chain, asked once, up front.
     /// `vid` only from a drive in hand; the mapfile holds none (J6).
     Resolve { vid: Option<[u8; 16]> },
@@ -486,10 +487,7 @@ pub enum StagedKeys {
 
 /// The keyless scan of the staged image `iso`. A Stop on `halt`, before or during it, is
 /// `Halted`, whatever error the stopped scan gave.
-pub(crate) fn scan_staged(
-    iso: &Path,
-    halt: &libfreemkv::Halt,
-) -> Result<libfreemkv::Disc, libfreemkv::Error> {
+pub(crate) fn scan_staged(iso: &Path, halt: &Halt) -> Result<Disc, libfreemkv::Error> {
     halt.check()?;
     let opts = libfreemkv::ScanOptions {
         halt: Some(halt.clone()),
@@ -510,10 +508,10 @@ pub(crate) fn scan_staged(
 pub fn open_staged_image(
     cfg: &Config,
     iso: &Path,
-    disc: libfreemkv::Disc,
+    disc: Disc,
     titles: &[usize],
     keys: StagedKeys,
-    halt: Option<libfreemkv::Halt>,
+    halt: Option<Halt>,
 ) -> Result<freemkv_engine::OpenedImage, libfreemkv::Error> {
     let factory = freemkv_engine::key_source_factory(&key_params(cfg));
     let (input, vid) = match keys {
@@ -526,11 +524,11 @@ pub fn open_staged_image(
 // `open_staged_image` over an already-built key input (the tests inject their sources).
 pub(crate) fn open_staged(
     iso: &Path,
-    disc: libfreemkv::Disc,
+    disc: Disc,
     titles: &[usize],
     keys: freemkv_engine::KeyInput,
     vid: Option<[u8; 16]>,
-    halt: Option<libfreemkv::Halt>,
+    halt: Option<Halt>,
 ) -> Result<freemkv_engine::OpenedImage, libfreemkv::Error> {
     // Drain an earlier decode verdict so the caller's take sees only this resolve's.
     let _ = take_online_decode_reachability();
@@ -761,9 +759,9 @@ pub fn probe_online_reachability(cfg: &Config) -> ServiceReachability {
     // a longer shared default would defeat the point of this call site.
     let agent = crate::server::web::guarded_agent_with_timeouts(
         pinned,
-        std::time::Duration::from_secs(4),
-        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
-        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
+        Duration::from_secs(4),
+        Duration::from_secs(PROBE_TIMEOUT_SECS),
+        Duration::from_secs(PROBE_TIMEOUT_SECS),
     );
     let outcome = match agent.post(url).send_empty() {
         Ok(resp) => ProbeOutcome::Status(resp.status().as_u16()),

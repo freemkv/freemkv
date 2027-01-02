@@ -233,12 +233,10 @@ fn a_wedge_row_does_not_unfinish_a_delivered_disc() {
     assert!(publish_poll_row(
         &p.dev,
         RipState {
-            device: p.dev.clone(),
-            status: "error".into(),
             disc_present: true,
             last_error: "Drive communication failed repeatedly (E4000). Retrying automatically."
                 .into(),
-            ..Default::default()
+            ..RipState::new(&p.dev, "error")
         },
     ));
     assert!(same_insertion(&p.dev, &no_answer(), true));

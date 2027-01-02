@@ -21,9 +21,7 @@ fn resume_reports_demux_loss_on_accepted_rip() {
         "accepted resume must add demux errors to sweep errors"
     );
     assert!(
-        region.contains(
-            "done_sweep_damage.main_lost_ms / crate::server::util::MILLIS_PER_SEC + demux_lost_secs"
-        ),
+        region.contains("done_sweep_damage.main_lost_ms / MILLIS_PER_SEC + demux_lost_secs"),
         "accepted resume must add demux lost seconds to sweep main loss"
     );
     // Both the done card and the webhook must consume the combined figures,
@@ -38,9 +36,7 @@ fn resume_reports_demux_loss_on_accepted_rip() {
     );
     // Guard against regressing to the sweep-only webhook figures.
     assert!(
-        !region.contains(
-            "lost_video_secs: done_sweep_damage.main_lost_ms / crate::server::util::MILLIS_PER_SEC"
-        ),
+        !region.contains("lost_video_secs: done_sweep_damage.main_lost_ms / MILLIS_PER_SEC"),
         "webhook must not report sweep-only loss, hiding demux loss"
     );
 }

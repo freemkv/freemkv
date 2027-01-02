@@ -1,7 +1,7 @@
 //! Durable, explicit source identity; automatic lookup must not override it.
 
 use crate::server::planner::{MediaKind, MediaMetadata};
-use crate::server::util::Stamp;
+use crate::server::util::{Stamp, locked};
 use crate::title_identity::TitleIdentity;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -62,11 +62,7 @@ impl MatchStore {
     }
 
     pub fn get(&self, source: &Path) -> Option<SavedMatch> {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(source)
-            .cloned()
+        locked(&self.entries).get(source).cloned()
     }
 
     /// [`Self::save_for`] with the ISO as it is on disk now.
@@ -110,9 +106,9 @@ impl MatchStore {
         iso_stamp: Option<Stamp>,
     ) -> io::Result<SavedMatch> {
         validate(source, &media, title_pick.as_deref())?;
-        let _writer = self.writer.lock().unwrap_or_else(|e| e.into_inner());
+        let _writer = locked(&self.writer);
         let (saved, next) = {
-            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            let entries = locked(&self.entries);
             let revision = entries.get(source).map_or(0, |m| m.revision);
             if revision != expected_revision {
                 return Err(io::Error::new(
@@ -135,7 +131,7 @@ impl MatchStore {
         let bytes = serde_json::to_vec_pretty(&next).map_err(io::Error::other)?;
         // Only savers change the entries, and they wait on `writer`: nothing moved meanwhile.
         crate::server::ripper::staging::write_marker_durable(&self.path, &bytes)?;
-        *self.entries.lock().unwrap_or_else(|e| e.into_inner()) = next;
+        *locked(&self.entries) = next;
         Ok(saved)
     }
 }

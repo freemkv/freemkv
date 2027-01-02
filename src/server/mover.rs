@@ -1,9 +1,16 @@
 use crate::server::config::Config;
+use crate::server::health::Problem;
+use crate::server::log::syslog;
 use crate::server::planner::{MediaKind, MediaMetadata};
 use crate::server::tmdb;
-use std::collections::BTreeMap;
-use std::path::Path;
+use crate::server::util::locked;
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 #[path = "mover_copy_monitor.rs"]
 mod copy_monitor;
@@ -52,21 +59,16 @@ impl MoveState {
     }
 }
 
-// `m`, whatever a thread that panicked holding it left behind.
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
 // Change the bar of planned file `index`, if it is still shown.
 fn with_bar(index: usize, change: impl FnOnce(&mut MoveState)) {
-    if let Some(bar) = lock(&MOVE_STATE).get_mut(index) {
+    if let Some(bar) = locked(&MOVE_STATE).get_mut(index) {
         change(bar);
     }
 }
 
 // What `f` reads or changes in the error row for `path`, if there is one.
 fn with_row<R>(path: &str, f: impl FnOnce(&mut MoverError) -> R) -> Option<R> {
-    lock(&MOVE_ERRORS).get_mut(path).map(f)
+    locked(&MOVE_ERRORS).get_mut(path).map(f)
 }
 
 fn block_move(index: usize) {
@@ -104,7 +106,7 @@ pub(crate) fn test_lock_is_free<T>(m: &Mutex<T>) -> bool {
     (0..200).any(|_| {
         let free = m.try_lock().is_ok();
         if !free {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            std::thread::sleep(Duration::from_millis(1));
         }
         free
     })
@@ -119,7 +121,7 @@ impl MoveStateGuard {
     /// (so the Move queue excludes it). The returned guard clears both statics
     /// on drop.
     fn arm(dir_basename: String) -> Self {
-        *lock(&ACTIVE_MOVE_DIR) = Some(dir_basename);
+        *locked(&ACTIVE_MOVE_DIR) = Some(dir_basename);
         MoveStateGuard
     }
 }
@@ -128,8 +130,8 @@ impl Drop for MoveStateGuard {
     fn drop(&mut self) {
         // Recover-and-proceed on poison: skipping the clear is exactly the
         // stuck-bar-for-the-process-lifetime failure this guard prevents.
-        lock(&MOVE_STATE).clear();
-        *lock(&ACTIVE_MOVE_DIR) = None;
+        locked(&MOVE_STATE).clear();
+        *locked(&ACTIVE_MOVE_DIR) = None;
     }
 }
 
@@ -160,11 +162,11 @@ pub struct MoverError {
     pub retrying: bool,
     // The destination root this row is waiting on, so its recovery can clear every waiter.
     #[serde(skip)]
-    waiting_root: Option<std::path::PathBuf>,
+    waiting_root: Option<PathBuf>,
     #[serde(skip)]
     copy_stalled: bool,
     #[serde(skip)]
-    retry_after: Option<std::time::Instant>,
+    retry_after: Option<Instant>,
     // The staging dir whose delivery raised this destination-keyed row; it goes with that dir.
     #[serde(skip)]
     owner: Option<String>,
@@ -174,7 +176,7 @@ pub struct MoverError {
     missing_folder: bool,
     // A declared stall's committed backoff, applied once its blocked worker returns.
     #[serde(skip)]
-    stall_resume: Option<Option<std::time::Instant>>,
+    stall_resume: Option<Option<Instant>>,
     // Failed staging teardowns of a delivered rip, counted apart from the copy budget.
     #[serde(skip)]
     teardown_attempts: u32,
@@ -194,7 +196,7 @@ impl MoverError {
             worker_active: false,
             retrying: false,
             copy_stalled: false,
-            retry_after: Some(std::time::Instant::now()),
+            retry_after: Some(Instant::now()),
             owner: None,
             missing_folder: false,
             stall_resume: None,
@@ -203,15 +205,15 @@ impl MoverError {
     }
 
     // Try again at `at`; `None` holds the row for the operator's Retry.
-    fn retry_at(&mut self, at: Option<std::time::Instant>) {
+    fn retry_at(&mut self, at: Option<Instant>) {
         self.retry_after = at;
         self.retry_held = at.is_none();
     }
 }
 
-fn retry_delay(attempts: u32) -> Option<std::time::Duration> {
+fn retry_delay(attempts: u32) -> Option<Duration> {
     match attempts {
-        1 => Some(std::time::Duration::from_secs(30)),
+        1 => Some(Duration::from_secs(30)),
         2 => Some(LONGEST_BACKOFF),
         _ => None,
     }
@@ -231,8 +233,8 @@ impl Drop for RetryingGuard {
     }
 }
 
-fn move_retry_ready(path: &str, now: std::time::Instant) -> bool {
-    lock(&MOVE_ERRORS)
+fn move_retry_ready(path: &str, now: Instant) -> bool {
+    locked(&MOVE_ERRORS)
         .get(path)
         .is_none_or(|error| error.retry_after.is_some_and(|deadline| now >= deadline))
 }
@@ -240,7 +242,7 @@ fn move_retry_ready(path: &str, now: std::time::Instant) -> bool {
 // Only an attempted delivery consumes the retry budget. A health probe waiting
 // for a mount must remain able to recover as soon as that mount responds.
 fn schedule_move_retry(path: &str) {
-    schedule_move_retry_with(path, crate::server::log::syslog);
+    schedule_move_retry_with(path, syslog);
 }
 
 // `schedule_move_retry` with the log sink given (the stall monitor's is silent).
@@ -261,7 +263,7 @@ fn commit_stall(path: &str) {
 // The stalled worker returned: the stall's attempt stands, and its backoff runs from now (a
 // share back from a long hang is not copied to again at once), recorded afresh.
 fn finish_stall(path: &str) {
-    let mut errors = lock(&MOVE_ERRORS);
+    let mut errors = locked(&MOVE_ERRORS);
     match errors
         .get_mut(path)
         .and_then(|row| Some((row.stall_resume.take()?, row)))
@@ -284,7 +286,7 @@ fn finish_stall(path: &str) {
 fn back_off_unjournaled(path: &str) {
     with_row(path, |row| {
         row.attempts = row.attempts.saturating_add(1);
-        row.retry_at(retry_delay(row.attempts).map(|d| std::time::Instant::now() + d));
+        row.retry_at(retry_delay(row.attempts).map(|d| Instant::now() + d));
     });
 }
 
@@ -318,16 +320,16 @@ static RETRY_REQUESTS: once_cell::sync::Lazy<Mutex<std::collections::HashMap<Str
     once_cell::sync::Lazy::new(Default::default);
 
 // The longest backoff [`retry_delay`] gives: no restored wait is ever longer.
-const LONGEST_BACKOFF: std::time::Duration = std::time::Duration::from_secs(120);
+const LONGEST_BACKOFF: Duration = Duration::from_secs(120);
 
 // Derive the row's retry fields from a retry state, the journal's record of them.
 fn apply_retry(row: &mut MoverError, state: &manifest::RetryState) {
-    apply_retry_at(row, state, std::time::Instant::now());
+    apply_retry_at(row, state, Instant::now());
 }
 
 // `apply_retry` as of `now`. The journal's wall-clock time is staging data: a far-future
 // value (corruption, a clock stepped back) is clamped, never added unchecked.
-fn apply_retry_at(row: &mut MoverError, state: &manifest::RetryState, now: std::time::Instant) {
+fn apply_retry_at(row: &mut MoverError, state: &manifest::RetryState, now: Instant) {
     row.attempts = state.attempts;
     row.retry_at(state.not_before.map(|t| {
         let left = t
@@ -341,17 +343,12 @@ fn apply_retry_at(row: &mut MoverError, state: &manifest::RetryState, now: std::
 // A journaled dir's retry state is written first and is authoritative, so neither a
 // restart nor a reboot buys another full-file copy; the row is then derived from it. A
 // state that cannot be saved holds the delivery: the stale journal would reset the count.
-fn commit_retry(path: &str, attempts: u32, delay: Option<std::time::Duration>) {
-    commit_retry_with(path, attempts, delay, crate::server::log::syslog);
+fn commit_retry(path: &str, attempts: u32, delay: Option<Duration>) {
+    commit_retry_with(path, attempts, delay, syslog);
 }
 
 // `commit_retry` with the log sink given.
-fn commit_retry_with(
-    path: &str,
-    attempts: u32,
-    delay: Option<std::time::Duration>,
-    log: impl FnOnce(&str),
-) {
+fn commit_retry_with(path: &str, attempts: u32, delay: Option<Duration>, log: impl FnOnce(&str)) {
     let Some(row) = with_row(path, |row| row.clone()) else {
         return;
     };
@@ -362,7 +359,7 @@ fn commit_retry_with(
         hint: row.hint,
     };
     let saved = manifest::Manifest::record_retry(Path::new(path), Some(state.clone()));
-    let mut errors = lock(&MOVE_ERRORS);
+    let mut errors = locked(&MOVE_ERRORS);
     let Some(row) = errors.get_mut(path) else {
         return;
     };
@@ -406,7 +403,7 @@ enum Attempt {
 }
 
 // Whether the backoff in `path`'s row is over at `now`.
-fn due(path: &str, now: std::time::Instant) -> Attempt {
+fn due(path: &str, now: Instant) -> Attempt {
     if move_retry_ready(path, now) {
         Attempt::Due
     } else {
@@ -416,7 +413,7 @@ fn due(path: &str, now: std::time::Instant) -> Attempt {
 
 // Rebuild a missing error row from the journal, or apply a pending operator Retry.
 fn restore_retry(path: &str, saved: &manifest::Manifest) -> Attempt {
-    let requested = lock(&RETRY_REQUESTS).remove(path);
+    let requested = locked(&RETRY_REQUESTS).remove(path);
     if let Some(folder_wait) = requested {
         if let Err(error) = manifest::Manifest::record_retry(Path::new(path), None) {
             record_error(
@@ -432,11 +429,11 @@ fn restore_retry(path: &str, saved: &manifest::Manifest) -> Attempt {
             Attempt::Requested
         };
     }
-    let now = std::time::Instant::now();
+    let now = Instant::now();
     let Some(state) = saved.retry() else {
         return due(path, now);
     };
-    let mut errors = lock(&MOVE_ERRORS);
+    let mut errors = locked(&MOVE_ERRORS);
     // The row already holds this state (its deadline clamped when first derived) or one the
     // journal failed to record: it stands. Re-deriving would clamp afresh every pass.
     if errors
@@ -453,7 +450,7 @@ fn restore_retry(path: &str, saved: &manifest::Manifest) -> Attempt {
 }
 
 fn record_error(path: &str, reason: &str, hint: &str) {
-    record_error_with(path, reason, hint, crate::server::log::syslog);
+    record_error_with(path, reason, hint, syslog);
 }
 
 // record_error with the log sink injected. The MOVE_ERRORS guard is dropped
@@ -473,7 +470,7 @@ fn record_error_at_stage(
         let mut row = MoverError::new(path, reason, hint);
         row.waiting_for_folder = waiting_root.is_some();
         row.waiting_root = waiting_root.map(Path::to_path_buf);
-        let mut errors = lock(&MOVE_ERRORS);
+        let mut errors = locked(&MOVE_ERRORS);
         // A new failure takes over the row's retry budget and deadline, nothing else.
         if let Some(old) = errors.get(path) {
             row.attempts = old.attempts;
@@ -489,7 +486,7 @@ fn record_error_at_stage(
 }
 
 fn clear_recovered_folder_wait(path: &str) {
-    let mut errors = lock(&MOVE_ERRORS);
+    let mut errors = locked(&MOVE_ERRORS);
     if errors
         .get(path)
         .is_some_and(|error| error.waiting_for_folder && error.attempts == 0)
@@ -501,13 +498,13 @@ fn clear_recovered_folder_wait(path: &str) {
 // A root that passed preflight is healthy for every item that was waiting on it; rows with
 // attempts>0 are failed-delivery history and stay.
 fn clear_recovered_folder_waits_for(root: &Path) {
-    let mut errors = lock(&MOVE_ERRORS);
+    let mut errors = locked(&MOVE_ERRORS);
     errors.retain(|_, e| !(e.attempts == 0 && e.waiting_root.as_deref() == Some(root)));
 }
 
 // Drop the row for `path` and every destination row its delivery raised.
 fn clear_error(path: &str) {
-    lock(&MOVE_ERRORS).retain(|key, e| key != path && e.owner.as_deref() != Some(path));
+    locked(&MOVE_ERRORS).retain(|key, e| key != path && e.owner.as_deref() != Some(path));
 }
 
 // Drop any MOVE_ERRORS row keyed by this DESTINATION path, on every exit from move_file that
@@ -550,15 +547,15 @@ fn record_dest_error(dest: &Path, job: &Path, step: &str, error: &dyn std::fmt::
 fn with_retry_maps<R>(
     f: impl FnOnce(&mut BTreeMap<String, MoverError>, &mut std::collections::HashMap<String, bool>) -> R,
 ) -> R {
-    let mut errors = lock(&MOVE_ERRORS);
-    let mut requests = lock(&RETRY_REQUESTS);
+    let mut errors = locked(&MOVE_ERRORS);
+    let mut requests = locked(&RETRY_REQUESTS);
     f(&mut errors, &mut requests)
 }
 
 // Drop MOVE_ERRORS rows whose staging dir is gone. `seen` is every staging child this pass
 // listed; a key (or a destination row's owner) is dropped only if it is a direct child of
 // staging_root AND was absent. A Retry request survives only for a listed staging child.
-fn prune_move_errors(staging_root: &str, seen: &std::collections::HashSet<String>) {
+fn prune_move_errors(staging_root: &str, seen: &HashSet<String>) {
     let root = Path::new(staging_root);
     let live = |key: &str| Path::new(key).parent() != Some(root) || seen.contains(key);
     with_retry_maps(|errors, requests| {
@@ -706,7 +703,7 @@ impl std::fmt::Display for MoveError {
 // fstats it. Use instead of std::fs::metadata within an attribute-cache
 // window (NFS acregmin, default 3s) of a write by another process.
 fn fresh_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
-    let f = std::fs::File::open(path)?;
+    let f = File::open(path)?;
     f.metadata()
 }
 
@@ -716,7 +713,7 @@ fn fresh_metadata(path: &Path) -> std::io::Result<std::fs::Metadata> {
 fn copy_counting(
     src: &Path,
     dest: &Path,
-    written: &std::sync::atomic::AtomicU64,
+    written: &AtomicU64,
     halt: &libfreemkv::halt::Halt,
 ) -> std::io::Result<u64> {
     copy_counting_with_halt(
@@ -742,7 +739,7 @@ thread_local! {
 fn copy_counting_cancellable(
     src: &Path,
     dest: &Path,
-    written: &std::sync::atomic::AtomicU64,
+    written: &AtomicU64,
     cancel: &dyn Fn() -> bool,
 ) -> std::io::Result<u64> {
     copy_counting_with_halt(src, dest, written, cancel, None, &|_| Ok(()), None)
@@ -756,7 +753,7 @@ const COPY_CHECKPOINT_BYTES: u64 = if cfg!(test) { 8 << 20 } else { 64 << 20 };
 fn copy_counting_with_halt(
     src: &Path,
     dest: &Path,
-    written: &std::sync::atomic::AtomicU64,
+    written: &AtomicU64,
     cancel: &dyn Fn() -> bool,
     halt: Option<&libfreemkv::halt::Halt>,
     before_publish: &dyn Fn(&Path) -> std::io::Result<()>,
@@ -771,10 +768,7 @@ fn copy_counting_with_halt(
     };
     let unless_stopped = |stopped: &str| {
         if cancel() || halt.is_some_and(|halt| halt.is_cancelled()) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                stopped,
-            ));
+            return Err(std::io::Error::new(ErrorKind::Interrupted, stopped));
         }
         Ok(())
     };
@@ -799,7 +793,7 @@ fn copy_counting_with_halt(
             )
         };
         stage("opening staged source");
-        let mut reader = std::fs::File::open(src).map_err(|e| context("open source", src, e))?;
+        let mut reader = File::open(src).map_err(|e| context("open source", src, e))?;
         stage("creating destination temporary file");
         let mut writer = create_temporary(&tmp)
             .map_err(|e| context("create destination temporary file", &tmp, e))?;
@@ -923,7 +917,7 @@ fn sweep_temporaries(dest: &Path) -> std::io::Result<()> {
         };
         match removed {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => {
                 return Err(std::io::Error::new(
                     e.kind(),
@@ -941,7 +935,7 @@ fn sweep_temporaries(dest: &Path) -> std::io::Result<()> {
 // A failed removal of our own temporary is retried, and surfaced, by the next sweep.
 fn remove_temporary(tmp: &Path) {
     if let Err(error) = std::fs::remove_file(tmp)
-        && error.kind() != std::io::ErrorKind::NotFound
+        && error.kind() != ErrorKind::NotFound
     {
         tracing::warn!(%error, path = %tmp.display(), "mover: destination temporary retained");
     }
@@ -949,7 +943,7 @@ fn remove_temporary(tmp: &Path) {
 
 // Exclusive and never through a link: the name is predictable on a shared folder,
 // and the stale copy was just removed, so anything there now is not ours.
-fn create_temporary(tmp: &Path) -> std::io::Result<std::fs::File> {
+fn create_temporary(tmp: &Path) -> std::io::Result<File> {
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -960,17 +954,15 @@ fn create_temporary(tmp: &Path) -> std::io::Result<std::fs::File> {
 // Some Rust/platform combinations classify ENOTSUP as Uncategorized. Preserve
 // that distinction before wrapping the OS error with operation/path context.
 #[cfg(unix)]
-fn copy_error_kind(error: &std::io::Error) -> std::io::ErrorKind {
+fn copy_error_kind(error: &std::io::Error) -> ErrorKind {
     match error.raw_os_error() {
-        Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => {
-            std::io::ErrorKind::Unsupported
-        }
+        Some(code) if code == libc::ENOTSUP || code == libc::EOPNOTSUPP => ErrorKind::Unsupported,
         _ => error.kind(),
     }
 }
 
 #[cfg(not(unix))]
-fn copy_error_kind(error: &std::io::Error) -> std::io::ErrorKind {
+fn copy_error_kind(error: &std::io::Error) -> ErrorKind {
     error.kind()
 }
 
@@ -980,7 +972,7 @@ fn copy_error_kind(error: &std::io::Error) -> std::io::ErrorKind {
 fn check_post_copy_mkv(dst: &Path) -> Result<(), MoveError> {
     use std::io::{Read, Seek, SeekFrom};
 
-    let mut f = std::fs::File::open(dst)?;
+    let mut f = File::open(dst)?;
 
     // Head: EBML magic 1A 45 DF A3 in the first 4 bytes.
     let mut head = [0u8; 4];
@@ -1017,7 +1009,7 @@ fn check_post_copy_m2ts(dst: &Path) -> Result<(), MoveError> {
     const SAMPLE_PACKETS: u64 = 8;
     const THRESHOLD: usize = 6; // out of 2 * SAMPLE_PACKETS (head + tail = 16 samples)
 
-    let mut f = std::fs::File::open(dst)?;
+    let mut f = File::open(dst)?;
     let size = f.metadata()?.len();
     // Require room for two DISTINCT, non-overlapping sample windows: with a
     // single window a small file's head and tail windows would overlap, so
@@ -1114,7 +1106,7 @@ pub fn run(cfg: &Arc<RwLock<Config>>) {
     tracing::info!("mover loop starting");
     while !crate::server::stopping() {
         if !mover_tick(cfg, check_and_move) {
-            std::thread::sleep(std::time::Duration::from_secs(10));
+            std::thread::sleep(Duration::from_secs(10));
             continue;
         }
         // SHUTDOWN-responsive sleep — break early on signal so SIGTERM
@@ -1123,7 +1115,7 @@ pub fn run(cfg: &Arc<RwLock<Config>>) {
             if crate::server::stopping() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(100));
         }
     }
     tracing::info!("mover loop stopping");
@@ -1132,13 +1124,12 @@ pub fn run(cfg: &Arc<RwLock<Config>>) {
 // Staging dirs already surfaced as stranded (a Fault from
 // classify_done_absence). The mover rescans every ~10s, so track warned
 // dirs to report each ONCE instead of re-WARNing every tick.
-static STRANDED_WARNED: once_cell::sync::Lazy<Mutex<std::collections::HashSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+static STRANDED_WARNED: once_cell::sync::Lazy<Mutex<HashSet<String>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
 
 // Staged outputs of 1.8.3 hand-offs already reported as filed by it, logged once each.
-static MOVED_AWAY_LOGGED: once_cell::sync::Lazy<
-    Mutex<std::collections::HashSet<std::path::PathBuf>>,
-> = once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+static MOVED_AWAY_LOGGED: once_cell::sync::Lazy<Mutex<HashSet<PathBuf>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
 
 // A hand-off v1.8.3 wrote: its state.json predates `disc_identity`, which this build
 // always writes and which arrived with the delivery journal.
@@ -1161,12 +1152,12 @@ fn split_moved_away(
     let (gone, kept): (Vec<_>, Vec<_>) = outputs.into_iter().partition(|output| {
         Path::new(&output.filename).file_name() == Some(output.filename.as_ref())
             && std::fs::symlink_metadata(dir.join(&output.filename))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                .is_err_and(|e| e.kind() == ErrorKind::NotFound)
     });
     for output in &gone {
         let staged = dir.join(&output.filename);
-        if lock(&MOVED_AWAY_LOGGED).insert(staged.clone()) {
-            crate::server::log::syslog(&format!(
+        if locked(&MOVED_AWAY_LOGGED).insert(staged.clone()) {
+            syslog(&format!(
                 "{}: already filed by the earlier version (no longer staged); not delivered again",
                 staged.display()
             ));
@@ -1177,10 +1168,7 @@ fn split_moved_away(
 
 // With an output moved away, every other file must be planned or ripper bookkeeping: a
 // staged file under another name is never left to the journal's cleanup to delete.
-fn legacy_unlisted_file(
-    dir: &Path,
-    planned: &[std::path::PathBuf],
-) -> std::io::Result<Option<String>> {
+fn legacy_unlisted_file(dir: &Path, planned: &[PathBuf]) -> std::io::Result<Option<String>> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default();
@@ -1202,7 +1190,7 @@ fn legacy_unlisted_file(
 fn orphan_mapfile(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == "mapfile")
         && std::fs::symlink_metadata(path.with_extension(""))
-            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            .is_err_and(|e| e.kind() == ErrorKind::NotFound)
 }
 
 // Every output of a 1.8.3 hand-off was already filed by it: only bookkeeping is left, so
@@ -1223,7 +1211,7 @@ fn finish_filed_elsewhere(dir: &Path, display_name: &str) {
     match removed {
         Ok(()) => {
             clear_error(&key);
-            crate::server::log::syslog(&format!(
+            syslog(&format!(
                 "Move complete: {display_name} (filed by the earlier version)"
             ));
         }
@@ -1253,23 +1241,23 @@ pub(crate) fn record_test_dest_error(dest: &str, owner: &str) {
 // Whether an operator Retry for `path` was waiting for the next pass; it is taken.
 #[cfg(test)]
 pub(crate) fn take_retry_request(path: &str) -> bool {
-    lock(&RETRY_REQUESTS).remove(path).is_some()
+    locked(&RETRY_REQUESTS).remove(path).is_some()
 }
 
 // Forget in-memory mover state, as a process restart would.
 #[cfg(test)]
 pub(super) fn forget_process_state() {
-    lock(&MOVE_STATE).clear();
-    *lock(&ACTIVE_MOVE_DIR) = None;
-    lock(&MOVE_ERRORS).clear();
-    lock(&RETRY_REQUESTS).clear();
-    lock(&STRANDED_WARNED).clear();
+    locked(&MOVE_STATE).clear();
+    *locked(&ACTIVE_MOVE_DIR) = None;
+    locked(&MOVE_ERRORS).clear();
+    locked(&RETRY_REQUESTS).clear();
+    locked(&STRANDED_WARNED).clear();
 }
 
 // Drop STRANDED_WARNED entries whose staging dir is gone. Mirrors prune_move_errors, same
 // liveness guarantee.
-fn prune_stranded_warned(seen: &std::collections::HashSet<String>) {
-    let mut m = lock(&STRANDED_WARNED);
+fn prune_stranded_warned(seen: &HashSet<String>) {
+    let mut m = locked(&STRANDED_WARNED);
     m.retain(|key| seen.contains(key));
 }
 
@@ -1288,8 +1276,8 @@ enum DoneAbsence {
 
 // Classify a.done read error. NotFound + any governing marker present is the by-design
 // in-progress state; everything else is a fault.
-fn classify_done_absence(err_kind: std::io::ErrorKind, dir: &Path) -> DoneAbsence {
-    if err_kind == std::io::ErrorKind::NotFound {
+fn classify_done_absence(err_kind: ErrorKind, dir: &Path) -> DoneAbsence {
+    if err_kind == ErrorKind::NotFound {
         // The staging dir was removed between the `.done` read and now (move
         // finalised, or stop-cleanup): not a stranded dir, so don't WARN.
         if !dir.exists() {
@@ -1338,7 +1326,7 @@ fn check_and_move(cfg: &Config) {
     // Every staging child this pass listed, for the `MOVE_ERRORS` prune
     // below, including skipped dirs — a still-ripping dir is present but
     // not ready, and must keep any error row it already has.
-    let mut seen_dirs: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     let mut root_listing_complete = true;
 
     for entry in entries {
@@ -1364,7 +1352,7 @@ fn check_and_move(cfg: &Config) {
         if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
             continue;
         }
-        if !move_retry_ready(&dir_str, std::time::Instant::now()) {
+        if !move_retry_ready(&dir_str, Instant::now()) {
             continue;
         }
         let job_lease = crate::server::ripper::staging::job_lease(&dir);
@@ -1389,8 +1377,8 @@ fn check_and_move(cfg: &Config) {
             Some(saved) => restore_retry(&dir_str, saved),
             None => {
                 // Nothing to reset without a journal: the Retry is spent on this pass.
-                let requested = lock(&RETRY_REQUESTS).remove(&dir_str).is_some();
-                if requested || move_retry_ready(&dir_str, std::time::Instant::now()) {
+                let requested = locked(&RETRY_REQUESTS).remove(&dir_str).is_some();
+                if requested || move_retry_ready(&dir_str, Instant::now()) {
                     Attempt::Due
                 } else {
                     Attempt::Wait
@@ -1459,7 +1447,7 @@ fn check_and_move(cfg: &Config) {
                             // Stranded/unreadable dir (Fault). WARN ONCE per
                             // dir — the mover rescans every ~10s and would
                             // otherwise re-WARN forever. First → WARN, then debug.
-                            let first = lock(&STRANDED_WARNED).insert(dir_str.clone());
+                            let first = locked(&STRANDED_WARNED).insert(dir_str.clone());
                             if first {
                                 tracing::warn!(
                                     marker = %marker_path.display(),
@@ -1530,7 +1518,7 @@ fn check_and_move(cfg: &Config) {
                 },
                 crate::server::ripper::output_is_iso_image,
             );
-        let (mut ripped_files, listing_complete): (Vec<std::path::PathBuf>, bool) =
+        let (mut ripped_files, listing_complete): (Vec<PathBuf>, bool) =
             match std::fs::read_dir(&dir) {
                 Ok(entries) => collect_ripped_files(
                     entries
@@ -1556,7 +1544,7 @@ fn check_and_move(cfg: &Config) {
         // list — file exactly those episodes. The dir scan can also surface a
         // leftover partial from a failed mux; unfiltered it'd promote as complete.
         if !state_outputs.is_empty() {
-            let allowed: std::collections::HashSet<&str> =
+            let allowed: HashSet<&str> =
                 state_outputs.iter().map(|o| o.filename.as_str()).collect();
             ripped_files.retain(|p| {
                 let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -1622,7 +1610,7 @@ fn check_and_move(cfg: &Config) {
         // Build destination paths. For a TV rip, `state_outputs` maps each file
         // to its episode; the mover renames the leaf to `Show S{NN}E{MM}[ -
         // Name].ext` under `Show (Year)/Season NN/`. A movie leaf is unchanged.
-        let mut planned_moves: Vec<(std::path::PathBuf, String)> = Vec::new();
+        let mut planned_moves: Vec<(PathBuf, String)> = Vec::new();
         for file_path in &ripped_files {
             let filename = file_path
                 .file_name()
@@ -1678,7 +1666,7 @@ fn check_and_move(cfg: &Config) {
                 ),
                 &format!("{} The rip stays in staging until then.", p.hint),
                 Some(&p.path),
-                crate::server::log::syslog,
+                syslog,
             );
             if folder_missing {
                 with_row(&dir_str, |row| row.missing_folder = true);
@@ -1813,7 +1801,7 @@ fn check_and_move(cfg: &Config) {
             let logged = crate::server::health::already_reported(Path::new(&dest_root));
             let sink = |line: &str| {
                 if !logged {
-                    crate::server::log::syslog(line);
+                    syslog(line);
                 }
             };
             record_error_with(
@@ -1829,7 +1817,7 @@ fn check_and_move(cfg: &Config) {
                 sink,
             );
             if !logged {
-                crate::server::log::syslog(&format!(
+                syslog(&format!(
                     "Move BLOCKED — destination root {} unavailable: {} (output preserved in staging: {})",
                     absolute_for_log(&dest_root),
                     reason,
@@ -1867,7 +1855,7 @@ fn check_and_move(cfg: &Config) {
         // Create destination directories below the root confirmed above, one level at a
         // time. A journaled delivery's folders existed at freeze: only Retry on its
         // missing-folder row recreates them.
-        let folders: Vec<(std::path::PathBuf, std::path::PathBuf)> = match &delivery {
+        let folders: Vec<(PathBuf, PathBuf)> = match &delivery {
             None => planned_moves
                 .iter()
                 .filter_map(|(src, dest)| {
@@ -1880,7 +1868,7 @@ fn check_and_move(cfg: &Config) {
             Some(_) => Vec::new(),
         };
         // Every episode of a season shares one folder: made (or checked) once.
-        let mut distinct = std::collections::HashSet::new();
+        let mut distinct = HashSet::new();
         let folders: Vec<_> = folders
             .into_iter()
             .filter(|f| distinct.insert(f.clone()))
@@ -2013,7 +2001,7 @@ fn check_and_move(cfg: &Config) {
                     eta: String::new(),
                 })
                 .collect();
-            *lock(&MOVE_STATE) = seeded;
+            *locked(&MOVE_STATE) = seeded;
         }
         let mut outcomes: Vec<MoveOutcome> = Vec::new();
         let mut held: Option<String> = None;
@@ -2045,7 +2033,7 @@ fn check_and_move(cfg: &Config) {
             let outcome = match manifest::Manifest::deliver(&dir, i, &on_progress) {
                 Ok(outcome) => outcome,
                 Err(e) => {
-                    crate::server::log::syslog(&format!("Delivery journal held {}: {e}", dest));
+                    syslog(&format!("Delivery journal held {}: {e}", dest));
                     held.get_or_insert(e.to_string());
                     MoveOutcome::Failed
                 }
@@ -2075,7 +2063,7 @@ fn check_and_move(cfg: &Config) {
                 }
                 MoveOutcome::Moved => {
                     if !announced_moving {
-                        crate::server::log::syslog(&format!(
+                        syslog(&format!(
                             "Moving: {} ({} files)",
                             display_name,
                             ripped_files.len()
@@ -2085,27 +2073,27 @@ fn check_and_move(cfg: &Config) {
                     // Log the FULL ABSOLUTE destination so the operator can
                     // see exactly where bytes landed — never a cwd-relative
                     // path that could hide a wrong-filesystem write (Mercy incident).
-                    crate::server::log::syslog(&format!(
+                    syslog(&format!(
                         "Moved {} → {}",
                         src.file_name().unwrap_or_default().to_string_lossy(),
                         absolute_for_log(dest)
                     ));
                 }
                 MoveOutcome::Failed | MoveOutcome::Unsupported | MoveOutcome::Stalled => {
-                    crate::server::log::syslog(&format!(
+                    syslog(&format!(
                         "Failed to move {} → {}",
                         src.display(),
                         absolute_for_log(dest)
                     ));
                 }
                 MoveOutcome::SizeMismatch => {
-                    crate::server::log::syslog(&format!(
+                    syslog(&format!(
                         "Move blocked (post-cp size mismatch): {:?} -> {}",
                         src, dest
                     ));
                 }
                 MoveOutcome::PostCopyInvalid => {
-                    crate::server::log::syslog(&format!(
+                    syslog(&format!(
                         "Move blocked (post-cp validation failed — structural/unreadable): {:?} -> {}",
                         src, dest
                     ));
@@ -2206,7 +2194,7 @@ fn check_and_move(cfg: &Config) {
         if cleanup_err.is_none() {
             drop(target_locks);
             clear_error(&dir_str);
-            crate::server::log::syslog(&format!("Move complete: {}", display_name));
+            syslog(&format!("Move complete: {}", display_name));
         } else if let Some(e) = cleanup_err {
             teardown_blocked(
                 &dir_str,
@@ -2286,14 +2274,13 @@ fn teardown_blocked(dir: &str, reason: &str, hint: &str) {
     with_row(dir, |row| {
         row.teardown_attempts = row.teardown_attempts.saturating_add(1);
         row.retry_at(
-            retry_delay(row.teardown_attempts)
-                .and_then(|d| std::time::Instant::now().checked_add(d)),
+            retry_delay(row.teardown_attempts).and_then(|d| Instant::now().checked_add(d)),
         );
     });
 }
 
 // Listing errors the tests inject into a staging dir's listing; none otherwise.
-fn listing_faults(dir: &Path) -> Vec<std::io::Result<std::path::PathBuf>> {
+fn listing_faults(dir: &Path) -> Vec<std::io::Result<PathBuf>> {
     #[cfg(test)]
     return test_hooks::listing_faults(dir);
     #[cfg(not(test))]
@@ -2305,7 +2292,7 @@ fn listing_faults(dir: &Path) -> Vec<std::io::Result<std::path::PathBuf>> {
 
 // The move webhook's `output_path`: the media file, not the ISO archive, and the
 // first by name (a TV rip's first episode) so the listing order can't change it.
-fn webhook_output_path(planned_moves: &[(std::path::PathBuf, String)]) -> &str {
+fn webhook_output_path(planned_moves: &[(PathBuf, String)]) -> &str {
     let dests = || planned_moves.iter().map(|(_, d)| d.as_str());
     dests()
         .filter(|d| !is_iso_file(d))
@@ -2316,13 +2303,9 @@ fn webhook_output_path(planned_moves: &[(std::path::PathBuf, String)]) -> &str {
 
 // The deliverable files in one staging dir, and whether the listing was COMPLETE (false on any
 // per-entry error — must not count as a completed move).
-fn collect_ripped_files<I>(
-    entries: I,
-    move_iso: bool,
-    dir: &Path,
-) -> (Vec<std::path::PathBuf>, bool)
+fn collect_ripped_files<I>(entries: I, move_iso: bool, dir: &Path) -> (Vec<PathBuf>, bool)
 where
-    I: IntoIterator<Item = std::io::Result<std::path::PathBuf>>,
+    I: IntoIterator<Item = std::io::Result<PathBuf>>,
 {
     let mut files = Vec::new();
     let mut complete = true;
@@ -2400,7 +2383,7 @@ enum DestClaim {
 
 // Whether `candidate` is one of `reserved`, as planned or through its folder's real path.
 // Letter case does not tell them apart: on a share or a Mac it is one file.
-fn is_reserved(candidate: &str, reserved: &[std::path::PathBuf]) -> bool {
+fn is_reserved(candidate: &str, reserved: &[PathBuf]) -> bool {
     let folded = |p: &Path| p.to_string_lossy().to_lowercase();
     let path = Path::new(candidate);
     let canonical = path
@@ -2419,9 +2402,9 @@ fn is_reserved(candidate: &str, reserved: &[std::path::PathBuf]) -> bool {
 // Retries use the frozen manifest's exact pre-publication identity instead.
 fn unowned_dest_claim(dest: &str) -> DestClaim {
     match std::fs::symlink_metadata(dest) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => DestClaim::Claimable,
+        Err(e) if e.kind() == ErrorKind::NotFound => DestClaim::Claimable,
         // A file where the folder goes: no file can be there; creating the folder reports it.
-        Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => DestClaim::Claimable,
+        Err(e) if e.kind() == ErrorKind::NotADirectory => DestClaim::Claimable,
         Err(_) => DestClaim::Unknown,
         Ok(m) if m.is_file() => match fresh_metadata(Path::new(dest)) {
             Err(_) => DestClaim::Unknown,
@@ -2618,7 +2601,7 @@ fn create_below_root(
     root: &Path,
     folder: &Path,
     identity: Option<(u64, u64)>,
-) -> std::io::Result<Vec<std::path::PathBuf>> {
+) -> std::io::Result<Vec<PathBuf>> {
     let below = folder.strip_prefix(root).map_err(|_| {
         std::io::Error::other(format!("not under its destination root {}", root.display()))
     })?;
@@ -2647,7 +2630,7 @@ fn create_below_root(
         at.push(name);
         match std::fs::create_dir(&at) {
             Ok(()) => created.push(at.clone()),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && at.is_dir() => {}
+            Err(e) if e.kind() == ErrorKind::AlreadyExists && at.is_dir() => {}
             Err(e) => {
                 remove_created(&created);
                 return Err(e);
@@ -2658,7 +2641,7 @@ fn create_below_root(
 }
 
 // Remove folders this pass made, deepest first, where still empty.
-fn remove_created(created: &[std::path::PathBuf]) {
+fn remove_created(created: &[PathBuf]) {
     for folder in created.iter().rev() {
         let _ = std::fs::remove_dir(folder);
     }
@@ -2683,13 +2666,10 @@ struct RootChecks {
     // A check was cut short by the server stopping.
     stopped: bool,
     // Each passed root's identity, taken as its check answered.
-    identities: Vec<(std::path::PathBuf, (u64, u64))>,
-    limit: std::time::Duration,
+    identities: Vec<(PathBuf, (u64, u64))>,
+    limit: Duration,
     probe: fn(&Path) -> std::io::Result<()>,
-    done: Vec<(
-        std::path::PathBuf,
-        Result<(), crate::server::health::Problem>,
-    )>,
+    done: Vec<(PathBuf, Result<(), Problem>)>,
 }
 
 impl Default for RootChecks {
@@ -2703,7 +2683,7 @@ impl Default for RootChecks {
 
 impl RootChecks {
     // The limit and the probe given (the tests inject a slow one).
-    fn with(limit: std::time::Duration, probe: fn(&Path) -> std::io::Result<()>) -> Self {
+    fn with(limit: Duration, probe: fn(&Path) -> std::io::Result<()>) -> Self {
         RootChecks {
             stopped: false,
             identities: Vec::new(),
@@ -2713,7 +2693,7 @@ impl RootChecks {
         }
     }
 
-    fn check(&mut self, root: &Path) -> Result<(), crate::server::health::Problem> {
+    fn check(&mut self, root: &Path) -> Result<(), Problem> {
         if let Some((_, done)) = self.done.iter().find(|(p, _)| p == root) {
             return done.clone();
         }
@@ -2751,7 +2731,7 @@ impl RootChecks {
 #[cfg(test)]
 fn validate_destination_root_with(
     root: &str,
-    limit: std::time::Duration,
+    limit: Duration,
     probe: fn(&Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     validate_root_checked(root, &mut RootChecks::with(limit, probe))
@@ -2775,7 +2755,7 @@ fn root_shape(root: &str) -> Result<(), String> {
 }
 
 // A failed preflight of `root`, worded for the move's error and the startup/settings warning.
-fn root_reason(root: &str, p: &crate::server::health::Problem) -> String {
+fn root_reason(root: &str, p: &Problem) -> String {
     use crate::server::health::{Fault, NOT_A_FOLDER};
     match p.fault {
         Fault::Missing => format!(
@@ -2806,7 +2786,7 @@ fn root_reason(root: &str, p: &crate::server::health::Problem) -> String {
 fn planned_roots(
     cfg: &Config,
     tmdb: &Option<tmdb::TmdbResult>,
-    planned: &[(std::path::PathBuf, String)],
+    planned: &[(PathBuf, String)],
 ) -> Vec<String> {
     let mut roots: Vec<String> = Vec::new();
     for (src, _) in planned {
@@ -2824,14 +2804,12 @@ fn planned_roots(
 
 // The first destination folder of a journaled plan that is gone: it existed at freeze, so
 // its share may have fallen off its mount point. Recreating it is the operator's call.
-fn missing_folder(
-    planned: &[(std::path::PathBuf, String)],
-) -> Option<crate::server::health::Problem> {
-    use crate::server::health::{Fault, Problem};
+fn missing_folder(planned: &[(PathBuf, String)]) -> Option<Problem> {
+    use crate::server::health::Fault;
     planned.iter().find_map(|(_, dest)| {
         let folder = Path::new(dest).parent()?;
         match std::fs::symlink_metadata(folder) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 let mut problem = Problem::new("output", folder, Fault::Missing, e.to_string());
                 problem.hint = format!(
                     "{} If the folder was removed on purpose, choose Retry to recreate it.",
@@ -2846,10 +2824,7 @@ fn missing_folder(
 
 // The first of `roots` that is stale, unmounted, failing or not answering. A root that is not
 // absolute, missing, read-only or refused is left to `validate_destination_root`'s messages.
-fn unreachable_root(
-    roots: &[String],
-    checks: &mut RootChecks,
-) -> Option<crate::server::health::Problem> {
+fn unreachable_root(roots: &[String], checks: &mut RootChecks) -> Option<Problem> {
     use crate::server::health::Fault;
     let mut absolute = roots.iter().map(Path::new).filter(|r| r.is_absolute());
     absolute.find_map(|r| {
@@ -2877,17 +2852,17 @@ pub(crate) fn check_configured_destinations(cfg: &Config) -> Vec<(String, String
 // `check_configured_destinations` with the limit and the probe given (the tests inject a slow one).
 fn check_configured_destinations_with<F>(
     cfg: &Config,
-    limit: std::time::Duration,
+    limit: Duration,
     probe: F,
 ) -> Vec<(String, String)>
 where
     F: Fn(&Path) -> std::io::Result<()> + Copy + Send + 'static,
 {
     let roots = configured_destination_roots(cfg);
-    let dirs: Vec<std::path::PathBuf> = roots
+    let dirs: Vec<PathBuf> = roots
         .iter()
         .filter(|r| root_shape(r).is_ok())
-        .map(std::path::PathBuf::from)
+        .map(PathBuf::from)
         .collect();
     let mut probed =
         crate::server::health::preflight_each("output", &dirs, limit, probe).into_iter();
@@ -2950,7 +2925,7 @@ fn publish_rename(src: &Path, dest: &Path, job: &Path) -> std::io::Result<()> {
     let _ = job;
     #[cfg(test)]
     if test_hooks::force_copy(job) {
-        return Err(std::io::ErrorKind::CrossesDevices.into());
+        return Err(ErrorKind::CrossesDevices.into());
     }
     libfreemkv::io::publish::no_replace(src, dest)
 }
@@ -2967,7 +2942,7 @@ fn move_file(
     // stamp (plus matching head/tail while the source remains) is adopted.
     match std::fs::symlink_metadata(dest) {
         Ok(_) => return MoveOutcome::Collision,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(_) => return MoveOutcome::Failed,
     }
     let src_meta = fresh_metadata(src);
@@ -2989,11 +2964,11 @@ fn move_file(
     };
     match publish_rename(src, dest, job) {
         Ok(()) => return published(),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return MoveOutcome::Collision,
-        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {}
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => return MoveOutcome::Collision,
+        Err(e) if e.kind() == ErrorKind::CrossesDevices => {}
         Err(e) => {
             record_dest_error(dest, job, "publication failed", &e);
-            return if e.kind() == std::io::ErrorKind::Unsupported {
+            return if e.kind() == ErrorKind::Unsupported {
                 MoveOutcome::Unsupported
             } else {
                 MoveOutcome::Failed
@@ -3013,7 +2988,7 @@ fn move_file(
     let dest_owned = dest.to_path_buf();
     #[cfg(test)]
     let hook_job = job.to_path_buf();
-    let written = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let written = std::sync::Arc::new(AtomicU64::new(0));
     let written_w = std::sync::Arc::clone(&written);
     let flush_halt = libfreemkv::halt::Halt::new();
     let worker_halt = flush_halt.clone();
@@ -3066,7 +3041,7 @@ fn move_file(
         }
         Err(e) => {
             if !copy_monitor::was_stalled(&e) && !shutdown_interrupted(&e) {
-                crate::server::log::syslog(&format!("Copy failed for {dest_str}: {e}"));
+                syslog(&format!("Copy failed for {dest_str}: {e}"));
                 note_failure(e.to_string());
             }
             copy_failure_outcome(&e)
@@ -3085,38 +3060,38 @@ fn check_candidate(src: &Path, dest: &Path, candidate: &Path) -> std::io::Result
 
 // Cancellation (the only source of `Interrupted` here) caused by server shutdown.
 fn shutdown_interrupted(error: &std::io::Error) -> bool {
-    error.kind() == std::io::ErrorKind::Interrupted
+    error.kind() == ErrorKind::Interrupted
         && crate::server::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn log_interrupted_delivery(dir: &str) {
-    crate::server::log::syslog(&format!(
+    syslog(&format!(
         "Delivery of {dir} interrupted by shutdown; it resumes on the next start"
     ));
 }
 
 #[cfg(not(test))]
-fn copy_stall_window(_job: &Path) -> std::time::Duration {
-    std::time::Duration::from_secs(60)
+fn copy_stall_window(_job: &Path) -> Duration {
+    Duration::from_secs(60)
 }
 #[cfg(not(test))]
-fn copy_poll_interval() -> std::time::Duration {
-    std::time::Duration::from_millis(250)
+fn copy_poll_interval() -> Duration {
+    Duration::from_millis(250)
 }
 #[cfg(test)]
-fn copy_stall_window(job: &Path) -> std::time::Duration {
+fn copy_stall_window(job: &Path) -> Duration {
     test_hooks::stall_window(job)
 }
 #[cfg(test)]
-fn copy_poll_interval() -> std::time::Duration {
-    std::time::Duration::from_millis(5)
+fn copy_poll_interval() -> Duration {
+    Duration::from_millis(5)
 }
 
 // Test seams: a short stall window and a hook that blocks inside the copy worker,
 // scoped to jobs under one path so concurrent tests are not affected.
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use super::lock;
+    use super::locked;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -3129,16 +3104,16 @@ pub(crate) mod test_hooks {
     pub struct Reset(u64);
     impl Drop for Reset {
         fn drop(&mut self) {
-            lock(&HOOKS).retain(|(id, ..)| *id != self.0);
+            locked(&HOOKS).retain(|(id, ..)| *id != self.0);
         }
     }
     pub fn set(scope: &Path, window: Duration, hook: Hook) -> Reset {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        lock(&HOOKS).push((id, scope.to_path_buf(), window, hook));
+        locked(&HOOKS).push((id, scope.to_path_buf(), window, hook));
         Reset(id)
     }
     fn scoped(job: &Path) -> Option<(Duration, Hook)> {
-        lock(&HOOKS)
+        locked(&HOOKS)
             .iter()
             .find(|(_, scope, ..)| job.starts_with(scope))
             .map(|(_, _, window, hook)| (*window, hook.clone()))
@@ -3165,13 +3140,13 @@ pub(crate) mod test_hooks {
     }
     impl Drop for Preflights {
         fn drop(&mut self) {
-            lock(&PREFLIGHTS).retain(|(id, ..)| *id != self.0);
+            locked(&PREFLIGHTS).retain(|(id, ..)| *id != self.0);
         }
     }
     pub fn count_preflights(scope: &Path) -> Preflights {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let n = Arc::new(AtomicU64::new(0));
-        lock(&PREFLIGHTS).push((id, scope.to_path_buf(), n.clone()));
+        locked(&PREFLIGHTS).push((id, scope.to_path_buf(), n.clone()));
         Preflights(id, n)
     }
     type Watch = (u64, PathBuf, Hook);
@@ -3180,16 +3155,16 @@ pub(crate) mod test_hooks {
     pub struct Watching(u64);
     impl Drop for Watching {
         fn drop(&mut self) {
-            lock(&AFTER_PREFLIGHT).retain(|(id, ..)| *id != self.0);
+            locked(&AFTER_PREFLIGHT).retain(|(id, ..)| *id != self.0);
         }
     }
     pub fn on_preflight(scope: &Path, hook: Hook) -> Watching {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        lock(&AFTER_PREFLIGHT).push((id, scope.to_path_buf(), hook));
+        locked(&AFTER_PREFLIGHT).push((id, scope.to_path_buf(), hook));
         Watching(id)
     }
     pub fn after_preflight(root: &Path) {
-        let hooks: Vec<Hook> = lock(&AFTER_PREFLIGHT)
+        let hooks: Vec<Hook> = locked(&AFTER_PREFLIGHT)
             .iter()
             .filter(|(_, scope, _)| root.starts_with(scope))
             .map(|(_, _, hook)| hook.clone())
@@ -3202,18 +3177,18 @@ pub(crate) mod test_hooks {
     /// a bar shown blocked).
     pub static STALL_COMMITS: Mutex<Vec<(String, bool, bool)>> = Mutex::new(Vec::new());
     pub fn committing_stall(path: &str) {
-        let active = lock(&super::MOVE_ERRORS)
+        let active = locked(&super::MOVE_ERRORS)
             .get(path)
             .is_some_and(|e| e.worker_active && e.copy_stalled);
-        let blocked = lock(&super::MOVE_STATE)
+        let blocked = locked(&super::MOVE_STATE)
             .iter()
             .any(|s| matches!(s.phase, super::MovePhase::Blocked));
-        lock(&STALL_COMMITS).push((path.to_string(), active, blocked));
+        locked(&STALL_COMMITS).push((path.to_string(), active, blocked));
     }
     /// Staging dirs whose listing reports one entry error.
     pub static LISTING_FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     pub fn listing_faults(dir: &Path) -> Vec<std::io::Result<PathBuf>> {
-        let faulty = lock(&LISTING_FAULTS).iter().any(|p| p == dir);
+        let faulty = locked(&LISTING_FAULTS).iter().any(|p| p == dir);
         if faulty {
             vec![Err(std::io::Error::other("injected listing fault"))]
         } else {
@@ -3223,14 +3198,14 @@ pub(crate) mod test_hooks {
     /// Staging dirs whose delivery plan save fails after the journal was written.
     pub static PLAN_SAVE_FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
     pub fn plan_saved(dir: &Path) -> std::io::Result<()> {
-        let faulty = lock(&PLAN_SAVE_FAULTS).iter().any(|p| p == dir);
+        let faulty = locked(&PLAN_SAVE_FAULTS).iter().any(|p| p == dir);
         match faulty {
             true => Err(std::io::Error::other("injected directory sync fault")),
             false => Ok(()),
         }
     }
     pub fn preflighted(root: &Path) {
-        for (_, scope, n) in lock(&PREFLIGHTS).iter() {
+        for (_, scope, n) in locked(&PREFLIGHTS).iter() {
             if root.starts_with(scope) {
                 n.fetch_add(1, Ordering::SeqCst);
             }
@@ -3252,8 +3227,8 @@ fn copy_failure_outcome(error: &std::io::Error) -> MoveOutcome {
         };
     }
     match error.kind() {
-        std::io::ErrorKind::AlreadyExists => MoveOutcome::Collision,
-        std::io::ErrorKind::Unsupported => MoveOutcome::Unsupported,
+        ErrorKind::AlreadyExists => MoveOutcome::Collision,
+        ErrorKind::Unsupported => MoveOutcome::Unsupported,
         _ => MoveOutcome::Failed,
     }
 }

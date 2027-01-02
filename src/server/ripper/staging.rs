@@ -9,26 +9,27 @@
 //! resumable `AbortedLoss`.
 
 use crate::server::planner::{MediaKind, MediaMetadata};
+use crate::server::util::locked;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex};
 
-type JobMutex = std::sync::Arc<std::sync::Mutex<()>>;
-type LockPool =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<std::sync::Mutex<()>>>>;
+type JobMutex = std::sync::Arc<Mutex<()>>;
+type LockPool = Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>;
 
 // Two per-job pools: state locks serialize state.json commits (operator metadata vs
 // worker writes) and are held briefly; job leases span a whole rip, mux or delivery.
 // Kept separate so a long lease never blocks a state write. Order: lease, then state.
-static STATE_LOCKS: std::sync::LazyLock<LockPool> = std::sync::LazyLock::new(Default::default);
-static JOB_LEASES: std::sync::LazyLock<LockPool> = std::sync::LazyLock::new(Default::default);
+static STATE_LOCKS: LazyLock<LockPool> = LazyLock::new(Default::default);
+static JOB_LEASES: LazyLock<LockPool> = LazyLock::new(Default::default);
 
 fn pooled_lock(pool: &LockPool, dir: &Path) -> JobMutex {
-    let mut locks = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let mut locks = locked(pool);
     locks.retain(|_, v| v.strong_count() > 0);
     if let Some(lock) = locks.get(dir).and_then(std::sync::Weak::upgrade) {
         return lock;
     }
-    let lock = std::sync::Arc::new(std::sync::Mutex::new(()));
+    let lock = std::sync::Arc::new(Mutex::new(()));
     locks.insert(dir.to_path_buf(), std::sync::Arc::downgrade(&lock));
     lock
 }
@@ -569,7 +570,7 @@ pub fn try_write_state(staging_disc_dir: &Path, st: &DiscState) -> io::Result<()
 /// held (a concurrent confirmation won), leaving it untouched.
 pub fn cancel_held(dir: &Path) -> io::Result<bool> {
     let lock = state_lock(dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = match read_state_checked(dir) {
         StateRead::Valid(st) if st.state == StagingState::Review && !st.reset_in_progress => *st,
         StateRead::Valid(_) | StateRead::Absent => return Ok(false),
@@ -586,7 +587,7 @@ pub fn cancel_held(dir: &Path) -> io::Result<bool> {
 
 fn try_write_state_inner(staging_disc_dir: &Path, st: &DiscState) -> io::Result<()> {
     let lock = state_lock(staging_disc_dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = st.clone();
     match read_state_checked(staging_disc_dir) {
         StateRead::Valid(saved) if saved.reset_in_progress => {
@@ -681,7 +682,7 @@ pub(super) fn hold_title_identity_review(
     reason: &str,
 ) -> io::Result<()> {
     let lock = state_lock(dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = state_for_write(dir, StagingState::Review)?;
     st.state = StagingState::Review;
     st.title_identity_review = true;
@@ -838,7 +839,7 @@ fn save_user_metadata_inner(
         ));
     }
     let lock = state_lock(dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = open_correction(dir, &TITLE_REFUSALS, origin.is_some(), require_review)?;
     // Use the persisted execution mode, not settings which may have changed
     // since capture began.
@@ -866,7 +867,7 @@ fn saved_image_present(dir: &Path, st: &DiscState) -> bool {
 /// Commit a rebuilt plan only if its metadata is still current.
 pub fn save_replanned_outputs(dir: &Path, revision: u64, outputs: Vec<Output>) -> io::Result<()> {
     let lock = state_lock(dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = state_for_write(dir, StagingState::Ripped)?;
     if st.metadata_revision != revision {
         return Err(io::Error::other(
@@ -922,7 +923,7 @@ pub(crate) fn save_title_pick(
     };
     let review = origin.is_none();
     let lock = state_lock(dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = open_correction(dir, &PICK_REFUSALS, !review, review)?;
     if expected_revision.is_some_and(|expected| expected != st.metadata_revision) {
         return Err(io::Error::other(
@@ -967,7 +968,7 @@ pub fn mutate_state(
     f: impl FnOnce(&mut DiscState),
 ) -> io::Result<()> {
     let lock = state_lock(staging_disc_dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     let mut st = state_for_write(staging_disc_dir, default_state)?;
     f(&mut st);
     apply_user_metadata(&mut st);
@@ -1027,7 +1028,7 @@ pub fn apply_accept_loss_reopen(s: &mut DiscState) {
 /// legacy dir, consuming `.accept-loss`).
 pub fn mutate_state_if_present(staging_disc_dir: &Path, f: impl FnOnce(&mut DiscState)) {
     let lock = state_lock(staging_disc_dir);
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = locked(&lock);
     if let Some(mut st) = read_state(staging_disc_dir) {
         if st.reset_in_progress {
             return;
@@ -2655,11 +2656,7 @@ fn unadoptable_unverified(dir: &Path) -> bool {
         return false;
     };
     name.starts_with(UNVERIFIED_JOB_PREFIX)
-        && !super::STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .values()
-            .any(|row| row.job_id == name)
+        && !locked(&super::STATE).values().any(|row| row.job_id == name)
 }
 
 // Caller owns the job lease. The decision and the deletion share the state lock,
@@ -2674,7 +2671,7 @@ fn clear_if_abandoned(dir: &Path) -> io::Result<bool> {
     }
     let unadoptable = unadoptable_unverified(dir);
     let lock = state_lock(dir);
-    let _state_owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _state_owner = locked(&lock);
     if !delivery_journal_absent(dir) {
         return Ok(false);
     }
@@ -2788,7 +2785,7 @@ fn reset_capture_with(
     after_prepare: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let lock = state_lock(dir);
-    let state_owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let state_owner = locked(&lock);
     match std::fs::symlink_metadata(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
@@ -2884,7 +2881,7 @@ fn complete_reset(dir: &Path, mut fresh: DiscState, keep: bool) -> io::Result<()
     }
     fresh.reset_in_progress = false;
     let lock = state_lock(dir);
-    let _state_owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _state_owner = locked(&lock);
     if keep {
         write_state_unlocked(dir, &fresh)
     } else {
@@ -2950,7 +2947,7 @@ fn prune_with(
     unlink: impl Fn(&Path) -> io::Result<()>,
 ) -> Option<Vec<(PathBuf, io::Result<()>)>> {
     let lock = state_lock(dir);
-    let state_owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let state_owner = locked(&lock);
     use StagingState::{Completed, Done, Review};
     let held_reason = match read_state_checked(dir) {
         StateRead::Valid(st)
@@ -3041,7 +3038,7 @@ pub(super) fn begin_capture(
     verified_identity: &str,
 ) -> io::Result<DiscState> {
     let lock = state_lock(dir);
-    let _state_owner = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _state_owner = locked(&lock);
     let mut st = state_for_write(dir, StagingState::Sweeping)?;
     if !verified_identity.is_empty() {
         if st.disc_identity.is_empty() {

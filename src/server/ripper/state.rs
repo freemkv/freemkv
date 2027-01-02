@@ -2,8 +2,11 @@
 //! `update_state` building blocks (PassContext / PassProgressState /
 //! push_pass_state / set_pass_progress / build_bad_ranges).
 
-use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, MILLIS_PER_SEC, SECTOR_BYTES};
+use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, MILLIS_PER_SEC, SECTOR_BYTES, locked};
+use libfreemkv::DiscTitle;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// One contiguous bad range as seen in the UI. Derived from the mapfile
 /// during a multi-pass rip; chapter/time-offset come from the scanned title's
@@ -273,6 +276,15 @@ impl TitlePlanView {
 }
 
 impl RipState {
+    /// `device`'s row in `status`, with nothing else known.
+    pub fn new(device: &str, status: &str) -> Self {
+        Self {
+            device: device.to_string(),
+            status: status.to_string(),
+            ..Self::default()
+        }
+    }
+
     /// Install the metadata snapshot read by a scan for its identified job.
     pub(super) fn restore_job_metadata(
         &mut self,
@@ -441,30 +453,24 @@ pub(super) fn damage_severity_for(errors: u32, total_lost_ms: f64) -> String {
 }
 
 // Global state for web UI.
-pub static STATE: once_cell::sync::Lazy<Mutex<std::collections::HashMap<String, RipState>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+pub static STATE: once_cell::sync::Lazy<Mutex<HashMap<String, RipState>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 // An explicit Stop suppresses automatic work for this insertion, not just a timer.
-static STOPPED_INSERTIONS: once_cell::sync::Lazy<Mutex<std::collections::HashMap<String, bool>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+static STOPPED_INSERTIONS: once_cell::sync::Lazy<Mutex<HashMap<String, bool>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub fn hold_stopped_disc(device: &str) {
-    STOPPED_INSERTIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(device.into(), false);
+    locked(&STOPPED_INSERTIONS).insert(device.into(), false);
 }
 
 pub fn release_stopped_disc(device: &str) {
-    STOPPED_INSERTIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device);
+    locked(&STOPPED_INSERTIONS).remove(device);
 }
 
 // Devices whose medium changed since the poll loop last probed them.
-static MEDIUM_CHANGED: once_cell::sync::Lazy<Mutex<std::collections::HashSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+static MEDIUM_CHANGED: once_cell::sync::Lazy<Mutex<HashSet<String>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
 
 /// The disc in `device` left it (an operator Eject): that insertion is over, so a Stop's
 /// hold on it ends now and the next disc the poll loop sees is a new insert, even when
@@ -472,52 +478,35 @@ static MEDIUM_CHANGED: once_cell::sync::Lazy<Mutex<std::collections::HashSet<Str
 pub(super) fn note_medium_changed(device: &str) {
     release_stopped_disc(device);
     clear_finished_insertion(device);
-    MEDIUM_CHANGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(device.into());
+    locked(&MEDIUM_CHANGED).insert(device.into());
 }
 
 // Devices whose current insertion's rip finished; outlives the row's `done` status.
-static FINISHED_INSERTIONS: once_cell::sync::Lazy<Mutex<std::collections::HashSet<String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashSet::new()));
+static FINISHED_INSERTIONS: once_cell::sync::Lazy<Mutex<HashSet<String>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashSet::new()));
 
 fn latch_finished(device: &str, row: &RipState) {
     if row.status == "done" {
-        FINISHED_INSERTIONS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(device.into());
+        locked(&FINISHED_INSERTIONS).insert(device.into());
     }
 }
 
 /// The insertion in `device` is over (changed, ejected, absent, or re-claimed).
 pub(super) fn clear_finished_insertion(device: &str) {
-    FINISHED_INSERTIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device);
+    locked(&FINISHED_INSERTIONS).remove(device);
 }
 
 /// The last rip on `device` finished and delivered (status `done`, or latched once so,
 /// so a poller warning overwriting the row does not unfinish it).
 pub(super) fn rip_finished(device: &str) -> bool {
-    let done = STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let done = locked(&STATE)
         .get(device)
         .is_some_and(|row| row.status == "done");
-    done || FINISHED_INSERTIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains(device)
+    done || locked(&FINISHED_INSERTIONS).contains(device)
 }
 
 pub(super) fn take_medium_changed(device: &str) -> bool {
-    MEDIUM_CHANGED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device)
+    locked(&MEDIUM_CHANGED).remove(device)
 }
 
 // Some USB drives briefly report no medium while cancellation releases the drive.
@@ -527,7 +516,7 @@ pub(super) fn stopped_disc_presence(
     presence: libfreemkv::DiscPresence,
 ) -> libfreemkv::DiscPresence {
     use libfreemkv::DiscPresence;
-    let mut stopped = STOPPED_INSERTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut stopped = locked(&STOPPED_INSERTIONS);
     let Some(absent) = stopped.get_mut(device) else {
         return presence;
     };
@@ -547,7 +536,7 @@ pub(super) fn stopped_disc_presence(
 
 pub(super) fn try_claim_insert(device: &str) -> Option<u64> {
     // Serialize the automatic claim with Stop arming its hold.
-    let stopped = STOPPED_INSERTIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let stopped = locked(&STOPPED_INSERTIONS);
     if stopped.contains_key(device) {
         return None;
     }
@@ -556,22 +545,21 @@ pub(super) fn try_claim_insert(device: &str) -> Option<u64> {
 
 // Stop cooldowns: device -> the MONOTONIC instant the cooldown expires. `Instant`, not an
 // `epoch_secs()` deadline, so it can't step backwards (NTP/clock-reset/VM-resume).
-pub(super) static STOP_COOLDOWNS: once_cell::sync::Lazy<
-    Mutex<std::collections::HashMap<String, std::time::Instant>>,
-> = once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+pub(super) static STOP_COOLDOWNS: once_cell::sync::Lazy<Mutex<HashMap<String, Instant>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 const STOP_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn set_stop_cooldown(device: &str) {
-    let expires = std::time::Instant::now() + STOP_COOLDOWN;
+    let expires = Instant::now() + STOP_COOLDOWN;
     // Recover-and-proceed on poison (same convention as is_busy/update_state).
-    let mut cd = STOP_COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut cd = locked(&STOP_COOLDOWNS);
     cd.insert(device.to_string(), expires);
 }
 
 pub(super) fn is_in_cooldown(device: &str) -> bool {
-    let now = std::time::Instant::now();
-    let cd = STOP_COOLDOWNS.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let cd = locked(&STOP_COOLDOWNS);
     if let Some(&expires) = cd.get(device) {
         return now < expires;
     }
@@ -585,10 +573,7 @@ pub(super) fn forget_device_state(device: &str) {
     clear_finished_insertion(device);
     take_medium_changed(device);
     super::forget_staging_hold(device);
-    STOP_COOLDOWNS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device);
+    locked(&STOP_COOLDOWNS).remove(device);
     super::session::forget_device_session_state(device);
 }
 
@@ -599,7 +584,7 @@ pub(super) fn forget_device_state(device: &str) {
 /// the same reason `is_busy` does (a stale poison must not make every
 /// device look unknown).
 pub fn device_known(device: &str) -> bool {
-    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = locked(&STATE);
     s.contains_key(device)
 }
 
@@ -609,7 +594,7 @@ pub fn device_known(device: &str) -> bool {
 /// What `read` takes from `device`'s row; `None` without one. Recovers a poisoned lock: the
 /// row writers do too, and a blank answer here would wipe what the card shows.
 pub(super) fn read_row<T>(device: &str, read: impl FnOnce(&RipState) -> T) -> Option<T> {
-    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = locked(&STATE);
     s.get(device).map(read)
 }
 
@@ -617,7 +602,7 @@ pub fn is_busy(device: &str) -> bool {
     // Recover a poisoned guard instead of treating poison as "not busy":
     // this is the double-rip guard, and swallowing the error would let a
     // second rip launch concurrently on the same drive. See log.rs convention.
-    let s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let s = locked(&STATE);
     s.get(device).is_some_and(row_is_busy)
 }
 
@@ -634,7 +619,7 @@ pub fn update_state(device: &str, mut state: RipState) {
     // v0.25.7: auto-maintain started_epoch_secs so a fresh default-zeroed
     // RipState from rip_disc/scan_disc/watchdog doesn't reset the UI's
     // elapsed-time counter. Recover a poisoned mutex like `is_busy` does.
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = locked(&STATE);
     // Preserve claim_gen: callers push fresh RipStates via ..Default::default(),
     // so without this the stale-worker ownership check would keep resetting.
     let prev_claim_gen = s.get(device).map(|p| p.claim_gen).unwrap_or(0);
@@ -705,7 +690,7 @@ pub fn update_state(device: &str, mut state: RipState) {
 /// holds none, and a disc carrying the last one's label never inherits its job. Returns
 /// the job the row held.
 pub(super) fn begin_scan(device: &str) -> Option<String> {
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = locked(&STATE);
     let row = s.get_mut(device)?;
     row.disc_identity.clear();
     Some(std::mem::take(&mut row.job_id)).filter(|job| !job.is_empty())
@@ -727,7 +712,7 @@ fn is_active_status(s: &str) -> bool {
 pub fn update_state_with<F: FnOnce(&mut RipState)>(device: &str, f: F) {
     // Recover from a poisoned STATE mutex rather than silently dropping
     // the mutation — see `update_state` / `is_busy` / log.rs.
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = locked(&STATE);
     let entry = s.entry(device.to_string()).or_insert_with(|| RipState {
         device: device.to_string(),
         ..Default::default()
@@ -771,7 +756,7 @@ pub fn try_claim_active_checked(device: &str, known: bool) -> Option<u64> {
         );
         return None;
     }
-    let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = locked(&STATE);
     if s.get(device).is_some_and(row_is_busy) {
         return None;
     }
@@ -869,7 +854,7 @@ pub(super) struct PassContext {
 /// Walk the title's extents to find the byte offset *within the title* for a
 /// given disc LBA. None if the LBA falls outside every extent (UDF metadata
 /// or other non-AV area, where chapter mapping doesn't apply).
-pub(super) fn byte_offset_in_title(lba: u32, title: &libfreemkv::DiscTitle) -> Option<u64> {
+pub(super) fn byte_offset_in_title(lba: u32, title: &DiscTitle) -> Option<u64> {
     let mut cumulative = 0u64;
     for ext in &title.extents {
         // start_lba/sector_count are disc-supplied and untrusted: a corrupt
@@ -885,7 +870,7 @@ pub(super) fn byte_offset_in_title(lba: u32, title: &libfreemkv::DiscTitle) -> O
 }
 
 // The 1-based chapter and the movie time at `lba`; a title without chapters has the time alone.
-fn range_chapter(lba: u32, title: &libfreemkv::DiscTitle) -> (Option<u32>, Option<f64>) {
+fn range_chapter(lba: u32, title: &DiscTitle) -> (Option<u32>, Option<f64>) {
     let Some(at) = byte_offset_in_title(lba, title) else {
         return (None, None);
     };
@@ -903,7 +888,7 @@ fn range_chapter(lba: u32, title: &libfreemkv::DiscTitle) -> (Option<u32>, Optio
 /// wrapper over [`located_ranges`].
 pub(crate) fn build_bad_ranges(
     map: &freemkv_engine::Mapfile,
-    title: &libfreemkv::DiscTitle,
+    title: &DiscTitle,
     bps: f64,
 ) -> (Vec<BadRange>, u32, u32, f64, f64) {
     located_ranges(map, title, bps, &[freemkv_engine::SectorStatus::Unreadable])
@@ -914,7 +899,7 @@ pub(crate) fn build_bad_ranges(
 /// truncation count lets the UI say "+X more". `NonTried` is never included.
 pub(crate) fn located_ranges(
     map: &freemkv_engine::Mapfile,
-    title: &libfreemkv::DiscTitle,
+    title: &DiscTitle,
     bps: f64,
     statuses: &[freemkv_engine::SectorStatus],
 ) -> (Vec<BadRange>, u32, u32, f64, f64) {
@@ -971,9 +956,9 @@ pub(super) struct PassProgressState {
     pub(super) speed: freemkv_engine::SpeedEstimator,
     /// Wall-clock of the last throttled callback. The progress closure
     /// checks this to skip work when less than 250 ms have passed.
-    pub(super) last_update: std::time::Instant,
+    pub(super) last_update: Instant,
     /// Wall-clock of the last device-log line emitted from this pass.
-    pub(super) last_log: std::time::Instant,
+    pub(super) last_log: Instant,
     /// Last `work_done` reported by libfreemkv's `Progress` trait — bytes
     /// processed in this pass so far. Drives `pass_progress_pct`.
     pub(super) last_work_done: u64,
@@ -1007,7 +992,7 @@ fn capped_eta(secs: u64) -> String {
 
 impl PassProgressState {
     pub(super) fn new() -> Self {
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         Self {
             speed: freemkv_engine::SpeedEstimator::new(),
             last_update: now,
@@ -1048,7 +1033,7 @@ pub(super) fn push_pass_state(
     // let the Pass-1 denominator grow, stalling total_pct. `bytes_lost` above
     // stays live; only this frozen figure feeds total-progress.
     let retry_denom_bytes = {
-        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = locked(state);
         *s.frozen_bytes_lost.get_or_insert(bytes_lost)
     };
     // `errors` is the user-visible skipped-sector count: terminal-bad
@@ -1059,7 +1044,7 @@ pub(super) fn push_pass_state(
     // The legacy progress_pct stays populated as a copy (back-compat for
     // any consumer reading the old field).
     let (last_pos, last_work_total) = {
-        let s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let s = locked(state);
         (s.last_work_done, s.last_work_total)
     };
     let pass_pct = if let Some(p) = (last_pos * 100).checked_div(last_work_total) {
@@ -1102,8 +1087,8 @@ pub(super) fn push_pass_state(
     // bytes_good rate, reading 0 during skip-forward zones where work_done
     // advances but bytes_good is frozen, even though the bar was moving.
     let (speed_mbs, pass_eta_str, total_eta_str) = {
-        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
+        let mut s = locked(state);
+        let now = Instant::now();
         // Patch passes (pass > 1) hold a fixed 10s speed window — bursty
         // recovery should read responsively, not be smoothed over a minute.
         s.speed.set_responsive(pass > 1);
@@ -1185,9 +1170,9 @@ pub(super) fn push_pass_state(
     // pass doesn't go silent. Reports swept position (advances during a
     // skip-forward bad zone) separately from bytes_good (real recovery).
     {
-        let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut s = locked(state);
         if s.last_log.elapsed().as_secs() >= 60 {
-            s.last_log = std::time::Instant::now();
+            s.last_log = Instant::now();
             let pos_gb = last_pos as f64 / BYTES_PER_GIB;
             let good_gb = bytes_good as f64 / BYTES_PER_GIB;
             let total_gb = ctx.bytes_sweep as f64 / BYTES_PER_GIB;

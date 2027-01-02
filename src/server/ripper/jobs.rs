@@ -1,5 +1,6 @@
 //! Stable staging identity, independent of editable library metadata.
 
+use crate::server::tmdb::TmdbResult;
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
@@ -7,20 +8,18 @@ use sha2::{Digest, Sha256};
 use super::staging;
 
 #[cfg(test)]
-pub(super) fn metadata(root: &Path, job: &str) -> Option<crate::server::tmdb::TmdbResult> {
+pub(super) fn metadata(root: &Path, job: &str) -> Option<TmdbResult> {
     let st = staging::read_state(&path(root, job).ok()?)?;
     metadata_from_state(st)
 }
 
 /// The saved metadata a scan or rip uses instead of a lookup: an operator correction,
 /// or a confident TMDB match. A raw-label fallback or a guess is looked up again.
-pub(super) fn metadata_from_state(
-    st: staging::DiscState,
-) -> Option<crate::server::tmdb::TmdbResult> {
+pub(super) fn metadata_from_state(st: staging::DiscState) -> Option<TmdbResult> {
     let m = st.user_metadata.clone().or_else(|| {
         (st.tmdb_confident && !st.title.is_empty()).then(|| staging::UserMetadata::shown_by(&st))
     })?;
-    Some(crate::server::tmdb::TmdbResult {
+    Some(TmdbResult {
         title: m.title,
         year: m.year,
         media_type: m.media_type,
@@ -31,10 +30,7 @@ pub(super) fn metadata_from_state(
 }
 
 /// Whether `lookup` is a confident TMDB answer for the disc `label`.
-pub(super) fn lookup_confident(
-    label: &str,
-    lookup: Option<&crate::server::tmdb::TmdbResult>,
-) -> bool {
+pub(super) fn lookup_confident(label: &str, lookup: Option<&TmdbResult>) -> bool {
     lookup.is_some_and(|t| crate::server::tmdb::is_confident_match(label, &t.title, t.year))
 }
 

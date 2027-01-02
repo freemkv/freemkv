@@ -47,12 +47,10 @@ fn a_held_synthetic_disc_completes_a_whole_disc_iso_capture() {
     update_state(
         &device,
         RipState {
-            device: device.clone(),
             job_id: job.clone(),
             disc_identity: identity,
             disc_present: true,
-            status: "idle".into(),
-            ..Default::default()
+            ..RipState::new(&device, "idle")
         },
     );
     let cfg = Config {
@@ -195,12 +193,10 @@ fn synthetic_rip_of(
     update_state(
         &device,
         RipState {
-            device: device.clone(),
             job_id: job.clone(),
             disc_identity: identity.clone(),
             disc_present: true,
-            status: "idle".into(),
-            ..Default::default()
+            ..RipState::new(&device, "idle")
         },
     );
     prepare(&staging_root.join(&job), &fx);

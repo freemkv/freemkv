@@ -193,8 +193,6 @@ fn mux_handoff_outcome_captures_mux_derived_fields() {
     super::super::update_state(
         key,
         super::super::RipState {
-            device: key.to_string(),
-            status: "done".to_string(),
             codecs: "HEVC · TrueHD".into(),
             duration: "2:14".into(),
             output_file: "/staging/Foo".into(),
@@ -207,7 +205,7 @@ fn mux_handoff_outcome_captures_mux_derived_fields() {
             lost_video_secs: 12.5,
             total_lost_ms: 12500.0,
             main_lost_ms: 9000.0,
-            ..Default::default()
+            ..super::super::RipState::new(key, "done")
         },
     );
 

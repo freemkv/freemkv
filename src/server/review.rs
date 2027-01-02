@@ -8,6 +8,7 @@
 //! never block the drive (the rip is already complete and staged).
 
 use crate::server::planner::MediaKind;
+use crate::server::util::locked;
 use std::path::{Path, PathBuf};
 
 /// One rip awaiting operator review.
@@ -178,7 +179,7 @@ pub fn resolve(staging_root: &str, dir: &str, action: Resolve) -> Result<(), Str
     }
     let d: PathBuf = Path::new(staging_root).join(dir);
     let review = d.join(".review");
-    let _serialised = RESOLVE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _serialised = locked(&RESOLVE_LOCK);
     // Unified store when present; else operate on the legacy marker files.
     let unified = crate::server::ripper::staging::read_state(&d);
     let held = match &unified {

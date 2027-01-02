@@ -1,4 +1,5 @@
 use crate::server::config::{Config, WebhookEntry};
+use crate::server::log::syslog;
 use crate::server::web::ConnGuard;
 
 /// Which pipeline stage a dispatch is for. Each configured [`WebhookEntry`]
@@ -182,7 +183,7 @@ fn fire(cfg: &Config, payload: &serde_json::Value, event: WebhookEvent) {
     // Claimed HERE on the spawning thread and moved into the closure: if the
     // spawn fails, dropping the closure frees the slot.
     let Some(guard) = ConnGuard::try_acquire(&INFLIGHT, MAX_INFLIGHT) else {
-        crate::server::log::syslog("Webhook dropped: too many concurrent deliveries in flight");
+        syslog("Webhook dropped: too many concurrent deliveries in flight");
         return;
     };
     let spawned = std::thread::Builder::new()
@@ -200,7 +201,7 @@ fn fire(cfg: &Config, payload: &serde_json::Value, event: WebhookEvent) {
         // The guard was moved into the closure that never ran, so the slot is
         // already released by the failed spawn's drop — nothing leaks. Say so
         // and carry on: a notification is not worth taking the rip down for.
-        crate::server::log::syslog("Webhook dropped: could not spawn a delivery thread");
+        syslog("Webhook dropped: could not spawn a delivery thread");
     }
 }
 
@@ -255,11 +256,11 @@ fn deliver_authenticated(
         // to log "sent" while nothing delivered. This closes that gap.
         Ok(r) if r.status().is_success() => {
             // Log only the origin — the path may contain a secret token.
-            crate::server::log::syslog(&format!("Webhook sent to {}", webhook_url_origin(url)));
+            syslog(&format!("Webhook sent to {}", webhook_url_origin(url)));
             true
         }
         Ok(r) => {
-            crate::server::log::syslog(&format!(
+            syslog(&format!(
                 "Webhook not accepted {}: HTTP {}",
                 webhook_url_origin(url),
                 r.status().as_u16()
@@ -271,7 +272,7 @@ fn deliver_authenticated(
             // the one place the URL-free guarantee is stated, since `BadUri`
             // does embed the URI and would else be one refactor from the log.
             let summary = crate::server::web::ureq_error_kind(&e);
-            crate::server::log::syslog(&format!(
+            syslog(&format!(
                 "Webhook failed {}: {}",
                 webhook_url_origin(url),
                 summary

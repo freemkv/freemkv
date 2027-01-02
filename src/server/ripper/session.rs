@@ -1,24 +1,25 @@
 //! Per-device drive sessions, halt/stop bookkeeping, and the registry
 //! of in-flight rip threads.
 //!
-//! Each rip-thread spawn site allocates a single [`libfreemkv::Halt`]
+//! Each rip-thread spawn site allocates a single [`Halt`]
 //! token, registers it in [`HALTS`] keyed by device, and threads
 //! `halt.clone()` through every cancellable phase (sweep / patch /
 //! mux). The HTTP `/api/stop/{device}` handler looks up the device's
 //! `Halt` and calls `.cancel()`; phase loops poll
 //! `halt.is_cancelled()` at their tops.
 
-use libfreemkv::Halt;
+use crate::server::util::locked;
+use libfreemkv::{DiscPresence, Halt};
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Global table of rip-thread JoinHandles keyed by device. Populated when the
 // poll loop spawns the scan/rip thread; consumed by `join_rip_thread`
 // (called from `handle_stop`, `eject_drive`, and the shutdown path).
-static RIP_THREADS: once_cell::sync::Lazy<
-    Mutex<std::collections::HashMap<String, JoinHandle<()>>>,
-> = once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+static RIP_THREADS: once_cell::sync::Lazy<Mutex<HashMap<String, JoinHandle<()>>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Outcome of attempting to register a rip-thread `JoinHandle`.
 ///
@@ -50,7 +51,7 @@ pub fn register_rip_thread(device: &str, handle: JoinHandle<()>) -> Result<(), R
     // Recover from poison instead of dropping the handle: a dropped
     // JoinHandle can never be reaped, breaking drain-before-wipe (v0.13.6
     // bug class). Same convention as update_state/is_busy/log.rs.
-    let mut t = RIP_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut t = locked(&RIP_THREADS);
     if let Some(prior) = t.get(device) {
         if prior.is_finished() {
             // Safe to join under the lock: is_finished()==true means
@@ -81,10 +82,7 @@ pub fn take_rip_thread(device: &str) -> Option<JoinHandle<()>> {
     // Recover from poison rather than `.ok()?`: a poisoned RIP_THREADS means a
     // worker panicked, exactly when `handle_stop` must still recover the
     // handle to drain before wiping staging (else v0.13.6 stop-without-drain).
-    RIP_THREADS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device)
+    locked(&RIP_THREADS).remove(device)
 }
 
 /// Spawn a rip-related worker thread and register its `JoinHandle` in
@@ -180,7 +178,7 @@ where
 /// `RIP_THREADS` for the duration of the wait.
 #[allow(clippy::result_unit_err)]
 pub fn join_rip_thread(device: &str, timeout: Duration) -> Result<(), ()> {
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     let handle = loop {
         // One short lock per poll. `Observed` is computed under the lock and
         // the guard is dropped before we sleep, join, or return.
@@ -198,7 +196,7 @@ pub fn join_rip_thread(device: &str, timeout: Duration) -> Result<(), ()> {
             // Recover from poison: a poisoned map means a worker panicked,
             // exactly when the stop path must still drain before staging is
             // touched. Same convention as everywhere else in this module.
-            let mut t = RIP_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+            let mut t = locked(&RIP_THREADS);
             match t.get(device) {
                 None => Observed::Absent,
                 Some(h) if h.thread().id() == std::thread::current().id() => Observed::SelfJoin,
@@ -217,7 +215,7 @@ pub fn join_rip_thread(device: &str, timeout: Duration) -> Result<(), ()> {
             Observed::SelfJoin => return Ok(()),
             Observed::Finished(h) => break h,
             Observed::Running => {
-                if std::time::Instant::now() >= deadline {
+                if Instant::now() >= deadline {
                     return Err(());
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -243,12 +241,7 @@ pub fn join_rip_thread(device: &str, timeout: Duration) -> Result<(), ()> {
 /// time remaining against it, so a 4-drive shutdown is capped at 1×
 /// `timeout` total.
 pub fn join_all_rip_threads(timeout: Duration) -> bool {
-    let devices: Vec<String> = RIP_THREADS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .keys()
-        .cloned()
-        .collect();
+    let devices: Vec<String> = locked(&RIP_THREADS).keys().cloned().collect();
     // Cancel every active rip's halt FIRST, then join: cancelling makes the
     // rip return via its guard Drop impls, leaving a clean resumable dir —
     // otherwise a stale `.sweeping` reads as a crash. (Bitten 2026-06-30.)
@@ -257,10 +250,10 @@ pub fn join_all_rip_threads(timeout: Duration) -> bool {
             h.cancel();
         }
     }
-    let deadline = std::time::Instant::now() + timeout;
+    let deadline = Instant::now() + timeout;
     let mut drained = true;
     for device in devices {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(Instant::now());
         if join_rip_thread(&device, remaining).is_err() {
             drained = false;
             tracing::warn!(device = %device, "rip thread did not drain within timeout");
@@ -271,8 +264,8 @@ pub fn join_all_rip_threads(timeout: Duration) -> bool {
 
 // Per-device cooperative-cancel tokens; the rip thread spawn site allocates one Halt per rip
 // and stashes its clone here so the HTTP stop handler (and `eject_drive`) can find it.
-static HALTS: once_cell::sync::Lazy<Mutex<std::collections::HashMap<String, Halt>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+static HALTS: once_cell::sync::Lazy<Mutex<HashMap<String, Halt>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Stash the rip thread's [`Halt`] for later lookup by the stop /
 /// eject paths. Called once at the top of every rip; any prior token
@@ -281,14 +274,14 @@ pub fn register_halt(device: &str, halt: Halt) {
     // Recover from poison: a silently-dropped registration means
     // /api/stop can never find this device's token, turning Stop into a
     // silent no-op. Recover-and-proceed (same convention as update_state).
-    let mut halts = HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut halts = locked(&HALTS);
     halts.insert(device.to_string(), halt);
 }
 
 /// The device's registered [`Halt`], or a fresh one registered now if it has none, under one
 /// acquisition of the `HALTS` lock: a job's one token, which carries a Stop already pressed.
 pub fn adopt_halt(device: &str) -> Halt {
-    let mut halts = HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut halts = locked(&HALTS);
     halts.entry(device.to_string()).or_default().clone()
 }
 
@@ -299,7 +292,7 @@ pub fn adopt_halt(device: &str) -> Halt {
 pub fn device_halt(device: &str) -> Option<Halt> {
     // Recover from poison: returning None on poison would make /api/stop a
     // silent no-op (it looks up the token through here). Recover-and-proceed.
-    let halts = HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    let halts = locked(&HALTS);
     halts.get(device).cloned()
 }
 
@@ -331,7 +324,7 @@ pub fn stop_and_drain(device: &str, timeout: Duration) -> bool {
 pub fn swap_halt_carrying_cancel(device: &str, new: Halt) {
     // Recover from poison (same convention as register_halt / device_halt):
     // a dropped swap would strand /api/stop on a token no phase loop reads.
-    let mut halts = HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut halts = locked(&HALTS);
     let prior_cancelled = halts.get(device).map(|h| h.is_cancelled()).unwrap_or(false);
     if prior_cancelled {
         // Cancel BEFORE inserting so the token is already in its final state
@@ -348,7 +341,7 @@ pub fn swap_halt_carrying_cancel(device: &str, new: Halt) {
 pub fn unregister_halt(device: &str) {
     // Recover from poison rather than leaking a stale token that would
     // shadow the next rip's fresh Halt. Recover-and-proceed.
-    let mut halts = HALTS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut halts = locked(&HALTS);
     halts.remove(device);
 }
 
@@ -365,7 +358,7 @@ pub fn rollback_failed_spawn(device: &str, claim_gen: u64) {
     {
         // Recover-and-proceed on poison (module convention). Guard is dropped
         // before `unregister_halt` / `update_state` so no two locks are held.
-        let s = super::STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let s = locked(&super::STATE);
         let current = s.get(device).map(|r| r.claim_gen);
         if current != Some(claim_gen) {
             tracing::warn!(
@@ -382,10 +375,8 @@ pub fn rollback_failed_spawn(device: &str, claim_gen: u64) {
     super::update_state(
         device,
         super::RipState {
-            device: device.to_string(),
-            status: "idle".to_string(),
             disc_present: true,
-            ..Default::default()
+            ..super::RipState::new(device, "idle")
         },
     );
 }
@@ -436,7 +427,7 @@ impl BankedRefusal {
         &self,
         cfg: &crate::server::config::Config,
         scope: &libfreemkv::keys::KeyScope,
-        halt: &libfreemkv::Halt,
+        halt: &Halt,
     ) -> bool {
         use libfreemkv::error as c;
         let code = self.error.code();
@@ -470,22 +461,19 @@ pub(super) struct DriveSession {
 }
 
 /// Global drive sessions — one per device.
-static SESSIONS: once_cell::sync::Lazy<Mutex<std::collections::HashMap<String, DriveSession>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+static SESSIONS: once_cell::sync::Lazy<Mutex<HashMap<String, DriveSession>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 // Last-known disc identity per device (UDF Volume Identifier). Kept separate from
 // `DriveSession` so it OUTLIVES the session for `rediscover_drive`.
-static DISC_IDENTITY: once_cell::sync::Lazy<Mutex<std::collections::HashMap<String, String>>> =
-    once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
+static DISC_IDENTITY: once_cell::sync::Lazy<Mutex<HashMap<String, String>>> =
+    once_cell::sync::Lazy::new(|| Mutex::new(HashMap::new()));
 
 pub(super) fn take_session(device: &str) -> Option<DriveSession> {
     // Recover-and-proceed on poison (matching store_session / register_halt):
     // returning None here would have the caller open a fresh drive even though
     // a usable session was sitting under the poisoned lock.
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device)
+    locked(&SESSIONS).remove(device)
 }
 
 // Record (or clear) the device's cached disc identity for the rediscovery path. An empty
@@ -495,7 +483,7 @@ pub(super) fn cache_disc_identity(device: &str, volume_id: &str) {
     let vid = volume_id.trim();
     // Recover-and-proceed on poison (module convention): a skipped clear is
     // a stale identity, which is worse than no identity.
-    let mut ids = DISC_IDENTITY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ids = locked(&DISC_IDENTITY);
     if vid.is_empty() {
         ids.remove(device);
     } else {
@@ -517,26 +505,23 @@ pub(super) fn store_session(device: &str, session: DriveSession) {
     // Recover-and-proceed on poison (matching register_halt / register_rip_thread):
     // dropping the session silently would make session_is_scanned return false
     // and fire a redundant 10-30s re-scan (clearing TMDB metadata in the UI).
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(device.to_string(), session);
+    locked(&SESSIONS).insert(device.to_string(), session);
 }
 
 // macOS unpublishes a disc's IOMedia while this process holds the drive exclusively, so
 // the registry probe reads a held disc as ejected; ask the drive through the held handle.
-pub(super) fn held_drive_presence(device: &str) -> Option<libfreemkv::DiscPresence> {
+pub(super) fn held_drive_presence(device: &str) -> Option<DiscPresence> {
     if !cfg!(target_os = "macos") {
         return None;
     }
     // Recover-and-proceed on poison (module convention).
-    let mut sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut sessions = locked(&SESSIONS);
     let session = sessions.get_mut(device)?;
     Some(presence_from_status(session.drive.drive_status()))
 }
 
-pub(super) fn presence_from_status(status: libfreemkv::DriveStatus) -> libfreemkv::DiscPresence {
-    use libfreemkv::{DiscPresence, DriveStatus};
+pub(super) fn presence_from_status(status: libfreemkv::DriveStatus) -> DiscPresence {
+    use libfreemkv::DriveStatus;
     match status {
         DriveStatus::DiscPresent => DiscPresence::Present,
         DriveStatus::NoDisc | DriveStatus::TrayOpen => DiscPresence::Absent,
@@ -548,9 +533,7 @@ pub(super) fn presence_from_status(status: libfreemkv::DriveStatus) -> libfreemk
 /// Stop releases the drive the idle session holds, so a stopped disc stays visible to
 /// the presence probe. A device re-claimed since `entry_gen` belongs to a new job.
 pub fn release_stopped_drive(device: &str, entry_gen: Option<u64>) {
-    let current_gen = super::state::STATE
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    let current_gen = locked(&super::state::STATE)
         .get(device)
         .map(|rs| rs.claim_gen);
     if current_gen == entry_gen {
@@ -564,9 +547,7 @@ pub(super) fn rip_thread_running(device: &str) -> bool {
     // Recover-and-proceed on poison (module convention): a poisoned map means
     // a worker panicked, and reporting "nothing is running" there is the
     // permission-to-tear-down this predicate exists to withhold.
-    RIP_THREADS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    locked(&RIP_THREADS)
         .get(device)
         .is_some_and(|h| !h.is_finished())
 }
@@ -577,7 +558,7 @@ static MOVED_DRIVES: Mutex<std::collections::BTreeMap<String, String>> =
 
 // `device`'s rip goes on at `path`; `None` once it is over.
 pub(super) fn note_drive_path(device: &str, path: Option<&str>) {
-    let mut moved = MOVED_DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut moved = locked(&MOVED_DRIVES);
     match path {
         Some(path) => moved.insert(device.to_string(), path.to_string()),
         None => moved.remove(device),
@@ -585,7 +566,7 @@ pub(super) fn note_drive_path(device: &str, path: Option<&str>) {
 }
 
 pub(super) fn moved_drive_path(device: &str) -> Option<String> {
-    let moved = MOVED_DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+    let moved = locked(&MOVED_DRIVES);
     moved.get(device).cloned()
 }
 
@@ -593,7 +574,7 @@ pub(super) fn moved_drive_path(device: &str) -> Option<String> {
 // its rip began.
 pub(super) fn drive_in_use(device: &str) -> bool {
     let moved_here = || {
-        let moved = MOVED_DRIVES.lock().unwrap_or_else(|e| e.into_inner());
+        let moved = locked(&MOVED_DRIVES);
         moved.values().any(|path| super::device_key(path) == device)
     };
     super::is_busy(device) || rip_thread_running(device) || moved_here()
@@ -604,12 +585,9 @@ pub(super) fn drive_in_use(device: &str) -> bool {
 pub(super) fn forget_device_session_state(device: &str) -> bool {
     // Recover-and-proceed on poison (module convention): a skipped eviction
     // here is the unbounded growth this function exists to prevent.
-    DISC_IDENTITY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device);
+    locked(&DISC_IDENTITY).remove(device);
     let reaped = {
-        let mut t = RIP_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut t = locked(&RIP_THREADS);
         if t.get(device).is_some_and(|h| h.is_finished()) {
             // is_finished() == true means join() cannot block, so joining
             // under the lock is safe (same argument as register_rip_thread).
@@ -640,11 +618,7 @@ pub(super) fn expected_volume_id(device: &str) -> Option<String> {
     // Recover-and-proceed on poison (module convention): `.ok()?` would return
     // None on a poisoned lock, driving `rediscover_drive` into its UNVERIFIED
     // branch where it can latch the wrong disc in a neighbouring drive.
-    DISC_IDENTITY
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(device)
-        .cloned()
+    locked(&DISC_IDENTITY).get(device).cloned()
 }
 
 // True iff `device` has a stored `DriveSession` with `scanned == true`. Lets
@@ -652,9 +626,7 @@ pub(super) fn expected_volume_id(device: &str) -> Option<String> {
 pub(super) fn session_is_scanned(device: &str) -> bool {
     // Recover-and-proceed on poison (module convention): `.ok()` alone would
     // abandon this check forever after any panic elsewhere under SESSIONS.
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    locked(&SESSIONS)
         .get(device)
         .map(|sess| sess.scanned)
         .unwrap_or(false)
@@ -665,7 +637,7 @@ pub(super) fn session_is_scanned(device: &str) -> bool {
 pub(super) fn session_rip_keys(
     device: &str,
 ) -> (Option<libfreemkv::keys::KeyRing>, Option<[u8; 16]>) {
-    let sessions = SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let sessions = locked(&SESSIONS);
     let Some(sess) = sessions.get(device) else {
         return (None, None);
     };
@@ -677,20 +649,13 @@ pub(super) fn drop_session(device: &str) {
     // Recover-and-proceed on poison (matching store_session / take_session):
     // silently no-op'ing here would leak a stale DriveSession in the map, so a
     // later store_session would overwrite it and warn about a missing removal.
-    SESSIONS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(device);
+    locked(&SESSIONS).remove(device);
 }
 
 /// After a USB re-enumeration (bridge crash) the drive may have another device path. Probe
 /// the original and then the other drives of the machine that no worker holds, for the one
 /// that still has the disc. Returns its path.
-pub(super) fn rediscover_drive(
-    device: &str,
-    original_path: &str,
-    halt: &libfreemkv::Halt,
-) -> Option<String> {
+pub(super) fn rediscover_drive(device: &str, original_path: &str, halt: &Halt) -> Option<String> {
     #[cfg(test)]
     if let Some(path) = REDISCOVERED.with(|slot| slot.borrow_mut().take()) {
         return Some(path);
@@ -721,10 +686,10 @@ thread_local! {
 }
 
 /// Sleep `dur`, waking early on `halt`; false if halted.
-pub(super) fn sleep_unless_halted(halt: &libfreemkv::Halt, dur: std::time::Duration) -> bool {
-    let deadline = std::time::Instant::now() + dur;
+pub(super) fn sleep_unless_halted(halt: &Halt, dur: Duration) -> bool {
+    let deadline = Instant::now() + dur;
     while !halt.is_cancelled() {
-        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
             return true;
         }
@@ -734,7 +699,7 @@ pub(super) fn sleep_unless_halted(halt: &libfreemkv::Halt, dur: std::time::Durat
 }
 
 // Pause between re-probes of a candidate whose presence is still settling.
-const SETTLE_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+const SETTLE_PAUSE: Duration = Duration::from_secs(2);
 const SETTLE_RETRIES: u32 = 10;
 
 // `rediscover_drive` with its hardware I/O injected; `pause` returns false once halted.
@@ -743,7 +708,7 @@ fn rediscover_drive_with(
     original_path: &str,
     others: &[String],
     expected_vid: Option<&str>,
-    mut presence: impl FnMut(&str) -> libfreemkv::Result<libfreemkv::DiscPresence>,
+    mut presence: impl FnMut(&str) -> libfreemkv::Result<DiscPresence>,
     mut volume_id: impl FnMut(&str) -> Option<String>,
     mut pause: impl FnMut() -> bool,
 ) -> Option<String> {

@@ -35,11 +35,7 @@ fn a_stop_ends_the_drive_reopen_backoff() {
 fn the_poll_view_leaves_a_claimed_row_alone() {
     let dev = format!("fa_poll_{}", std::process::id());
     let claim_gen = try_claim_active(&dev).expect("claim");
-    let idle = || RipState {
-        device: dev.clone(),
-        status: "idle".to_string(),
-        ..Default::default()
-    };
+    let idle = || RipState::new(&dev, "idle");
     assert!(!publish_poll_row(&dev, idle()));
     let row = STATE.lock().unwrap().get(&dev).cloned().unwrap();
     assert_eq!(row.status, "scanning", "the claim stands");

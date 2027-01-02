@@ -182,11 +182,9 @@ fn a_swapped_disc_leaves_no_session_of_the_last_one() {
     update_state(
         "pollswap",
         RipState {
-            device: "pollswap".into(),
-            status: "idle".into(),
             disc_present: true,
             job_id: "disc-of-the-last-one".into(),
-            ..Default::default()
+            ..RipState::new("pollswap", "idle")
         },
     );
     let cfg = Arc::new(RwLock::new(Config {

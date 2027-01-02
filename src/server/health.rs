@@ -13,11 +13,12 @@
 //! caller that stops waiting sooner decides nothing for anyone else, so a share
 //! spinning its disks up (seconds per stat) reads slow, never down.
 
-use crate::server::config::Config;
+use crate::server::config::{self, Config};
 use crate::server::util::locked;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 pub const INTERVAL_SECS: u64 = 30;
@@ -396,7 +397,7 @@ fn statvfs(p: &Path) -> std::io::Result<Option<(u64, u64)>> {
     {
         use std::os::unix::ffi::OsStrExt as _;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            .map_err(|e| std::io::Error::new(ErrorKind::InvalidInput, e))?;
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
         // SAFETY: `c` is a valid NUL-terminated path and `s` a writable statvfs.
         if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
@@ -423,7 +424,7 @@ fn writable(p: &Path) -> std::io::Result<()> {
     {
         use std::os::unix::ffi::OsStrExt as _;
         let c = std::ffi::CString::new(p.as_os_str().as_bytes())
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+            .map_err(|_| std::io::Error::from(ErrorKind::InvalidInput))?;
         // SAFETY: `c` is a valid NUL-terminated path.
         if unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), libc::W_OK, libc::AT_EACCESS) } == 0
         {
@@ -498,7 +499,7 @@ fn check_with(
     tracing::debug!(role, path = %path.display(), stage = "read_dir", "folder probe");
     match std::fs::read_dir(path) {
         Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
             return m.failed(Fault::Missing, "missing".into());
         }
         Err(e) => return m.failed(Fault::of(&e), format!("unreadable: {e}")),
@@ -670,20 +671,13 @@ static IN_FLIGHT: InFlight = InFlight {
 static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
 
 fn release(id: u64) {
-    IN_FLIGHT
-        .probes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|p| p.id != id);
+    locked(&IN_FLIGHT.probes).retain(|p| p.id != id);
     IN_FLIGHT.done.notify_all();
 }
 
 // How long the probe of `path` on `mount` has been out, and its start's evidence order.
 fn in_flight_for(path: &Path, mount: MountKey) -> Option<(Duration, u64, u64)> {
-    IN_FLIGHT
-        .probes
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
+    locked(&IN_FLIGHT.probes)
         .iter()
         .find(|p| p.path == path && p.mount == mount)
         .map(|p| (p.age(), p.seq, p.generation))
@@ -942,7 +936,7 @@ where
     let started: Vec<_> = if queue {
         let slots: Vec<_> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
         let take = |slot: &Mutex<Option<(PathBuf, I)>>| {
-            let item = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            let item = locked(slot).take();
             item.map(begin)
         };
         std::thread::scope(|s| {
@@ -1015,8 +1009,8 @@ impl StaleReports {
     }
 }
 
-static STALE_REPORTS: std::sync::LazyLock<Mutex<StaleReports>> =
-    std::sync::LazyLock::new(|| Mutex::new(StaleReports::default()));
+static STALE_REPORTS: LazyLock<Mutex<StaleReports>> =
+    LazyLock::new(|| Mutex::new(StaleReports::default()));
 
 fn probe_generation() -> u64 {
     locked(&STALE_REPORTS).generation
@@ -1356,10 +1350,7 @@ fn probe_write_with(
 ) -> std::io::Result<()> {
     let meta = std::fs::metadata(dir)?;
     if !meta.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotADirectory,
-            NOT_A_FOLDER,
-        ));
+        return Err(std::io::Error::new(ErrorKind::NotADirectory, NOT_A_FOLDER));
     }
     let nanos = crate::server::util::epoch_nanos();
     let probe = dir.join(format!(".freemkv-probe-{}-{nanos}", std::process::id()));
@@ -1396,8 +1387,7 @@ struct ProbeSweep {
     leftovers: Vec<PathBuf>,
 }
 
-static PROBE_SWEEP: std::sync::LazyLock<Mutex<ProbeSweep>> =
-    std::sync::LazyLock::new(Default::default);
+static PROBE_SWEEP: LazyLock<Mutex<ProbeSweep>> = LazyLock::new(Default::default);
 
 // A marker older than this is no live probe (another server's included); also the least
 // time between two sweeps of one folder that left nothing of ours behind.
@@ -1744,12 +1734,12 @@ pub fn start(cfg: &Arc<RwLock<Config>>) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
         .name("health".into())
         .spawn(move || {
-            let first = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let first = config::snapshot(&cfg);
             for line in root_warnings(&first) {
                 crate::server::log::syslog(&line);
             }
             while !crate::server::SHUTDOWN.load(std::sync::atomic::Ordering::Relaxed) {
-                let c = cfg.read().unwrap_or_else(|e| e.into_inner()).clone();
+                let c = config::snapshot(&cfg);
                 round(
                     || refresh(&c),
                     || {

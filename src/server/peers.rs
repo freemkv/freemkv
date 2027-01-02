@@ -1,8 +1,11 @@
 //! Explicit LAN Library connections. Only Drives-page APIs may cross a connection;
 //! state remains local, preventing recursive federation and duplicated jobs.
-use super::{config::Config, web};
+use super::config::{self, Config};
+use super::web;
+use crate::server::util::locked;
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 use tiny_http::{Method, Request};
 
 static STORE: Mutex<()> = Mutex::new(());
@@ -13,8 +16,7 @@ struct Peer {
     url: String,
 }
 fn file(cfg: &Arc<RwLock<Config>>) -> std::path::PathBuf {
-    std::path::Path::new(&cfg.read().unwrap_or_else(|e| e.into_inner()).autorip_dir)
-        .join("libraries.json")
+    std::path::Path::new(&config::read(cfg).autorip_dir).join("libraries.json")
 }
 // A damaged list is kept beside the file, not replaced, and the connections start over.
 fn read(cfg: &Arc<RwLock<Config>>) -> Result<Vec<Peer>, String> {
@@ -57,8 +59,8 @@ fn agent() -> ureq::Agent {
         ureq::config::Config::builder()
             .max_redirects(0)
             .http_status_as_error(false)
-            .timeout_connect(Some(std::time::Duration::from_secs(5)))
-            .timeout_global(Some(std::time::Duration::from_secs(5)))
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(5)))
             .build(),
     )
 }
@@ -127,7 +129,7 @@ fn save(cfg: &Arc<RwLock<Config>>, peers: &[Peer]) -> Result<(), String> {
 fn connect(cfg: &Arc<RwLock<Config>>, body: &str) -> Result<Option<String>, String> {
     let v: serde_json::Value = serde_json::from_str(body).map_err(|_| "Invalid JSON")?;
     if let Some(id) = v["remove"].as_str() {
-        let _guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&STORE);
         let mut peers = read(cfg)?;
         peers.retain(|p| p.id != id);
         save(cfg, &peers)?;
@@ -174,7 +176,7 @@ fn connect(cfg: &Arc<RwLock<Config>>, body: &str) -> Result<Option<String>, Stri
         return Err("This URL points to this Library. Enter the other machine’s URL.".into());
     }
     {
-        let _guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&STORE);
         let mut peers = read(cfg)?;
         if let Some(peer) = peers.iter_mut().find(|p| p.url == url) {
             peer.name = name.into();
@@ -211,7 +213,7 @@ fn connect(cfg: &Arc<RwLock<Config>>, body: &str) -> Result<Option<String>, Stri
 pub fn handle(request: Request, cfg: &Arc<RwLock<Config>>) {
     let url = request.url().to_string();
     if url == "/api/peers" && *request.method() == Method::Get {
-        let _guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = locked(&STORE);
         match read(cfg) {
             Ok(peers) => reply(request, 200, serde_json::json!(peers)),
             Err(e) => reply(request, 500, serde_json::json!({"error": e})),
@@ -278,7 +280,7 @@ pub fn handle(request: Request, cfg: &Arc<RwLock<Config>>) {
     };
     // Stop can spend 60 seconds draining a worker before replying; a title list or a TMDB search
     // outlasts the connection checks' own 5.
-    let limit = std::time::Duration::from_secs(if is_post { 65 } else { 30 });
+    let limit = Duration::from_secs(if is_post { 65 } else { 30 });
     let agent = agent();
     let destination = format!("{}{target}", peer.url);
     let response = if is_post {
@@ -327,7 +329,6 @@ pub fn handle(request: Request, cfg: &Arc<RwLock<Config>>) {
 fn relay_events(request: Request, origin: &str) {
     use std::io::{Read, Write};
     use std::sync::atomic::AtomicUsize;
-    use std::time::Duration;
     static INFLIGHT: AtomicUsize = AtomicUsize::new(0);
     let Some(_slot) = web::ConnGuard::try_acquire(&INFLIGHT, 16) else {
         return reply(

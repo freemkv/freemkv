@@ -4,8 +4,10 @@ use super::{
     REBOOT, SHUTDOWN, TERMINATE, VERSION_LABEL, config, keysource, log, mover, muxer, observe,
     ripper, web, webhook,
 };
+use crate::server::util::locked;
 
 use std::ffi::OsString;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -168,9 +170,7 @@ pub fn run(argv: Vec<String>) {
     let cfg = config::load();
 
     // Folder warnings come from the health monitor's first check, off the startup path.
-    if let Some(msg) =
-        keysource::keyserver_url_startup_warning(&cfg.read().unwrap_or_else(|e| e.into_inner()))
-    {
+    if let Some(msg) = keysource::keyserver_url_startup_warning(&config::read(cfg)) {
         log::syslog(&msg);
     }
 
@@ -245,11 +245,7 @@ pub fn run(argv: Vec<String>) {
         ("keydb", Some(keydb_handle)),
         ("log-prune", Some(log_prune_handle)),
     ];
-    let staging = cfg
-        .read()
-        .unwrap_or_else(|e| e.into_inner())
-        .staging_dir
-        .clone();
+    let staging = config::read(cfg).staging_dir.clone();
     progress.finish("startup and drive polling");
     stop_services(
         Path::new(&staging),
@@ -346,17 +342,14 @@ struct StopProgress(Mutex<Vec<&'static str>>);
 
 impl StopProgress {
     fn start(&self, name: &'static str) {
-        let mut pending = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = locked(&self.0);
         if !pending.contains(&name) {
             pending.push(name);
         }
     }
 
     fn finish(&self, name: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|n| *n != name);
+        locked(&self.0).retain(|n| *n != name);
     }
 
     // `finish` when `stopped`; passes `stopped` through.
@@ -446,7 +439,7 @@ fn relaunch_with(
         }
     };
     let e = exec(exe, &relaunch.argv);
-    if e.kind() == std::io::ErrorKind::Unsupported {
+    if e.kind() == ErrorKind::Unsupported {
         log::syslog("autorip reboot: exiting 75 for the service manager to restart");
     } else {
         log::syslog(&format!(
@@ -461,7 +454,7 @@ fn relaunch_with(
 fn exec_in_place(exe: &Path, argv: &[OsString]) -> std::io::Error {
     use std::os::unix::process::CommandExt;
     let Some((arg0, rest)) = argv.split_first() else {
-        return std::io::Error::new(std::io::ErrorKind::InvalidInput, "empty argv");
+        return std::io::Error::new(ErrorKind::InvalidInput, "empty argv");
     };
     std::process::Command::new(exe).arg0(arg0).args(rest).exec()
 }
@@ -470,7 +463,7 @@ fn exec_in_place(exe: &Path, argv: &[OsString]) -> std::io::Error {
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 fn exec_in_place(_: &Path, _: &[OsString]) -> std::io::Error {
     std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
+        ErrorKind::Unsupported,
         "relaunch is left to the service manager on this platform",
     )
 }
@@ -546,7 +539,7 @@ fn exit_now(code: i32) {
 // key source reads it. The file's own date counts, so restarts neither skip nor repeat a day.
 fn keydb_tick(cfg: &std::sync::RwLock<config::Config>) -> Duration {
     let (online, url, path) = {
-        let c = cfg.read().unwrap_or_else(|e| e.into_inner());
+        let c = config::read(cfg);
         let online = keysource::uses_online(&c);
         (online, c.keydb_url.clone(), keysource::keydb_path(&c))
     };
@@ -622,7 +615,6 @@ fn run_healthcheck() -> i32 {
 fn probe_health(port: u16) -> i32 {
     use std::io::{Read, Write};
     use std::net::{SocketAddr, TcpStream};
-    use std::time::Duration;
 
     let addr: SocketAddr = match format!("127.0.0.1:{port}").parse() {
         Ok(a) => a,
@@ -811,7 +803,7 @@ fn own_new_files(uid: u32, gid: u32) -> std::io::Result<()> {
             libc::setfsgid(u32::MAX) as u32,
         ) != (uid, gid)
         {
-            return Err(std::io::ErrorKind::PermissionDenied.into());
+            return Err(ErrorKind::PermissionDenied.into());
         }
         if libc::syscall(libc::SYS_capget, head.as_mut_ptr(), caps.as_mut_ptr()) == 0 {
             (caps[0], caps[3]) = (caps[1], caps[4]);
@@ -825,7 +817,7 @@ fn own_new_files(uid: u32, gid: u32) -> std::io::Result<()> {
 
 #[cfg(all(unix, not(target_os = "linux")))]
 fn own_new_files(_: u32, _: u32) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
+    Err(ErrorKind::Unsupported.into())
 }
 
 /// The in-container NFS share, when the operator configured one.
@@ -871,7 +863,7 @@ pub(crate) fn mount_nfs(share: &NfsShare) -> bool {
         .arg(&share.mountpoint)
         .spawn();
     match child {
-        Ok(child) => match wait_bounded(child, std::time::Duration::from_secs(30)) {
+        Ok(child) => match wait_bounded(child, Duration::from_secs(30)) {
             Some(s) if s.success() => {
                 eprintln!("bootstrap: NFS mount OK");
                 true
@@ -913,7 +905,7 @@ pub(crate) fn remount_nfs(share: &NfsShare, mounted: bool) -> bool {
         .arg(&share.mountpoint)
         .spawn()
         .ok()
-        .and_then(|c| wait_bounded(c, std::time::Duration::from_secs(15)))
+        .and_then(|c| wait_bounded(c, Duration::from_secs(15)))
         .is_some_and(|s| s.success());
     if !gone {
         eprintln!("health: umount -l {} failed", share.mountpoint);
@@ -926,7 +918,7 @@ pub(crate) fn remount_nfs(share: &NfsShare, mounted: bool) -> bool {
 // (e.g. a legacy keydb volume) is never deleted: an empty one is replaced, a populated one is
 // left alone and reported.
 #[cfg(unix)]
-fn link_keydb_dir(target: &std::path::Path, link: &std::path::Path) -> std::io::Result<()> {
+fn link_keydb_dir(target: &Path, link: &Path) -> std::io::Result<()> {
     if let Ok(meta) = std::fs::symlink_metadata(link) {
         if meta.is_dir() {
             std::fs::remove_dir(link)?;
@@ -949,7 +941,7 @@ fn normalize_mount_path(s: &str) -> &str {
 // window. Returns `Some(status)` if exited in time, `None` if killed.
 fn wait_bounded(
     mut child: std::process::Child,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> Option<std::process::ExitStatus> {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -961,7 +953,7 @@ fn wait_bounded(
                     let _ = child.wait();
                     return None;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(100));
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(_) => return None,
         }
@@ -1018,7 +1010,7 @@ pub(crate) fn unescape_mount_path(s: &str) -> String {
 // (which that prune can't reclaim while it is still being written).
 fn log_prune_tick(cfg: &std::sync::RwLock<crate::server::config::Config>) {
     let (log_dir, retention_days) = {
-        let c = cfg.read().unwrap_or_else(|e| e.into_inner());
+        let c = config::read(cfg);
         (c.log_dir(), c.log_retention_days)
     };
     if !log_dir.is_empty() {
@@ -1036,16 +1028,16 @@ fn prune_old_logs(log_dir: &str, retention_days: u64) {
     // `retention_days * 86_400` can overflow u64 for an absurd value
     // (silent wraparound in release could delete fresh logs). Guard
     // both the multiply and the subtraction.
-    let cutoff = retention_days.checked_mul(86_400).and_then(|secs| {
-        std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(secs))
-    });
+    let cutoff = retention_days
+        .checked_mul(86_400)
+        .and_then(|secs| std::time::SystemTime::now().checked_sub(Duration::from_secs(secs)));
     let Some(cutoff) = cutoff else {
         return;
     };
     // Recurse so the archive subdir (logs/rips/, where archive_device_log
     // writes per-rip files — the dir that actually grows over time) is
     // pruned too, not just the top-level live logs.
-    let pruned = prune_dir_recursive(std::path::Path::new(log_dir), cutoff);
+    let pruned = prune_dir_recursive(Path::new(log_dir), cutoff);
     if pruned > 0 {
         log::syslog(&format!(
             "log prune: removed {pruned} files older than {retention_days}d from {log_dir}"
@@ -1054,7 +1046,7 @@ fn prune_old_logs(log_dir: &str, retention_days: u64) {
 }
 
 // Whether a filename is one of the log files retention applies to.
-fn is_prunable_log_name(path: &std::path::Path) -> bool {
+fn is_prunable_log_name(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };
@@ -1064,7 +1056,7 @@ fn is_prunable_log_name(path: &std::path::Path) -> bool {
 // Recursively delete log files under `dir` older than `cutoff` (descends into
 // subdirs, e.g. logs/rips/), returning the count removed. IO errors on
 // entries are swallowed — pruning is best-effort, must never break the daemon.
-fn prune_dir_recursive(dir: &std::path::Path, cutoff: std::time::SystemTime) -> u32 {
+fn prune_dir_recursive(dir: &Path, cutoff: std::time::SystemTime) -> u32 {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };

@@ -7,7 +7,9 @@
 //! engine's `mux_image_titles`) and [`mux_live`] (live single-pass through
 //! libfreemkv's `mux_stream`), both mapped via `map_iso_mux_outcome`.
 
-use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, MILLIS_PER_SEC};
+use crate::server::log::device_log;
+use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, MILLIS_PER_SEC, locked};
+use freemkv_engine::RipOutcome;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -34,11 +36,11 @@ const SOFT_WATCHDOG_STALL_SECS: u64 = 30;
 struct StallClock {
     stamp: u64,
     bytes: u64,
-    since: std::time::Instant,
+    since: Instant,
 }
 
 impl StallClock {
-    fn new(stamp: u64, bytes: u64, now: std::time::Instant) -> Self {
+    fn new(stamp: u64, bytes: u64, now: Instant) -> Self {
         StallClock {
             stamp,
             bytes,
@@ -46,7 +48,7 @@ impl StallClock {
         }
     }
 
-    fn observe(&mut self, stamp: u64, bytes: u64, now: std::time::Instant) -> u64 {
+    fn observe(&mut self, stamp: u64, bytes: u64, now: Instant) -> u64 {
         if stamp != self.stamp || bytes != self.bytes {
             *self = StallClock::new(stamp, bytes, now);
         }
@@ -341,7 +343,7 @@ fn spawn_mux_watchdog_with(
         let mut clock = StallClock::new(
             wd_last_frame.load(Ordering::Relaxed),
             wd_bytes.load(Ordering::Relaxed),
-            std::time::Instant::now(),
+            Instant::now(),
         );
         while wd_active.load(Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_secs(15));
@@ -352,7 +354,7 @@ fn spawn_mux_watchdog_with(
             let stall_secs = clock.observe(
                 wd_last_frame.load(Ordering::Relaxed),
                 wd_bytes.load(Ordering::Relaxed),
-                std::time::Instant::now(),
+                Instant::now(),
             );
 
             // The thread is stuck in a syscall that never returns (hung NFS, frozen ioctl), so it
@@ -412,7 +414,7 @@ fn spawn_mux_watchdog_with(
                 let should_log = !was_stalled || stall_secs >= last_log_secs + 60;
                 if should_log {
                     last_log_secs = stall_secs;
-                    crate::server::log::device_log(
+                    device_log(
                         &card.device,
                         &format!(
                             "Drive stalled at {:.1} GB ({}%) — waiting for read ({})",
@@ -437,7 +439,7 @@ fn spawn_mux_watchdog_with(
                 });
                 was_stalled = true;
             } else if was_stalled {
-                crate::server::log::device_log(&card.device, "Drive recovered — reads resumed");
+                device_log(&card.device, "Drive recovered — reads resumed");
                 was_stalled = false;
                 last_log_secs = 0;
             }
@@ -454,7 +456,7 @@ fn report_watchdog_spawn_failure(device: &str, e: &std::io::Error) {
         "The mux stall watchdog could not start ({e}); this mux runs without stall detection"
     );
     tracing::error!(device = %device, error = %e, "mux watchdog spawn failed");
-    crate::server::log::device_log(device, &msg);
+    device_log(device, &msg);
     crate::server::log::syslog(&format!("{device}: {msg}"));
 }
 
@@ -478,7 +480,7 @@ fn fmt_eta(secs: u64) -> String {
 
 // The 60 s device-log progress line (a separate cadence from the 1 s `update_state`).
 fn log_mux_tick(device: &str, last_log: &Mutex<Instant>, now: Instant, t: &MuxTick<'_>) {
-    let mut last = last_log.lock().unwrap_or_else(|p| p.into_inner());
+    let mut last = locked(last_log);
     if now.duration_since(*last).as_secs() < 60 {
         return;
     }
@@ -503,7 +505,7 @@ fn log_mux_tick(device: &str, last_log: &Mutex<Instant>, now: Instant, t: &MuxTi
     } else {
         format!("{gb:.1} GB {speed_str}")
     };
-    crate::server::log::device_log(device, &line);
+    device_log(device, &line);
 }
 
 // Shared counters the mux drivers feed via their progress bridges, and the hard watchdog and
@@ -572,15 +574,15 @@ impl MuxTile {
     // The output opened: the throttles restart, so the first row lands a second from here.
     fn open(&self) {
         self.opened.store(true, Ordering::Relaxed);
-        crate::server::log::device_log(self.device(), "Output opened — muxing");
+        device_log(self.device(), "Output opened — muxing");
         let now = Instant::now();
-        *self.last_update.lock().unwrap_or_else(|e| e.into_inner()) = now;
-        *self.last_log.lock().unwrap_or_else(|e| e.into_inner()) = now;
+        *locked(&self.last_update) = now;
+        *locked(&self.last_log) = now;
     }
 
     // Whether the 1 s row push is due at `now`, which it then counts from.
     fn due(&self, now: Instant) -> bool {
-        let mut last = self.last_update.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = locked(&self.last_update);
         if now.duration_since(*last).as_secs_f64() < 1.0 {
             return false;
         }
@@ -645,13 +647,8 @@ impl EngineMuxSink {
 
     // The title's result, else the loop's `outcome`: a refusal before any title (a key
     // refusal before `TitleStart`) must not read as a Stop.
-    fn take_result(
-        &self,
-        outcome: &freemkv_engine::RipOutcome,
-    ) -> std::io::Result<libfreemkv::MuxOutcome> {
-        self.result
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+    fn take_result(&self, outcome: &RipOutcome) -> std::io::Result<libfreemkv::MuxOutcome> {
+        locked(&self.result)
             .take()
             .unwrap_or_else(|| Err(outcome_error(outcome)))
     }
@@ -664,7 +661,7 @@ impl freemkv_engine::Sink for EngineMuxSink {
             freemkv_engine::Level::Trace | freemkv_engine::Level::Debug => {
                 tracing::debug!(target: "mux", device = %self.tile.device(), "{msg}");
             }
-            _ => crate::server::log::device_log(self.tile.device(), msg),
+            _ => device_log(self.tile.device(), msg),
         }
     }
 
@@ -701,7 +698,7 @@ impl freemkv_engine::Sink for EngineMuxSink {
                 Ok(o) => Ok((*o).clone()),
                 Err(err) => Err(std::io::Error::new(err.kind(), err.to_string())),
             };
-            *self.result.lock().unwrap_or_else(|p| p.into_inner()) = Some(owned);
+            *locked(&self.result) = Some(owned);
         }
     }
 
@@ -762,7 +759,7 @@ impl AutoripMuxEvents {
         let lbr = atomics.latest_bytes_read.load(Ordering::Relaxed);
         let bytes_done = if lbr > 0 { lbr } else { bytes_written };
         let (speed, speed_for_eta) = {
-            let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+            let mut progress = locked(&self.progress);
             let display_speed = progress.observe(now, bytes_done);
             let eta_speed = progress.eta_speed_mbs(now, display_speed);
             (display_speed, eta_speed)
@@ -784,7 +781,7 @@ impl AutoripMuxEvents {
         let atomics = &self.tile.atomics;
         atomics.rip_last_lba.store(lba, Ordering::Relaxed);
         atomics.input_errors.fetch_add(1, Ordering::Relaxed);
-        crate::server::log::device_log(
+        device_log(
             self.tile.device(),
             &format!("Sector {} skipped (zero-filled)", lba),
         );
@@ -802,7 +799,7 @@ impl AutoripMuxEvents {
             libfreemkv::BatchSizeReason::Shrunk => "shrunk",
             libfreemkv::BatchSizeReason::Probed => "probed up",
         };
-        crate::server::log::device_log(
+        device_log(
             self.tile.device(),
             &format!("Batch size → {} ({})", batch, label),
         );
@@ -864,14 +861,14 @@ fn map_iso_mux_outcome(
             if !o.completed {
                 // A clean operator stop (halt) or a join-timeout wedge: resumable,
                 // no error marker — the orchestrator's "stopped" path handles it.
-                crate::server::log::device_log(
+                device_log(
                     device,
                     "Mux did not complete (operator stop or wedge) — staging preserved for resume",
                 );
             } else if !o.undelivered_streams.is_empty() {
                 // A file without all its tracks: told in the log and on the done card.
                 notice = undelivered_streams_note(&o.undelivered_streams);
-                crate::server::log::device_log(device, &notice);
+                device_log(device, &notice);
             }
             Ok(MuxOutcome {
                 completed: o.completed,
@@ -896,7 +893,7 @@ fn map_iso_mux_outcome(
                 // quarantine via the orchestrator's `!output_opened` path.
                 let msg =
                     format!("Header resolution or mux setup failed before output opened ({e})");
-                crate::server::log::device_log(device, &format!("Mux failed: {msg}"));
+                device_log(device, &format!("Mux failed: {msg}"));
                 return Ok(MuxOutcome {
                     elapsed_secs,
                     errors: input_errors,
@@ -908,7 +905,7 @@ fn map_iso_mux_outcome(
                 Some(libfreemkv::error::E_NO_STREAMS) => {
                     // Empty / undecryptable output — structural, quarantine.
                     let msg = "mux produced no frames (empty/undecryptable output)".to_string();
-                    crate::server::log::device_log(
+                    device_log(
                         device,
                         "Mux produced no frames/bytes — refusing to mark complete (empty/undecryptable output)",
                     );
@@ -925,7 +922,7 @@ fn map_iso_mux_outcome(
                     // Mapfile …). The MKV is truncated but the disc stays
                     // resumable — same as the old producer-read-error path.
                     let cause = producer_read_error_cause(&e);
-                    crate::server::log::device_log(
+                    device_log(
                         device,
                         &format!("Mux incomplete: read error mid-stream — {cause} (MKV truncated)"),
                     );
@@ -938,7 +935,7 @@ fn map_iso_mux_outcome(
                     // A finalize / IO error (output.finish() failed, write
                     // error, unseekable MKV): structural, quarantine.
                     let msg = format!("{e}");
-                    crate::server::log::device_log(device, &format!("Mux pipeline failed: {msg}"));
+                    device_log(device, &format!("Mux pipeline failed: {msg}"));
                     Ok(MuxOutcome {
                         finalize_error: Some(msg),
                         ..partial
@@ -951,24 +948,24 @@ fn map_iso_mux_outcome(
 
 // The error a title-less `RipOutcome` stands for: its code, a disc-level no-key (E7022),
 // or a Stop.
-fn outcome_error(outcome: &freemkv_engine::RipOutcome) -> std::io::Error {
+fn outcome_error(outcome: &RipOutcome) -> std::io::Error {
     match outcome {
         // `E<code>: <data>`, the library's own error form, so `error_code` still reads it.
-        freemkv_engine::RipOutcome::Failed {
+        RipOutcome::Failed {
             code: Some(code),
             data,
             ..
         } if !data.is_empty() => std::io::Error::other(format!("E{code}: {data}")),
-        freemkv_engine::RipOutcome::Failed {
+        RipOutcome::Failed {
             code: Some(code), ..
         } => std::io::Error::other(format!("E{code}")),
-        freemkv_engine::RipOutcome::Failed { kind, data, .. } => std::io::Error::new(
+        RipOutcome::Failed { kind, data, .. } => std::io::Error::new(
             *kind,
             format!("image mux failed before any title {data}")
                 .trim_end()
                 .to_string(),
         ),
-        freemkv_engine::RipOutcome::NoKey => {
+        RipOutcome::NoKey => {
             std::io::Error::other(format!("E{}", libfreemkv::error::E_NO_DISC_KEY))
         }
         _ => libfreemkv::Error::Halted.into(),
@@ -1022,7 +1019,7 @@ impl MuxRun {
             halt: device_halt(device).unwrap_or_default(),
             start: Instant::now(),
         };
-        crate::server::log::device_log(device, &format!("Opening output: {}", inputs.dest_url));
+        device_log(device, &format!("Opening output: {}", inputs.dest_url));
         run
     }
 

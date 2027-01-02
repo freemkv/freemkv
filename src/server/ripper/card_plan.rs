@@ -5,6 +5,8 @@
 
 use crate::server::config::Config;
 use crate::server::planner::{MediaMetadata, PlanError, TitleRequest};
+use crate::server::util::locked;
+use libfreemkv::DiscTitle;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -26,7 +28,7 @@ pub struct CardEpisode {
 // Scan inputs are copied once, before taking the cache lock. Corrections only
 // retain their latest payload, and admitted workers share these immutable inputs.
 struct Inputs {
-    titles: Vec<libfreemkv::DiscTitle>,
+    titles: Vec<DiscTitle>,
     label: String,
     /// The operator's titles the capture planned with (scan indices); a correction keeps them.
     pick: Option<Vec<usize>>,
@@ -144,7 +146,7 @@ struct Permit {
 
 impl Drop for Permit {
     fn drop(&mut self) {
-        let mut plans = self.cache.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plans = locked(&self.cache.plans);
         if let Some(p) = plans
             .entries
             .iter_mut()
@@ -215,7 +217,7 @@ impl Cache {
         let season = inputs.request(&initial).media.season.unwrap_or(1);
         let episodes = card_episodes(&inputs.titles, season, outputs);
         let inputs = Arc::new(inputs);
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plans = locked(&self.plans);
         let latest = plans
             .entries
             .iter()
@@ -246,7 +248,7 @@ impl Cache {
     }
 
     fn episodes(self: &Arc<Self>, job: &str) -> Option<Vec<CardEpisode>> {
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plans = locked(&self.plans);
         let result = plans
             .entries
             .iter_mut()
@@ -266,7 +268,7 @@ impl Cache {
     }
 
     fn replan(self: &Arc<Self>, job: &str, correction: Correction) {
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plans = locked(&self.plans);
         if let Some(p) = plans.entries.iter_mut().find(|p| p.job == job)
             && correction.revision > p.latest.revision
         {
@@ -279,7 +281,7 @@ impl Cache {
 
     // An operator pick replans from the same scan with its titles; the metadata stays.
     fn repick(self: &Arc<Self>, job: &str, revision: u64, pick: Option<Vec<usize>>) {
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plans = locked(&self.plans);
         if let Some(p) = plans.entries.iter_mut().find(|p| p.job == job)
             && revision > p.latest.revision
         {
@@ -299,7 +301,7 @@ impl Cache {
 
     fn reconcile(self: &Arc<Self>, cfg: &Config, device: &str, job: &str) {
         let correction = {
-            let state = super::STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let state = locked(&super::STATE);
             state.get(device).filter(|s| s.job_id == job).and_then(|s| {
                 s.user_metadata.as_ref().map(|m| Correction {
                     cfg: cfg.clone(),
@@ -316,7 +318,7 @@ impl Cache {
     // Round-robin admission over eight bounded entries. Every completion checks
     // all entries, so a saturated request needs no later poll to get dispatched.
     fn dispatch(self: &Arc<Self>, skip: Option<&Arc<()>>) {
-        let mut plans = self.plans.lock().unwrap_or_else(|e| e.into_inner());
+        let mut plans = locked(&self.plans);
         let mut tasks = Vec::new();
         let len = plans.entries.len();
         for (lane_index, lane) in [Lane::Replan, Lane::Measure].into_iter().enumerate() {
@@ -407,7 +409,7 @@ impl Task {
                                 .map_or(0.0, |t| at_risk_ms(t, &damage))
                         })
                         .collect();
-                    let mut plans = cache.plans.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut plans = locked(&cache.plans);
                     if let Some(p) = plans.entries.iter_mut().find(|p| {
                         Arc::ptr_eq(&p.incarnation, &self.permit.incarnation)
                             && Arc::ptr_eq(&p.rows, &self.rows)
@@ -435,7 +437,7 @@ impl Task {
                         );
                         Vec::new()
                     });
-                let mut plans = cache.plans.lock().unwrap_or_else(|e| e.into_inner());
+                let mut plans = locked(&cache.plans);
                 if let Some(p) = plans.entries.iter_mut().find(|p| {
                     Arc::ptr_eq(&p.incarnation, &self.permit.incarnation)
                         && p.latest.revision == correction.revision
@@ -457,7 +459,7 @@ impl Task {
 /// Record the revision used to compute the capture plan along with its rows.
 pub(crate) fn publish(
     job: &str,
-    (titles, label, pick): (&[libfreemkv::DiscTitle], &str, Option<&[usize]>),
+    (titles, label, pick): (&[DiscTitle], &str, Option<&[usize]>),
     filename: &str,
     mapfile: &Path,
     outputs: &[super::staging::Output],
@@ -502,7 +504,7 @@ pub(crate) fn repick(job: &str, revision: u64, pick: Option<Vec<usize>>) {
 
 /// The card rows for a plan: one per episode output, or none for a single feature.
 pub(crate) fn card_episodes(
-    titles: &[libfreemkv::DiscTitle],
+    titles: &[DiscTitle],
     season: u16,
     outputs: &[super::staging::Output],
 ) -> Vec<CardEpisode> {
@@ -531,7 +533,7 @@ pub(crate) fn card_episodes(
 
 /// Playback time `damage` (mapfile byte ranges) covers in `title`, at the title's mean
 /// rate: the main-title figure libfreemkv reports, for any title.
-pub(crate) fn at_risk_ms(title: &libfreemkv::DiscTitle, damage: &[(u64, u64)]) -> f64 {
+pub(crate) fn at_risk_ms(title: &DiscTitle, damage: &[(u64, u64)]) -> f64 {
     if title.duration_secs <= 0.0 || title.size_bytes == 0 {
         return 0.0;
     }
