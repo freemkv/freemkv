@@ -137,7 +137,6 @@ freemkv info disc://                                 # Show disc info
 | [**freemkv**](https://github.com/freemkv/freemkv) | CLI tool — all commands, flags, streaming examples |
 | [**libfreemkv**](https://github.com/freemkv/libfreemkv) | Rust library — API, 7 stream types, architecture, error codes. [crates.io](https://crates.io/crates/libfreemkv) |
 | [**autorip**](https://github.com/freemkv/autorip) | Automatic ripper — Docker, web UI, TMDB, webhooks. [ghcr.io](https://ghcr.io/freemkv/autorip) |
-| [**bdemu**](https://github.com/freemkv/bdemu) | Drive emulator — develop and test without real hardware |
 
 Supports LG, ASUS, HP, and other MediaTek-based BD-RE drives. Linux, macOS, and Windows. Pioneer planned.
 
@@ -155,6 +154,5 @@ Captures your drive's hardware profile and submits it as a GitHub issue. No disc
   <a href="https://github.com/freemkv/freemkv">CLI</a> ·
   <a href="https://github.com/freemkv/libfreemkv">Library</a> ·
   <a href="https://github.com/freemkv/autorip">Autorip</a> ·
-  <a href="https://github.com/freemkv/bdemu">Emulator</a> ·
   <a href="https://opensource.org/licenses/MIT">MIT</a>
 </p>

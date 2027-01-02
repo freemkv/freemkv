@@ -17,7 +17,7 @@ from unittest.mock import patch
 WORKFLOWS = Path(__file__).parents[1] / '.github/workflows'
 WORKFLOW = WORKFLOWS / 'release-orchestrate.yml'
 REPOS = ['freemkv-unlock', 'libfreemkv', 'freemkv-keysources', 'freemkv-i18n',
-         'freemkv-engine', 'bdemu', 'freemkv', 'autorip']
+         'freemkv-engine', 'freemkv', 'autorip']
 
 
 def embedded(start, end):
@@ -172,7 +172,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
             if scenario == 'missing-dependency':
                 del revisions['freemkv-engine']
             if scenario == 'unexpected-dependency':
-                revisions['bdemu'] = 'a' * 40
+                revisions['autorip'] = 'a' * 40
             if scenario in ('failure', 'cancelled', 'skipped'):
                 jobs[-1]['conclusion'] = scenario
             documents = {'/tmp/media-shas': '\n'.join(r + ' ' + 'a' * 40 for r in repos),
@@ -246,7 +246,7 @@ class ReleaseBranchTests(unittest.TestCase):
 
 
 class ReleasePreflightTests(GhHarness):
-    STEP = 'Preflight — qa green on all eight, main coherent, media evidence'
+    STEP = 'Preflight — qa green in every repo, main coherent, media evidence'
     NON_GATING = workflow_env('release-orchestrate.yml', 'NON_GATING')
 
     def routes(self, qa='a' * 40):
@@ -304,14 +304,14 @@ class ReleasePreflightTests(GhHarness):
 
     def test_unreadable_qa_fails_closed_and_absent_qa_is_named(self):
         routes = self.routes()
-        routes['repos/freemkv/bdemu/git/ref/heads/qa'] = 500
+        routes['repos/freemkv/freemkv-i18n/git/ref/heads/qa'] = 500
         result, _ = self.preflight(routes)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('bdemu: cannot read qa', result.stdout)
-        del routes['repos/freemkv/bdemu/git/ref/heads/qa']
+        self.assertIn('freemkv-i18n: cannot read qa', result.stdout)
+        del routes['repos/freemkv/freemkv-i18n/git/ref/heads/qa']
         result, _ = self.preflight(routes)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('bdemu has no qa branch', result.stdout)
+        self.assertIn('freemkv-i18n has no qa branch', result.stdout)
 
     def test_refuses_while_a_promote_is_active(self):
         routes = self.routes()
@@ -511,7 +511,7 @@ class ReleasePreflightTests(GhHarness):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     CASCADE = ('freemkv-unlock', 'libfreemkv', 'freemkv-keysources', 'freemkv-i18n', 'freemkv-engine',
-               'bdemu', 'freemkv')
+               'freemkv')
     BUMPED = ('CHANGELOG.md', 'Cargo.lock', 'Cargo.toml', 'README.md')
 
     def tag_release(self, routes, repo, candidate='a' * 40, files=BUMPED):
@@ -545,7 +545,7 @@ class ReleasePreflightTests(GhHarness):
 
     def test_a_bump_pushed_without_its_tag_is_gated_by_its_candidate(self):
         # The run stopped between the two pushes of the last repo it reached.
-        for count in (1, 3, 5, 6, 7):
+        for count in (1, 3, 5, 6):
             routes = self.media_routes()
             for repo in self.CASCADE[:count]:
                 self.tag_release(routes, repo)
@@ -676,11 +676,11 @@ class PromoteTests(GhHarness):
     def test_unreadable_qa_or_main_fails_closed(self):
         for branch in ('dev', 'qa', 'main'):
             routes = self.routes()
-            routes[f'repos/freemkv/bdemu/git/ref/heads/{branch}'] = 503
+            routes[f'repos/freemkv/freemkv-i18n/git/ref/heads/{branch}'] = 503
             with self.subTest(branch=branch):
                 result, _ = self.check(routes)
                 self.assertNotEqual(result.returncode, 0)
-                self.assertIn(f'bdemu: cannot read {branch}', result.stdout)
+                self.assertIn(f'freemkv-i18n: cannot read {branch}', result.stdout)
 
     def test_a_red_or_unread_check_on_dev_refuses_and_a_full_run_is_not_asked_for(self):
         # dev runs the guards alone; CI ran on each pull request and runs in full on qa.

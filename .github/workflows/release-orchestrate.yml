@@ -7,7 +7,7 @@ name: release-orchestrate
 # once the logic isn't a file).
 #
 # Division of labour: qa does the hard verification (full-platform CI + the
-# real-media legs on our own machine). GREEN qa across all eight IS the release
+# real-media legs on our own machine). GREEN qa in every repo IS the release
 # signal. This workflow re-checks that qa is green, then does pure MECHANICS:
 # version bumps, the git-tag re-pin cascade, lockfile regen, tags in dependency
 # order, `main` advance, docs-site version. No clippy/test/media re-run here.
@@ -40,7 +40,7 @@ permissions:
   contents: read
 
 # Two release dispatches must never run the cascade at once — they would
-# interleave tag pushes and qa commits across eight repos. A concurrent promote
+# interleave tag pushes and qa commits across the repos. A concurrent promote
 # is refused by both preflights instead (see there).
 concurrency:
   group: release-orchestrate
@@ -49,7 +49,7 @@ concurrency:
 jobs:
   release:
     runs-on: ${{ fromJSON(contains(format(',{0},', vars.CI_LINUX_ARM), ',orchestrate,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=2"]' || '"ubuntu-latest"') }}
-    # Generous: the qa-green gate, 9 checkouts, toolchain, the 8-repo tag cascade,
+    # Generous: the qa-green gate, the checkouts, toolchain, the tag cascade,
     # verify_release_assets (up to 60m for platform builds) AND verify_channels
     # (up to 60m for the stores and repos). Too low and the job is killed after
     # tags are already public.
@@ -58,7 +58,7 @@ jobs:
       - name: Install gh, which GitHub's own machines have
         if: runner.environment == 'self-hosted'
         run: s=$(command -v sudo || true); $s apt-get update -qq && $s apt-get install -y -qq gh && gh --version | head -1
-      - name: Preflight — qa green on all eight, main coherent, media evidence
+      - name: Preflight — qa green in every repo, main coherent, media evidence
         env:
           GH_TOKEN: ${{ secrets.ORG_DISPATCH_TOKEN }}
           SKIP_MEDIA: ${{ inputs.skip_media }}
@@ -188,7 +188,7 @@ jobs:
             return "$found"
           }
           for r in freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n \
-                   freemkv-engine bdemu freemkv; do
+                   freemkv-engine freemkv; do
             st=0; sha=$(ref_sha "$r" qa) || st=$?
             [ "$st" -ne 2 ] || { ref_err "$r" qa; fail=1; continue; }
             [ -n "$sha" ] || { echo "::error::$r has no qa branch"; fail=1; continue; }
@@ -268,7 +268,7 @@ jobs:
 
             # main COHERENCE (F1): main must be an ANCESTOR of the qa sha we are
             # about to tag, so qa→main is a clean push. If main carries commits qa
-            # does not, the release would abort at advance_main AFTER all 8 tags
+            # does not, the release would abort at advance_main AFTER all the tags
             # are public. Catch it here, before a single tag is cut.
             st=0; main=$(ref_sha "$r" main) || st=$?
             [ "$st" -le 1 ] || { ref_err "$r" main; fail=1; continue; }
@@ -330,7 +330,7 @@ jobs:
           print("Independent answers, conversion parity and DVD validation passed on all three platforms")
           PYMEDIA
 
-      # The eight repos side by side under one root, the way the inline mechanics
+      # The repos side by side under one root, the way the inline mechanics
       # expect (FMKV_ROOT). No freemkv-ci checkout — there is no script to fetch.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: freemkv/freemkv-unlock,     ref: qa, token: "${{ secrets.ORG_DISPATCH_TOKEN }}", path: ws/freemkv-unlock,     fetch-depth: 0 }
@@ -342,8 +342,6 @@ jobs:
         with: { repository: freemkv/freemkv-i18n,       ref: qa, token: "${{ secrets.ORG_DISPATCH_TOKEN }}", path: ws/freemkv-i18n,       fetch-depth: 0 }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: freemkv/freemkv-engine,     ref: qa, token: "${{ secrets.ORG_DISPATCH_TOKEN }}", path: ws/freemkv-engine,     fetch-depth: 0 }
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { repository: freemkv/bdemu,              ref: qa, token: "${{ secrets.ORG_DISPATCH_TOKEN }}", path: ws/bdemu,              fetch-depth: 0 }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { repository: freemkv/freemkv,            ref: qa, token: "${{ secrets.ORG_DISPATCH_TOKEN }}", path: ws/freemkv,            fetch-depth: 0 }
       # The public docs site: no dev/qa, it IS the deployed artifact, so main.
@@ -360,7 +358,7 @@ jobs:
         run: |
           set -uo pipefail
           fail=0
-          bash ci-private/scripts/scan-public.sh qa freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n freemkv-engine bdemu freemkv .github homebrew-tap || fail=1
+          bash ci-private/scripts/scan-public.sh qa freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n freemkv-engine freemkv .github homebrew-tap || fail=1
           if ! out=$(bash ci-private/scripts/scan-secrets.sh --strict ws/marketing/src 2>&1); then
             fail=1; echo "::error::website has private-info findings:"
             printf '%s\n' "$out" | grep -oE '\[[A-Z0-9-]+\] [^ ]+' | sed 's|ws/marketing/src/||; s/^/  /'
@@ -376,7 +374,7 @@ jobs:
             [ "$got" = "$sha" ] || { echo "::error::$r: qa moved between preflight and checkout ($got != $sha) — a concurrent promote landed. Re-run."; fail=1; }
           done < /tmp/qa-shas
           [ "$fail" = "0" ] || exit 1
-          echo "all 8 checkouts match the preflight-verified qa shas"
+          echo "all checkouts match the preflight-verified qa shas"
 
       - name: Toolchain from the single source of truth (ws/freemkv rust-version)
         run: |
@@ -420,8 +418,8 @@ jobs:
           #
           # release.sh — unified, cross-repo, GIT-TAG-ONLY release for the freemkv crates.
           #
-          # Order:  freemkv-unlock (base) → libfreemkv → freemkv-keysources (libs) →
-          #         bdemu + freemkv (binaries)
+          # Order:  freemkv-unlock (base) → libfreemkv → freemkv-keysources →
+          #         freemkv-i18n → freemkv-engine (libs) → freemkv (binary)
           #
           # ── The git-tag-only model (2026-06, off crates.io) ───────────────────────
           #
@@ -434,8 +432,8 @@ jobs:
           #   BASE; libfreemkv depends on IT (it defines the Unlocker trait libfreemkv
           #   dispatches):
           #       freemkv-unlock  ◄── libfreemkv ◄── freemkv-keysources
-          #              ▲                 ▲                  ▲
-          #              └── bdemu         └── freemkv (+ keysources)
+          #                                ▲
+          #                                └── freemkv (+ keysources)
           #
           #   Committed dep forms (CI-resolvable + locally buildable):
           #     - every crate deps its siblings by VERSION (`libfreemkv = "1.7"`,
@@ -463,7 +461,6 @@ jobs:
           # holds the same for each sibling it declares):
           #   - exactly ONE libfreemkv entry, source =
           #     "git+https://github.com/freemkv/libfreemkv?tag=vX.Y.Z#<sha>"
-          #   - (bdemu's tagged lock additionally references freemkv-unlock by git tag)
           #   A wrong/missing tag makes the lock regen fail closed; CI re-checks the tag.
           #
           # Usage:
@@ -497,7 +494,7 @@ jobs:
 
           # ───────────────────────────── configuration ─────────────────────────────
 
-          # Where the nine checkouts live. Overridable so this can run somewhere that is
+          # Where the checkouts live. Overridable so this can run somewhere that is
           # not an operator's laptop -- CI runs it against a provisioned workspace, and
           # hardcoding the developer layout was the only thing making that impossible.
           # The default is unchanged, so an operator run needs no environment at all.
@@ -505,7 +502,7 @@ jobs:
           LIBFREEMKV_DIR="$CANONICAL_ROOT/libfreemkv"
           # freemkv-i18n — the i18n string loader. A dependency-free LEAF (no deps of its
           # own); consumed only by the freemkv binary via a committed
-          # [patch.crates-io] git-tag redirect (NOT by libfreemkv/keysources/bdemu). Off
+          # [patch.crates-io] git-tag redirect (NOT by libfreemkv/keysources). Off
           # crates.io like the rest; tagged as a leaf lib before the binaries, then the
           # binaries re-pin its tag. Ships the unified version even when it has no
           # functional change, so every component reports the same version.
@@ -531,11 +528,11 @@ jobs:
           # freemkv-unlock — a single public GitHub crate carrying the Unlocker contract +
           # the firmware/AACS/CSS unlocker modules. It is the BASE of the dependency graph:
           # libfreemkv depends on IT (the inversion — freemkv-unlock defines the trait
-          # libfreemkv dispatches), and bdemu depends on it for drive emulation. So it is
+          # libfreemkv dispatches). So it is
           # tagged FIRST, before everything. NEVER published to crates.io (it carries drive
           # firmware); consumed only by git tag. Its Cargo.lock is committed with the tag.
           FREEMKV_UNLOCK_DIR="$CANONICAL_ROOT/freemkv-unlock"
-          # The dep name for the unlock layer: a version dep in libfreemkv + bdemu, git-tag
+          # The dep name for the unlock layer: a version dep in libfreemkv, git-tag
           # patched ([patch.crates-io]) in every crate whose graph reaches it.
           UNLOCK_DEP="freemkv-unlock"
           # LIB crates tagged after freemkv-unlock + libfreemkv. keysources depends on
@@ -543,13 +540,12 @@ jobs:
           # the libs publish to crates.io anymore: libfreemkv git-deps the firmware crate,
           # so it (and anything depending on it) can only be consumed by git tag.
           LIB_CRATES=(freemkv-keysources)
-          # BINARY crates — git-tag-pin libfreemkv/keysources via [patch.crates-io]; bdemu
-          # additionally swaps its freemkv-unlock path dep → git tag. No crates.io publish;
-          # each tag triggers a CI binary build (freemkv's server image → GHCR, which
-          # replaced autorip at 1.8.0).
+          # BINARY crates — git-tag-pin every sibling via [patch.crates-io]. No crates.io
+          # publish; the tag triggers the CI binary build (and freemkv's server image → GHCR,
+          # which replaced autorip at 1.8.0).
           # (freemkv-tools was retired from the public release 2026-06-23 — it now lives
           # in an internal debug crate, not version-locked here.)
-          BINARY_CRATES=(bdemu freemkv)
+          BINARY_CRATES=(freemkv)
           # Nothing publishes to crates.io anymore (libfreemkv left crates.io when it began
           # git-deping the firmware crate; keysources followed since it deps libfreemkv).
           # Kept as an (empty) hook so the orchestration's publish step is a clean no-op.
@@ -1314,7 +1310,7 @@ jobs:
           #   source  = "git+https://github.com/<ORG>/<dep>?tag=v<expected>#<sha>"
           # i.e. the binary's [patch.crates-io] git redirect resolved (and unified the
           # direct + transitive refs to one entry). A no-op if the crate doesn't declare
-          # <dep> in its [dependencies] (e.g. bdemu has no freemkv-keysources dep).
+          # <dep> in its [dependencies].
           #
           # This replaces the old "source must be crates.io registry" rule — under the
           # fast-release model the lock MUST reference the git tag, not crates.io.
@@ -1323,8 +1319,8 @@ jobs:
             local name; name=$(basename "$dir")
             local lock="$dir/Cargo.lock"
 
-            # Skip cleanly if this crate doesn't declare <dep>. (bdemu has no
-            # freemkv-keysources dep.) We check the [dependencies]-style line — `dep = "X.Y"`
+            # Skip cleanly if this crate doesn't declare <dep>.
+            # We check the [dependencies]-style line — `dep = "X.Y"`
             # or `dep = { version = "X.Y", ... }` (libfreemkv's optional freemkv-unlock) —
             # not the [patch] line, which carries no version, so the redirect can't match.
             grep -qE "^$dep *= *(\"|\{[^}]*version *= *\")" "$dir/Cargo.toml" || { ok "$name: no $dep dependency — verify skipped"; return 0; }
@@ -1422,8 +1418,7 @@ jobs:
             # Rewrite tag="..." on the (single) line that pins this dep's git URL. Uses a
             # portable per-line s/// (BSD + GNU sed): match a line containing the URL AND
             # a tag=, capture everything up to the quoted value, rewrite the value. The
-            # URL is regex-escaped. (bdemu pins unlock-ld by rev — not touched here; the
-            # libfreemkv git line is always tag-pinned.)
+            # URL is regex-escaped.
             local esc_url; esc_url=$(printf '%s' "$url" | sed 's/[\/&.]/\\&/g')
             sed -i.bak -E "s|^(.*${esc_url}.*tag *= *\")[^\"]*(\".*)\$|\1${tag}\2|" "$toml"
             rm -f "$toml.bak"
@@ -1439,8 +1434,7 @@ jobs:
           #   - PRERELEASE X.Y.Z-rc.N → "X.Y.Z-rc.N"  (the FULL version — a bare "X.Y"
           #                                 specifier will NOT match a pre-release on
           #                                 crates.io, so it must be exact)
-          # A no-op if the dep line is absent (e.g. bdemu has no freemkv-keysources dep,
-          # libfreemkv has neither).
+          # A no-op if the dep line is absent (e.g. libfreemkv has no freemkv-keysources dep).
           bump_dep() {
             local dir="$1" dep="$2" newver="$3"
             local toml="$dir/Cargo.toml"
@@ -1595,13 +1589,13 @@ jobs:
           }
 
           # ──────────────── step 1: freemkv-unlock (the BASE crate) ─────────────────
-          # Tagged FIRST — it is the base of the dependency graph (libfreemkv git-deps it,
-          # bdemu deps it). A single crate now (no `ld` workspace member); it does NOT
+          # Tagged FIRST — it is the base of the dependency graph (libfreemkv git-deps
+          # it). A single crate now (no `ld` workspace member); it does NOT
           # depend on libfreemkv (the inversion). NEVER published to crates.io.
           #   1. bump root Cargo.toml [package] version
           #   2. re-lock (no siblings: only its own version entry moves)
-          #   3. `cargo build --all-features` to prove it still compiles (covers bdemu's
-          #      `emulation` surface too)
+          #   3. `cargo build --all-features` to prove it still compiles, with the
+          #      features no sibling turns on too
           #   4. source-scan, commit (with Cargo.lock) + push + tag vX.Y.Z
           # Idempotent: an already-pushed tag short-circuits the whole step.
           release_unlock() {
@@ -1623,7 +1617,7 @@ jobs:
             else
               cargo "+$TOOLCHAIN" build --all-features --manifest-path "$dir/Cargo.toml" \
                 || die "$name: cargo build --all-features failed at v$VERSION"
-              ok "$name: builds (incl. emulation feature) at v$VERSION"
+              ok "$name: builds with all features at v$VERSION"
             fi
             # No-op while run_security_gate is disabled (see there).
             run_security_gate "$dir" "$name" source
@@ -1684,8 +1678,8 @@ jobs:
           # freemkv-engine — the shared rip engine (new in 1.6.0). Owns the orchestration
           # that used to be duplicated between the freemkv binary and autorip: optical
           # bring-up, the multipass recovery loop and its abort math, key-source
-          # orchestration, extract_tree, mux_title_session. Consumed by freemkv
-          # (NOT by bdemu). It git-deps BOTH libfreemkv and freemkv-keysources, so it is
+          # orchestration, extract_tree, mux_title_session. Consumed by freemkv.
+          # It git-deps BOTH libfreemkv and freemkv-keysources, so it is
           # tagged after both of them and before the binaries that re-pin it.
           release_engine() {
             local name="freemkv-engine"
@@ -1734,12 +1728,9 @@ jobs:
             repin_git_patch "$dir" libfreemkv "$VERSION"
             repin_git_patch "$dir" "$UNLOCK_DEP" "$VERSION"
             repin_git_patch "$dir" freemkv-keysources "$VERSION"
-            # freemkv-i18n is a git-tag [patch.crates-io] dep of freemkv only;
-            # both helpers no-op on bdemu (no i18n dep line), so calling unconditionally
-            # is safe.
+            # freemkv-i18n is a git-tag [patch.crates-io] dep of freemkv only.
             repin_git_patch "$dir" freemkv-i18n "$VERSION"
-            # freemkv-engine is a git-tag [patch.crates-io] dep of freemkv only
-            # (bdemu has no engine dep line, so both helpers no-op there).
+            # freemkv-engine is a git-tag [patch.crates-io] dep of freemkv only.
             repin_git_patch "$dir" freemkv-engine "$VERSION"
             # Bump the base crates.io version reqs so they're satisfiable by the patched
             # tag version (a pre-release req must match exactly).
@@ -2205,7 +2196,7 @@ jobs:
           }
 
           # Discord is the LAST public act of a release. The site deploy no longer posts it:
-          # this waits for every run on the v$VERSION tag in all eight repos and for the
+          # this waits for every run on the v$VERSION tag in every repo and for the
           # site deploy of the release commit to finish green, then pushes
           # release-ready/v$VERSION to marketing, whose announce.yml posts once per version.
           announce_on_discord_last() {
@@ -2251,18 +2242,17 @@ jobs:
           # ───────────────────────────────── main ──────────────────────────────────
           #
           # Dependency-ordered tag cascade (nothing touches crates.io anymore):
-          #   1.  tag freemkv-unlock  — the BASE crate (libfreemkv git-deps it, bdemu deps
-          #       it). Tagged FIRST so the downstream path→git swaps resolve.
+          #   1.  tag freemkv-unlock  — the BASE crate (libfreemkv git-deps it).
+          #       Tagged FIRST so the downstream path→git swaps resolve.
           #   2.  tag libfreemkv      — swaps its freemkv-unlock path→git tag in the tagged
           #       commit; off crates.io; branch keeps the path dep.
           #   3.  tag keysources      — git-tag-pins libfreemkv; off crates.io.
           #   3b. tag freemkv-i18n    — dependency-free leaf.
           #   3c. tag freemkv-engine  — NEW in 1.6.0; git-tag-pins libfreemkv AND
-          #       keysources, so it is tagged after both. freemkv re-pins it
-          #       (bdemu has no engine dep).
+          #       keysources, so it is tagged after both. freemkv re-pins it.
           #       └── confirm all five lib tags on remote (~seconds)
           #   4.  release each binary (re-pin git tags, regen lock, tag) — builds start the
-          #       instant each binary tag lands. bdemu also swaps its freemkv-unlock dep.
+          #       instant each binary tag lands.
 
           # Preserve post-tag development dependency restores while aligning all branches.
           advance_main_to_release() {
@@ -2346,7 +2336,7 @@ jobs:
           # repo must not strand the others. advance_main_to_release runs in a subshell so
           # its `die` is caught here (a die is an exit; `||` cannot catch it otherwise) —
           # the loop records the repo and keeps going, then aborts at the end if any
-          # failed. Preflight already proved main ⊆ qa for all 8, so a failure here is a
+          # failed. Preflight already proved main ⊆ qa for every repo, so a failure here is a
           # genuine race, not the normal path; a re-dispatch finishes it idempotently.
           say "aligning main, qa and dev after v$VERSION in every repo"
           adv_fail=""
@@ -2356,7 +2346,7 @@ jobs:
             [ -d "$d/.git" ] || continue
             ( advance_main_to_release "$d" ) || adv_fail="${adv_fail:+$adv_fail }$c"
           done
-          [ -z "$adv_fail" ] || die "main advance failed for: $adv_fail — the 8 tags are public; re-dispatch to finish (idempotent)."
+          [ -z "$adv_fail" ] || die "main advance failed for: $adv_fail — the tags are public; re-dispatch to finish (idempotent)."
 
           # Step 8 — the site changelog, after every tag AND every main pointer is done
           # (the 1.6.12 premature-announce failure). Discord is not posted here: it waits
