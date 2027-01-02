@@ -397,7 +397,7 @@ fn en_json_has_no_string_for_a_code_libfreemkv_does_not_declare() {
 // AacsDriveIncompatible (E7042) lands in libfreemkv first; the sibling resolves to dev, so
 // this app cannot reference the variant until libfreemkv dev carries it. Pending until then,
 // after which it moves into `all_error_variants()` in src/test_support.rs.
-const PENDING_VARIANTS: &[&str] = &["AacsDriveIncompatible"];
+const PENDING_VARIANTS: &[&str] = &["E_AACS_DRIVE_INCOMPATIBLE"];
 
 // Every code libfreemkv can put inside an `Error` must appear in `all_error_variants()`, and
 // vice versa. A forgotten variant is INVISIBLE to every other assertion here.
