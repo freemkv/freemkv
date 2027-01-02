@@ -170,7 +170,7 @@ pub fn run(argv: Vec<String>) {
     let cfg = config::load();
 
     // Folder warnings come from the health monitor's first check, off the startup path.
-    if let Some(msg) = keysource::keyserver_url_startup_warning(&config::read(cfg)) {
+    if let Some(msg) = keysource::keyserver_url_startup_warning(&config::read(&cfg)) {
         log::syslog(&msg);
     }
 
@@ -245,7 +245,7 @@ pub fn run(argv: Vec<String>) {
         ("keydb", Some(keydb_handle)),
         ("log-prune", Some(log_prune_handle)),
     ];
-    let staging = config::read(cfg).staging_dir.clone();
+    let staging = config::read(&cfg).staging_dir.clone();
     progress.finish("startup and drive polling");
     stop_services(
         Path::new(&staging),

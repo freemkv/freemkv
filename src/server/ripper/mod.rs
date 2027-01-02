@@ -188,6 +188,7 @@ use crate::server::log::device_log;
 use crate::server::util::{BYTES_PER_GIB, MILLIS_PER_SEC, locked};
 use crate::server::web::ResumeMode;
 use crate::title_identity::TitleIdentity;
+use freemkv_engine::{Mapfile, Plan, plan_passes};
 use libfreemkv::keys::{KeyRing, KeyScope};
 use libfreemkv::{Disc, DiscPresence, DiscSession, DiscTitle, Halt, LabelPurpose};
 use std::collections::HashSet;
@@ -5907,12 +5908,11 @@ fn iso_output_needs_multipass(output_format: &str, max_retries: u8) -> bool {
 }
 
 // Multipass recovery-loop STRATEGY DECISIONS live in `freemkv-engine` (`multipass.rs`),
-// shared with the CLI and GUI; the rest are reached only by this module's tests.
-use freemkv_engine::plan_passes;
+// shared with the CLI and GUI; these are reached only by this module's tests.
 #[cfg(test)]
 use freemkv_engine::{
-    Mapfile, PatchDecision, Plan, bad_sector_statuses, end_of_recovery_promotion,
-    patch_made_progress, patch_pass_decision, pre_pass_converged, scope_bad_bytes, scope_converged,
+    PatchDecision, bad_sector_statuses, end_of_recovery_promotion, patch_made_progress,
+    patch_pass_decision, pre_pass_converged, scope_bad_bytes, scope_converged,
 };
 
 // Prune the disc-sized intermediate ISO and mapfile sidecar on a successful multipass

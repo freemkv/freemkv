@@ -6,7 +6,6 @@
 use crate::server::config::Config;
 use freemkv_engine::{SelectionReviewReason, StreamFilter};
 use libfreemkv::DiscTitle;
-use libfreemkv::disc::EpisodeEvidence;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -539,7 +538,7 @@ fn leaf(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libfreemkv::disc::{ContentFormat, Extent};
+    use libfreemkv::disc::{ContentFormat, EpisodeEvidence, Extent};
 
     fn title(duration_secs: f64, start_lba: u32) -> DiscTitle {
         DiscTitle {

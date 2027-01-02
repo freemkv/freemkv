@@ -7,6 +7,7 @@
 //! and only renames over the old MKV once verified, and the worker re-queues
 //! a preempted job at the head of the queue.
 
+#[cfg(test)]
 use crate::server::util::locked;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
