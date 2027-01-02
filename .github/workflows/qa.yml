@@ -59,6 +59,10 @@ on:
         description: Correlation id shown in the run name (promote passes it).
         type: string
         default: ''
+      record_epoch:
+        description: Re-record and publish the pinned 1.8.4 media reference epoch (one-off).
+        type: boolean
+        default: false
 
 # One group per candidate sha: a newer candidate is never cancelled by an older
 # run.
@@ -360,6 +364,115 @@ jobs:
             --c-toolchain "$C_TOOLCHAIN" --out media-cli/build.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: media-cli, path: media-cli, overwrite: true, if-no-files-found: error }
+
+  # One-off: re-record and publish the pinned 1.8.4 reference epoch under the current
+  # harness. Runs the whole suite once (all discs together) against a freshly built 1.8.4,
+  # for the x86_64 REFERENCE_TARGET that media_history.py compares every candidate against.
+  # Dispatch with -f record_epoch=true; the normal candidate jobs stay off (plan.run is false).
+  # Emits the new manifest sha256 to pin into tests/media-baseline.json.
+  record-epoch:
+    needs: [plan-media]
+    if: ${{ inputs.record_epoch }}
+    runs-on: ${{ fromJSON('["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
+    timeout-minutes: 600
+    permissions:
+      contents: read
+    env:
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { path: freemkv, persist-credentials: false }
+      - run: bash freemkv/.github/scripts/aws-here.sh
+      - name: Tools
+        run: |
+          set -euo pipefail
+          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh 200 "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
+          echo $! >"$RUNNER_TEMP/disk-watch.pid"
+          bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin build-essential musl-tools
+          ffprobe -version | head -1
+          bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml "$TARGET"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes \
+            --only-binary=:all: -r freemkv/tests/media-fetch-requirements.txt
+          df -h / | tail -1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: media-plan, path: media-plan }
+      # The suite comes from freemkv-ci at the pinned harness; this job holds the token, so it
+      # reads the script directly rather than through the legs' encrypted hand-off.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: freemkv/freemkv-ci
+          ref: ${{ needs.plan-media.outputs.harness }}
+          token: ${{ secrets.ORG_DISPATCH_TOKEN }}
+          persist-credentials: false
+          path: ci
+      - name: Get every disc and the small fixtures
+        env:
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          RCLONE_BWLIMIT: '40M'
+          RCLONE_CONFIG_DISCS_TYPE: s3
+          RCLONE_CONFIG_DISCS_PROVIDER: Cloudflare
+          RCLONE_CONFIG_DISCS_ENDPOINT: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          RCLONE_CONFIG_DISCS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
+          RCLONE_CONFIG_DISCS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
+        run: |
+          set -euo pipefail
+          jq -e '.inputs.externals.fixtures | select(has("error") | not) | with_entries(select(.value.size < 1000000000))' \
+            media-plan/evidence.json > small.json
+          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest small.json --dest isos
+          for d in dvd bd uhd hddvd; do
+            bash freemkv/.github/scripts/open-disc.sh "$B/$d.iso" "$PWD/isos/disc/$d.iso"
+          done
+      - name: Record the 1.8.4 reference under the current harness
+        env:
+          FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
+          FMKV_KEY_AUTH: ${{ secrets.FMKV_KEY_AUTH }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FMKV_KEY_URL:-}" ] || [ -z "${FMKV_KEY_AUTH:-}" ]; then
+            echo "::error title=Key service not configured::FMKV_KEY_URL / FMKV_KEY_AUTH are unset; the AACS fixtures cannot decrypt."
+            exit 1
+          fi
+          export TMPDIR="$RUNNER_TEMP" FMKV_PYTHON=/usr/bin/python3 I="$PWD/isos"
+          FMKV_MEDIA_CHECKS="$PWD/freemkv/tests/media_checks.py" \
+          FMKV_DVD_ISO="$I/disc/dvd.iso" FMKV_BD_ISO="$I/disc/bd.iso" \
+          FMKV_UHD_ISO="$I/disc/uhd.iso" FMKV_HDDVD_ISO="$I/disc/hddvd.iso" \
+          FMKV_SYN_M2TS_LPCM="$I/synthetic-m2ts-h264-bframes-lpcm16-lpcm24.m2ts" \
+          FMKV_SYN_MKV_ADTS="$I/synthetic-mkv-h264-aac-mp2-mp3.mkv" \
+          FMKV_SYN_MPG="$I/synthetic-mpg-mpeg2-interlaced-mp2-lpcm24.mpg" \
+          FMKV_BD_DAMAGE_PATCH="$I/bd-aacs-damage.patch.json" FMKV_KEYDB="$I/keydb.cfg" \
+            python3 freemkv/tests/media_history.py --record-baseline --target "$TARGET" \
+              --harness ci/scripts/cli-acceptance.sh --plan-directory media-plan \
+              --workspace "$RUNNER_TEMP/historical-build" --out history/release-comparison-linux \
+              --baseline freemkv/tests/media-baseline.json
+          cat "$RUNNER_TEMP/disk.log"; echo "most disk used: $(cat "$RUNNER_TEMP/peak") GiB"
+      - name: Publish the reference and show the sha256 to pin
+        env:
+          B: ${{ secrets.FMKV_DISCS_BUCKET }}
+          AWS_ENDPOINT_URL_S3: ${{ secrets.FMKV_DISCS_ENDPOINT }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_WRITE_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_WRITE_KEY }}
+          AWS_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+        run: |
+          set -euo pipefail
+          python3 freemkv/tests/media_history.py --publish-baseline history --bucket "$B" --plan-directory media-plan | tee publish.txt
+          echo "::notice title=New 1.8.4 x86_64 reference::pin this sha256 in tests/media-baseline.json:"
+          sha256sum history/release-comparison-linux/1.8.4/manifest.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: reference-1.8.4, path: history/release-comparison-linux, if-no-files-found: warn, overwrite: true }
+      - name: Close the discs
+        if: always()
+        run: |
+          pid=$(cat "$RUNNER_TEMP/disk-watch.pid" 2>/dev/null) && kill -- "-$pid" 2>/dev/null || true
+          for d in dvd bd uhd hddvd; do fusermount3 -uz "$PWD/isos/disc/$d.iso" 2>/dev/null || true; done
+          fusermount3 -uz "$RUNNER_TEMP/store" 2>/dev/null || true
 
   # One leg per disc: an image and its rip together can need 110 GB, more than a
   # machine can lend. The image is read in place over HTTPS, only the rip is on
