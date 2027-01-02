@@ -388,8 +388,8 @@ jobs:
           set -euo pipefail
           RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh "$([ "$DISC" = uhd ] && echo 55 || echo 38)" "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
           echo $! >"$RUNNER_TEMP/disk-watch.pid" # setsid: also its process group
-          bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin
-          ffprobe -version | head -1
+          bash freemkv/.github/scripts/install-linux-deps.sh python3 python3-venv libbluray-bin
+          bash freemkv/.github/scripts/media-ffmpeg.sh
           bash freemkv/.github/scripts/exact-toolchain.sh install freemkv/Cargo.toml
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes \
