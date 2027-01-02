@@ -570,7 +570,7 @@ impl Settings {
         // endonym / unknown value to a clean code.
         self.language = crate::ui::locale_code(&self.language).to_string();
         // A presentation language selection cannot match means no preference.
-        if !crate::ui::valid_presentation_language(&self.presentation_language) {
+        if !crate::strings::is_presentation_language(&self.presentation_language) {
             self.presentation_language.clear();
         }
         if let Some(code) = crate::ui::canonical_lang_code(&self.default_audio_language) {

@@ -167,12 +167,12 @@ fn two_title_disc() -> Scanned {
 }
 
 fn tree(sc: &Scanned, sel_mode: &str, min_secs: f64) -> Tree {
-    Tree::from_scan(sc, sel_mode, min_secs, &LangPrefs::default())
+    Tree::from_scan(sc, sel_mode, min_secs, &LangPrefs::default(), None)
 }
 
 /// A Movie disc's tree under Automatic: the main feature starts ticked.
 fn movie_tree(sc: &Scanned, min_secs: f64) -> Tree {
-    Tree::from_scan_as(
+    Tree::from_scan(
         sc,
         AUTOMATIC,
         min_secs,
@@ -183,7 +183,7 @@ fn movie_tree(sc: &Scanned, min_secs: f64) -> Tree {
 
 /// The same Movie tree, built with preferred-language defaults.
 fn movie_tree_prefs(sc: &Scanned, prefs: &LangPrefs) -> Tree {
-    Tree::from_scan_as(
+    Tree::from_scan(
         sc,
         AUTOMATIC,
         0.0,

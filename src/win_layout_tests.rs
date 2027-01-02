@@ -420,8 +420,8 @@ fn settings_and_about_chrome_scale() {
 #[test]
 fn dropdowns_keep_every_entry_in_one_vertical_list() {
     let src = include_str!("windows.rs").replace("\r\n", "\n");
-    let at = src.find("fn track_once(").expect("the language picker");
-    let body = &src[at..at + src[at..].find("\n    }\n").expect("end")];
+    let at = src.find("fn track_pick_menu(").expect("the picker's menu");
+    let body = &src[at..at + src[at..].find("\n}\n").expect("end")];
     assert!(
         body.contains("AppendMenu("),
         "the picker no longer builds its menu here"
