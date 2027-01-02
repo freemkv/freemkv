@@ -127,6 +127,33 @@ fn only_verbose_and_debug_write_the_log_file() {
     assert_eq!(writes, ["Verbose", "Debug"]);
 }
 
+// The crates libfreemkv is split into log under their own names, not under `freemkv`.
+#[test]
+fn the_log_filter_covers_the_library_and_its_crates() {
+    use tracing::Level;
+    let shown = [
+        ("warn", Level::WARN, Level::INFO),
+        ("debug", Level::DEBUG, Level::TRACE),
+    ];
+    for (level, least, hidden) in shown {
+        let filter = super::log_filter(level);
+        let filter: tracing_subscriber::filter::Targets = filter.parse().unwrap();
+        for target in [
+            "freemkv::pipe",
+            "libfreemkv",
+            "udf",
+            "titles",
+            "css",
+            "aacs",
+        ] {
+            assert!(filter.would_enable(target, &least), "{target} at {level}");
+            assert!(!filter.would_enable(target, &hidden), "{target} at {level}");
+        }
+        assert!(filter.would_enable("ureq", &Level::ERROR));
+        assert!(!filter.would_enable("ureq", &Level::WARN));
+    }
+}
+
 fn argv(rest: &[&str]) -> Vec<String> {
     std::iter::once("freemkv".to_string())
         .chain(rest.iter().map(|s| s.to_string()))

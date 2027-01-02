@@ -324,13 +324,22 @@ pub fn set_gui_log_level(log_level: &str) -> bool {
     apply_gui_log_level(log_level, "log detail changed")
 }
 
+/// The diagnostic log's filter at `level`, for the CLI and the app: freemkv, its library and the
+/// crates of that library, which log under their own names.
+pub fn log_filter(level: &str) -> String {
+    let names = ["freemkv", "libfreemkv", "udf", "titles", "css", "aacs"];
+    names.iter().fold("error".to_string(), |filter, name| {
+        format!("{filter},{name}={level}")
+    })
+}
+
 fn apply_gui_log_level(log_level: &str, what: &str) -> bool {
     let Some(filter) = GUI_LOG_FILTER.get() else {
         return false;
     };
     let level = file_log_level(log_level).filter(|_| ensure_gui_log_file());
     let directives = match level {
-        Some(level) => format!("error,freemkv={level},libfreemkv={level}"),
+        Some(level) => log_filter(level),
         None => "off".to_string(),
     };
     if filter

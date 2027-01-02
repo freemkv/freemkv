@@ -92,6 +92,20 @@ fn filter_off_stays_quiet_on_mux_and_stream() {
     );
 }
 
+// The crates libfreemkv is split into log under their own names, not under `freemkv`.
+#[test]
+fn the_filters_cover_the_crates_of_the_library() {
+    use tracing::Level;
+    use tracing_subscriber::filter::Targets;
+    let off: Targets = FILTER_OFF.parse().unwrap();
+    let on: Targets = FILTER_ON.parse().unwrap();
+    for target in ["udf", "titles", "css", "aacs"] {
+        assert!(off.would_enable(target, &Level::WARN), "{target}");
+        assert!(!off.would_enable(target, &Level::INFO), "{target}");
+        assert!(on.would_enable(target, &Level::DEBUG), "{target}");
+    }
+}
+
 // FILTER_ON must surface DEBUG liveness heartbeats, emitted on
 // `target: "freemkv::heartbeat"`. Pins that the target is not excluded.
 #[test]

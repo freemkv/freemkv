@@ -13,6 +13,7 @@
 
 - **Host certificates come from the same key sources as the keys, in the same order.** With only the online key service chosen, the certificates of a keydb on the disk are no longer used; choose "Local keydb, then online" in the app, or give `--keydb` together with `--key-url`, to use both. The server uses the one key source picked in its settings. (CLI, app, server)
 - **Whether the disc requires bus encryption is shown** in `freemkv info`, the app's disc information and log, the server's dashboard and log, and the disc structure report, as "Bus Encryption Required": Yes, No, or Unknown when the disc's certificate cannot be read. (CLI, app, server)
+- **Debug log: lines about a disc's file system, titles and encryption are marked `udf`, `titles`, `css` or `aacs`** instead of `freemkv`. `--log-level`, Log detail in the app and the server's Debug logging show them as before. A filter of your own, in `RUST_LOG` or `AUTORIP_LOG_LEVEL`, must name them to show them. (CLI, app, server)
 
 ### Fixed
 
