@@ -194,7 +194,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use crate::server::config::{self, Config};
-use crate::server::keysource::{KeyReads, ServiceReachability};
+use crate::server::keysource::KeyReads;
 use crate::server::planner::{MediaMetadata, PlanError, ScopeMode, TitleRequest};
 
 // Live-drive structure scan options: lookup-free, plus the key sources for a host certificate.
@@ -478,7 +478,7 @@ fn key_readiness(
     keyed: bool,
     error: Option<&libfreemkv::Error>,
     capture_without_keys: bool,
-    online: Option<ServiceReachability>,
+    online: Option<crate::server::keysource::ServiceReachability>,
 ) -> String {
     if keyed {
         return "Ready to rip".to_string();
@@ -666,7 +666,10 @@ fn key_service_backoff(attempt: u32) -> Duration {
 /// `None` for every verdict that IS an answer about this disc (including the
 /// definitive 422 no-key): those are not outages and must not borrow outage
 /// wording. See [`key_service_no_key_reason`] for their text.
-fn key_service_transient_status(reach: ServiceReachability) -> Option<String> {
+fn key_service_transient_status(
+    reach: crate::server::keysource::ServiceReachability,
+) -> Option<String> {
+    use crate::server::keysource::ServiceReachability;
     match reach {
         ServiceReachability::Unreachable => Some(KEY_SERVICE_UNREACHABLE_STATUS.to_string()),
         ServiceReachability::ServerError(code) => Some(key_service_server_error_status(code)),
@@ -684,7 +687,10 @@ fn key_service_transient_status(reach: ServiceReachability) -> Option<String> {
 /// reason clause shown after the "Missing keys — " prefix. `None` for an ordinary 2xx no-key
 /// (keep the generic text) and for the transient verdicts, which get
 /// [`key_service_transient_status`] instead.
-fn key_service_no_key_reason(reach: ServiceReachability) -> Option<String> {
+fn key_service_no_key_reason(
+    reach: crate::server::keysource::ServiceReachability,
+) -> Option<String> {
+    use crate::server::keysource::ServiceReachability;
     match reach {
         ServiceReachability::NoKeyForDisc => Some(KEY_SERVICE_NO_KEY_REASON.to_string()),
         ServiceReachability::NotLicensed => Some(KEY_SERVICE_UNLICENSED_REASON.to_string()),
@@ -701,7 +707,7 @@ fn key_service_no_key_reason(reach: ServiceReachability) -> Option<String> {
 // Record a TERMINAL key-service verdict structurally, status code and all —
 // the machine-greppable copy of what the user-facing string carries in its
 // trailing parenthetical.
-fn log_terminal_key_verdict(reach: ServiceReachability) {
+fn log_terminal_key_verdict(reach: crate::server::keysource::ServiceReachability) {
     tracing::info!(
         phase = "key_resolve",
         verdict = ?reach,
@@ -746,9 +752,9 @@ fn key_refusal(e: &libfreemkv::Error) -> KeyRefusal {
 fn refusal_verdict(
     device: &str,
     refused: &libfreemkv::Error,
-    decode_reach: Option<ServiceReachability>,
-    probe: &dyn Fn() -> ServiceReachability,
-) -> Option<ServiceReachability> {
+    decode_reach: Option<crate::server::keysource::ServiceReachability>,
+    probe: &dyn Fn() -> crate::server::keysource::ServiceReachability,
+) -> Option<crate::server::keysource::ServiceReachability> {
     match key_refusal(refused) {
         KeyRefusal::Stopped => {
             device_log(device, "Stopped during key resolution.");
@@ -783,9 +789,12 @@ fn retry_online_keys_on_outage(
     drive: &mut libfreemkv::Drive,
     (disc, scope): (&Disc, &KeyScope),
     refused: libfreemkv::Error,
-    decode_reach: Option<ServiceReachability>,
+    decode_reach: Option<crate::server::keysource::ServiceReachability>,
     reads: &mut KeyReads,
-) -> (KeyResult, Option<ServiceReachability>) {
+) -> (
+    KeyResult,
+    Option<crate::server::keysource::ServiceReachability>,
+) {
     // Each retry re-asks the sources over the scan's reads: no second read of the disc.
     let attempt = || {
         let result = resolve_rip_keys(device, cfg, drive, disc, scope, None, reads);
@@ -812,11 +821,17 @@ fn retry_online_keys_on_outage(
 fn retry_keys_with(
     device: &str,
     refused: libfreemkv::Error,
-    decode_reach: Option<ServiceReachability>,
-    mut attempt: impl FnMut() -> (KeyResult, Option<ServiceReachability>),
-    probe: &dyn Fn() -> ServiceReachability,
+    decode_reach: Option<crate::server::keysource::ServiceReachability>,
+    mut attempt: impl FnMut() -> (
+        KeyResult,
+        Option<crate::server::keysource::ServiceReachability>,
+    ),
+    probe: &dyn Fn() -> crate::server::keysource::ServiceReachability,
     mut wait: impl FnMut(Duration) -> bool,
-) -> (KeyResult, Option<ServiceReachability>) {
+) -> (
+    KeyResult,
+    Option<crate::server::keysource::ServiceReachability>,
+) {
     // Classify from the REAL decode's HTTP outcome — no second empty probe (its
     // 0-byte POST to the POST-only `/decode` logged a spurious `404` after every
     // real no-key). Probe only when the decode made no HTTP answer (`None`).
@@ -875,7 +890,7 @@ fn retry_keys_with(
         };
         if !last_reach.is_transient() {
             let line = match last_reach {
-                ServiceReachability::NoKeyForDisc => {
+                crate::server::keysource::ServiceReachability::NoKeyForDisc => {
                     "Key service answered but has no key — genuine missing key for this disc."
                 }
                 _ => "Key service is reachable again but gave no key — not retrying.",
@@ -907,17 +922,17 @@ fn wait_unless_stopped(device: &str, backoff: Duration) -> bool {
 // Verdict rip_disc seeds the outage classifier with: this rip's fresh decode verdict, else
 // the one scan_disc banked on the reused session. `None` makes the classifier probe.
 fn rip_seed_verdict(
-    fresh_decode: Option<ServiceReachability>,
-    scanned: Option<ServiceReachability>,
-) -> Option<ServiceReachability> {
+    fresh_decode: Option<crate::server::keysource::ServiceReachability>,
+    scanned: Option<crate::server::keysource::ServiceReachability>,
+) -> Option<crate::server::keysource::ServiceReachability> {
     fresh_decode.or(scanned)
 }
 
 // Does the rip need one fresh resolve before classifying? Only for a config-class verdict
 // BANKED by the scan (Settings may have changed since); never after rip_disc's own resolve.
 fn seed_needs_reresolve(
-    fresh_decode: Option<ServiceReachability>,
-    banked: Option<ServiceReachability>,
+    fresh_decode: Option<crate::server::keysource::ServiceReachability>,
+    banked: Option<crate::server::keysource::ServiceReachability>,
 ) -> bool {
     use crate::server::keysource::ServiceReachability as R;
     fresh_decode.is_none()
@@ -950,12 +965,12 @@ fn keyless_not_ripping_error(msg: &str) -> String {
 fn unasked_service_verdict(
     cfg: &Config,
     refused: Option<&libfreemkv::Error>,
-) -> Option<ServiceReachability> {
+) -> Option<crate::server::keysource::ServiceReachability> {
     use libfreemkv::error as c;
     let no_key =
         refused.is_some_and(|e| matches!(e.code(), c::E_NO_DISC_KEY | c::E_WHOLE_DISC_KEY_MISSING));
     (no_key && crate::server::keysource::online_url_unusable(cfg))
-        .then_some(ServiceReachability::NotAsked)
+        .then_some(crate::server::keysource::ServiceReachability::NotAsked)
 }
 
 // Why a rip has no keys: what the key service said, else the disc's own key failure, else
@@ -963,7 +978,7 @@ fn unasked_service_verdict(
 fn keyless_rip_message(
     disc: &Disc,
     refused: Option<&libfreemkv::Error>,
-    verdict: Option<ServiceReachability>,
+    verdict: Option<crate::server::keysource::ServiceReachability>,
 ) -> String {
     match verdict.and_then(key_service_no_key_reason) {
         Some(reason) => format!("No keys — {reason}"),
@@ -3081,7 +3096,7 @@ fn rip_disc_inner(
 
     // Reachability of the fresh-scan decode POST, set below when this rip
     // resolves keys just now. A reused session carries scan_disc's verdict instead.
-    let mut resume_decode_reach: Option<ServiceReachability> = None;
+    let mut resume_decode_reach: Option<crate::server::keysource::ServiceReachability> = None;
     let mut resolved_now = false;
     // Take the existing session, or open fresh
     let mut session = match take_session(device) {
@@ -3399,7 +3414,7 @@ fn rip_disc_inner(
         );
         update_state_with(device, |s| s.key_status = status);
     }
-    let mut key_verdict: Option<ServiceReachability> = None;
+    let mut key_verdict: Option<crate::server::keysource::ServiceReachability> = None;
     if should_retry_online_keys(
         crate::server::keysource::uses_online(&cfg_read),
         captures_without_keys(&cfg_read),
@@ -5898,7 +5913,7 @@ fn deferred_until_fixed(queued: bool) -> &'static str {
 pub(crate) fn deferred_keyless_texts(
     cfg: &Config,
     disc: &Disc,
-    decode_reach: Option<ServiceReachability>,
+    decode_reach: Option<crate::server::keysource::ServiceReachability>,
     queued: bool,
 ) -> (String, String) {
     const LEAD: &str = "Ripped to ISO — no keys, mux deferred";
@@ -5907,7 +5922,7 @@ pub(crate) fn deferred_keyless_texts(
     });
     // A 422 here is not terminal: the ISO is kept, and a later key-DB update may bring the key.
     let terminal = reach
-        .filter(|r| *r != ServiceReachability::NoKeyForDisc)
+        .filter(|r| *r != crate::server::keysource::ServiceReachability::NoKeyForDisc)
         .and_then(key_service_no_key_reason);
     if let Some(reason) = terminal {
         return (
@@ -5916,7 +5931,9 @@ pub(crate) fn deferred_keyless_texts(
         );
     }
     let msg = match reach {
-        Some(ServiceReachability::NoKeyForDisc) => KEY_SERVICE_NO_KEY_DEFERRED.to_string(),
+        Some(crate::server::keysource::ServiceReachability::NoKeyForDisc) => {
+            KEY_SERVICE_NO_KEY_DEFERRED.to_string()
+        }
         r => r
             .and_then(key_service_transient_status)
             .unwrap_or_else(|| keyless_failure_message(disc)),
@@ -5934,7 +5951,7 @@ pub(crate) fn deferred_keyless_texts(
 // a failure that can pass by itself promises an automatic mux.
 pub(crate) fn deferred_source_failure_texts(
     e: &libfreemkv::Error,
-    decode_reach: Option<ServiceReachability>,
+    decode_reach: Option<crate::server::keysource::ServiceReachability>,
     queued: bool,
 ) -> (String, String) {
     use libfreemkv::error as c;
