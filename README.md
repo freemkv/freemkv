@@ -401,7 +401,14 @@ cargo build --release --features gui    # app (Linux: needs libgtk-4-dev libadwa
 
 ## Supported Drives
 
-Works with LG, ASUS, HP, and other MediaTek-based BD-RE drives on Linux, macOS, and Windows. FreeBSD is new and not yet tried on a real drive. Run `freemkv info disc://` to check. Supported Pioneer/Renesas drives also have runtime unlock support. Support depends on the drive and firmware; detection alone does not establish that a drive can be unlocked.
+DVDs and Blu-rays work in any drive that reads them, on Linux, macOS, and Windows; a Blu-ray may need a host certificate (see above). FreeBSD is new and not yet tried on a real drive.
+
+A UHD with bus encryption needs a drive that freemkv can unlock:
+
+- a drive with freemkv firmware, or
+- a Pioneer drive with a Renesas chip, which freemkv unlocks until it is powered off. Not every one is supported.
+
+LG, ASUS and HP drives with the maker's own firmware are no longer unlocked, as freemkv does not use LibreDrive any more. Such a UHD is refused in them, unless the drive gives its bus key to a host certificate. To see what opened a disc, put it in the drive and run `freemkv info disc://`: the line "Unlocker" names it.
 
 ## Contributing
 

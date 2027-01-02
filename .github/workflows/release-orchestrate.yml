@@ -531,11 +531,11 @@ jobs:
           # freemkv-unlock — a single public GitHub crate carrying the Unlocker contract +
           # the firmware/AACS/CSS unlocker modules. It is the BASE of the dependency graph:
           # libfreemkv depends on IT (the inversion — freemkv-unlock defines the trait
-          # libfreemkv dispatches), and bdemu depends on it for drive emulation. So it is
-          # tagged FIRST, before everything. NEVER published to crates.io (it carries drive
-          # firmware); consumed only by git tag. Its Cargo.lock is committed with the tag.
+          # libfreemkv dispatches), and bdemu reaches it through libfreemkv. So it is
+          # tagged FIRST, before everything. NEVER published to crates.io; consumed only
+          # by git tag. Its Cargo.lock is committed with the tag.
           FREEMKV_UNLOCK_DIR="$CANONICAL_ROOT/freemkv-unlock"
-          # The dep name for the unlock layer: a version dep in libfreemkv + bdemu, git-tag
+          # The dep name for the unlock layer: a version dep in libfreemkv, git-tag
           # patched ([patch.crates-io]) in every crate whose graph reaches it.
           UNLOCK_DEP="freemkv-unlock"
           # LIB crates tagged after freemkv-unlock + libfreemkv. keysources depends on
@@ -1600,8 +1600,7 @@ jobs:
           # depend on libfreemkv (the inversion). NEVER published to crates.io.
           #   1. bump root Cargo.toml [package] version
           #   2. re-lock (no siblings: only its own version entry moves)
-          #   3. `cargo build --all-features` to prove it still compiles (covers bdemu's
-          #      `emulation` surface too)
+          #   3. `cargo build --all-features` to prove it still compiles
           #   4. source-scan, commit (with Cargo.lock) + push + tag vX.Y.Z
           # Idempotent: an already-pushed tag short-circuits the whole step.
           release_unlock() {
@@ -1623,7 +1622,7 @@ jobs:
             else
               cargo "+$TOOLCHAIN" build --all-features --manifest-path "$dir/Cargo.toml" \
                 || die "$name: cargo build --all-features failed at v$VERSION"
-              ok "$name: builds (incl. emulation feature) at v$VERSION"
+              ok "$name: builds with all features at v$VERSION"
             fi
             # No-op while run_security_gate is disabled (see there).
             run_security_gate "$dir" "$name" source

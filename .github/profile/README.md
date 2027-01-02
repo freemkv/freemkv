@@ -9,7 +9,7 @@
 
 Open source 4K UHD / Blu-ray / DVD backup. One binary, no dependencies. Plug in your drive, rip to MKV.
 
-Stream labels extracted automatically — audio purpose, codec detail, forced subtitles, language variants — metadata other tools miss. Bundled drive profiles. 17+ MB/s sustained.
+Stream labels extracted automatically — audio purpose, codec detail, forced subtitles, language variants — metadata other tools miss. 17+ MB/s sustained.
 
 ---
 
@@ -96,7 +96,7 @@ Open `localhost:8080`. Configure KEYDB URL and TMDB key in Settings. Insert disc
 
 - **Open source** — pure Rust, MIT, library on [crates.io](https://crates.io/crates/libfreemkv)
 - **It sees more** — BD-J parsers extract stream labels other tools miss
-- **It's fast** — firmware upload removes riplock, adaptive batch sizing, 17+ MB/s
+- **It's fast** — adaptive batch sizing, 17+ MB/s
 - **It decrypts** — AACS 1.0 + 2.0, CSS — all transparent and automatic
 - **It streams** — disc, file, ISO, network, stdin/stdout — any source to any destination
 - **It automates** — Docker container with web UI, TMDB, webhooks
@@ -139,7 +139,7 @@ freemkv info disc://                                 # Show disc info
 | [**autorip**](https://github.com/freemkv/autorip) | Automatic ripper — Docker, web UI, TMDB, webhooks. [ghcr.io](https://ghcr.io/freemkv/autorip) |
 | [**bdemu**](https://github.com/freemkv/bdemu) | Drive emulator — develop and test without real hardware |
 
-Supports LG, ASUS, HP, and other MediaTek-based BD-RE drives. Linux, macOS, and Windows. Pioneer planned.
+DVDs and Blu-rays work in any drive that reads them, on Linux, macOS, and Windows. A UHD with bus encryption needs a drive with freemkv firmware or a supported Pioneer drive.
 
 ### Help expand drive support
 
