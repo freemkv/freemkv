@@ -1,7 +1,7 @@
 """The key-service canary (tests/media_canary.py): decision 15, with no operator-supplied probe."""
 
-import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -188,17 +188,31 @@ def answer(*keys):
     return {'keys': [{'key': k.hex()} for k in keys]}
 
 
+ID = 'EXAMPLE0id0EXAMPLE0id0EXAMPLE0id'
+
+
 class Service:
-    """A fake key service: records the request, returns a canned answer."""
+    """A fake key service: records the requests, and answers the one for the keys with the next of
+    `answers`, an answer or a (status, answer)."""
 
-    def __init__(self, answer):
-        self.answer, self.requests = answer, []
+    def __init__(self, *answers, need=('samples', 'key_file', 'mkb', 'volume_id'), opened=None):
+        self.answers, self.requests = list(answers), []
+        self.opened = opened or (200, {'id': ID, 'need': list(need), 'later': ['bdplus']})
 
-    def __call__(self, url, auth, body):
+    def __call__(self, url, auth, body=None):
         self.requests.append((url, auth, body))
-        if isinstance(self.answer, Exception):
-            raise self.answer
-        return self.answer
+        if isinstance(body, dict):
+            return self.opened
+        if body is not None:
+            return 204, None
+        reply = self.answers.pop(0) if len(self.answers) > 1 else self.answers[0]
+        if isinstance(reply, Exception):
+            raise reply
+        return reply if isinstance(reply, tuple) else (200, reply)
+
+    def sent(self):
+        """What was uploaded, by name."""
+        return {url.rsplit('/', 1)[1]: body for url, _, body in self.requests if isinstance(body, bytes)}
 
 
 class CryptoTests(unittest.TestCase):
@@ -295,21 +309,59 @@ class ProbeTests(unittest.TestCase):
         svc = Service(answer(UK))
         got = mc.probe(mc.Udf(d.read), 'https://keys.example/decode', 'tok', svc)
         self.assertGreaterEqual(got['scrambled'], mc.MIN_SAMPLE_UNITS)
-        url, auth, body = svc.requests[0]
-        self.assertEqual((url, auth), ('https://keys.example/v1/keys', 'tok'))
-        self.assertEqual(set(body), {'type', 'key_file', 'mkb', 'samples'}, 'what OnlineSource sends from an image')
-        self.assertEqual(body['type'], 'unit')
-        self.assertEqual(base64.b64decode(body['key_file']), d.inf)
-        self.assertEqual(base64.b64decode(body['mkb']), d.mkb)
-        self.assertGreaterEqual(len(body['samples']), mc.MIN_SAMPLE_UNITS)
-        self.assertLessEqual(len(body['samples']), mc.SAMPLES)
+        base = 'https://keys.example/v1/disc'
+        self.assertEqual([url for url, _, _ in svc.requests],
+                         [base] + [f'{base}/{ID}/{name}' for name in
+                                   ('samples', 'key_file', 'mkb', 'volume_id', 'keys')])
+        self.assertEqual({auth for _, auth, _ in svc.requests}, {'tok'})
+        self.assertEqual(svc.requests[0][2], {'disc_hash': hashlib.sha1(d.inf).hexdigest(), 'type': 'unit'})
+        sent = svc.sent()
+        self.assertEqual((sent['key_file'], sent['mkb']), (d.inf, d.mkb))
+        self.assertEqual(sent['volume_id'], b'', 'an image has no Volume ID')
+        units, rest = divmod(len(sent['samples']), mc.UNIT)
+        self.assertEqual(rest, 0)
+        self.assertGreaterEqual(units, mc.MIN_SAMPLE_UNITS)
+        self.assertLessEqual(units, mc.SAMPLES)
+
+    def test_only_what_is_needed_is_sent(self):
+        svc = Service(answer(UK), need=('samples', 'bdplus', 'x-new'))
+        mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', svc)
+        sent = svc.sent()
+        self.assertEqual(set(sent), {'samples', 'x-new'}, 'never that the disc has no BD+ files')
+        self.assertEqual(sent['x-new'], b'')
+
+    def test_a_409_gets_what_is_missing_and_one_more_question(self):
+        missing = (409, {'need': ['mkb']})
+        svc = Service(missing, answer(UK), need=('samples',))
+        mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', svc)
+        self.assertEqual([url.rsplit('/', 1)[1] for url, _, _ in svc.requests],
+                         ['disc', 'samples', 'keys', 'mkb', 'keys'])
+        svc = Service(missing, missing, answer(UK), need=('samples',))
+        with self.assertRaisesRegex(mc.CanaryError, 'HTTP 409'):
+            mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', svc)
+
+    def test_the_two_404_are_told_apart(self):
+        for svc, want in ((Service(answer(UK), opened=(404, None)), 'did not accept the token'),
+                          (Service((404, None)), 'has no key for this fixture')):
+            with self.assertRaisesRegex(mc.CanaryError, want):
+                mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', svc)
+
+    def test_an_id_or_a_name_that_is_not_safe_is_refused(self):
+        for reply in ({}, [], {'id': 7}, {'id': 'short'}, {'id': 'a' * 65}, {'id': 'aaaaaaaaaaaaaaaa/..'},
+                      {'id': ID + '\n'}, {'id': ID, 'need': 'mkb'}, {'id': ID, 'need': [7]},
+                      {'id': ID, 'need': ['..']}, {'id': ID, 'need': ['a/b']}, {'id': ID, 'need': ['mkb'] * 33}):
+            with self.subTest(reply=reply):
+                svc = Service(answer(UK), opened=(200, reply))
+                with self.assertRaises(mc.CanaryError):
+                    mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', svc)
+                self.assertEqual(len(svc.requests), 1, 'nothing more is sent')
 
     def test_any_key_of_the_answer_may_open_the_fixture(self):
         mc.probe(mc.Udf(Disc().read), 'https://k/d', 't', Service(answer(VUK, UK)))
 
     def test_the_address_is_read_as_the_client_reads_it(self):
         for url in ('https://k/my', 'https://k/my/', 'https://k/my/decode', ' https://k/my/decode/\n'):
-            self.assertEqual(mc.keys_url(url), 'https://k/my/v1/keys', url)
+            self.assertEqual(mc.disc_url(url), 'https://k/my/v1/disc', url)
 
     def test_every_wrong_answer_fails(self):
         wrong = bytes(16)
@@ -337,42 +389,57 @@ class ProbeTests(unittest.TestCase):
         self.assertFalse(mc.prove([u for u in mixed if mc.unit_encrypted(u)], [UK])[0])
         self.assertTrue(mc.prove([u for u in mixed if mc.unit_encrypted(u)], [UK, other])[0])
 
-    def test_post_decode(self):
+    def test_send(self):
         seen = []
 
         def opener(req, timeout):
             seen.append((req, timeout))
             return Resp(b'{"UK": "00"}')
-        self.assertEqual(mc.post_decode('https://k/d', 'tok', {'a': 1}, opener), {'UK': '00'})
-        req, timeout = seen[0]
-        self.assertEqual((req.get_method(), req.get_header('Authorization'), timeout),
-                         ('POST', 'Bearer tok', 30))
-        self.assertEqual(json.loads(req.data), {'a': 1})
+        for body, method, kind, data in (({'a': 1}, 'POST', 'application/json', b'{"a": 1}'),
+                                         (b'bytes', 'PUT', 'application/octet-stream', b'bytes'),
+                                         (b'', 'PUT', 'application/octet-stream', b''),
+                                         (None, 'GET', None, None)):
+            self.assertEqual(mc.send('https://k/d', 'tok', body, opener), (200, {'UK': '00'}))
+            req, timeout = seen[-1]
+            self.assertEqual((req.get_method(), req.get_header('Authorization'), timeout),
+                             (method, 'Bearer tok', 30))
+            self.assertEqual((req.get_header('Content-type'), req.data), (kind, data))
+        self.assertEqual(mc.send('https://k/d', 'tok', b'', lambda r, timeout: Resp(b'', 204)), (204, None))
+        with self.assertRaisesRegex(mc.CanaryError, 'HTTP 202'):
+            mc.send('https://k/d', 'tok', b'', lambda r, timeout: Resp(b'', 202))
+
+        def missing(req, timeout):
+            raise urllib.error.HTTPError(req.full_url, 409, 'no', {}, io.BytesIO(b'{"need": ["mkb"]}'))
+        self.assertEqual(mc.send('https://k/d', 'tok', None, missing), (409, {'need': ['mkb']}))
         with self.assertRaises(mc.CanaryError):
-            mc.post_decode('http://k/d', 'tok', {}, opener)
+            mc.send('http://k/d', 'tok', {}, opener)
 
         def denied(req, timeout):
             raise urllib.error.HTTPError(req.full_url, 401, 'no', {}, io.BytesIO(b'secret detail'))
         with self.assertRaisesRegex(mc.CanaryError, 'HTTP 401'):
-            mc.post_decode('https://k/d', 'tok', {}, denied)
+            mc.send('https://k/d', 'tok', {}, denied)
         with self.assertRaisesRegex(mc.CanaryError, 'size cap'):
-            mc.post_decode('https://k/d', 'tok', {}, lambda r, timeout: Resp(b'x' * (mc.MAX_RESPONSE + 1)))
+            mc.send('https://k/d', 'tok', {}, lambda r, timeout: Resp(b'x' * (mc.MAX_RESPONSE + 1)))
 
-    def test_post_decode_sends_any_token_a_header_can_carry(self):
+    def test_send_takes_any_token_a_header_can_carry(self):
         seen = []
 
         def opener(req, timeout):
             seen.append(req.get_header('Authorization'))
             return Resp(b'{"UK": "00"}')
-        mc.post_decode('https://k/d', 'tok with space\n', {}, opener)
-        mc.post_decode('https://k/d', 'tok\twith-tab', {}, opener)
+        mc.send('https://k/d', 'tok with space\n', {}, opener)
+        mc.send('https://k/d', 'tok\twith-tab', {}, opener)
         self.assertEqual(seen, ['Bearer tok with space', 'Bearer tok\twith-tab'])
         for bad in ('tok\ninside', 'tok\x7f', 'tok\x00'):
             with self.assertRaisesRegex(mc.CanaryError, 'cannot carry'):
-                mc.post_decode('https://k/d', bad, {}, opener)
+                mc.send('https://k/d', bad, {}, opener)
 
 
 class Resp(io.BytesIO):
+    def __init__(self, data, status=200):
+        super().__init__(data)
+        self.status = status
+
     def __enter__(self):
         return self
 
@@ -389,17 +456,17 @@ class SecretTests(unittest.TestCase):
         def opener(req, timeout):
             raise ValueError(f"Invalid header value b'Bearer {self.TOKEN}'")
         with self.assertRaises(mc.CanaryError) as cm:
-            mc.post_decode('https://k/d', self.TOKEN, {}, opener)
+            mc.send('https://k/d', self.TOKEN, {}, opener)
         self.assertNotIn('5ecret', str(cm.exception))
         with self.assertRaises(mc.CanaryError) as cm:
-            mc.post_decode('https://k/d', 'tok-5ecret-ok', {}, opener)
+            mc.send('https://k/d', 'tok-5ecret-ok', {}, opener)
         self.assertNotIn('5ecret', str(cm.exception), 'an unexpected error is reported by type only')
 
     def test_run_output_never_carries_the_token_or_url(self):
         url = 'https://k.example/d?key=5ecretq'
         lines = []
 
-        def leaky(u, auth, body):
+        def leaky(u, auth, body=None):
             raise ValueError(f"Invalid header value b'Bearer {auth}' for {u}")
         result = mc.run(RunTests.POLICY, RunTests.PINS, url, 'tok-5ecret', lambda k, p: Disc().read, leaky,
                         log=lines.append)
@@ -487,12 +554,12 @@ class RedirectTests(unittest.TestCase):
         for code in (301, 302, 303, 307, 308):
             with self.subTest(code=code):
                 with self.assertRaisesRegex(mc.CanaryError, f'HTTP {code} .*not followed') as cm:
-                    mc._post_once(f'{self.base}/{code}', {'Authorization': 'Bearer tok-5ecret'}, b'{}', None)
+                    mc._send_once('POST', f'{self.base}/{code}', {'Authorization': 'Bearer tok-5ecret'}, b'{}', None)
                 self.assertNotIsInstance(cm.exception, mc.Transient, 'a redirect is not retried')
                 self.assertEqual(self.stolen, [], 'nothing reached the redirect target')
                 self.assertNotIn('5ecret', str(cm.exception))
 
-    def test_post_decode_does_not_retry_a_redirect(self):
+    def test_send_does_not_retry_a_redirect(self):
         calls, sleeps = [], []
 
         def opener(req, timeout):
@@ -500,7 +567,7 @@ class RedirectTests(unittest.TestCase):
             raise urllib.error.HTTPError(req.full_url, 302, 'Found', {'Location': 'http://elsewhere.example/'},
                                          io.BytesIO(b''))
         with self.assertRaisesRegex(mc.CanaryError, 'HTTP 302'):
-            mc.post_decode('https://k/d', 'tok', {}, opener, sleep=sleeps.append)
+            mc.send('https://k/d', 'tok', {}, opener, sleep=sleeps.append)
         self.assertEqual((len(calls), sleeps), (1, []))
 
     def test_other_3xx_are_refused_not_retried(self):
@@ -513,10 +580,10 @@ class RedirectTests(unittest.TestCase):
                     calls.append(req)
                     raise urllib.error.HTTPError(req.full_url, code, 'x', {}, io.BytesIO(b''))
                 with self.assertRaisesRegex(mc.CanaryError, f'HTTP {code} .*not followed'):
-                    mc.post_decode('https://k/d', 't', {}, opener, sleep=lambda s: None)
+                    mc.send('https://k/d', 't', {}, opener, sleep=lambda s: None)
                 self.assertEqual(len(calls), 1)
 
-    def test_post_decode_uses_the_no_redirect_opener_by_default(self):
+    def test_send_uses_the_no_redirect_opener_by_default(self):
         seen = []
         real = mc.no_redirect_opener
 
@@ -525,7 +592,7 @@ class RedirectTests(unittest.TestCase):
             return lambda req, timeout: (_ for _ in ()).throw(urllib.error.URLError('offline'))
         with unittest.mock.patch.object(mc, 'no_redirect_opener', spy):
             with self.assertRaises(mc.CanaryError):
-                mc.post_decode('https://k/d', 't', {}, sleep=lambda s: None)
+                mc.send('https://k/d', 't', {}, sleep=lambda s: None)
         self.assertEqual(len(seen), mc.ATTEMPTS)
         self.assertIs(mc.no_redirect_opener, real)
 
@@ -575,17 +642,18 @@ class RetryTests(unittest.TestCase):
             if isinstance(o, BaseException):
                 raise o
             return Resp(o)
-        return calls, sleeps, lambda: mc.post_decode('https://k/d', 't', {}, opener, sleep=sleeps.append)
+        return calls, sleeps, lambda: mc.send('https://k/d', 't', {}, opener, sleep=sleeps.append)
 
     def http(self, code):
         return urllib.error.HTTPError('https://k/d', code, 'x', {}, io.BytesIO(b''))
 
     def test_transient_then_answer(self):
-        for name, first in (('5xx', self.http(503)), ('429', self.http(429)),
+        for name, first in (('5xx', self.http(503)), ('408', self.http(408)), ('425', self.http(425)),
+                            ('429', self.http(429)),
                             ('network', urllib.error.URLError('reset')), ('timeout', TimeoutError())):
             with self.subTest(name=name):
                 calls, sleeps, go = self.post([first, b'{"UK": "00"}'])
-                self.assertEqual(go(), {'UK': '00'})
+                self.assertEqual(go(), (200, {'UK': '00'}))
                 self.assertEqual(len(calls), 2)
                 self.assertEqual(sleeps, [mc.BACKOFF[0]])
 
@@ -609,7 +677,7 @@ class RetryTests(unittest.TestCase):
                 self.assertEqual(sleeps, [])
                 if name == 'no key':
                     with self.assertRaises(mc.CanaryError):
-                        mc.answer_keys(got)
+                        mc.answer_keys(got[1])
 
 
 class RunTests(unittest.TestCase):
