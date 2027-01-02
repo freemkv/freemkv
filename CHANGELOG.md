@@ -18,6 +18,15 @@
 - Internal: the tests take the engine's single recovery rules from its test interface, so that the engine can stop exporting them. Nothing changes in a rip. (CLI, app, server)
 - **Debug log: lines about a disc's file system, titles and encryption are marked `udf`, `titles`, `css` or `aacs`** instead of `freemkv`. `--log-level`, Log detail in the app and the server's Debug logging show them as before. A filter of your own, in `RUST_LOG` or `AUTORIP_LOG_LEVEL`, must name them to show them. (CLI, app, server)
 
+### Removed
+
+- **LibreDrive is no longer used.** freemkv does not load MakeMKV's microcode into drives any more. Affected are LG, ASUS and HP Blu-ray drives with a MediaTek chip that run the maker's own firmware: 206 firmware versions from 2012 to 2021 were known. (CLI, app, server)
+  - DVDs still work on these drives.
+  - Blu-rays still work. A disc whose key needs the Volume ID now needs a host certificate, from the keydb or the online key service.
+  - A UHD with bus encryption is refused, unless the drive gives its bus key to a host certificate. Error E7016 says that this drive cannot read the disc.
+  - Drives with freemkv firmware and Pioneer drives with a Renesas chip are unlocked as before.
+  - `freemkv info disc:// --share` shows "Unknown" as platform and profile of these drives.
+
 ### Fixed
 
 - **Decrypted folder: progress is shown.** The bar stayed at 0%, the output size at 0 B and the read rate at "not reported" until the folder was finished, though it was being written; the command line drew no progress line. Drives, disc images and disc folders were all affected, on Windows, macOS and Linux. (CLI, app only: the server writes no folders)
