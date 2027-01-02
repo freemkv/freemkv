@@ -7,9 +7,9 @@ For each probe in the policy's canary.probes, the fixture's AACS inputs are read
 the pinned S3 object with ranged GETs (VersionId, or If-Match on the planned ETag, exactly as
 tests/media_fetch.py pins its fetch): the disc's UDF file system gives /AACS/Unit_Key_RO.inf,
 /AACS/MKB_RO.inf and the largest /BDMV/STREAM/*.m2ts, whose encrypted aligned units are sampled.
-That is the request freemkv-keysources' OnlineSource sends (inf_b64, mkb_b64, units_b64), POSTed to
-FMKV_KEY_URL with FMKV_KEY_AUTH as the bearer token. A probe passes only if the answer (a UK, or a
-VUK over the disc's own title keys) decrypts every sampled unit into clean MPEG-TS: the fixture's
+That is the request freemkv-keysources' OnlineSource sends (its PROTOCOL.md, version 1), POSTed to
+/v1/keys of FMKV_KEY_URL with FMKV_KEY_AUTH as the bearer token. A probe passes only if a Unit Key
+of the answer decrypts every sampled unit into clean MPEG-TS: the fixture's
 known key, proven against the fixture's own ciphertext rather than a stored digest.
 
 Always writes --out and exits 0; plan-media turns a failed or missing result into qa red.
@@ -35,7 +35,7 @@ PROBES_PER_FILE, CHUNK_UNITS = 8, 15   # libfreemkv keysource::read_encrypted_un
 KEY_PROOF_PACKETS = 4           # libfreemkv aacs::content: synced packets that prove a key
 MAX_FILE = 64 << 20             # libfreemkv udf MAX_FILE_BYTES: a larger Unit_Key_RO.inf is never read
 MKB_START = 16 << 20            # libfreemkv Disc::read_mkb_content START_BYTES
-MAX_MKB = 64 << 20              # libfreemkv Disc::read_mkb_content MAX_BYTES (= OnlineSource MAX_MKB_BYTES)
+MAX_MKB = 64 << 20              # libfreemkv Disc::read_mkb_content MAX_BYTES
 MAX_RESPONSE = 1 << 20          # OnlineSource MAX_RESPONSE_BYTES
 # A preflight should fail fast enough to avoid tying up a hosted runner when
 # only that runner's route to the service is broken. The real media leg retries
@@ -200,49 +200,30 @@ def encrypt_unit(unit, key):
     return bytes(out)
 
 
-def title_keys(inf):
-    """Every encrypted unit key Unit_Key_RO.inf could hold, at both the AACS 1 and 2 strides."""
-    if len(inf) < 20:
-        raise CanaryError('Unit_Key_RO.inf is truncated')
-    pos = struct.unpack_from('>I', inf, 0)[0]
-    if pos + 2 > len(inf):
-        raise CanaryError('Unit_Key_RO.inf key storage is out of range')
-    count = struct.unpack_from('>H', inf, pos)[0]
-    keys = []
-    for stride in (48, 64):
-        for i in range(count):
-            at = pos + 48 + i * stride
-            if at + 16 <= len(inf) and inf[at:at + 16] not in keys:
-                keys.append(inf[at:at + 16])
-    return keys
-
-
 def parse_key(text):
     if not isinstance(text, str):
         return None
-    text = text[2:] if text[:2] in ('0x', '0X') else text
     if len(text) != 32 or any(c not in '0123456789abcdefABCDEF' for c in text):
         return None
     return bytes.fromhex(text)
 
 
-def answer_keys(reply, inf):
-    """The unit keys an OnlineSource derives from a /decode answer (UK, or VUK over the title keys)."""
-    if not isinstance(reply, dict):
-        raise CanaryError('the key service answered with something other than a JSON object')
-    uk = reply.get('UK')
-    if isinstance(uk, str):
-        uk = [uk]
-    if isinstance(uk, list) and uk:
-        keys = [parse_key(k) for k in uk]
-        if None in keys:
-            raise CanaryError('the key service returned a malformed UK')
-        return keys
-    vuk = parse_key(reply.get('VUK'))
-    if vuk:
-        rk = expand_key(vuk)
-        return [decrypt_block(rk, k) for k in title_keys(inf)]
-    raise CanaryError('the key service has no key for this fixture')
+def keys_url(url):
+    """Where the keys are asked for. An address that ends in /decode works, as in OnlineSource."""
+    return url.strip().rstrip('/').removesuffix('/decode').rstrip('/') + '/v1/keys'
+
+
+def answer_keys(reply):
+    """The Unit Keys of an answer. One that is malformed spoils them all, as in OnlineSource."""
+    entries = reply.get('keys') if isinstance(reply, dict) else None
+    if not isinstance(entries, list):
+        raise CanaryError('the key service answered without a list of keys')
+    if not entries:
+        raise CanaryError('the key service has no key for this fixture')
+    keys = [parse_key(e.get('key')) if isinstance(e, dict) else None for e in entries]
+    if None in keys:
+        raise CanaryError('the key service returned a malformed key')
+    return keys
 
 
 def prove(samples, keys):
@@ -511,6 +492,9 @@ def _post_once(url, headers, body, opener):
                               'so the token goes nowhere else; fix FMKV_KEY_URL)') from None
         if exc.code >= 500 or exc.code == 429:
             raise Transient(f'the key service answered HTTP {exc.code}') from None
+        if exc.code == 404:
+            raise CanaryError('the key service has no key for this fixture, or did not accept the '
+                              'token (HTTP 404)') from None
         raise CanaryError(f'the key service answered HTTP {exc.code}') from None
     except (urllib.error.URLError, OSError) as exc:
         raise Transient(f'the key service is unreachable ({type(exc).__name__})') from None
@@ -523,7 +507,7 @@ def _post_once(url, headers, body, opener):
 
 
 def post_decode(url, auth, body, opener=None, sleep=None):
-    """POST the /decode request the way OnlineSource does; the parsed JSON answer. A transient
+    """POST the key request the way OnlineSource does; the parsed JSON answer. A transient
     failure (network, 5xx, 429) is retried ATTEMPTS times with backoff; nothing else is.
     No error message ever carries the URL or the token: anything unexpected is reported by type."""
     if not url.startswith('https://'):
@@ -557,8 +541,9 @@ def probe(udf, url, auth, post=post_decode):
     if len(samples) < MIN_SAMPLE_UNITS:
         raise CanaryError(f'only {len(samples)} encrypted sample units (the client needs {MIN_SAMPLE_UNITS})')
     b64 = lambda b: base64.b64encode(b).decode()
-    reply = post(url, auth, {'inf_b64': b64(inf), 'mkb_b64': b64(mkb), 'units_b64': [b64(s) for s in samples]})
-    keys = answer_keys(reply, inf)
+    reply = post(keys_url(url), auth, {'type': 'unit', 'key_file': b64(inf), 'mkb': b64(mkb),
+                                       'samples': [b64(s) for s in samples]})
+    keys = answer_keys(reply)
     proven, scrambled = prove(samples, keys)
     if not proven:
         raise CanaryError(f'the key service answered, but its key does not decrypt the fixture '
