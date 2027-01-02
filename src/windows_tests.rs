@@ -266,11 +266,8 @@ fn the_log_menu_item_shows_the_layouts_accelerator() {
     assert_eq!(text, crate::win_menu::item_text("Hide log", Some(&shown)));
 }
 
-// ── the About box ─────────────────────────────────────────────────────
-
-// STOPGAP, NOT COVERAGE: `About` is a live `WindowModeless`, so observing
-// its text after a language switch needs a window/message pump. Source
-// inspection only: fails if the `relocalize()` call/method is removed.
+// `About` needs a window and a message pump, so this reads the source only: it fails when the
+// `relocalize()` call or method is removed.
 #[test]
 fn the_language_switch_re_texts_the_cached_about_box_source_inspection_only() {
     let src = include_str!("windows.rs");

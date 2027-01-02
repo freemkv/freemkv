@@ -486,12 +486,8 @@ fn the_keyserver_token_field_is_secure_source_inspection_only() {
     );
 }
 
-// ── the tree redraw memo ──────────────────────────────────────────────
-// `render` must not rebuild the outline on a 5 Hz tick whose rows never moved.
-
-// STOPGAP, NOT COVERAGE: needs a live `Controller` with a real
-// `NSOutlineView` to observe call counts. Source inspection only: fails
-// if the guard is removed and `render` calls `apply` unconditionally.
+// Needs a live `Controller` with an `NSOutlineView` to count calls, so this reads the source
+// only: `render` must not rebuild the outline on a tick whose rows never changed.
 #[test]
 fn render_gates_the_tree_rebuild_on_the_row_signature_source_inspection_only() {
     let src = include_str!("mac.rs");
