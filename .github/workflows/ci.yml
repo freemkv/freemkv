@@ -738,6 +738,8 @@ jobs:
       # The CLI build: cli-parity expects a bare `freemkv` to print usage.
       - run: cargo build --release --bin freemkv
         working-directory: freemkv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "freemkv-cli-${{ matrix.os }}", path: freemkv/target/release/freemkv, retention-days: 3 }
       - run: FREEMKV_BIN="$PWD/target/release/freemkv" tests/cli-parity.sh check
         working-directory: freemkv
       - run: FMKV_BIN="$PWD/target/release/freemkv" tests/cli-integration.sh
