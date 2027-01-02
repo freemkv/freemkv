@@ -29,7 +29,7 @@ SKIPS = {
     'uhd': ('UHD main-title rip (no fixture', 'A2 UHD m2ts DTS (needs'),
 }
 # What every leg of one run must agree on before their answers count as one.
-REFERENCE_TARGET = 'x86_64-unknown-linux-musl'  # the build the pinned answers come from
+REFERENCE_TARGET = 'aarch64-unknown-linux-musl'  # native on our runners; answers are processor-independent
 SAME = ('schema', 'run_id', 'target', 'version', 'revisions', 'lock_sha256', 'binary_sha256', 'fixtures',
         'harness', 'hash_method', 'rustc', 'ffmpeg')
 
@@ -386,7 +386,7 @@ def publish_baseline(directory, bucket, spec_path=Path(__file__).with_name('medi
         raise ValueError('baseline publication requires this run\'s successfully fingerprinted UHD fixture')
     approved = []
     identity_fields = ('schema', 'fixtures', 'harness', 'hash_method', 'rustc', 'ffmpeg')
-    for platform, target in (('linux', 'x86_64-unknown-linux-musl'),):
+    for platform, target in (('linux', 'aarch64-unknown-linux-musl'),):
         path = directory / f'release-comparison-{platform}' / '1.8.4' / 'manifest.json'
         if not path.is_file():
             raise ValueError(f'{target} has no reference manifest')
