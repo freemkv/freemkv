@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use super::session::device_halt;
-use super::state::{Card, RipState, update_state};
+use super::state::{Card, RipState, percent, speed_text, update_state};
 
 /// Hard watchdog escalation threshold. When the producer's "last frame /
 /// drive activity" timestamp hasn't moved in this many seconds, the rip
@@ -288,12 +288,12 @@ fn producer_read_error_cause(e: &std::io::Error) -> String {
 fn coded_error_label(code: u16) -> &'static str {
     use libfreemkv::error as ec;
     match code {
-        c if c == ec::E_DECRYPT_FAILED => "decryption failed",
-        c if c == ec::E_DISC_READ => "disc read error",
-        c if c == ec::E_HALTED => "rip stopped by user",
-        c if c == ec::E_MAPFILE_INVALID => "recovery mapfile invalid",
-        c if c == ec::E_NO_STREAMS => "no playable streams on disc",
-        c if c == ec::E_DISC_CAPACITY_OVERFLOW || c == ec::E_DISC_CAPACITY_MALFORMED => {
+        ec::E_DECRYPT_FAILED => "decryption failed",
+        ec::E_DISC_READ => "disc read error",
+        ec::E_HALTED => "rip stopped by user",
+        ec::E_MAPFILE_INVALID => "recovery mapfile invalid",
+        ec::E_NO_STREAMS => "no playable streams on disc",
+        ec::E_DISC_CAPACITY_OVERFLOW | ec::E_DISC_CAPACITY_MALFORMED => {
             "drive reported unusable disc capacity"
         }
         _ => "read failed mid-stream",
@@ -397,11 +397,7 @@ fn spawn_mux_watchdog_with(
                 // `wbytes` read so the two can't disagree.
                 let bytes = wd_bytes.load(Ordering::Relaxed);
                 let gb = bytes as f64 / BYTES_PER_GIB;
-                let pct = if let Some(p) = (bytes * 100).checked_div(total_bytes) {
-                    p.min(100) as u8
-                } else {
-                    0
-                };
+                let pct = percent(bytes, total_bytes);
                 let stall_str = {
                     let m = stall_secs / 60;
                     let s = stall_secs % 60;
@@ -486,11 +482,7 @@ fn log_mux_tick(device: &str, last_log: &Mutex<Instant>, now: Instant, t: &MuxTi
     }
     *last = now;
     let gb = t.bytes_done as f64 / BYTES_PER_GIB;
-    let speed_str = if t.speed >= 1.0 {
-        format!("{:.1} MB/s", t.speed)
-    } else {
-        format!("{:.0} KB/s", t.speed * 1024.0)
-    };
+    let speed_str = speed_text(t.speed);
     let eta_str = if t.eta.is_empty() {
         String::new()
     } else {
@@ -593,9 +585,7 @@ impl MuxTile {
     // Log the minute's line when due and push the row. The reader events carry no per-unit loss
     // mid-run: the mux-time loss is `MuxOutcome.lost_bytes` at the end (`map_iso_mux_outcome`).
     fn paint(&self, now: Instant, bytes_done: u64, total_bytes: u64, speed: f64, eta: String) {
-        let pct = (bytes_done * 100)
-            .checked_div(total_bytes)
-            .map_or(0, |p| p.min(100) as u8);
+        let pct = percent(bytes_done, total_bytes);
         let tick = MuxTick {
             bytes_done,
             total_bytes,

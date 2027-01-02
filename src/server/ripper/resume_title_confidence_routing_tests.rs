@@ -1,4 +1,3 @@
-use super::super::handoff_marker_name;
 use super::resume_title_confident;
 
 /// No TMDB key configured → always confident, regardless of carried
@@ -53,13 +52,6 @@ fn no_carried_state_falls_through_to_the_match_check() {
     ));
 }
 
-/// The marker-name choice itself: confident → `.done`, not → `.review`.
-#[test]
-fn marker_name_follows_confidence() {
-    assert_eq!(handoff_marker_name(true), ".done");
-    assert_eq!(handoff_marker_name(false), ".review");
-}
-
 // resume_remux's real call site can't be driven end-to-end (needs a
 // real Disc::scan_image), so pin the exact argument order at the
 // source level as a stopgap against a silent argument swap.
@@ -77,9 +69,9 @@ fn resume_remux_calls_resume_title_confident_with_disc_label_then_match_title() 
 
 // The cold-auto-resume ISO completion branch is a separate call site
 // from the MKV one, so it needs its own pin: it must route through
-// handoff_marker_name, not keep its own .done/.review ternary.
+// staging::mark_handoff, not keep its own .done/.review ternary.
 #[test]
-fn iso_completion_uses_handoff_marker_name() {
+fn iso_completion_uses_mark_handoff() {
     let src = crate::server::util::source_lf(include_str!("resume.rs"));
     let start = src
         .find("ISO output: deliver the whole-disc image")

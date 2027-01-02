@@ -260,7 +260,6 @@ fn host_on<'a>(
         device_path: "/nonexistent/first-path",
         session,
         halt: Arc::new(AtomicBool::new(false)),
-        user_halt: Arc::new(AtomicBool::new(false)),
         delay_secs: 0,
         attempt: 0,
         gave_up: false,
@@ -313,7 +312,7 @@ fn a_spin_cycle_that_fails_before_a_patch_pass_settles_instead() {
     let mut session = session_on(t, path);
     let disc = crate::ku_fixture::bd_image().scan();
     let mut host = host_on(&device, &mut session, &disc, &never_lost());
-    host.user_halt = Arc::new(AtomicBool::new(true));
+    host.halt = Arc::new(AtomicBool::new(true));
     let started = std::time::Instant::now();
     host.before_patch(2);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));

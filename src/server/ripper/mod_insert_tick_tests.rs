@@ -1,17 +1,4 @@
-use super::{AutoResumeAction, auto_insert_rip_mode, auto_resume_action, insert_tick};
-
-#[test]
-fn auto_resume_uses_partial_state_and_falls_back_to_fresh() {
-    assert_eq!(
-        auto_resume_action(Some(super::Resumable::Sweep)),
-        AutoResumeAction::Sweep
-    );
-    assert_eq!(
-        auto_resume_action(Some(super::Resumable::Remux)),
-        AutoResumeAction::Remux
-    );
-    assert_eq!(auto_resume_action(None), AutoResumeAction::Fresh);
-}
+use super::{auto_insert_rip_mode, insert_tick};
 
 // on_insert=rip must never map to the operator's unguarded Wipe (1.7.6 regression).
 #[test]
