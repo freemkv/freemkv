@@ -367,18 +367,18 @@ jobs:
 
   # One-off: re-record and publish the pinned 1.8.4 reference epoch under the current
   # harness. Runs the whole suite once (all discs together) against a freshly built 1.8.4,
-  # for the x86_64 REFERENCE_TARGET that media_history.py compares every candidate against. Dispatch with
+  # for the aarch64 REFERENCE_TARGET that media_history.py compares every candidate against. Dispatch with
   # -f record_epoch=true; the normal candidate jobs stay off (plan.run is false).
   # Emits the new manifest sha256 to pin into tests/media-baseline.json.
   record-epoch:
     needs: [plan-media]
     if: ${{ inputs.record_epoch }}
-    runs-on: ${{ fromJSON('["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
+    runs-on: ${{ fromJSON('["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
     timeout-minutes: 600
     permissions:
       contents: read
     env:
-      TARGET: x86_64-unknown-linux-musl
+      TARGET: aarch64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: freemkv, persist-credentials: false }
