@@ -60,6 +60,7 @@ fn a_log_detail_picked_in_settings_applies_at_once() {
         pick_log_detail(&mut app, "Verbose");
         assert!(tracing::enabled!(target: "freemkv::app", tracing::Level::DEBUG));
         assert!(!tracing::enabled!(target: "freemkv::app", tracing::Level::TRACE));
+        assert!(tracing::enabled!(target: "udf", tracing::Level::DEBUG));
         pick_log_detail(&mut app, "Quiet");
         assert!(!tracing::enabled!(target: "freemkv::app", tracing::Level::ERROR));
     });

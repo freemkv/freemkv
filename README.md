@@ -363,7 +363,8 @@ Labels are kept in the output: MKV track names and M2TS metadata headers carry t
 **Command line:** no log is written unless you ask. If something fails or hangs, re-run with `--log-level 3`. The log goes to
 `log.txt` in the folder you run the command from, or to the file named by `--log-file`.
 Nothing is written to the terminal, so stdout stays clean for piping.
-`RUST_LOG` overrides `--log-level` if set.
+`RUST_LOG` overrides `--log-level` if set. Lines about a disc's file system, titles and encryption
+have names of their own in it: `RUST_LOG=freemkv=debug,udf=debug,titles=debug,css=debug,aacs=debug`.
 
 ```bash
 freemkv --log-level 3 --log-file freemkv-debug.log disc:// mkv://"Movie.mkv"

@@ -23,12 +23,12 @@ use tracing_subscriber::{EnvFilter, Registry, fmt, layer::SubscriberExt, util::S
 // engine libraries at warn, but for their one-off lines about a key lookup and a drive's open.
 // /api/debug ON swaps in FILTER_ON.
 const FILTER_OFF: &str = "autorip=info,freemkv::server=info,libfreemkv=warn,freemkv=warn,\
-     freemkv::keysource=info,freemkv::drive=info";
+     freemkv::keysource=info,freemkv::drive=info,udf=warn,titles=warn,css=warn,aacs=warn";
 
 // EnvFilter directive used when /api/debug is ON: debug globally, plus mux/stream/freemkv
 // targets needed for drive + mux forensics.
-const FILTER_ON: &str =
-    "autorip=debug,freemkv::server=debug,libfreemkv=debug,freemkv=debug,mux=debug,stream=debug";
+const FILTER_ON: &str = "autorip=debug,freemkv::server=debug,libfreemkv=debug,freemkv=debug,\
+     mux=debug,stream=debug,udf=debug,titles=debug,css=debug,aacs=debug";
 
 /// Mirror every `autorip` directive in `spec` onto `freemkv::server`, so an
 /// operator's `AUTORIP_LOG_LEVEL=autorip=debug` still reaches the daemon's

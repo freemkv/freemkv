@@ -3079,7 +3079,9 @@ fn copy_poll_interval() -> Duration {
     Duration::from_millis(250)
 }
 #[cfg(test)]
-fn copy_stall_window(job: &Path) -> Duration {
+fn copy_stall_window(job: &Path) -> std::time::Duration {
+    // A short window times the worker in its hook, not a slow host's way to it.
+    test_hooks::await_worker(job);
     test_hooks::stall_window(job)
 }
 #[cfg(test)]
@@ -3093,40 +3095,68 @@ fn copy_poll_interval() -> Duration {
 pub(crate) mod test_hooks {
     use super::locked;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
     pub type Hook = Arc<dyn Fn() + Send + Sync>;
-    type Entry = (u64, PathBuf, Duration, Hook);
+    #[derive(Clone)]
+    struct Entry {
+        id: u64,
+        scope: PathBuf,
+        window: Duration,
+        hook: Hook,
+        // The copy worker reached the hook.
+        entered: Arc<AtomicBool>,
+    }
     static HOOKS: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
     static NEXT: AtomicU64 = AtomicU64::new(0);
     /// Removes only the hooks its own `set` installed.
     pub struct Reset(u64);
     impl Drop for Reset {
         fn drop(&mut self) {
-            locked(&HOOKS).retain(|(id, ..)| *id != self.0);
+            locked(&HOOKS).retain(|entry| entry.id != self.0);
         }
     }
     pub fn set(scope: &Path, window: Duration, hook: Hook) -> Reset {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        locked(&HOOKS).push((id, scope.to_path_buf(), window, hook));
+        locked(&HOOKS).push(Entry {
+            id,
+            scope: scope.to_path_buf(),
+            window,
+            hook,
+            entered: Arc::default(),
+        });
         Reset(id)
     }
-    fn scoped(job: &Path) -> Option<(Duration, Hook)> {
+    fn scoped(job: &Path) -> Option<Entry> {
         locked(&HOOKS)
             .iter()
-            .find(|(_, scope, ..)| job.starts_with(scope))
-            .map(|(_, _, window, hook)| (*window, hook.clone()))
+            .find(|entry| job.starts_with(&entry.scope))
+            .cloned()
     }
     pub fn force_copy(job: &Path) -> bool {
         scoped(job).is_some()
     }
     pub fn stall_window(job: &Path) -> Duration {
-        scoped(job).map_or(Duration::from_secs(60), |(w, _)| w)
+        scoped(job).map_or(Duration::from_secs(60), |entry| entry.window)
     }
     pub fn before_publish(job: &Path) {
-        if let Some((_, hook)) = scoped(job) {
-            hook();
+        if let Some(entry) = scoped(job) {
+            entry.entered.store(true, Ordering::SeqCst);
+            (entry.hook)();
+        }
+    }
+    /// Waits until the copy worker of `job` is in its hook; no wait for a job without one.
+    pub fn await_worker(job: &Path) {
+        if let Some(entry) = scoped(job) {
+            wait_until(|| entry.entered.load(Ordering::SeqCst));
+        }
+    }
+    /// Waits until `done`, for 10 s at most.
+    pub fn wait_until(done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
     type Counter = (u64, PathBuf, Arc<AtomicU64>);
@@ -3184,6 +3214,10 @@ pub(crate) mod test_hooks {
             .iter()
             .any(|s| matches!(s.phase, super::MovePhase::Blocked));
         locked(&STALL_COMMITS).push((path.to_string(), active, blocked));
+    }
+    /// Whether the stall of the job at `path` was declared.
+    pub fn stall_declared(path: &str) -> bool {
+        locked(&STALL_COMMITS).iter().any(|(job, ..)| job == path)
     }
     /// Staging dirs whose listing reports one entry error.
     pub static LISTING_FAULTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
