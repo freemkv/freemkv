@@ -337,7 +337,20 @@ pub fn set_gui_log_level(log_level: &str) -> bool {
 /// The diagnostic log's filter at `level`, for the CLI and the app: freemkv, its library and the
 /// crates of that library, which log under their own names.
 pub fn log_filter(level: &str) -> String {
-    let names = ["freemkv", "libfreemkv", "udf", "titles", "css", "aacs"];
+    let names = [
+        "freemkv",
+        "libfreemkv",
+        "udf",
+        "titles",
+        "css",
+        "aacs",
+        "menus",
+        "drive",
+        "packetizer",
+        "mpeg",
+        "mkv",
+        "mp4",
+    ];
     names.iter().fold("error".to_string(), |filter, name| {
         format!("{filter},{name}={level}")
     })
