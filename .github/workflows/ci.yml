@@ -132,6 +132,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -162,6 +166,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -193,6 +201,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -231,6 +243,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -258,6 +274,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -295,6 +315,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -326,6 +350,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -383,6 +411,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -420,6 +452,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -471,6 +507,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -499,6 +539,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -571,6 +615,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -604,6 +652,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -643,6 +695,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -715,6 +771,10 @@ jobs:
         with:
           path: freemkv
           persist-credentials: false
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
@@ -934,6 +994,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: freemkv
+      - shell: bash
+        run: |
+          git clone --depth 1 --branch feat/bdplus-files https://github.com/freemkv/libfreemkv libfreemkv
+          git clone --depth 1 --branch feat/disc-requests https://github.com/freemkv/freemkv-keysources freemkv-keysources
       - uses: freemkv/.github/.github/actions/checkout-siblings@v2
         with:
           checkout: libfreemkv freemkv-keysources freemkv-engine freemkv-i18n freemkv-unlock
