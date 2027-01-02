@@ -373,7 +373,7 @@ jobs:
   record-epoch:
     needs: [plan-media]
     if: ${{ inputs.record_epoch }}
-    runs-on: ${{ fromJSON('["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
+    runs-on: ${{ fromJSON('["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=300G"]') }}
     timeout-minutes: 600
     permissions:
       contents: read
@@ -386,7 +386,7 @@ jobs:
       - name: Tools
         run: |
           set -euo pipefail
-          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh 200 "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
+          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh 300 "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
           echo $! >"$RUNNER_TEMP/disk-watch.pid"
           bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin build-essential musl-tools
           ffprobe -version | head -1
@@ -414,27 +414,12 @@ jobs:
           AWS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
           AWS_REGION: auto
           AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          RCLONE_BWLIMIT: '40M'
-          RCLONE_CONFIG_DISCS_TYPE: s3
-          RCLONE_CONFIG_DISCS_PROVIDER: Cloudflare
-          RCLONE_CONFIG_DISCS_ENDPOINT: ${{ secrets.FMKV_DISCS_ENDPOINT }}
-          RCLONE_CONFIG_DISCS_ACCESS_KEY_ID: ${{ secrets.FMKV_DISCS_READ_ID }}
-          RCLONE_CONFIG_DISCS_SECRET_ACCESS_KEY: ${{ secrets.FMKV_DISCS_READ_KEY }}
         run: |
           set -euo pipefail
-          jq -e '.inputs.externals.fixtures | select(has("error") | not) | with_entries(select(.value.size < 1000000000))' \
-            media-plan/evidence.json > small.json
-          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest small.json --dest isos
-          # A store and a log of its own for each disc: open-disc.sh mounts at $RUNNER_TEMP/store.
-          for d in dvd bd uhd hddvd; do
-            own="$RUNNER_TEMP/$d"; mkdir -p "$own"
-            RUNNER_TEMP="$own" bash freemkv/.github/scripts/open-disc.sh "$B/$d.iso" "$PWD/isos/disc/$d.iso" || {
-              rc=$?; echo "::error title=Disc not opened::$d.iso (exit $rc)"
-              cat "$own/open-disc.log" || true
-              ls -l /dev/fuse || true; id; grep Cap /proc/self/status; command -v rclone fusermount3 nbdfuse || true
-              exit "$rc"
-            }
-          done
+          # Downloaded, not mounted as in the disc legs: a machine with this much disk has no /dev/fuse.
+          jq -e '.inputs.externals.fixtures | select(all(.[]; has("error") | not))' media-plan/evidence.json > all.json
+          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest all.json --dest isos
+          ls -l isos; df -h / | tail -1
       - name: Record the 1.8.4 reference under the current harness
         env:
           FMKV_KEY_URL: ${{ secrets.FMKV_KEY_URL }}
@@ -447,8 +432,8 @@ jobs:
           fi
           export TMPDIR="$RUNNER_TEMP" FMKV_PYTHON=/usr/bin/python3 I="$PWD/isos"
           FMKV_MEDIA_CHECKS="$PWD/freemkv/tests/media_checks.py" \
-          FMKV_DVD_ISO="$I/disc/dvd.iso" FMKV_BD_ISO="$I/disc/bd.iso" \
-          FMKV_UHD_ISO="$I/disc/uhd.iso" FMKV_HDDVD_ISO="$I/disc/hddvd.iso" \
+          FMKV_DVD_ISO="$I/dvd.iso" FMKV_BD_ISO="$I/bd.iso" \
+          FMKV_UHD_ISO="$I/uhd.iso" FMKV_HDDVD_ISO="$I/hddvd.iso" \
           FMKV_SYN_M2TS_LPCM="$I/synthetic-m2ts-h264-bframes-lpcm16-lpcm24.m2ts" \
           FMKV_SYN_MKV_ADTS="$I/synthetic-mkv-h264-aac-mp2-mp3.mkv" \
           FMKV_SYN_MPG="$I/synthetic-mpg-mpeg2-interlaced-mp2-lpcm24.mpg" \
@@ -469,16 +454,15 @@ jobs:
         run: |
           set -euo pipefail
           python3 freemkv/tests/media_history.py --publish-baseline history --bucket "$B" --plan-directory media-plan | tee publish.txt
-          echo "::notice title=New 1.8.4 x86_64 reference::pin this sha256 in tests/media-baseline.json:"
+          echo "::notice title=New 1.8.4 aarch64 reference::pin this sha256 in tests/media-baseline.json:"
           sha256sum history/release-comparison-linux/1.8.4/manifest.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: reference-1.8.4, path: history/release-comparison-linux, if-no-files-found: warn, overwrite: true }
-      - name: Close the discs
+      - name: Stop the disk watch
         if: always()
         run: |
           pid=$(cat "$RUNNER_TEMP/disk-watch.pid" 2>/dev/null) && kill -- "-$pid" 2>/dev/null || true
-          for d in dvd bd uhd hddvd; do fusermount3 -uz "$PWD/isos/disc/$d.iso" 2>/dev/null || true; fusermount3 -uz "$RUNNER_TEMP/$d/store" 2>/dev/null || true; done
 
   # One leg per disc: an image and its rip together can need 110 GB, more than a
   # machine can lend. The image is read in place over HTTPS, only the rip is on
