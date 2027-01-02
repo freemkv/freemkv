@@ -214,6 +214,17 @@ impl SearchWindow {
         );
         page.addSubview(&credit);
         win.setContentView(Some(&page));
+        // No size, so never seen: Escape presses it, from the field too, as a Cancel button.
+        let close = btn(
+            mtm,
+            &crate::strings::get("gui.btn.cancel"),
+            r(0.0, 0.0, 0.0, 0.0),
+            &win,
+            sel!(performClose:),
+        );
+        close.setKeyEquivalent(&NSString::from_str("\u{1b}"));
+        close.setRefusesFirstResponder(true);
+        page.addSubview(&close);
         // `windowWillClose:` ends the search.
         win.setDelegate(Some(objc2::runtime::ProtocolObject::from_ref(c)));
         SearchWindow {

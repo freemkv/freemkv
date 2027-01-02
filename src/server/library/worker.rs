@@ -277,7 +277,10 @@ fn maybe_attach_tv_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::
     // An ISO that cannot be looked at stops here: the match may well be for the disc it is.
     let now = saved
         .as_ref()
-        .map(|_| super::links::probe_iso_stamp(&job.iso))
+        .map(|_| {
+            let iso = job.iso.clone();
+            unless_stopped(lib, job.id, move || super::links::probe_iso_stamp(&iso))
+        })
         .transpose()?;
     let current = saved
         .as_ref()
@@ -288,6 +291,7 @@ fn maybe_attach_tv_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::
         if current {
             let row = episode.then(|| job.target.clone());
             let source_stamp = now.ok_or_else(source_review)?;
+            let id = job.id;
             return attach_corrected_plan_with_scan(
                 lib,
                 cfg,
@@ -295,7 +299,10 @@ fn maybe_attach_tv_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::
                 (&saved.media, saved.title_pick.as_deref()),
                 row.as_deref(),
                 source_stamp,
-                scan_disc,
+                |iso| {
+                    let iso = iso.to_path_buf();
+                    unless_stopped(lib, id, move || scan_disc(&iso))
+                },
             );
         }
         // Confirmed for an earlier disc filed at this ISO path: not this disc's identity.
@@ -409,8 +416,7 @@ fn attach_from_lookup(
     let tv_match = found.filter(|m| {
         m.media_type.is_tv() && crate::server::tmdb::is_confident_match(&label, &m.title, m.year)
     });
-    let source_stamp = planning_source_stamp(&job.iso)?;
-    let disc = scan_disc(&job.iso)?;
+    let (source_stamp, disc) = stamp_and_scan(lib, job)?;
     // TV as the ripper decides it (`MediaMetadata::resolve`): a confident TMDB TV match, or
     // a disc label that names a season; season and disc come from the labels.
     let matched = tv_match
@@ -487,6 +493,59 @@ fn check_source_stamp(
     }
 }
 
+// [`check_source_stamp`] while planning, where a Stop does not wait for it.
+fn still_same_source(
+    lib: &Library,
+    job: &Job,
+    expected: crate::server::util::Stamp,
+) -> std::io::Result<()> {
+    let iso = job.iso.clone();
+    unless_stopped(lib, job.id, move || {
+        check_source_stamp(&iso, Some(expected))
+    })
+}
+
+// The job's ISO to plan from: its stamp, then its disc.
+fn stamp_and_scan(
+    lib: &Library,
+    job: &Job,
+) -> std::io::Result<(crate::server::util::Stamp, libfreemkv::Disc)> {
+    let iso = job.iso.clone();
+    unless_stopped(lib, job.id, move || {
+        Ok((planning_source_stamp(&iso)?, scan_disc(&iso)?))
+    })
+}
+
+// `read` on a thread of its own, so that a Stop, a shutdown or the stall watchdog ends the
+// wait for a share that hangs; the read itself ends when the share lets it. It only reads.
+fn unless_stopped<T: Send + 'static>(
+    lib: &Library,
+    id: u64,
+    read: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    use std::sync::mpsc::RecvTimeoutError;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::Builder::new()
+        .name("library-read".into())
+        .spawn(move || drop(tx.send(read())))?;
+    loop {
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(answer) => return answer,
+            Err(RecvTimeoutError::Timeout) => {
+                let stalled = lib.stall_cancel.load(Ordering::SeqCst);
+                if lib.cancelled(id) || stalled || shutting_down() {
+                    return Err(libfreemkv::Error::Halted.into());
+                }
+            }
+            // It panicked: run_job fails the job for it.
+            Err(RecvTimeoutError::Disconnected) => match reader.join() {
+                Err(panic) => std::panic::resume_unwind(panic),
+                Ok(()) => return Err(libfreemkv::Error::Halted.into()),
+            },
+        }
+    }
+}
+
 // The disc in `iso`.
 fn scan_disc(iso: &Path) -> std::io::Result<libfreemkv::Disc> {
     freemkv_engine::scan_image(&freemkv_engine::ImageSource::from_path(iso))
@@ -519,7 +578,7 @@ fn persist_plan(
     source_stamp: crate::server::util::Stamp,
     titles: &[libfreemkv::DiscTitle],
 ) -> std::io::Result<()> {
-    check_source_stamp(&job.iso, Some(source_stamp))?;
+    still_same_source(lib, job, source_stamp)?;
     let identities = plan
         .outputs
         .iter()
@@ -565,8 +624,7 @@ fn plan_not_saved(lib: &Library, e: &std::io::Error) -> std::io::Error {
 }
 
 fn attach_automatic_movie_plan(lib: &Library, cfg: &Config, job: &mut Job) -> std::io::Result<()> {
-    let source_stamp = planning_source_stamp(&job.iso)?;
-    let disc = scan_disc(&job.iso)?;
+    let (source_stamp, disc) = stamp_and_scan(lib, job)?;
     persist_movie_plan(lib, cfg, job, &disc.titles, source_stamp)
 }
 
@@ -677,18 +735,57 @@ fn attach_corrected_plan_with_scan(
     if media.kind.is_none() {
         return Err(std::io::Error::other("saved match has no media type"));
     }
-    check_source_stamp(&job.iso, Some(matched_source))?;
+    still_same_source(lib, job, matched_source)?;
     let source_stamp = matched_source;
     let disc = scan(&job.iso)?;
     // The confirmed match outranks the labels, which fill only the numbers it left open.
-    let media = &crate::server::planner::MediaMetadata::resolve(
+    let mut media = crate::server::planner::MediaMetadata::resolve(
         media,
         None,
         &disc_labels(&disc, &job.title),
     );
-    let request = crate::server::planner::TitleRequest::new(media.clone(), pick, &disc.titles);
+    // Names are ASCII. Without a TMDB id to tell it apart, a title in another script is filed
+    // under the name of its ISO or disc, not with all the others as `untitled`.
+    let named = |name: &&str| name.chars().any(|c| c.is_ascii_alphanumeric());
+    let stem = super::index::stem(&job.iso);
+    if media.tmdb_id == 0
+        && !named(&media.title.as_str())
+        && let Some(name) = [stem.as_str(), &disc.volume_id].into_iter().find(named)
+    {
+        media.title = name.to_string();
+    }
+    let request = crate::server::planner::TitleRequest::new(media, pick, &disc.titles);
     let (plan, targets) = corrected_request_plan_for(cfg, &disc.titles, &request, row)?;
+    let (links, iso) = (super::links::entries(&lib.config_dir), job.iso.clone());
+    let targets = unless_stopped(lib, job.id, move || {
+        let kept = |target| kept_spelling(&links, &iso, target);
+        Ok(targets.into_iter().map(kept).collect::<Vec<_>>())
+    })?;
     persist_plan(lib, job, plan, Some(targets), source_stamp, &disc.titles)
+}
+
+// `target`, or the name a file of this ISO already has there when only the letter case differs
+// and the disk takes both for one file. That file keeps its name: renaming its folder would
+// leave the links of other files in it pointing at names that are gone.
+fn kept_spelling(
+    links: &std::collections::HashMap<std::path::PathBuf, super::links::Link>,
+    iso: &Path,
+    target: std::path::PathBuf,
+) -> std::path::PathBuf {
+    use super::owned::{Present, present};
+    if links.contains_key(&target) {
+        return target;
+    }
+    let old = links.iter().find(|(old, link)| {
+        let is =
+            |path: &Path| matches!(present(path), Ok(Present::File(s)) if Some(s) == link.stamp);
+        link.iso == iso && same_but_case(old, &target) && is(old) && is(&target)
+    });
+    old.map_or(target, |(old, _)| old.clone())
+}
+
+fn same_but_case(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
 }
 
 // The corrected plan, or for an episode `row` only the output that lands on it.
@@ -987,7 +1084,12 @@ fn remux_planned_with(
         usize,
     ) -> std::io::Result<Option<String>>,
 ) -> Ending {
-    let scan = |iso: &Path| scan_disc(iso).map(|disc| disc.titles);
+    let scan = |iso: &Path| {
+        let iso = iso.to_path_buf();
+        unless_stopped(sink.lib, sink.job_id, move || {
+            scan_disc(&iso).map(|disc| disc.titles)
+        })
+    };
     remux_planned_with_scan(job, plan, cfg, sink, scan, execute)
 }
 
@@ -1040,7 +1142,11 @@ fn remux_outputs(
     if targets.len() != plan.outputs.len() {
         return Err(Error::other("remux output count does not match its plan").into());
     }
-    if tv_destinations(cfg, plan).is_some_and(|(_, expected)| expected != targets) {
+    // In any letter case: see `kept_spelling`.
+    let moved = |(_, expected): (_, Vec<std::path::PathBuf>)| {
+        !(expected.iter().zip(&targets)).all(|(a, b)| same_but_case(a, b))
+    };
+    if tv_destinations(cfg, plan).is_some_and(moved) {
         return Err(Error::other(
             "TV destinations changed; preserve this plan and queue a new job with the current TV folder",
         )

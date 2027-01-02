@@ -220,9 +220,11 @@ fn finalize_mux(
             print_lossy_outcome(out, &outcome, &events.dest);
             Ok(())
         }
-        // mux completed == false → a mid-run halt (Ctrl-C). Classify as Halted
-        // so the multi-title loop FULL-STOPS instead of cancelling each title.
-        Ok(_) => Err(PipeFail::halted(interrupted_error(out))),
+        // A mid-run halt (Ctrl-C). Classify as Halted so the multi-title loop FULL-STOPS
+        // instead of cancelling each title.
+        Ok(outcome) if outcome.halted => Err(PipeFail::halted(interrupted_error(out))),
+        // The output hung while it was being finished: nobody stopped it.
+        Ok(_) => Err(PipeFail::fatal(strings::get("error.mux_incomplete"))),
         Err(e) => Err(PipeFail::from_mux(e)),
     }
 }

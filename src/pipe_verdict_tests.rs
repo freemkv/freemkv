@@ -127,14 +127,18 @@ fn a_truncated_mux_is_a_failure_not_a_success() {
     let good = finalize_mux(Ok(outcome(true, 1_000_000)), &quiet(), &events);
     assert!(good.is_ok(), "a completed mux is a success");
 
-    let truncated = finalize_mux(Ok(outcome(false, 1_000)), &quiet(), &events)
+    let stopped = |bytes| libfreemkv::MuxOutcome {
+        halted: true,
+        ..outcome(false, bytes)
+    };
+    let truncated = finalize_mux(Ok(stopped(1_000)), &quiet(), &events)
         .expect_err("a mux that did not complete left a truncated file — never Ok");
     // Halted, not Failed: the multi-title loop must FULL-STOP rather than
     // cancel each remaining title one at a time.
     assert_eq!(truncated.result, freemkv_engine::TitleResult::Halted);
 
     // Bytes written is not the test — a halt after 5 GB is still a halt.
-    let big = finalize_mux(Ok(outcome(false, 5_000_000_000)), &quiet(), &events);
+    let big = finalize_mux(Ok(stopped(5_000_000_000)), &quiet(), &events);
     assert!(
         big.is_err(),
         "bytes written cannot excuse an incomplete mux"
@@ -144,6 +148,11 @@ fn a_truncated_mux_is_a_failure_not_a_success() {
     let failed = finalize_mux(Err(std::io::Error::other("E7022")), &quiet(), &events)
         .expect_err("an errored mux is a failure");
     assert_ne!(failed.result, freemkv_engine::TitleResult::Halted);
+
+    // An output that hung while it was finished: nobody stopped it, so it is not called so.
+    let hung = finalize_mux(Ok(outcome(false, 1_000)), &quiet(), &events).expect_err("unfinished");
+    assert_eq!(hung.result, freemkv_engine::TitleResult::Failed);
+    assert_eq!(hung.display, crate::strings::get("error.mux_incomplete"));
 }
 
 fn copy_result(halted: bool, good: u64, unreadable: u64) -> freemkv_engine::CopyResult {

@@ -123,6 +123,39 @@ fn recovery_milestones_publish_pass_state_damage_and_actionable_logs() {
     crate::server::log::forget_device(&device);
 }
 
+// Loss in a title whose place on the disc is unknown has no time: never "0 in the movie".
+#[test]
+fn a_promoted_loss_that_cannot_be_timed_is_not_zero() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("capture.mapfile");
+    let device = format!("promoted-untimed-{}", std::process::id());
+    let ctx = PassContext {
+        card: state::Card {
+            device: device.clone(),
+            ..Default::default()
+        },
+        bytes_total_disc: 1 << 20,
+        bytes_sweep: 1 << 20,
+        batch: 32,
+        max_retries: 2,
+    };
+    let mut map = freemkv_engine::Mapfile::create(&path, 1 << 20, "test").unwrap();
+    map.record(0, 4096, freemkv_engine::SectorStatus::Unreadable)
+        .unwrap();
+    let title = libfreemkv::DiscTitle::empty();
+    let halt = Arc::new(AtomicBool::new(false));
+    let sink = ServerPassSink::new(&ctx, &title, 2048.0, 3, true, &path, halt);
+    sink.promoted(&map, true);
+    let row = state::STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&device)
+        .unwrap();
+    assert_eq!(row.errors, 2);
+    assert!(row.main_lost_ms.is_nan(), "{}", row.main_lost_ms);
+    crate::server::log::forget_device(&device);
+}
+
 fn sense(sense_key: u8, asc: u8) -> Option<libfreemkv::scsi::ScsiSense> {
     Some(libfreemkv::scsi::ScsiSense {
         sense_key,

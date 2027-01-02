@@ -796,6 +796,26 @@ fn a_stalled_or_stopped_remux_is_told_to_cancel_and_ends_as_what_stopped_it() {
     );
 }
 
+// A read of a share that hangs while a job is planned: a Stop does not wait for it.
+#[test]
+fn a_stop_ends_the_wait_for_a_hung_read() {
+    let (_t, lib, _dirs) = library_with(&[]);
+    assert_eq!(unless_stopped(&lib, 7, || Ok(5)).unwrap(), 5);
+    let (share_back, hung) = std::sync::mpsc::channel::<()>();
+    let read = move || {
+        let _ = hung.recv();
+        Ok(())
+    };
+    lib.cancel_job.store(7, Ordering::SeqCst);
+    let e = unless_stopped(&lib, 7, read).unwrap_err();
+    assert_eq!(e.to_string(), libfreemkv::Error::Halted.to_string());
+    drop(share_back);
+    // A reader that panics still fails its job.
+    let crash =
+        std::panic::AssertUnwindSafe(|| unless_stopped::<()>(&lib, 8, || panic!("bad image")));
+    assert!(std::panic::catch_unwind(crash).is_err());
+}
+
 #[test]
 fn the_watchdog_raises_the_stall_flag_for_a_silent_remux() {
     let (_t, lib, _d) = library_with(&[]);

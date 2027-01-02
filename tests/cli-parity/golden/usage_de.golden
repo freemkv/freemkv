@@ -84,6 +84,6 @@ Exit-Codes:
   0    Erfolg.
   1    Fehlgeschlagen: keine nutzbare Ausgabe, oder ein anderer Fehler.
   2    Verwendung: falscher Befehl oder falsche Flags (dieser Text wurde auch ausgegeben).
-  3    Beschädigt (nur disc:// -> iso:// oder disc:// -> null://): behalten und nutzbar, aber einige Sektoren fehlen — erneut ausführen (--multipass), um mehr wiederherzustellen.
+  3    Beschädigt (nur disc:// -> iso:// oder disc:// -> null://): behalten und nutzbar, aber einige Sektoren fehlen — bei iso:// erneut ausführen (--multipass), um mehr wiederherzustellen.
   130  Ein zweites Ctrl-C erzwang einen sofortigen Abbruch.
 --- STDERR ---

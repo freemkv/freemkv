@@ -269,6 +269,69 @@ fn an_automatic_movie_plan_scans_the_image_and_writes_no_media() {
     assert!(!job.target.exists(), "planning writes no media");
 }
 
+// A match without a TMDB id, its title in another script, is filed under its ISO's name.
+#[test]
+fn a_match_in_another_script_is_not_filed_as_untitled() {
+    let (t, lib, mut job) = imaged("SHIN_GODZILLA");
+    let cfg = Config {
+        output_dir: t.path().join("output").to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let media = MediaMetadata {
+        title: "\u{30b4}\u{30b8}\u{30e9}".into(),
+        kind: Some(MediaKind::Movie),
+        ..Default::default()
+    };
+    let stamp = crate::server::library::links::iso_stamp(&job.iso).unwrap();
+    let saved = (&media, None);
+    attach_corrected_plan_with_scan(&lib, &cfg, &mut job, saved, None, stamp, scan_disc).unwrap();
+    let target = job.output_targets().remove(0);
+    // The ISO's name, not `untitled`, which every such match would otherwise share.
+    assert!(
+        target.ends_with("SHIN_GODZILLA.mkv"),
+        "{}",
+        target.display()
+    );
+}
+
+// A corrected name that differs only in capitals is, on a disk that ignores them, the file
+// this ISO already made: it is replaced under the name it has, not refused as somebody's.
+#[test]
+fn a_match_that_differs_only_in_capitals_replaces_the_file_this_iso_made() {
+    use crate::server::library::links;
+    let (t, lib, mut job) = imaged("Disc");
+    let library = t.path().join("movies");
+    let old = library.join("alien (1979)/alien (1979).mkv");
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"old").unwrap();
+    links::record(t.path(), &old, &job.iso).unwrap();
+    // Where capitals count, a hard link stands in for one file under both names.
+    let new = library.join("Alien (1979)/Alien (1979).mkv");
+    std::fs::create_dir_all(new.parent().unwrap()).unwrap();
+    let _ = std::fs::hard_link(&old, &new);
+    let cfg = Config {
+        output_dir: t.path().join("output").to_string_lossy().into_owned(),
+        library_dir: library.to_string_lossy().into_owned(),
+        ..Config::default()
+    };
+    let media = MediaMetadata {
+        title: "Alien".into(),
+        year: 1979,
+        kind: Some(MediaKind::Movie),
+        ..Default::default()
+    };
+    let stamp = links::iso_stamp(&job.iso).unwrap();
+    let saved = (&media, None);
+    attach_corrected_plan_with_scan(&lib, &cfg, &mut job, saved, None, stamp, scan_disc).unwrap();
+    assert_eq!(job.output_targets(), vec![old.clone()]);
+    let owned = capture_owned(&job, &cfg, t.path()).unwrap();
+    assert!(may_replace(&old, &owned).unwrap());
+    // Another ISO's file is not taken for this one's.
+    let links = links::entries(t.path());
+    let other = Path::new("/i/other.iso");
+    assert_eq!(kept_spelling(&links, other, new.clone()), new);
+}
+
 // A row recorded as one episode of a split disc never takes the disc's only title as a
 // whole-disc movie: no planned episode lands on it, so it is refused by name. The same image
 // under a row that is no episode plans.

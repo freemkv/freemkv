@@ -4851,13 +4851,7 @@ fn rip_disc_inner(
         // Use the in-title-scoped loss already computed by abort_lost_ms() (same
         // gate used above). Whole-disc `bad_bytes / bps` inflates the 'done' card
         // when out-of-title menus/trailers are scratched but the gate accepted it.
-        final_lost_secs = if main_lost_ms > 0.0 {
-            main_lost_ms / MILLIS_PER_SEC
-        } else {
-            // Zero here means no bad sectors (or bytes_unreadable == 0); fall
-            // back to the mux outcome's own lost_video_secs in that case.
-            mux_outcome.lost_video_secs
-        };
+        final_lost_secs = swept_lost_secs(main_lost_ms, mux_outcome.lost_video_secs);
     }
 
     // Mux-time loss is gated against `abort_on_lost_secs` below (sole
@@ -5005,13 +4999,13 @@ fn rip_disc_inner(
         crate::server::log::device_log(
             device,
             &format!(
-                "{}: {:.1} GB in {:.0}s ({:.0} MB/s), {} skipped (~{:.3}s lost)",
+                "{}: {:.1} GB in {:.0}s ({:.0} MB/s), {} skipped ({} lost)",
                 log_prefix,
                 bytes_done as f64 / BYTES_PER_GIB,
                 elapsed,
                 speed,
                 final_errors,
-                final_lost_secs,
+                fmt_loss(final_lost_secs * MILLIS_PER_SEC),
             ),
         );
         update_state(
@@ -5043,12 +5037,12 @@ fn rip_disc_inner(
     crate::server::log::device_log(
         device,
         &format!(
-            "Complete: {:.1} GB in {:.0}s ({:.0} MB/s), {} skipped (~{:.3}s lost)",
+            "Complete: {:.1} GB in {:.0}s ({:.0} MB/s), {} skipped ({} lost)",
             bytes_done as f64 / BYTES_PER_GIB,
             elapsed,
             speed,
             done_errors,
-            done_lost_secs,
+            fmt_loss(done_lost_secs * MILLIS_PER_SEC),
         ),
     );
 
@@ -5325,6 +5319,16 @@ pub(super) fn done_card_lost_ms(
         snapshot_lost_ms + demux_extra_ms
     } else {
         final_lost_secs * crate::server::util::MILLIS_PER_SEC
+    }
+}
+
+// The main title's read loss in seconds, NaN when it could not be timed; the mux's own when
+// the sweep lost nothing there.
+fn swept_lost_secs(main_lost_ms: f64, mux_lost_secs: f64) -> f64 {
+    if main_lost_ms == 0.0 {
+        mux_lost_secs
+    } else {
+        main_lost_ms / MILLIS_PER_SEC
     }
 }
 

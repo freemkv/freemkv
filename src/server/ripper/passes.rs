@@ -10,7 +10,7 @@ use super::state::{
     self, PassContext, PassProgressState, push_pass_state, set_pass_progress, update_state_with,
 };
 use super::{log_init_recovery_failure, open_drive_with_backoff};
-use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, MILLIS_PER_SEC};
+use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB};
 use freemkv_engine::RecoveryEvent;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
@@ -737,14 +737,9 @@ impl<'a> ServerPassSink<'a> {
             promoted_total_lost_ms,
             promoted_largest_gap_ms,
         ) = state::build_bad_ranges(map, self.title, self.bps);
-        let promoted_main_title_bad = map.ranges_with(&[freemkv_engine::SectorStatus::Unreadable]);
-        let promoted_main_bad_bytes =
-            libfreemkv::disc::bytes_bad_in_title(self.title, &promoted_main_title_bad);
-        let promoted_main_lost_ms = if self.bps > 0.0 {
-            promoted_main_bad_bytes as f64 * MILLIS_PER_SEC / self.bps
-        } else {
-            0.0
-        };
+        let bad = map.ranges_with(&[freemkv_engine::SectorStatus::Unreadable]);
+        let promoted_main_lost_ms =
+            freemkv_engine::abort_lost_ms(false, self.title, &bad, self.bps);
         let promoted_errors = (map.stats().bytes_unreadable / 2048) as u32;
         update_state_with(device, |s| {
             s.errors = promoted_errors;
