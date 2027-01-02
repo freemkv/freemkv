@@ -281,7 +281,9 @@ jobs:
         run: |
           gh release download "$OLD" -p "$FILE" -D bench/old
           [ -z "$NEW" ] || gh release download "$NEW" -p "$FILE" -D bench/new
-          for side in old new; do unzip -q "bench/$side/$FILE" -d "bench/$side"; done
+          # Windows has no unzip, and its tar opens zip files.
+          unpack() { if [ "$RUNNER_OS" = Windows ]; then "$SYSTEMROOT/System32/tar.exe" -xf "$1" -C "$2"; else unzip -q "$1" -d "$2"; fi; }
+          for side in old new; do unpack "bench/$side/$FILE" "bench/$side"; done
       - name: Measure
         if: runner.os == 'macOS'
         run: bash .github/scripts/app-bench-mac.sh

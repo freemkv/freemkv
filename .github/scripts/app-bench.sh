@@ -40,7 +40,8 @@ fetch() {
       [ -z "$tag" ] || gh release download "$tag" -p freemkv-x86_64-linux.AppImage -D "$to"
       chmod +x "$to/freemkv-x86_64-linux.AppImage"
       (cd "$to" && ./freemkv-x86_64-linux.AppImage --appimage-extract > /dev/null && mv squashfs-root app)
-      unpacked "Linux app (AppImage)" "$side" "$(du -sb "$to/app" | cut -f1)" ;;
+      unpacked "Linux app (AppImage)" "$side" "$(du -sb "$to/app" | cut -f1)"
+      (cd "$to/app" && find . -type f -printf "%s %P\n" | sort -k2) > "$OUT/app files, $side.txt" ;;
     server)
       if [ -n "$tag" ]; then
         image=ghcr.io/freemkv/freemkv-library:$tag
@@ -116,9 +117,6 @@ image() {
 # CPU time of a process so far, ended threads included, in ms.
 cpu_ms() { sed 's/.*) //' "/proc/$1/stat" | awk -v hz="$(getconf CLK_TCK)" '{ print ($12 + $13) * 1000 / hz }'; }
 
-# As cpu_ms, exact to the microsecond, for a process whose threads all stay.
-cpu_now() { cat "/proc/$1"/task/*/schedstat | awk '{ n += $1 } END { printf "%.3f", n / 1e6 }'; }
-
 status_kb() { awk -v k="$2:" '$1 == k { print $2 }' "/proc/$1/status"; }
 
 # RSS counts the pages of shared libraries in full, PSS by share, "own" not at all.
@@ -132,24 +130,29 @@ memory() {
   rec "$section" "Memory $when (own)" MB "$side" "$round" "$(calc "$u * 1024 / 1e6")"
 }
 
-# Every thread with its name and how often it has waited for something.
-waits() {
-  awk '/^Name:/ { n = $2 } /^Pid:/ { p = $2 } /^voluntary/ { print p, n, $2 }' \
-    "/proc/$1"/task/*/status 2>/dev/null | sort -k1,1 || true
+# Every thread: its name, how often it has waited for something, and its CPU time in ns.
+threads() {
+  local t
+  for t in "/proc/$1"/task/*; do
+    awk -v id="${t##*/}" '/^Name:/ { name = $2 } /^voluntary/ { waits = $2 }
+      FILENAME ~ /schedstat$/ { print id, name, waits, $1 }' "$t/status" "$t/schedstat" 2>/dev/null || true
+  done
 }
 
-# CPU, wakeups and threads of a process that has nothing to do, over `secs`.
+# CPU, wakeups and threads of a process that has nothing to do, over `secs`. A thread that
+# ends in that time is not counted.
 idle() {
-  local pid=$1 section=$2 side=$3 round=$4 when=$5 secs=$6 before after
-  before=$(cpu_now "$pid"); waits "$pid" > "$OUT/w0"
+  local pid=$1 section=$2 side=$3 round=$4 when=$5 secs=$6 list
+  list="$OUT/threads/${section//:/}, $when, $side.txt"
+  threads "$pid" > "$OUT/before"
   sleep "$secs"
-  after=$(cpu_now "$pid"); waits "$pid" > "$OUT/w1"
-  rec "$section" "CPU $when" "ms per minute" "$side" "$round" "$(calc "($after - $before) * 60 / $secs")"
-  join "$OUT/w0" "$OUT/w1" | awk -v s="$secs" '{ printf "%8.1f  %s\n", ($5 - $3) / s, $2 }' |
-    sort -rn > "$OUT/threads/${section//:/}, $when, $side.txt"
-  rec "$section" "Wakeups $when" "per second" "$side" "$round" \
-    "$(awk '{ n += $1 } END { print n + 0 }' "$OUT/threads/${section//:/}, $when, $side.txt")"
-  rec "$section" "Threads $when" "" "$side" "$round" "$(wc -l < "$OUT/w1")"
+  threads "$pid" > "$OUT/after"
+  awk -v s="$secs" 'NR == FNR { w[$1] = $3; c[$1] = $4; next }
+    { printf "%8.1f waits/s %8.2f ms/min  %s\n", ($3 - w[$1]) / s, ($4 - c[$1]) * 60 / s / 1e6, $2 }' \
+    "$OUT/before" "$OUT/after" | sort -rn > "$list"
+  rec "$section" "CPU $when" "ms per minute" "$side" "$round" "$(awk '{ n += $3 } END { print n + 0 }' "$list")"
+  rec "$section" "Wakeups $when" "per second" "$side" "$round" "$(awk '{ n += $1 } END { print n + 0 }' "$list")"
+  rec "$section" "Threads $when" "" "$side" "$round" "$(wc -l < "$list")"
 }
 
 stop() { kill -TERM "$1" 2>/dev/null || true; wait "$1" 2>/dev/null || true; }
@@ -172,13 +175,14 @@ timed() {
 
 # A run apart from the timed ones, looked at every 10 ms.
 watched() {
-  local section=$1 side=$2 round=$3 threads=0 anon=0 k v pid; shift 3
+  local section=$1 side=$2 round=$3 threads=0 anon=0 file=0 k v pid; shift 3
   "$@" > /dev/null 2>&1 & pid=$!
   while :; do
     while read -r k v _; do
       case $k in
         State:) [ "$v" != Z ] || break 2 ;;
         RssAnon:) ((v <= anon)) || anon=$v ;;
+        RssFile:) ((v <= file)) || file=$v ;;
         Threads:) ((v <= threads)) || threads=$v ;;
       esac
     done < "/proc/$pid/status" || break
@@ -186,6 +190,7 @@ watched() {
   done 2>/dev/null
   wait "$pid"
   rec "$section" "Peak memory without the program file" MB "$side" "$round" "$(calc "$anon * 1024 / 1e6")"
+  rec "$section" "Most of the program file in memory" MB "$side" "$round" "$(calc "$file * 1024 / 1e6")"
   rec "$section" "Threads at most" "" "$side" "$round" "$threads"
 }
 
@@ -379,6 +384,7 @@ shot() { [ "$2" -gt 1 ] || import -window root "$OUT/shots/$1.png"; }
 app() {
   local round side section from before film
   export GSK_RENDERER=cairo
+  xdotool mousemove 0 0  # else its tooltips open
   for side in old new; do launch "$side"; sleep 3; stop "$PID"; done
   for round in $(seq 10); do
     for side in $(sides "$round"); do
