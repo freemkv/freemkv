@@ -145,6 +145,12 @@ fn the_log_filter_covers_the_library_and_its_crates() {
             "titles",
             "css",
             "aacs",
+            "menus",
+            "drive",
+            "packetizer",
+            "mpeg",
+            "mkv",
+            "mp4",
         ] {
             assert!(filter.would_enable(target, &least), "{target} at {level}");
             assert!(!filter.would_enable(target, &hidden), "{target} at {level}");

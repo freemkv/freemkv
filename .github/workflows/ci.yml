@@ -5,14 +5,16 @@ on:
     # A docs-only push runs nothing heavy: promote and the release gate fall back to
     # the last commit this ran on (see their docs_base).
     paths-ignore: ['.github/release-notes/**', '.github/ISSUE_TEMPLATE/**', '.github/QA.md', 'CHANGELOG.md', 'CONTRIBUTING.md', 'CODE_OF_CONDUCT.md', 'GOVERNANCE.md', 'ROADMAP.md', 'RELEASE.md', 'TROUBLESHOOTING.md', 'fuzz/README.md']
-    # dev only: qa gets the exact commit dev already passed (qa.yml adds the
-    # release-candidate checks), and main only ever receives the release commit.
-    branches: [dev]
+    # Everything runs on the release candidate. dev takes only changes whose pull request passed
+    # all of it; `gh workflow run ci.yml --ref dev` runs it there on demand.
+    branches: [qa]
+  # A draft runs only the quick jobs. Marking it ready starts all of them.
   pull_request:
-  # A manual run, chiefly to refresh the ui-screenshots gallery (ui-gallery) for a ref.
+    types: [opened, synchronize, reopened, ready_for_review]
+  # On demand, for dev or any branch. It refreshes the ui-screenshots gallery (ui-gallery) too.
   workflow_dispatch:
 
-# Rapid dev pushes supersede their own in-progress runs instead of stacking.
+# Rapid pushes supersede their own in-progress runs instead of stacking.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -20,7 +22,7 @@ concurrency:
 # Least privilege by default: every job here only reads the repo (checkout,
 # build, lint, test). No job publishes a release or needs OIDC. The one writer
 # is ui-gallery, which elevates itself to contents: write for the ui-screenshots
-# branch alone, on dev pushes and manual runs.
+# branch alone, on qa pushes and manual runs.
 permissions:
   contents: read
 
@@ -63,11 +65,9 @@ permissions:
 # `no-server-deps-outside-server` proves neither the CLI nor the app build
 # links a server crate.
 #
-# EVERYTHING BUT MEDIA RUNS HERE, on every push to dev. qa.yml is only the
-# full-disc media sign-off, so a break must surface on dev: the macOS, Windows
-# and Intel jobs, the release-profile tests, the Windows build, CLI
-# integration, the GUI gate and freemkv-i18n's key drift all run on dev. qa gets the
-# same commit, so this workflow does not run again there (see QA.md).
+# EVERYTHING BUT MEDIA RUNS HERE: on a pull request that is ready, so a break surfaces before
+# it reaches dev, and on every push to qa, against the sibling repos' qa. qa.yml is only the
+# full-disc media sign-off. See QA.md.
 
 # Runner: CI_NATIVE is tried before CI_LINUX_X86 and CI_LINUX_ARM; CI_MAC_ARM picks macOS legs.
 # Comma-separated, no spaces; entries are the names runs-on tests. Unlisted and forks: GitHub.
@@ -101,7 +101,7 @@ jobs:
   # `## [X.Y.Z]` heading — it does NOT invent one — so a version bump that
   # forgot its changelog entry must fail here rather than ship a blank release.
   # Hard-fails only on PRs targeting main (pushes to main no longer run this
-  # workflow); warns on dev pushes so an unwritten entry doesn't block work.
+  # workflow); warns on a push so an unwritten entry doesn't block work.
   changelog:
     if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',changelog,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',changelog,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
@@ -187,7 +187,7 @@ jobs:
   # `platform.rs` in particular has a `#[cfg(windows)]` `GetDiskFreeSpaceExW`
   # arm that no other job compiles, so nothing else can catch a regression.
   lint-windows:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',lint-windows,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -225,7 +225,7 @@ jobs:
   # themselves when FMKV_TEST_ISO is unset). If a test needs editing to pass
   # on Windows, the Windows port has broken something — that is the signal.
   test-windows:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -252,7 +252,7 @@ jobs:
   # release-only failures are real (LTO, codegen-units, opt-level). Cheap
   # insurance that the artifact the release workflow zips actually links.
   release-build-windows:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',release-build-windows,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -289,7 +289,7 @@ jobs:
   # runners are arm64, so a break would have surfaced at tag time, in the
   # release workflow, after the version bump and the tag push.
   build-macos-intel:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_MAC_ARM), ',build-macos-intel,') && '["self-hosted","native","macOS","ARM64"]' || '"macos-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -377,7 +377,7 @@ jobs:
   # The CLI build must link no UI crate on any target. `--target all` resolves
   # every platform's deps from one Linux runner.
   cli-has-no-ui-deps:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',cli-has-no-ui-deps,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',cli-has-no-ui-deps,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -465,7 +465,7 @@ jobs:
   # resolves the freemkv crates from their dev tips via the generated
   # .cargo/config.toml, exactly as the build jobs do.
   deny:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',deny,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',deny,') && '["self-hosted","linux-arm","dispatch:ram=2G"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -493,7 +493,7 @@ jobs:
   # it fails here long before the Windows shell exists to notice. Checked
   # without the gui feature, so no GTK4 headers are needed.
   core-is-portable:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',core-is-portable,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -555,11 +555,11 @@ jobs:
           }
           exit $rc
 
-  # ── Moved from qa.yml: the checks release.yml relies on, on dev first ────
+  # ── Moved from qa.yml: the checks release.yml relies on ────
   # Built on the exact toolchain release.yml ships with, after the same
   # clean-environment check, against the sibling tips (not qa's pinned lock).
   release-tests:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     strategy:
       fail-fast: false
       matrix:
@@ -598,7 +598,7 @@ jobs:
   # The release-profile test builds on Windows. The installer is built and
   # round-tripped by windows-app.yml on the same push.
   windows-build:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',windows-build,') && '["self-hosted","native","macOS","ARM64"]' || '"windows-latest"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -633,7 +633,7 @@ jobs:
         working-directory: freemkv
 
   cli-integration:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     strategy:
       fail-fast: false
       matrix:
@@ -694,7 +694,7 @@ jobs:
   # every screen and state for the ui-screenshots gallery (ui-gallery).
   gui-gate:
     name: gui-gate (${{ matrix.os }}, ${{ matrix.runner }}, ${{ matrix.bin }})
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     strategy:
       fail-fast: false
       matrix:
@@ -769,7 +769,7 @@ jobs:
 
   # tools/ui-review, which publishes the gallery: its own crate, so linted and tested here.
   ui-review-tool:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',ui-review-tool,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',ui-review-tool,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 15
     steps:
@@ -786,7 +786,7 @@ jobs:
       - run: cargo clippy --locked --manifest-path tools/ui-review/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --locked --manifest-path tools/ui-review/Cargo.toml
 
-  # The ui-screenshots gallery: on a dev push or a manual run, the gui-gate captures of both
+  # The ui-screenshots gallery: on a qa push or a manual run, the gui-gate captures of both
   # platforms go to the ui-screenshots branch as <platform>/<lang>-<scale>/<name>.png, are
   # diffed against the approved baseline/ (ui-approve.yml), and index.md lists the changed
   # screens first. A change is a warning and a summary line, never a failure. Runs after a red
@@ -794,7 +794,7 @@ jobs:
   # latest run plus the baseline, never any history.
   ui-gallery:
     needs: [gui-gate]
-    if: "${{ always() && needs.gui-gate.result != 'skipped' && needs.gui-gate.result != 'cancelled' && ((github.event_name == 'push' && github.ref == 'refs/heads/dev') || github.event_name == 'workflow_dispatch') }}"
+    if: "${{ always() && needs.gui-gate.result != 'skipped' && needs.gui-gate.result != 'cancelled' && ((github.event_name == 'push' && github.ref == 'refs/heads/qa') || github.event_name == 'workflow_dispatch') }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',ui-gallery,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     timeout-minutes: 20
     permissions:
@@ -881,7 +881,7 @@ jobs:
   # with a compiled-in English fallback must ship in en.json with the same text.
   # freemkv-i18n's own CI runs it too, but only on i18n pushes.
   freemkv-key-drift:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_NATIVE), ',freemkv-key-drift,') && '["self-hosted","native"]' || (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',freemkv-key-drift,') && '["self-hosted","linux-arm","dispatch:ram=4G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -926,7 +926,7 @@ jobs:
   # Coverage includes the server tests and real GTK widget interactions.
   # Siblings resolve from the branch tips, as in the ordinary Linux tests.
   coverage:
-    if: "${{ !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
+    if: "${{ github.event.pull_request.draft != true && !(github.event_name == 'push' && github.ref_type == 'branch' && github.event.commits[0] != null && github.event.commits[1] == null && startsWith(github.event.head_commit.message, 'v') && contains(github.event.head_commit.message, ': bump version')) }}"
     # 12 GB is what it uses. No other job asks for that, so GitHub cannot give it a machine made for a smaller one.
     runs-on: ${{ fromJSON((!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository) && contains(format(',{0},', vars.CI_LINUX_ARM), ',coverage,') && '["self-hosted","linux-arm","dispatch:ram=12G","dispatch:cpu=4"]' || '"ubuntu-24.04"') }}
     defaults: { run: { shell: 'in-image.sh {0}' } }

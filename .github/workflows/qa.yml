@@ -13,7 +13,7 @@ run-name: qa ${{ inputs.dispatch_id || github.sha }}
 # manifests. trial=true runs the legs (or some of them) on qa or dev and records
 # nothing. plan-media also asks the real key server for one host certificate.
 # Everything else (release-profile tests, the Windows build, CLI integration, the
-# GUI gate) runs in ci.yml on dev first.
+# GUI gate) runs in ci.yml, on the pull request and again on qa.
 
 on:
   push:

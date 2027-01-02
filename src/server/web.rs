@@ -2050,7 +2050,9 @@ fn handle_keyserver_test(cfg: &RwLock<Config>) -> Answer {
     use crate::server::keysource::{ServiceReachability, probe_online_reachability};
     let r = probe_online_reachability(&c);
     let result = match r {
-        ServiceReachability::NoKey => "the password or the address may be wrong (HTTP 404)".into(),
+        ServiceReachability::Unauthorized(404) => {
+            "the password or the address may be wrong (HTTP 404)".into()
+        }
         r => format!("{r:?}"),
     };
     // The test ran either way: `reachable` is its answer, not a request error.

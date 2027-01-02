@@ -2599,9 +2599,7 @@ mod find_iso_tests;
 #[path = "resume_failure_retryability_tests.rs"]
 mod failure_retryability_tests;
 
-// Resume's wiring into the shared `.done`/`.review` policy (mod.rs
-// `title_is_confident` / `handoff_marker_name`). resume_remux previously
-// that `mux_loss_aborts` had. These pin the call-site plumbing.
+// Resume's wiring into the shared `.done`/`.review` policy (mod.rs `title_is_confident`).
 #[cfg(test)]
 #[path = "resume_title_confidence_routing_tests.rs"]
 mod title_confidence_routing_tests;

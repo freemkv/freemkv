@@ -181,16 +181,18 @@ class StructureTests(unittest.TestCase):
         self.assertIn('exit 1', guard['run'])
         self.assertIn('-f sign_off=true', plan['env']['SKIP_REASON'])
 
-    def test_the_cheap_qa_checks_run_in_ci_on_dev(self):
+    def test_the_cheap_qa_checks_run_in_ci_before_the_merge_and_on_qa(self):
         ci = load(CI)
-        self.assertIn('dev', ci[True]['push']['branches'])
+        self.assertEqual(ci[True]['push']['branches'], ['qa'])
+        self.assertEqual(set(ci[True]['pull_request']), {'types'}, 'no branch and no path is left out')
+        self.assertLessEqual({'opened', 'synchronize', 'ready_for_review'}, set(ci[True]['pull_request']['types']))
         jobs = ci['jobs']
         for name in ('release-tests', 'windows-build', 'cli-integration', 'gui-gate', 'freemkv-key-drift'):
             with self.subTest(job=name):
                 self.assertIn(name, jobs)
                 guard = jobs[name].get('if')
-                if guard is not None:  # only a push of one release version-bump commit may skip it
-                    self.assertIn("': bump version'", guard, 'runs on every push, dev included')
+                if guard is not None:  # only a draft, and a push of one release version-bump commit, may skip it
+                    self.assertIn("': bump version'", guard, 'runs on every other push')
                     self.assertIn('github.event.commits[1] == null', guard, 'a mixed push still runs')
         gate = jobs['gui-gate']
         oses = [i['os'] for i in gate['strategy']['matrix']['include']]

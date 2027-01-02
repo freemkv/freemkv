@@ -1,5 +1,5 @@
 use super::*;
-use crate::ku_fixture::{K1, VID, bd_image, counting, write_sidecar};
+use crate::ku_fixture::{K1, VID, bd_image, bdplus_image, counting, write_folder, write_sidecar};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -273,4 +273,80 @@ fn key_reads_keep_only_full_reads() {
     let mut src = reads.over(&mut drive);
     src.read_sectors_fua(1, 1, &mut buf, false, true).unwrap();
     assert_eq!(drive.lbas, [1], "a forced re-fetch reads the drive");
+}
+
+// Names and bytes.
+type Files = Vec<(String, Vec<u8>)>;
+
+// A key service that has no key for the disc and asks for its BD+ files.
+struct AsksForBdPlus(Arc<std::sync::Mutex<Vec<Files>>>);
+
+impl libfreemkv::KeySource for AsksForBdPlus {
+    fn get_unit_keys(
+        &self,
+        ctx: &dyn libfreemkv::keysource::ResolveCtx,
+    ) -> libfreemkv::Result<Vec<libfreemkv::aacs::types::UnitKey>> {
+        let mut files = Files::new();
+        for mut file in ctx.bdplus_files()? {
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut file.data, &mut bytes)?;
+            files.push((file.name, bytes));
+        }
+        self.0.lock().unwrap().push(files);
+        Ok(Vec::new())
+    }
+}
+
+// Every way to a disc: a drive as the server reads it, and the one door that the command line
+// and the app open images and folders by.
+#[test]
+fn a_key_service_gets_the_bdplus_files_of_a_drive_an_image_and_a_folder() {
+    use crate::rip_keys::{ImageOpen, open_image};
+    use freemkv_engine::ImageSource;
+    let fx = bdplus_image();
+    let bytes = |i: usize| {
+        let (start, sectors) = fx.img.files[i];
+        fx.img.image[start as usize * 2048..][..sectors as usize * 2048].to_vec()
+    };
+    let want: Files = vec![
+        ("00000.svm".into(), bytes(4)),
+        ("00001.svm".into(), bytes(5)),
+    ];
+    let given = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let asks = given.clone();
+    let sources: libfreemkv::KeySourceFactory =
+        Arc::new(move || vec![Box::new(AsksForBdPlus(asks.clone())) as Box<_>]);
+    let scope = || libfreemkv::keys::KeyScope::Titles(vec![0]);
+    let check = |way: &str| {
+        let given = std::mem::take(&mut *given.lock().unwrap());
+        assert!(!given.is_empty(), "{way}: the service was not asked");
+        assert!(given.iter().all(|files| *files == want), "{way}");
+    };
+
+    let mut drive = libfreemkv::test_util::MemSource::new(fx.img.image.clone());
+    let mut reads = KeyReads::default();
+    let mut reader = reads.over(&mut drive);
+    assert!(resolve_with(&fx.disc, &mut reader, scope(), &sources, None, None).is_err());
+    check("drive");
+
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path().join("disc");
+    write_folder(&fx, &folder);
+    std::fs::create_dir_all(folder.join("BDSVM/BACKUP")).unwrap();
+    for (i, path) in [(4, "00000.svm"), (5, "00001.svm"), (6, "BACKUP/00000.svm")] {
+        std::fs::write(folder.join("BDSVM").join(path), bytes(i)).unwrap();
+    }
+    for src in [
+        ImageSource::Iso(fx.write(dir.path(), "disc.iso")),
+        ImageSource::Dir(folder),
+    ] {
+        let open = ImageOpen {
+            scope: scope(),
+            seed: None,
+            drive_disc: None,
+            halt: None,
+        };
+        assert!(open_image(&src, sources.clone(), open).0.is_err());
+        check(&format!("{src:?}"));
+    }
 }

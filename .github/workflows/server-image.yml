@@ -5,19 +5,9 @@ name: Server image
 # 32-bit) cross-compiles on amd64 (see docker/Dockerfile) with only its alpine
 # harvest stage under QEMU. Each pushes by digest; `merge` publishes the one
 # manifest list under both names. release.yml (tag, and the backfill dispatch)
-# and qa.yml (rc tag) call this with a tag; a dev push that touches the image
-# recipe builds all three without pushing, so a broken arch shows up before qa.
+# and qa.yml (rc tag) call this with a tag. A manual run builds all three without pushing.
 on:
   workflow_dispatch:
-  push:
-    branches: [dev]
-    paths:
-      - 'docker/**'
-      - '.github/scripts/server-image.sh'
-      - '.github/scripts/docker-here.sh'
-      - '.github/workflows/server-image.yml'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
   workflow_call:
     inputs:
       tag:

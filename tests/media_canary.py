@@ -7,20 +7,23 @@ For each probe in the policy's canary.probes, the fixture's AACS inputs are read
 the pinned S3 object with ranged GETs (VersionId, or If-Match on the planned ETag, exactly as
 tests/media_fetch.py pins its fetch): the disc's UDF file system gives /AACS/Unit_Key_RO.inf,
 /AACS/MKB_RO.inf and the largest /BDMV/STREAM/*.m2ts, whose encrypted aligned units are sampled.
-That is the request freemkv-keysources' OnlineSource sends (its PROTOCOL.md, version 1), POSTed to
-/v1/keys of FMKV_KEY_URL with FMKV_KEY_AUTH as the bearer token. A probe passes only if a Unit Key
-of the answer decrypts every sampled unit into clean MPEG-TS: the fixture's
-known key, proven against the fixture's own ciphertext rather than a stored digest.
+They go to the key service as freemkv-keysources' OnlineSource sends them (its PROTOCOL.md, version
+1): POST /v1/disc says what the service needs, PUT gives it that, and GET .../keys asks for the
+keys, at FMKV_KEY_URL with FMKV_KEY_AUTH as the bearer token. What the service would like `later`
+is not sent. A probe passes only if a Unit Key of the answer decrypts every sampled unit into clean
+MPEG-TS: the fixture's known key, proven against the fixture's own ciphertext rather than a stored
+digest.
 
 Always writes --out and exits 0; plan-media turns a failed or missing result into qa red.
-Never logs the request, the answer or a key. Needs boto3 (tests/media-fetch-requirements.txt).
+Never logs the requests, the answers, the id of a disc or a key. Needs boto3 (tests/media-fetch-requirements.txt).
 """
 
 import argparse
-import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 import urllib.error
@@ -50,7 +53,8 @@ class CanaryError(Exception):
 
 
 class Transient(CanaryError):
-    """The service did not answer (network, 5xx, 429): worth another try. A wrong or missing key never is."""
+    """The service did not answer (network, 408, 425, 429, 5xx): worth another try. A wrong or
+    missing key never is."""
 
 
 ATTEMPTS = 3
@@ -208,9 +212,28 @@ def parse_key(text):
     return bytes.fromhex(text)
 
 
-def keys_url(url):
-    """Where the keys are asked for. An address that ends in /decode works, as in OnlineSource."""
-    return url.strip().rstrip('/').removesuffix('/decode').rstrip('/') + '/v1/keys'
+def disc_url(url):
+    """Where the exchange starts. An address that ends in /decode works, as in OnlineSource."""
+    return url.strip().rstrip('/').removesuffix('/decode').rstrip('/') + '/v1/disc'
+
+
+def safe_id(reply):
+    """The id of an answer, which goes into a path: 16 to 64 letters and digits, as in OnlineSource."""
+    disc_id = reply.get('id') if isinstance(reply, dict) else None
+    if not isinstance(disc_id, str) or not re.fullmatch('[0-9A-Za-z]{16,64}', disc_id):
+        raise CanaryError('the key service answered without a usable id')
+    return disc_id
+
+
+def needed(reply):
+    """The names in `need`, which go into a path: at most 32, each a harmless part of one."""
+    names = (reply.get('need') or []) if isinstance(reply, dict) else None
+    if not isinstance(names, list) or len(names) > 32:
+        raise CanaryError('the key service answered without a readable list of what it needs')
+    for name in names:
+        if not isinstance(name, str) or not re.fullmatch('[0-9A-Za-z_-][0-9A-Za-z._-]{0,63}', name):
+            raise CanaryError('the key service asks for a name that cannot be part of a path')
+    return names
 
 
 def answer_keys(reply):
@@ -480,35 +503,46 @@ def no_redirect_opener():
     return urllib.request.build_opener(NoRedirect).open
 
 
-def _post_once(url, headers, body, opener):
-    req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+def _send_once(method, url, headers, body, opener):
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
         with (opener or no_redirect_opener())(req, timeout=TIMEOUT) as resp:
-            data = resp.read(MAX_RESPONSE + 1)
+            status, data = resp.status, resp.read(MAX_RESPONSE + 1)
     except urllib.error.HTTPError as exc:
-        exc.close()             # the error response body is never read (it could echo the request)
-        if 300 <= exc.code < 400:
-            raise CanaryError(f'the key service answered HTTP {exc.code} (a redirect: not followed, '
+        status = exc.code
+        if status == 409:
+            try:
+                data = exc.read(MAX_RESPONSE + 1)
+            except OSError as cut:
+                raise Transient(f'the key service is unreachable ({type(cut).__name__})') from None
+        exc.close()             # any other error body is never read (it could echo the request)
+        if 300 <= status < 400:
+            raise CanaryError(f'the key service answered HTTP {status} (a redirect: not followed, '
                               'so the token goes nowhere else; fix FMKV_KEY_URL)') from None
-        if exc.code >= 500 or exc.code == 429:
-            raise Transient(f'the key service answered HTTP {exc.code}') from None
-        if exc.code == 404:
-            raise CanaryError('the key service has no key for this fixture, or did not accept the '
-                              'token (HTTP 404)') from None
-        raise CanaryError(f'the key service answered HTTP {exc.code}') from None
+        if status >= 500 or status in (408, 425, 429):
+            raise Transient(f'the key service answered HTTP {status}') from None
+        if status == 404:
+            return status, None
+        if status != 409:
+            raise CanaryError(f'the key service answered HTTP {status}') from None
     except (urllib.error.URLError, OSError) as exc:
         raise Transient(f'the key service is unreachable ({type(exc).__name__})') from None
+    if status == 204:
+        return status, None
+    if status not in (200, 409):
+        raise CanaryError(f'the key service answered HTTP {status}')
     if len(data) > MAX_RESPONSE:
         raise CanaryError('the key service answer is over the size cap')
     try:
-        return json.loads(data)
+        return status, json.loads(data)
     except ValueError:
         raise CanaryError('the key service answer is not JSON') from None
 
 
-def post_decode(url, auth, body, opener=None, sleep=None):
-    """POST the key request the way OnlineSource does; the parsed JSON answer. A transient
-    failure (network, 5xx, 429) is retried ATTEMPTS times with backoff; nothing else is.
+def send(url, auth, body=None, opener=None, sleep=None):
+    """One request as OnlineSource makes it: a POST of a dict as JSON, a PUT of bytes, or a GET.
+    (status, parsed JSON) of a 200 or 409, (status, None) of a 204 or 404. A transient failure
+    (network, 408, 425, 429, 5xx) is retried ATTEMPTS times with backoff; nothing else is.
     No error message ever carries the URL or the token: anything unexpected is reported by type."""
     if not url.startswith('https://'):
         raise CanaryError('FMKV_KEY_URL is not https:// (key material is never sent in cleartext)')
@@ -517,14 +551,21 @@ def post_decode(url, auth, body, opener=None, sleep=None):
     auth = auth.strip()
     if auth and not all(c == '\t' or 0x20 <= ord(c) < 0x7F for c in auth):
         raise CanaryError('FMKV_KEY_AUTH holds characters an HTTP header cannot carry (not shown)')
-    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    headers = {'Accept': 'application/json'}
+    if body is None:
+        method, data = 'GET', None
+    elif isinstance(body, bytes):
+        method, data = 'PUT', body
+        headers['Content-Type'] = 'application/octet-stream'
+    else:
+        method, data = 'POST', json.dumps(body).encode()
+        headers['Content-Type'] = 'application/json'
     if auth:
         headers['Authorization'] = f'Bearer {auth}'
-    data = json.dumps(body).encode()
     sleep = sleep or __import__('time').sleep
     for attempt in range(ATTEMPTS):
         try:
-            return _post_once(url, headers, data, opener)
+            return _send_once(method, url, headers, data, opener)
         except Transient:
             if attempt == ATTEMPTS - 1:
                 raise
@@ -535,15 +576,38 @@ def post_decode(url, auth, body, opener=None, sleep=None):
             raise CanaryError(f'the request could not be sent ({type(exc).__name__})') from None
 
 
-def probe(udf, url, auth, post=post_decode):
-    """One fixture: build the request, ask the service, prove the answer against the ciphertext."""
+def ask_keys(inf, mkb, samples, url, auth, send=send):
+    """The Unit Keys of the disc, by the exchange of PROTOCOL.md."""
+    parts = {'samples': b''.join(samples), 'key_file': inf, 'mkb': mkb}
+    base = disc_url(url)
+    status, reply = send(base, auth, {'disc_hash': hashlib.sha1(inf).hexdigest(), 'type': 'unit'})
+    if status == 404:
+        raise CanaryError('the key service did not accept the token, or serves no keys (HTTP 404)')
+    if status != 200:
+        raise CanaryError(f'the key service answered HTTP {status}')
+    base = f'{base}/{safe_id(reply)}'
+    for last in (False, True):
+        for name in needed(reply):
+            # An empty body for what the canary does not know, as in OnlineSource. That would say
+            # that the disc has no BD+, which the canary did not look at.
+            if name != 'bdplus' and send(f'{base}/{name}', auth, parts.get(name, b''))[0] not in (204, 404):
+                raise CanaryError('the key service did not take what it asked for')
+        status, reply = send(f'{base}/keys', auth)
+        if status != 409 or last:
+            break
+    if status == 404:
+        raise CanaryError('the key service has no key for this fixture (HTTP 404)')
+    if status != 200:
+        raise CanaryError(f'the key service answered HTTP {status}')
+    return answer_keys(reply)
+
+
+def probe(udf, url, auth, send=send):
+    """One fixture: read its inputs, ask the service, prove the answer against the ciphertext."""
     inf, mkb, samples = disc_inputs(udf)
     if len(samples) < MIN_SAMPLE_UNITS:
         raise CanaryError(f'only {len(samples)} encrypted sample units (the client needs {MIN_SAMPLE_UNITS})')
-    b64 = lambda b: base64.b64encode(b).decode()
-    reply = post(keys_url(url), auth, {'type': 'unit', 'key_file': b64(inf), 'mkb': b64(mkb),
-                                       'samples': [b64(s) for s in samples]})
-    keys = answer_keys(reply)
+    keys = ask_keys(inf, mkb, samples, url, auth, send)
     proven, scrambled = prove(samples, keys)
     if not proven:
         raise CanaryError(f'the key service answered, but its key does not decrypt the fixture '
@@ -551,7 +615,7 @@ def probe(udf, url, auth, post=post_decode):
     return {'samples': len(samples), 'scrambled': scrambled, 'keys': len(keys)}
 
 
-def run(policy, pins, url, auth, open_image, post=post_decode, log=print):
+def run(policy, pins, url, auth, open_image, send=send, log=print):
     """{'ok', 'probes': [...]} for every policy probe. Any failure is recorded, never raised."""
     result = {'ok': True, 'probes': []}
     for spec in policy['canary'].get('probes', []):
@@ -563,7 +627,7 @@ def run(policy, pins, url, auth, open_image, post=post_decode, log=print):
             pin = pins.get(fixture) if isinstance(pins, dict) else None
             if not isinstance(pin, dict) or not pin.get('etag'):
                 raise CanaryError('the fixture pin is unavailable (plan-media could not read S3)')
-            entry.update(probe(Udf(open_image(fixture, pin)), url, auth, post), ok=True, reason='known key returned')
+            entry.update(probe(Udf(open_image(fixture, pin)), url, auth, send), ok=True, reason='known key returned')
         except CanaryError as exc:
             entry['reason'] = str(exc)
             entry['failure_kind'] = ('transport' if isinstance(exc, Transient)

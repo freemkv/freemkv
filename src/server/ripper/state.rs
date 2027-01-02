@@ -2,6 +2,7 @@
 //! `update_state` building blocks (PassContext / PassProgressState /
 //! push_pass_state / set_pass_progress / build_bad_ranges).
 
+use crate::server::tmdb::TmdbResult;
 use crate::server::util::{BYTES_PER_GIB, BYTES_PER_MIB, MILLIS_PER_SEC, SECTOR_BYTES, locked};
 use libfreemkv::DiscTitle;
 use std::collections::{HashMap, HashSet};
@@ -285,6 +286,19 @@ impl RipState {
         }
     }
 
+    /// This row, showing the title `tmdb` matched, if any.
+    pub(super) fn with_tmdb(self, tmdb: Option<&TmdbResult>) -> Self {
+        let Some(tmdb) = tmdb else { return self };
+        Self {
+            tmdb_title: tmdb.title.clone(),
+            tmdb_year: tmdb.year,
+            tmdb_media_type: Some(tmdb.media_type),
+            tmdb_poster: tmdb.poster_url.clone(),
+            tmdb_overview: tmdb.overview.clone(),
+            ..self
+        }
+    }
+
     /// Install the metadata snapshot read by a scan for its identified job.
     pub(super) fn restore_job_metadata(
         &mut self,
@@ -552,18 +566,12 @@ const STOP_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub fn set_stop_cooldown(device: &str) {
     let expires = Instant::now() + STOP_COOLDOWN;
-    // Recover-and-proceed on poison (same convention as is_busy/update_state).
-    let mut cd = locked(&STOP_COOLDOWNS);
-    cd.insert(device.to_string(), expires);
+    locked(&STOP_COOLDOWNS).insert(device.to_string(), expires);
 }
 
 pub(super) fn is_in_cooldown(device: &str) -> bool {
     let now = Instant::now();
-    let cd = locked(&STOP_COOLDOWNS);
-    if let Some(&expires) = cd.get(device) {
-        return now < expires;
-    }
-    false
+    (locked(&STOP_COOLDOWNS).get(device)).is_some_and(|&expires| now < expires)
 }
 
 /// Drop auxiliary per-device state on hot-unplug so changing device paths do not
@@ -608,7 +616,7 @@ pub fn is_busy(device: &str) -> bool {
 
 /// The double-rip guard's predicate over a STATE row, for callers already holding the lock.
 pub fn row_is_busy(row: &RipState) -> bool {
-    row.status == "scanning" || row.status == "ripping"
+    is_active_status(&row.status)
 }
 
 pub fn update_state(device: &str, mut state: RipState) {
@@ -669,7 +677,7 @@ pub fn update_state(device: &str, mut state: RipState) {
         }
     }
     let now_active = is_active_status(&state.status);
-    let was_active = s.get(device).is_some_and(|p| is_active_status(&p.status));
+    let was_active = s.get(device).is_some_and(row_is_busy);
 
     if state.started_epoch_secs == 0 {
         if now_active && was_active && prev_started > 0 {
@@ -1004,6 +1012,22 @@ impl PassProgressState {
     }
 }
 
+// How far `done` is through `total`, in whole percent; 0 when there is nothing to do.
+pub(super) fn percent(done: u64, total: u64) -> u8 {
+    (done * 100)
+        .checked_div(total)
+        .map_or(0, |p| p.min(100) as u8)
+}
+
+// A speed in MB/s as the device log shows it.
+pub(super) fn speed_text(mbs: f64) -> String {
+    if mbs >= 1.0 {
+        format!("{mbs:.1} MB/s")
+    } else {
+        format!("{:.0} KB/s", mbs * 1024.0)
+    }
+}
+
 /// Push a fresh RipState snapshot for the current pass. Feeds work_done into
 /// the engine `SpeedEstimator` for displayed speed + ETA (the main stream
 /// loop's tracker isn't running during `sweep`/`patch`); buckets/drilldown come from `PassProgress.located`.
@@ -1047,11 +1071,7 @@ pub(super) fn push_pass_state(
         let s = locked(state);
         (s.last_work_done, s.last_work_total)
     };
-    let pass_pct = if let Some(p) = (last_pos * 100).checked_div(last_work_total) {
-        p.min(100) as u8
-    } else {
-        0
-    };
+    let pass_pct = percent(last_pos, last_work_total);
     // Total bar: total_work = capacity + max_retries*bytes_unreadable + mux_estimate.
     // Retry passes only re-read the bad set, not all of bytes_pending; using
     // bytes_pending made total ≈ 6x capacity, showing Pass 1 as ~16% not ~50%.
@@ -1075,11 +1095,7 @@ pub(super) fn push_pass_state(
             .saturating_add(prior_retry_count.saturating_mul(retry_denom_bytes))
             .saturating_add(last_pos)
     };
-    let total_pct = if let Some(p) = (total_done * 100).checked_div(total_work_estimated) {
-        p.min(100) as u8
-    } else {
-        0
-    };
+    let total_pct = percent(total_done, total_work_estimated);
     // Legacy field — keep populated for back-compat. Equals pass_pct.
     let pct = pass_pct;
 
@@ -1176,11 +1192,7 @@ pub(super) fn push_pass_state(
             let pos_gb = last_pos as f64 / BYTES_PER_GIB;
             let good_gb = bytes_good as f64 / BYTES_PER_GIB;
             let total_gb = ctx.bytes_sweep as f64 / BYTES_PER_GIB;
-            let speed_str = if speed_mbs >= 1.0 {
-                format!("{speed_mbs:.1} MB/s")
-            } else {
-                format!("{:.0} KB/s", speed_mbs * 1024.0)
-            };
+            let speed_str = speed_text(speed_mbs);
             let bad_str = if bytes_lost > 0 {
                 format!(
                     ", {} skipped ({:.2} MB)",
@@ -1224,11 +1236,7 @@ pub(super) fn set_pass_progress(
     bytes_maybe: u64,
     bytes_lost: u64,
 ) {
-    let pct = if let Some(p) = (bytes_good * 100).checked_div(ctx.bytes_sweep) {
-        p.min(100) as u8
-    } else {
-        0
-    };
+    let pct = percent(bytes_good, ctx.bytes_sweep);
     // update_state_with (not a full RipState) so cumulative fields survive
     // the pass boundary instead of zeroing. Per-pass fields ARE reset below:
     // carrying pass 1's 99% made pass 2 read "pass 1/7 · 99%" through settle.

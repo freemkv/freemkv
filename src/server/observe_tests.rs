@@ -99,7 +99,18 @@ fn the_filters_cover_the_crates_of_the_library() {
     use tracing_subscriber::filter::Targets;
     let off: Targets = FILTER_OFF.parse().unwrap();
     let on: Targets = FILTER_ON.parse().unwrap();
-    for target in ["udf", "titles", "css", "aacs"] {
+    for target in [
+        "udf",
+        "titles",
+        "css",
+        "aacs",
+        "menus",
+        "drive",
+        "packetizer",
+        "mpeg",
+        "mkv",
+        "mp4",
+    ] {
         assert!(off.would_enable(target, &Level::WARN), "{target}");
         assert!(!off.would_enable(target, &Level::INFO), "{target}");
         assert!(on.would_enable(target, &Level::DEBUG), "{target}");
