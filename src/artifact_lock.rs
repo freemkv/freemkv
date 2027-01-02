@@ -1,8 +1,7 @@
 //! freemkv's half of the artifact lock (stop design v5 §2.5): "The lock is taken **only by
 //! the freemkv CLI/GUI and the engine `_with` entries**". Every ISO the CLI or the GUI
-//! writes is held under `<final>.lock` for the whole write; the engine calls these writes
-//! go through (`copy`, `recover_to_iso`, `multipass_rip_staged`) take none, so nothing is
-//! acquired twice.
+//! writes is held under `<final>.lock` for the whole write, and the engine's run is told so
+//! (`RunWith::locked`), so nothing is acquired twice.
 
 use libfreemkv::io::ArtifactLock;
 use std::path::Path;

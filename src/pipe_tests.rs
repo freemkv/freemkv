@@ -633,7 +633,7 @@ fn a_poisoned_progress_mutex_does_not_panic_the_event_callbacks() {
     events.on_write_progress(1, 2);
 }
 
-// The skip/stop/fail POLICY (decide_title) is unit-tested in freemkv-engine;
+// The skip/stop/fail POLICY is unit-tested in freemkv-engine;
 // the CLI only classifies PipeFail into a TitleResult (above), so it doesn't re-test the policy.
 
 #[test]

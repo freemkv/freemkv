@@ -160,6 +160,8 @@ panic = "unwind"
 # `test_util` fixtures (`aacs_state`, …) for this crate's tests (keys-upfront
 # KU-P1). CI resolves it through the sibling path patch.
 libfreemkv = { version = "1.8", features = ["test-util"] }
+# `test_api`: the engine's decision rules, which no front end calls itself.
+freemkv-engine = { version = "1.8", features = ["test-util"] }
 # The server's reachability tests plant a decode verdict offline.
 freemkv-keysources = { version = "1.8", features = ["test-hooks"] }
 # The login's own checks of a host certificate, for tests/live_host_cert.rs.

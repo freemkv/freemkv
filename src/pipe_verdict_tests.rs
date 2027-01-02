@@ -423,7 +423,8 @@ fn a_halted_or_holed_extraction_exits_nonzero() {
 
 #[test]
 fn a_single_title_rip_never_downgrades_a_failure_to_a_skip() {
-    use freemkv_engine::{TitleAction, TitleResult, decide_title};
+    use freemkv_engine::TitleResult;
+    use freemkv_engine::test_api::{TitleAction, decide_title};
 
     let (multi, explicit) = title_policy(1, &[2], false);
     assert!(!multi, "one job is not a multi-title rip");
