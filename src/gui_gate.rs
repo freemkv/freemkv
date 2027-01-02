@@ -11,7 +11,7 @@
 //! show the same thing.
 
 use crate::engine::{RunOutcome, RunState, TitlePreparation};
-use crate::ui::{App, HomeDrive, InfoRows, LogKind, Page, TreeReview};
+use crate::ui::{App, HomeDrive, InfoRows, LogKind, Page, TreeReview, View};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -39,6 +39,13 @@ pub struct Region {
     pub y: i32,
     pub w: i32,
     pub h: i32,
+}
+
+impl Region {
+    /// All of a `w` × `h` image.
+    pub fn whole(w: i32, h: i32) -> Self {
+        Region { x: 0, y: 0, w, h }
+    }
 }
 
 /// Whether `r` of a 32-bit image `width` × `height` holds more than one colour: text or a rule
@@ -77,6 +84,24 @@ impl Gate {
     pub fn check(&mut self, name: &str, ok: bool, detail: impl AsRef<str>) {
         self.checks
             .push((ok, format!("{name} — {}", detail.as_ref())));
+    }
+
+    /// The fixture opened on the disc page, and each of its titles has a Length and a Size.
+    pub fn check_titles(&mut self, v: &View) {
+        let titles: Vec<_> = (v.title_rows.iter())
+            .filter(|r| r.depth == 1)
+            .map(|r| (&r.length, &r.size))
+            .collect();
+        self.check(
+            "fixture-opens",
+            v.page == Page::Titles && titles.len() >= 2,
+            format!("page {:?}, {} titles", v.page, titles.len()),
+        );
+        self.check(
+            "titles-carry-length-and-size",
+            !titles.is_empty() && titles.iter().all(|(l, s)| !l.is_empty() && !s.is_empty()),
+            format!("{titles:?}"),
+        );
     }
 
     /// A line for the report that is not a check: a review capture this run could not take,
@@ -164,6 +189,23 @@ pub enum Rip {
     /// Cancel pressed: the run winding down.
     Stopping,
 }
+
+/// The progress page's captures: each name, its rip, and whether the log is shown.
+pub const RIPS: [(&str, Rip, bool); 5] = [
+    ("rip-single", Rip::Single, true),
+    ("rip-multi", Rip::Multi, true),
+    ("rip-multi-reading", Rip::Reading, true),
+    ("rip-multi-log-hidden", Rip::Multi, false),
+    ("rip-stopping", Rip::Stopping, true),
+];
+
+/// The result page's captures: each name, how its run ended, and whether the log is shown.
+pub const RESULTS: [(&str, RunOutcome, bool); 4] = [
+    ("result-finished", RunOutcome::Completed, true),
+    ("result-finished-log-hidden", RunOutcome::Completed, false),
+    ("result-cancelled", RunOutcome::Cancelled, true),
+    ("result-failed", RunOutcome::Failed, true),
+];
 
 /// Put `app` on the progress page of a rip that is not happening: a run state the shells
 /// read like a real one, with fixed numbers so the captures compare between runs.

@@ -254,7 +254,7 @@ fn open_picks(settings: &crate::settings::Settings) -> (String, LangPrefs, f64) 
 fn open_preflight_titles(sc: &Scanned, settings: &crate::settings::Settings) -> Vec<usize> {
     let (mode, prefs, min_secs) = open_picks(settings);
     let kind = DiscDetails::default().resolved_kind(&sc.volume_id);
-    Tree::from_scan_as(sc, &mode, min_secs, &prefs, kind).ticked_titles()
+    Tree::from_scan(sc, &mode, min_secs, &prefs, kind).ticked_titles()
 }
 
 // What an open keys under `settings`: the titles its tree will tick.
@@ -493,26 +493,18 @@ fn title_visible(duration_secs: f64, min_eff: f64) -> bool {
 }
 
 impl Tree {
+    // `sel_mode` is the "Default selection" setting: which titles start checked. `min_secs` hides
+    // titles shorter than it (known, non-zero duration), but never all of them. `prefs` narrows the
+    // checked streams; a category matching nothing keeps what there is (see `preferred_pids`).
+
     /// Build from an engine scan. An empty scan yields an empty tree.
     ///
-    /// `sel_mode` is the "Default selection" setting; it decides which titles start checked.
-    /// `min_secs` hides titles shorter than it (known, non-zero duration), but never so
-    /// aggressively the list is empty. `prefs` ranks equivalent language presentations and
-    /// narrows checked stream rows; a category matching nothing retains available streams
-    /// rather than producing silent output — see `preferred_pids`.
-    // The shells always know a kind; the binary's copy of this module leaves this unused.
-    #[allow(dead_code)]
-    pub fn from_scan(sc: &Scanned, sel_mode: &str, min_secs: f64, prefs: &LangPrefs) -> Self {
-        Self::from_scan_as(sc, sel_mode, min_secs, prefs, None)
-    }
-
-    /// [`Tree::from_scan`] for a disc of `kind`. The kind is authoritative for
-    /// [`AUTOMATIC`]: Movie ticks the main feature; TV takes the engine's episode
-    /// resolution (a proven roster is ticked as before; without one, the suggested set is
-    /// ticked in its order, or, with several, nothing, the sets marked in Notes, and
-    /// [`Tree::review`] says to check it); an unknown kind takes the engine's
+    /// `kind` is authoritative for [`AUTOMATIC`]: Movie ticks the main feature; TV takes the
+    /// engine's episode resolution (a proven roster is ticked as before; without one, the
+    /// suggested set is ticked in its order, or, with several, nothing, the sets marked in
+    /// Notes, and [`Tree::review`] says to check it); an unknown kind takes the engine's
     /// main-film-or-episodes guess. Longest title, All titles and No titles ignore the kind.
-    pub fn from_scan_as(
+    pub fn from_scan(
         sc: &Scanned,
         sel_mode: &str,
         min_secs: f64,
@@ -895,18 +887,20 @@ impl Tree {
         self.arena.iter().filter(|n| n.type_s == "Title").count()
     }
 
+    // Every row that is a choice of a stream, with its PID. A mirror row is none: its PID
+    // follows its base in libfreemkv, and counting it would make an all-ticked title look narrowed.
+    fn stream_choices(&self) -> impl Iterator<Item = (&Node, u16)> {
+        (self.arena.iter())
+            .filter(|n| n.checkable())
+            .filter_map(|n| Some((n, n.pid?)))
+    }
+
     /// Ticked audio/subtitle PIDs, and whether the user deviated from
     /// "everything" — an empty explicit list legitimately means "none".
     pub fn ticked_streams(&self) -> (Vec<u16>, Vec<u16>, bool) {
         let (mut a, mut s) = (Vec::new(), Vec::new());
         let (mut total, mut on) = (0usize, 0usize);
-        for n in &self.arena {
-            let Some(pid) = n.pid else { continue };
-            // Only a choice is a selection: a mirror row's PID follows its base in
-            // libfreemkv, and counting it would make an all-ticked title look narrowed.
-            if !n.checkable() {
-                continue;
-            }
+        for (n, pid) in self.stream_choices() {
             total += 1;
             if *n.checked.borrow() {
                 on += 1;
@@ -928,12 +922,7 @@ impl Tree {
     /// fallback for a source with no title rows at all.
     pub fn ticked_streams_by_title(&self) -> TitleStreams {
         let mut out: Vec<(usize, Vec<u16>, Vec<u16>)> = Vec::new();
-        for n in &self.arena {
-            let Some(pid) = n.pid else { continue };
-            // As in `ticked_streams`: a mirror row is no choice, so it is never sent.
-            if !n.checkable() {
-                continue;
-            }
+        for (n, pid) in self.stream_choices() {
             // The disc/file header row carries the `usize::MAX` sentinel, not a
             // real title index; never let it become a phantom per-title entry (the
             // engine would rip title usize::MAX), as `ticked_titles` guards it.
@@ -1142,23 +1131,13 @@ fn bib_to_terminologic(code: &str) -> Option<&'static str> {
 /// silently deleting a user's setting is worse than carrying it along.
 pub fn lang_selection(stored: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for tag in stored
-        .split([',', ';'])
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-    {
-        let code = canonical_lang_code(tag).unwrap_or_else(|| tag.to_string());
+    for tag in split_langs(stored) {
+        let code = canonical_lang_code(&tag).unwrap_or(tag);
         if !out.iter().any(|c| c.eq_ignore_ascii_case(&code)) {
             out.push(code);
         }
     }
     out
-}
-
-/// Whether a typed presentation language is usable: blank (no preference) or a tag title
-/// selection understands. Selection never reports a tag it cannot match, so check it here.
-pub fn valid_presentation_language(tag: &str) -> bool {
-    crate::strings::is_presentation_language(tag)
 }
 
 /// Settings row label for the presentation-language field, shared by all shells.
@@ -1574,6 +1553,9 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
             accel,
         })
     };
+    let cmd =
+        |cmd: Cmd, label: String, accel: Option<Accel>| item(MenuAction::Cmd(cmd), label, accel);
+    let key = |key: &'static str| Some(Accel::primary(key));
     let sep = || MenuEntry::Separator;
 
     vec![
@@ -1581,66 +1563,38 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
             id: MenuGroupId::App,
             title: "freemkv".to_string(),
             entries: vec![
-                item(
-                    MenuAction::Cmd(Cmd::About),
-                    g("gui.menu.app_about", "About freemkv"),
-                    None,
-                ),
+                cmd(Cmd::About, g("gui.menu.app_about", "About freemkv"), None),
                 sep(),
-                item(
-                    MenuAction::Cmd(Cmd::Settings),
-                    g("gui.menu.settings", "Settings…"),
-                    Some(Accel::primary(",")),
-                ),
+                cmd(Cmd::Settings, g("gui.menu.settings", "Settings…"), key(",")),
                 sep(),
-                item(
-                    MenuAction::Cmd(Cmd::Quit),
-                    g("gui.menu.quit", "Quit freemkv"),
-                    Some(Accel::primary("q")),
-                ),
+                cmd(Cmd::Quit, g("gui.menu.quit", "Quit freemkv"), key("q")),
             ],
         },
         MenuGroup {
             id: MenuGroupId::File,
             title: g("gui.menu.file", "File"),
             entries: vec![
-                item(
-                    MenuAction::Cmd(Cmd::Open),
-                    g("gui.menu.open", "Open…"),
-                    Some(Accel::primary("o")),
-                ),
-                item(
-                    MenuAction::Cmd(Cmd::OpenFolder),
+                cmd(Cmd::Open, g("gui.menu.open", "Open…"), key("o")),
+                cmd(
+                    Cmd::OpenFolder,
                     g("gui.menu.open_folder", "Open Folder…"),
                     Some(Accel::primary_shift("O")),
                 ),
                 item(
                     MenuAction::OpenDisc,
                     g("gui.menu.open_disc", "Open Disc…"),
-                    Some(Accel::primary("d")),
+                    key("d"),
                 ),
-                item(
-                    MenuAction::Cmd(Cmd::Close),
-                    g("gui.menu.close", "Close"),
-                    Some(Accel::primary("w")),
-                ),
+                cmd(Cmd::Close, g("gui.menu.close", "Close"), key("w")),
                 sep(),
-                item(
-                    MenuAction::Cmd(Cmd::SetOutput),
+                cmd(
+                    Cmd::SetOutput,
                     g("gui.menu.set_output", "Set Output Folder…"),
                     None,
                 ),
-                item(
-                    MenuAction::Cmd(Cmd::Run),
-                    g("gui.menu.start_rip", "Start Rip"),
-                    Some(Accel::primary("r")),
-                ),
+                cmd(Cmd::Run, g("gui.menu.start_rip", "Start Rip"), key("r")),
                 sep(),
-                item(
-                    MenuAction::Cmd(Cmd::Eject),
-                    g("gui.menu.eject", "Eject Disc"),
-                    Some(Accel::primary("e")),
-                ),
+                cmd(Cmd::Eject, g("gui.menu.eject", "Eject Disc"), key("e")),
             ],
         },
         MenuGroup {
@@ -1650,39 +1604,35 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
                 // Cut/Paste ship only where the platform wires them — Mac
                 // via the responder chain, Windows only surfaces Copy today.
                 // Each shell filters what its menu renders.
-                item(
-                    MenuAction::StandardCut,
-                    g("gui.menu.cut", "Cut"),
-                    Some(Accel::primary("x")),
-                ),
+                item(MenuAction::StandardCut, g("gui.menu.cut", "Cut"), key("x")),
                 item(
                     MenuAction::StandardCopy,
                     g("gui.menu.copy", "Copy"),
-                    Some(Accel::primary("c")),
+                    key("c"),
                 ),
                 item(
                     MenuAction::StandardPaste,
                     g("gui.menu.paste", "Paste"),
-                    Some(Accel::primary("v")),
+                    key("v"),
                 ),
                 item(
                     MenuAction::StandardSelectAllText,
                     g("gui.menu.select_all_text", "Select All"),
-                    Some(Accel::primary("a")),
+                    key("a"),
                 ),
                 sep(),
-                item(
-                    MenuAction::Cmd(Cmd::SelectAll),
+                cmd(
+                    Cmd::SelectAll,
                     g("gui.menu.select_all_titles", "Select All Titles"),
                     Some(Accel::primary_shift("A")),
                 ),
-                item(
-                    MenuAction::Cmd(Cmd::SelectNone),
+                cmd(
+                    Cmd::SelectNone,
                     g("gui.menu.select_no_titles", "Select No Titles"),
                     None,
                 ),
-                item(
-                    MenuAction::Cmd(Cmd::Invert),
+                cmd(
+                    Cmd::Invert,
                     g("gui.menu.invert_titles", "Invert Title Selection"),
                     None,
                 ),
@@ -1692,15 +1642,11 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
             id: MenuGroupId::View,
             title: g("gui.menu.view", "View"),
             entries: vec![
-                item(
-                    MenuAction::Cmd(Cmd::ToggleLog),
-                    log_menu_label(log_hidden),
-                    Some(Accel::primary("l")),
-                ),
-                item(
-                    MenuAction::Cmd(Cmd::ClearLog),
+                cmd(Cmd::ToggleLog, log_menu_label(log_hidden), key("l")),
+                cmd(
+                    Cmd::ClearLog,
                     g("gui.menu.clear_log", "Clear Log"),
-                    Some(Accel::primary("k")),
+                    key("k"),
                 ),
             ],
         },
@@ -1708,20 +1654,16 @@ pub fn menu_layout(log_hidden: bool) -> Vec<MenuGroup> {
             id: MenuGroupId::Help,
             title: g("gui.menu.help", "Help"),
             entries: vec![
-                item(
-                    MenuAction::Cmd(Cmd::Docs),
+                cmd(
+                    Cmd::Docs,
                     g("gui.menu.docs", "freemkv Documentation"),
                     // macOS uses ⌘? (⇧⌘/ on the responder chain); Windows uses
                     // F1. Both shells map their own accelerator when rendering.
                     Some(Accel::bare("F1")),
                 ),
-                item(
-                    MenuAction::Cmd(Cmd::ShowLogFile),
-                    show_log_file_label(),
-                    None,
-                ),
-                item(
-                    MenuAction::Cmd(Cmd::CheckUpdates),
+                cmd(Cmd::ShowLogFile, show_log_file_label(), None),
+                cmd(
+                    Cmd::CheckUpdates,
                     g("gui.menu.check_updates", "Check for Updates…"),
                     None,
                 ),
@@ -1757,6 +1699,14 @@ fn log_level_label(level: &str) -> String {
         .into_iter()
         .find(|(c, _)| *c == level);
     known.map_or_else(|| level.to_string(), |(_, label)| label)
+}
+
+/// A Settings row's label without the colon (or " :") the catalogs end it with.
+pub fn without_colon(label: &str) -> &str {
+    label
+        .trim_end()
+        .trim_end_matches([':', '：'])
+        .trim_end_matches(char::is_whitespace)
 }
 
 /// Commands that must be unavailable while a rip is in flight. Cancel is
@@ -2366,6 +2316,20 @@ pub fn row_parents(rows: &[Row]) -> Vec<Option<usize>> {
     out
 }
 
+/// Root rows and each row's children, from [`row_parents`]: the shape the tree widgets are
+/// built from.
+pub fn tree_shape(rows: &[Row]) -> (Vec<usize>, Vec<Vec<usize>>) {
+    let mut kids = vec![Vec::new(); rows.len()];
+    let mut roots = Vec::new();
+    for (i, parent) in row_parents(rows).into_iter().enumerate() {
+        match parent {
+            Some(p) => kids[p].push(i),
+            None => roots.push(i),
+        }
+    }
+    (roots, kids)
+}
+
 /// Whether a row's group starts closed: a title's chapter list is there to look at on demand,
 /// not to push the streams of the next title off the screen.
 pub fn starts_collapsed(r: &Row) -> bool {
@@ -2480,6 +2444,7 @@ use crate::settings::Settings;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 
 /// What Eject does for the open source: only a live drive has a tray.
 #[derive(Debug, PartialEq)]
@@ -2617,13 +2582,11 @@ const KEYSERVER_CHECK: KeyserverCheck = if cfg!(test) {
 
 // A Settings write Quit waited for: one still out (or whose writer died) counts as not
 // saved, so the "Could not save settings" path reports it.
-fn awaited_write(
-    r: Result<Result<(), String>, std::sync::mpsc::RecvTimeoutError>,
-) -> Result<(), String> {
+fn awaited_write(r: Result<Result<(), String>, RecvTimeoutError>) -> Result<(), String> {
     r.unwrap_or_else(|e| {
         let kind = match e {
-            std::sync::mpsc::RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
-            std::sync::mpsc::RecvTimeoutError::Disconnected => std::io::ErrorKind::Interrupted,
+            RecvTimeoutError::Timeout => std::io::ErrorKind::TimedOut,
+            RecvTimeoutError::Disconnected => std::io::ErrorKind::Interrupted,
         };
         tracing::warn!(?kind, "settings write unfinished at quit");
         Err(std::io::Error::from(kind).to_string())
@@ -2668,11 +2631,25 @@ fn scan_worker_stopped() -> String {
     )
 }
 
+// The error of a worker that ended without an answer.
+fn worker_gone() -> String {
+    std::io::Error::from(std::io::ErrorKind::Interrupted).to_string()
+}
+
+// A worker's answer once it is in; `Some(None)`: the worker ended without one.
+fn polled<T>(rx: Option<&Receiver<T>>) -> Option<Option<T>> {
+    match rx?.try_recv() {
+        Ok(answer) => Some(Some(answer)),
+        Err(TryRecvError::Empty) => None,
+        Err(TryRecvError::Disconnected) => Some(None),
+    }
+}
+
 // Run `job` on a named worker thread; its answer arrives on the returned channel.
 fn spawn_worker<T: Send + 'static>(
     name: &str,
     job: impl FnOnce() -> T + Send + 'static,
-) -> std::io::Result<std::sync::mpsc::Receiver<T>> {
+) -> std::io::Result<Receiver<T>> {
     #[cfg(test)]
     if tests::SPAWN_FAILS.with(|f| f.get()) {
         return Err(std::io::Error::other("no threads in this test"));
@@ -2799,10 +2776,10 @@ pub struct App {
     /// a Cancel button wired to nothing.
     probe: Option<Arc<ProbeState>>,
     /// A background open still checking its source, or Open Disc listing the drives.
-    resolving: Option<std::sync::mpsc::Receiver<Resolved>>,
+    resolving: Option<Receiver<Resolved>>,
     /// The drive list Open Disc's worker asks for — a seam so tests never touch a drive.
     drives_fn: fn() -> Vec<crate::engine::OpticalDrive>,
-    opening: Option<std::sync::mpsc::Receiver<OpenedSource>>,
+    opening: Option<Receiver<OpenedSource>>,
     /// The last background open's source, token and worker.
     hold: Option<Arc<ProbeState>>,
     /// A probe or open that was dropped, until its worker lets go of the drive.
@@ -2817,11 +2794,11 @@ pub struct App {
     probe_scan: ScanFn,
     /// An Eject in flight: the source it ejects, and its worker's verdict
     /// (collected on the tick).
-    ejecting: Option<(String, std::sync::mpsc::Receiver<Result<String, String>>)>,
+    ejecting: Option<(String, Receiver<Result<String, String>>)>,
     /// The SCSI eject the worker runs — a seam so tests never touch a drive.
     eject_fn: fn(&str) -> Result<String, String>,
     /// The disc watch's check in flight: the source it asks about, and its verdict.
-    presence: Option<(String, std::sync::mpsc::Receiver<Option<bool>>)>,
+    presence: Option<(String, Receiver<Option<bool>>)>,
     /// When the disc watch last asked; `None` asks on the next tick.
     presence_at: Option<std::time::Instant>,
     /// The disc watch's and the ready screen's watch's cadence: [`PRESENCE_EVERY`],
@@ -2830,25 +2807,25 @@ pub struct App {
     /// The media-presence check the worker runs — a seam so tests never touch a drive.
     presence_fn: fn(&str) -> Option<bool>,
     /// A Check for updates in flight: its worker's one-line verdict, collected on the tick.
-    update_check: Option<std::sync::mpsc::Receiver<String>>,
+    update_check: Option<Receiver<String>>,
     /// The network check the worker runs — a seam so tests never reach GitHub.
     update_fn: fn(&str) -> String,
     /// What the shell last filled the Settings form from: a commit merges against it.
     settings_form: Settings,
     /// An "Update keydb" in flight: its worker's log line, collected on the tick.
-    keydb: Option<std::sync::mpsc::Receiver<(LogKind, String)>>,
+    keydb: Option<Receiver<(LogKind, String)>>,
     /// The keydb download the worker runs — a seam so tests never reach the network.
     keydb_fn: fn(&str, &str) -> Result<String, String>,
     /// Settings ▸ Keys note: the keydb update's progress or verdict.
     keydb_note: Option<String>,
     keyserver_verdict: Option<String>,
     /// A key-service test in flight: its verdict.
-    keyserver_check: Option<std::sync::mpsc::Receiver<(LogKind, String)>>,
+    keyserver_check: Option<Receiver<(LogKind, String)>>,
     /// The key-service test the worker runs — a seam so tests never reach the network.
     keyserver_fn: KeyserverCheck,
     /// Matching the open disc on TMDB.
     tmdb: tmdb_match::Matcher,
-    home_discovery: Option<(u64, bool, std::sync::mpsc::Receiver<Vec<HomeDrive>>)>,
+    home_discovery: Option<(u64, bool, Receiver<Vec<HomeDrive>>)>,
     home_generation: u64,
     home_fn: fn() -> Vec<HomeDrive>,
     home_nodes_fn: fn() -> Option<Vec<String>>,
@@ -2859,7 +2836,7 @@ pub struct App {
     /// `presence_every`. `None` until the launch's own listing starts.
     home_at: Option<std::time::Instant>,
     /// A Settings write in flight, and whether its success is reported.
-    saving: Option<(std::sync::mpsc::Receiver<Result<(), String>>, bool)>,
+    saving: Option<(Receiver<Result<(), String>>, bool)>,
     /// Another write of the latest settings after the one in flight (and whether reported).
     save_queued: Option<bool>,
     /// The last Settings write failed: committing the form again retries it.
@@ -2869,7 +2846,7 @@ pub struct App {
     /// The last Settings write's sequence number, so writes land in the order asked.
     write_seq: u64,
     /// An open preflight checked again for changed ticks: its source, Stop and verdict.
-    recheck: Option<(String, libfreemkv::Halt, std::sync::mpsc::Receiver<Recheck>)>,
+    recheck: Option<(String, libfreemkv::Halt, Receiver<Recheck>)>,
     /// The operator chose "Stop & Quit": the close that follows is not asked again.
     quit_confirmed: bool,
     /// The diagnostic log file [`Cmd::ShowLogFile`] shows — a seam like `save_fn`.
@@ -3307,8 +3284,8 @@ impl App {
     fn poll_home(&mut self) -> Vec<Effect> {
         let answer = match self.home_discovery.as_ref().map(|(_, _, rx)| rx.try_recv()) {
             Some(Ok(drives)) => drives,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Vec::new(),
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
+            Some(Err(TryRecvError::Disconnected)) => Vec::new(),
+            Some(Err(TryRecvError::Empty)) => return Vec::new(),
             None => {
                 // #101: the ready screen lists its drives again on the watch's cadence,
                 // so a disc inserted or removed after launch shows without a restart.
@@ -3814,13 +3791,7 @@ impl App {
             self.save_queued = Some(self.save_queued.unwrap_or(false) || announce);
             return vec![Effect::StartTicking];
         }
-        let (save, settings) = (self.save_fn, self.settings.clone());
-        let order = self.write_order.clone();
-        self.write_seq += 1;
-        let seq = self.write_seq;
-        match spawn_worker("settings-save", move || {
-            ordered_write(&order, seq, save, &settings)
-        }) {
+        match self.spawn_write() {
             Ok(rx) => {
                 self.saving = Some((rx, announce));
                 vec![Effect::StartTicking]
@@ -3832,6 +3803,17 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    // Start the next write, of the settings as they are now.
+    fn spawn_write(&mut self) -> std::io::Result<Receiver<Result<(), String>>> {
+        let (save, settings) = (self.save_fn, self.settings.clone());
+        let order = self.write_order.clone();
+        self.write_seq += 1;
+        let seq = self.write_seq;
+        spawn_worker("settings-save", move || {
+            ordered_write(&order, seq, save, &settings)
+        })
     }
 
     fn settings_written(&mut self, r: Result<(), String>, announce: bool) {
@@ -3848,13 +3830,10 @@ impl App {
 
     // Report a finished Settings write, then start the one queued behind it.
     fn poll_save(&mut self) -> Vec<Effect> {
-        let r = match self.saving.as_ref().map(|(rx, _)| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(r)) => r,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                Err(std::io::Error::from(std::io::ErrorKind::Interrupted).to_string())
-            }
+        let Some(r) = polled(self.saving.as_ref().map(|(rx, _)| rx)) else {
+            return Vec::new();
         };
+        let r = r.unwrap_or_else(|| Err(worker_gone()));
         let announce = self.saving.take().is_some_and(|(_, a)| a);
         self.settings_written(r, announce);
         let mut fx = vec![Effect::Redraw];
@@ -3879,15 +3858,14 @@ impl App {
         if queued.is_none() {
             return;
         }
-        let (save, settings) = (self.save_fn, self.settings.clone());
-        let order = self.write_order.clone();
-        self.write_seq += 1;
-        let seq = self.write_seq;
-        let r = match spawn_worker("settings-save", move || {
-            ordered_write(&order, seq, save, &settings)
-        }) {
+        let r = match self.spawn_write() {
             Ok(rx) => awaited_write(rx.recv_timeout(BOUND)),
-            Err(_) => ordered_write(&self.write_order, seq, self.save_fn, &self.settings),
+            Err(_) => ordered_write(
+                &self.write_order,
+                self.write_seq,
+                self.save_fn,
+                &self.settings,
+            ),
         };
         self.written_at_quit(r, false);
     }
@@ -3946,13 +3924,10 @@ impl App {
 
     // Log a finished key-service test.
     fn poll_keyserver(&mut self) -> Vec<Effect> {
-        let (kind, msg) = match self.keyserver_check.as_ref().map(|rx| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(verdict)) => verdict,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => keyserver_check_line(Err(
-                std::io::Error::from(std::io::ErrorKind::Interrupted).to_string(),
-            )),
+        let Some(answer) = polled(self.keyserver_check.as_ref()) else {
+            return Vec::new();
         };
+        let (kind, msg) = answer.unwrap_or_else(|| keyserver_check_line(Err(worker_gone())));
         self.keyserver_check = None;
         self.keyserver_verdict_is(kind, msg);
         vec![Effect::Redraw]
@@ -4131,13 +4106,11 @@ impl App {
     // Collect a background open's source check: open it, or say why not and leave whatever is
     // open as it is.
     fn poll_resolving(&mut self) -> Vec<Effect> {
-        let resolved = match self.resolving.as_ref().map(|rx| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(resolved)) => resolved,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Err(scan_worker_stopped()),
+        let Some(resolved) = polled(self.resolving.as_ref()) else {
+            return Vec::new();
         };
         self.resolving = None;
-        match resolved {
+        match resolved.unwrap_or_else(|| Err(scan_worker_stopped())) {
             Ok((path, found)) => {
                 if let Some((kind, line)) = found {
                     self.say(kind, &line);
@@ -4162,6 +4135,16 @@ impl App {
         }
     }
 
+    // Redraw, listing the drives afresh first if `list` is set.
+    fn redraw_listing(&mut self, list: bool) -> Vec<Effect> {
+        let mut fx = match list {
+            true => self.discover_home_with_auto(false),
+            false => Vec::new(),
+        };
+        fx.push(Effect::Redraw);
+        fx
+    }
+
     // The background open of a source that passed its check.
     fn open_resolved(&mut self, path: &str) -> Vec<Effect> {
         self.drop_home_listing();
@@ -4182,16 +4165,24 @@ impl App {
         // `PendingOpen` pending"; "The UI shows 'waiting for the drive' meanwhile".
         if path != probe.path {
             probe.token.halt.cancel();
-            self.say(
-                LogKind::Detail,
-                &crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…"),
-            );
+            self.say_waiting();
         }
+        Some(self.park_open(path, background))
+    }
+
+    fn say_waiting(&mut self) {
+        self.say(
+            LogKind::Detail,
+            &crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…"),
+        );
+    }
+
+    fn park_open(&mut self, path: &str, background: bool) -> Vec<Effect> {
         self.pending = Some(PendingOpen {
             path: path.to_owned(),
             background,
         });
-        Some(vec![Effect::Redraw, Effect::StartTicking])
+        vec![Effect::Redraw, Effect::StartTicking]
     }
 
     // Cancel every open in flight: the source changing, the window closing, or Quit (§4.3).
@@ -4228,15 +4219,8 @@ impl App {
         let old = self.hold.take();
         self.drop_open(old);
         if crate::engine::is_disc_source(path) && self.ending.is_some() {
-            self.say(
-                LogKind::Detail,
-                &crate::strings::get_or("stop.waiting_for_drive", "Waiting for the drive…"),
-            );
-            self.pending = Some(PendingOpen {
-                path: path.to_owned(),
-                background: true,
-            });
-            return vec![Effect::Redraw, Effect::StartTicking];
+            self.say_waiting();
+            return self.park_open(path, true);
         }
         let hold = Arc::new(ProbeState::new(path, self.probe_window));
         let worker = hold.clone();
@@ -4386,14 +4370,15 @@ impl App {
 
     // Log a finished update check's verdict.
     fn poll_update(&mut self) -> Vec<Effect> {
-        let msg = match self.update_check.as_ref().map(|rx| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(m)) => m,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => crate::strings::get_or(
+        let Some(answer) = polled(self.update_check.as_ref()) else {
+            return Vec::new();
+        };
+        let msg = answer.unwrap_or_else(|| {
+            crate::strings::get_or(
                 "gui.log.update_worker_stopped",
                 "Update check failed: worker stopped before returning a result",
-            ),
-        };
+            )
+        });
         self.update_check = None;
         self.say(LogKind::Result, &msg);
         vec![Effect::Redraw]
@@ -4401,13 +4386,10 @@ impl App {
 
     // Log a finished keydb update and show it in the Settings note.
     fn poll_keydb(&mut self) -> Vec<Effect> {
-        let (kind, msg) = match self.keydb.as_ref().map(|rx| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(line)) => line,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                keydb_update_line(Err(Box::new(())))
-            }
+        let Some(answer) = polled(self.keydb.as_ref()) else {
+            return Vec::new();
         };
+        let (kind, msg) = answer.unwrap_or_else(|| keydb_update_line(Err(Box::new(()))));
         self.keydb = None;
         self.keydb_status.forget();
         self.say(kind, &msg);
@@ -4417,14 +4399,15 @@ impl App {
 
     // Apply a finished eject: the tree now describes a disc that is gone.
     fn poll_eject(&mut self) -> Vec<Effect> {
-        let verdict = match self.ejecting.as_ref().map(|(_, rx)| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(v)) => v,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Err(crate::strings::get_or(
+        let Some(answer) = polled(self.ejecting.as_ref().map(|(_, rx)| rx)) else {
+            return Vec::new();
+        };
+        let verdict = answer.unwrap_or_else(|| {
+            Err(crate::strings::get_or(
                 "gui.log.eject_worker_stopped",
                 "eject worker stopped before returning a result",
-            )),
-        };
+            ))
+        });
         let ejected = self.ejecting.take().map(|(src, _)| src);
         let mut refresh = false;
         match verdict {
@@ -4456,13 +4439,7 @@ impl App {
                 ),
             ),
         }
-        let mut fx = if refresh {
-            self.discover_home_with_auto(false)
-        } else {
-            Vec::new()
-        };
-        fx.push(Effect::Redraw);
-        fx
+        self.redraw_listing(refresh)
     }
 
     // The disc watch runs only for an idle open disc: never during a rip, open, probe or eject.
@@ -4488,9 +4465,9 @@ impl App {
     // Collect the watch's verdict, or start the next check once one is due.
     fn poll_presence(&mut self) -> Vec<Effect> {
         let verdict = match self.presence.as_ref().map(|(_, rx)| rx.try_recv()) {
-            Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
+            Some(Err(TryRecvError::Empty)) => return Vec::new(),
             Some(Ok(v)) => v,
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => None,
+            Some(Err(TryRecvError::Disconnected)) => None,
             None => {
                 let due = self
                     .presence_at
@@ -4521,13 +4498,7 @@ impl App {
         if page == Page::Result {
             self.page = Page::Result;
         }
-        let mut fx = if self.page == Page::Empty {
-            self.discover_home_with_auto(false)
-        } else {
-            Vec::new()
-        };
-        fx.push(Effect::Redraw);
-        fx
+        self.redraw_listing(self.page == Page::Empty)
     }
 
     // Done and Start act on the disc's presence now, not on the watch's next verdict. A
@@ -4545,8 +4516,8 @@ impl App {
             .map(|(_, rx)| rx.recv_timeout(PRESENCE_SETTLE))
         {
             Some(Ok(v)) => v,
-            Some(Err(std::sync::mpsc::RecvTimeoutError::Timeout)) | None => return,
-            Some(Err(std::sync::mpsc::RecvTimeoutError::Disconnected)) => None,
+            Some(Err(RecvTimeoutError::Timeout)) | None => return,
+            Some(Err(RecvTimeoutError::Disconnected)) => None,
         };
         let checked = self.presence.take().map(|(src, _)| src);
         self.apply_presence(checked, verdict);
@@ -4772,7 +4743,7 @@ impl App {
                 cur.subtitle_mode.clone()
             };
         }
-        if !valid_presentation_language(&edited.presentation_language) {
+        if !crate::strings::is_presentation_language(&edited.presentation_language) {
             let tag = std::mem::replace(
                 &mut edited.presentation_language,
                 cur.presentation_language.clone(),
@@ -4798,7 +4769,7 @@ impl App {
         }
         if let Some(sc) = &self.pick_scan {
             let before = self.tree.review.as_ref().map(TreeReview::banner);
-            self.tree = Tree::from_scan_as(
+            self.tree = Tree::from_scan(
                 sc,
                 &self.pick_mode,
                 self.pick_min_secs,
@@ -4949,7 +4920,7 @@ impl App {
                 self.pick_mode = mode;
                 self.pick_prefs = prefs;
                 self.pick_min_secs = min_secs;
-                self.tree = Tree::from_scan_as(
+                self.tree = Tree::from_scan(
                     &sc,
                     &self.pick_mode,
                     min_secs,
@@ -5047,10 +5018,8 @@ impl App {
 
     // Report a finished recheck for the source still open; Start reuses its key set.
     fn poll_recheck(&mut self) -> Vec<Effect> {
-        let answer = match self.recheck.as_ref().map(|(_, _, rx)| rx.try_recv()) {
-            None | Some(Err(std::sync::mpsc::TryRecvError::Empty)) => return Vec::new(),
-            Some(Ok(answer)) => Some(answer),
-            Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => None,
+        let Some(answer) = polled(self.recheck.as_ref().map(|(_, _, rx)| rx)) else {
+            return Vec::new();
         };
         let Some((path, _, _)) = self.recheck.take() else {
             return Vec::new();
@@ -5131,14 +5100,10 @@ impl App {
         .find(|(_, value, ok)| !value.trim().is_empty() && !ok)
         .map(|(label, value, _)| (label, value.escape_debug().to_string()));
         if let Some((label, value)) = bad {
-            let name = label
-                .trim_end()
-                .trim_end_matches([':', '：'])
-                .trim_end_matches(char::is_whitespace);
             return self.refused(&crate::strings::fmt_or(
                     "gui.log.bad_number_setting",
                     "“{name}” must be a whole number, not “{value}”. Fix it in Settings, then start again.",
-                    &[("name", name), ("value", &value)],
+                    &[("name", without_colon(&label)), ("value", &value)],
                 ));
         }
         if let Some((field, value)) = self.details.bad_number() {
@@ -5442,24 +5407,19 @@ impl App {
         if self.keydb_status.answered().is_some() {
             probe_fx.push(Effect::Redraw);
         }
-        if let Some(rx) = &self.opening {
-            match rx.try_recv() {
-                Ok(opened) => {
-                    self.opening = None;
-                    probe_fx.extend(self.apply_opened(
-                        &opened.path,
-                        opened.scanned,
-                        false,
-                        opened.preflight,
-                    ));
-                    probe_fx.extend(self.first_home_listing());
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.opening = None;
-                    self.say(LogKind::Notice, &scan_worker_stopped());
-                    probe_fx.push(Effect::Redraw);
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        if let Some(answer) = polled(self.opening.as_ref()) {
+            self.opening = None;
+            if let Some(opened) = answer {
+                probe_fx.extend(self.apply_opened(
+                    &opened.path,
+                    opened.scanned,
+                    false,
+                    opened.preflight,
+                ));
+                probe_fx.extend(self.first_home_listing());
+            } else {
+                self.say(LogKind::Notice, &scan_worker_stopped());
+                probe_fx.push(Effect::Redraw);
             }
         }
         let Some(st) = self.run.clone() else {
@@ -5599,13 +5559,7 @@ impl App {
         } else {
             Page::Titles
         };
-        let mut fx = if self.page == Page::Empty {
-            self.discover_home_with_auto(false)
-        } else {
-            Vec::new()
-        };
-        fx.push(Effect::Redraw);
-        fx
+        self.redraw_listing(self.page == Page::Empty)
     }
 
     /// Speak the saved language from here on; "Auto" is the platform's own (`system_locale`),
@@ -6489,24 +6443,6 @@ pub fn log_plan(shown: Option<LogShown>, first: u64, len: usize) -> LogPlan {
         }
         _ => LogPlan::Rebuild,
     }
-}
-
-/// Self-test: each Title row's Item names its 1-based `-t` number, the numbers ascend (a hidden
-/// short title leaves a gap), and its description leads with that name.
-// Only the Windows self-test asks; the macOS binary's copy of this module leaves it unused.
-#[allow(dead_code)]
-pub fn titles_numbered(rows: &[Row]) -> bool {
-    let mut last = 0;
-    rows.iter().filter(|r| r.type_s == "Title").all(|r| {
-        let digits: String = r.item.chars().filter(char::is_ascii_digit).collect();
-        let Ok(n) = digits.parse::<usize>() else {
-            return false;
-        };
-        let ok =
-            n > last && r.item == crate::engine::title_item(n - 1) && r.desc.starts_with(&r.item);
-        last = n;
-        ok
-    })
 }
 
 /// The Result page heading for a verdict, matched on the TYPED outcome.

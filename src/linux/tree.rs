@@ -7,7 +7,6 @@ use gtk4 as gtk;
 use gtk4::prelude::*;
 use gtk4::{gio, glib};
 
-use crate::linux_glue as glue;
 use crate::ui::{Check, Row};
 
 use std::cell::{Cell, RefCell};
@@ -405,7 +404,7 @@ impl TitleTree {
     /// expanded, and start at the top as the other shells do.
     pub(super) fn rebuild(&self, rows: &[Row]) {
         *self.rows.borrow_mut() = rows.to_vec();
-        let (roots, kids) = glue::tree_shape(rows);
+        let (roots, kids) = crate::ui::tree_shape(rows);
         // Each path says whether a node at that depth has a following sibling.
         // Hidden descendants never affect the last-child elbow of their parent.
         fn paths(ids: &[usize], kids: &[Vec<usize>], prefix: &[bool], out: &mut [Vec<bool>]) {

@@ -5,14 +5,14 @@
 //! numbered, unless the operator picks one from the search: that sets the Kind, as the Kind
 //! chooser does. Every request runs on a worker; [`App::poll_tmdb`] collects the answers.
 
-use super::{App, DetailField, DiscDetails, Effect, LogKind, spawn_worker};
+use super::{App, DetailField, DiscDetails, Effect, LogKind, polled, spawn_worker};
 use crate::engine::{clean_entry, clean_episodes, tmdb_heading};
 use crate::strings::{fmt_or, get_or};
 use freemkv_engine::metadata::tmdb::{self, Episode, Problem, TmdbResult};
 use freemkv_engine::metadata::{MediaKind, MediaMetadata};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// How long typing in Name or Year must pause before the new name is looked up.
@@ -278,11 +278,7 @@ impl Matcher {
 
 // A worker's answer once it is in; a worker that died counts as no answer from TMDB.
 fn take_answer(rx: &Receiver<Asked>) -> Option<Asked> {
-    match rx.try_recv() {
-        Ok(asked) => Some(asked),
-        Err(TryRecvError::Empty) => None,
-        Err(TryRecvError::Disconnected) => Some(Err(Problem::Offline)),
-    }
+    polled(Some(rx)).map(|asked| asked.unwrap_or(Err(Problem::Offline)))
 }
 
 /// Why TMDB did not answer, and what to do about it.

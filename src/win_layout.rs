@@ -97,29 +97,23 @@ impl Scale {
     /// agree instead of drifting a pixel apart.
     #[must_use]
     pub fn px(self, v: i32) -> i32 {
-        let n = v as i64 * self.dpi as i64;
-        let d = BASE_DPI as i64;
-        let rounded = if n >= 0 {
-            (n + d / 2) / d
-        } else {
-            (n - d / 2) / d
-        };
-        rounded as i32
+        mul_div(v, self.dpi, BASE_DPI)
     }
 
     /// The inverse of [`px`](Self::px): physical pixels back to the 96-DPI
     /// baseline, rounded the same way.
     #[must_use]
     pub fn unpx(self, v: i32) -> i32 {
-        let n = v as i64 * BASE_DPI as i64;
-        let d = self.dpi as i64;
-        let rounded = if n >= 0 {
-            (n + d / 2) / d
-        } else {
-            (n - d / 2) / d
-        };
-        rounded as i32
+        mul_div(v, BASE_DPI, self.dpi)
     }
+}
+
+// `v * num / den`, rounded half away from zero.
+fn mul_div(v: i32, num: u32, den: u32) -> i32 {
+    let n = i64::from(v) * i64::from(num);
+    let d = i64::from(den);
+    let half = if n >= 0 { d / 2 } else { -d / 2 };
+    ((n + half) / d) as i32
 }
 
 /// One control's rectangle, in physical pixels relative to the client area.

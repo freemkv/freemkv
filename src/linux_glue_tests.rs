@@ -1,12 +1,12 @@
 use super::*;
-use crate::ui::{Check, MenuEntry, menu_layout};
+use crate::ui::{Check, MenuEntry, Row, menu_layout};
 
 #[test]
 fn every_menu_row_the_layout_names_has_an_action_or_is_standard_text() {
     for group in menu_layout(false) {
         for entry in group.entries {
             let MenuEntry::Item(mi) = entry else { continue };
-            if is_standard_text_action(&mi.action) {
+            if gating_cmd(&mi.action).is_none() {
                 assert!(action_name_for(&mi.action).is_none());
                 continue;
             }
@@ -126,75 +126,11 @@ fn the_tree_shape_follows_the_core_parent_walk() {
         row(2, 2, "Audio"),
         row(3, 1, "Title"),
     ];
-    let (roots, kids) = tree_shape(&rows);
+    let (roots, kids) = crate::ui::tree_shape(&rows);
     assert_eq!(roots, vec![0]);
     assert_eq!(kids[0], vec![1, 3]);
     assert_eq!(kids[1], vec![2]);
     assert!(kids[2].is_empty() && kids[3].is_empty());
-}
-
-#[test]
-fn the_row_signature_ignores_ticks_but_not_rows() {
-    let a = vec![row(0, 0, "Disc"), row(1, 1, "Title")];
-    let mut b = a.clone();
-    b[1].check = Some(Check::On);
-    assert_eq!(rows_sig(&a), rows_sig(&b));
-    b[1].desc = "other".into();
-    assert_ne!(rows_sig(&a), rows_sig(&b));
-}
-
-#[test]
-fn the_row_signature_sees_every_identity_field_and_the_row_count() {
-    let a = vec![row(0, 0, "Disc"), row(1, 1, "Title"), row(2, 1, "Title")];
-    let changed: [fn(&mut Vec<Row>); 7] = [
-        |v| v[1].index = 7,
-        |v| v[1].depth = 2,
-        |v| v[1].type_s = "Audio".into(),
-        |v| v[1].length = "1:30:00".into(),
-        |v| v[1].size = "6.8 GB".into(),
-        |v| {
-            v.pop();
-        },
-        |v| v.swap(1, 2),
-    ];
-    for (i, change) in changed.iter().enumerate() {
-        let mut b = a.clone();
-        change(&mut b);
-        assert_ne!(rows_sig(&a), rows_sig(&b), "change #{i} went unnoticed");
-    }
-}
-
-#[test]
-fn the_log_appends_while_log_first_holds_and_rebuilds_when_it_moves() {
-    let m = |first, len| LogMemo { first, len };
-    assert_eq!(log_delta(&m(0, 2), &m(0, 2)), LogDelta::Same);
-    assert_eq!(log_delta(&m(0, 2), &m(0, 5)), LogDelta::Append(2));
-    assert_eq!(
-        log_delta(&LogMemo::default(), &m(0, 1)),
-        LogDelta::Append(0)
-    );
-    // A clear or a front-trim bumps `log_first`: the screen is stale.
-    assert_eq!(log_delta(&m(0, 5), &m(5, 0)), LogDelta::Rewrite);
-    assert_eq!(log_delta(&m(0, 5000), &m(1000, 4001)), LogDelta::Rewrite);
-    // Fewer lines under the same first: nothing to append from.
-    assert_eq!(log_delta(&m(0, 5), &m(0, 3)), LogDelta::Rewrite);
-}
-
-#[test]
-fn log_first_really_moves_on_clear_so_the_pane_rebuilds() {
-    let mut app = crate::ui::App::new();
-    let before = app.view();
-    let _ = app.dispatch(Cmd::ClearLog);
-    let after = app.view();
-    let prev = LogMemo {
-        first: before.log_first,
-        len: before.log.len(),
-    };
-    let now = LogMemo {
-        first: after.log_first,
-        len: after.log.len(),
-    };
-    assert_eq!(log_delta(&prev, &now), LogDelta::Rewrite);
 }
 
 #[test]

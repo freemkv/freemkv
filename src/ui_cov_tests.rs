@@ -239,7 +239,7 @@ fn check_updates_in_flight_and_a_container_mismatch_on_pick() {
     let sc = one_title();
     // MP4 is offered only while some title fits it, so a second title's video does.
     app.video_codecs = vec!["MPEG-2".into(), "HEVC".into()];
-    app.tree = Tree::from_scan(&sc, "All titles", 0.0, &LangPrefs::default());
+    app.tree = Tree::from_scan(&sc, "All titles", 0.0, &LangPrefs::default(), None);
     assert_eq!(app.tree.ticked_titles(), vec![0]);
     app.dispatch(Cmd::SetFormat("Selected titles → MP4"));
     let m = app

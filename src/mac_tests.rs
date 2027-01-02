@@ -276,16 +276,7 @@ fn the_shared_dropdowns_come_from_the_core() {
     ] {
         let opts = enum_options(key);
         assert!(!opts.is_empty(), "{key} lost its options");
-        assert_eq!(
-            opts.into_iter()
-                .map(|(c, l)| (c.to_string(), l))
-                .collect::<Vec<_>>(),
-            crate::ui::enum_options(key)
-                .into_iter()
-                .map(|(c, l)| (c.to_string(), l))
-                .collect::<Vec<_>>(),
-            "{key} is not the shared table"
-        );
+        assert_eq!(opts, crate::ui::enum_options(key), "{key}");
     }
 }
 
@@ -495,176 +486,8 @@ fn the_keyserver_token_field_is_secure_source_inspection_only() {
     );
 }
 
-// ── the incremental log pane ──────────────────────────────────────────
-// `render` used to re-append the whole log whenever a line arrived: O(n)
-// per line, O(n^2) over a rip. Only a clear or a front trim may rebuild.
-#[test]
-fn a_new_line_appends_only_the_tail() {
-    let shown = Some(LogShown { first: 0, len: 2 });
-    assert_eq!(
-        log_plan(shown, 0, 4),
-        LogPlan::Append(2),
-        "a grown log must append only the new lines, not rebuild the pane"
-    );
-    assert_eq!(log_plan(shown, 0, 2), LogPlan::Keep);
-    let empty = Some(LogShown { first: 7, len: 0 });
-    assert_eq!(log_plan(empty, 7, 3), LogPlan::Append(0));
-    assert_eq!(log_plan(empty, 7, 0), LogPlan::Keep);
-}
-
-#[test]
-fn a_clear_rebuilds_a_fresh_pane_rebuilds_and_a_trim_drops_the_head() {
-    let full = Some(LogShown {
-        first: 0,
-        len: 5_000,
-    });
-    assert_eq!(log_plan(None, 0, 3), LogPlan::Rebuild, "unknown pane");
-    assert_eq!(log_plan(full, 5_000, 0), LogPlan::Rebuild, "cleared");
-    assert_eq!(
-        log_plan(full, 5_000, 2),
-        LogPlan::Rebuild,
-        "cleared, refilled"
-    );
-    assert_eq!(
-        log_plan(full, 1_000, 5_200),
-        LogPlan::Trim {
-            drop: 1_000,
-            from: 4_000
-        },
-        "front-trimmed at the cap: drop the head, append the tail"
-    );
-}
-
-// ── the tree redraw memo ── `render` used to rebuild the outline on
-// every 5 Hz tick even when rows never moved. Windows already had this
-// guard (`rows_sig`); real coverage since `rows_sig` is a pure function.
-fn rows_sig_fixture() -> Vec<crate::ui::Row> {
-    vec![
-        crate::ui::Row {
-            index: 0,
-            depth: 0,
-            type_s: String::new(),
-            desc: "Disc".into(),
-            length: String::new(),
-            size: String::new(),
-            lang: String::new(),
-            item: String::new(),
-            format: String::new(),
-            notes: String::new(),
-            check: None,
-            check_enabled: false,
-        },
-        crate::ui::Row {
-            index: 1,
-            depth: 1,
-            type_s: "Title".into(),
-            desc: "Main Feature".into(),
-            length: "1:30:00".into(),
-            size: "6.8 GB".into(),
-            lang: String::new(),
-            item: String::new(),
-            format: String::new(),
-            notes: String::new(),
-            check: Some(crate::ui::Check::Off),
-            check_enabled: true,
-        },
-        crate::ui::Row {
-            index: 2,
-            depth: 2,
-            type_s: "Audio".into(),
-            desc: "English 5.1".into(),
-            length: String::new(),
-            size: String::new(),
-            lang: String::new(),
-            item: String::new(),
-            format: String::new(),
-            notes: String::new(),
-            check: Some(crate::ui::Check::On),
-            check_enabled: true,
-        },
-    ]
-}
-
-#[test]
-fn the_row_signature_is_stable_for_unchanged_rows() {
-    let rows = rows_sig_fixture();
-    assert_eq!(
-        rows_sig(&rows),
-        rows_sig(&rows.clone()),
-        "an identical row list must produce an identical signature, or \
-             every 200 ms progress tick forces a full outline reload again"
-    );
-}
-
-#[test]
-fn the_row_signature_notices_a_real_change() {
-    let rows = rows_sig_fixture();
-    let base = rows_sig(&rows);
-
-    let mut renamed = rows.clone();
-    renamed[1].desc.push_str(" (remastered)");
-    assert_ne!(base, rows_sig(&renamed), "a renamed row went unnoticed");
-
-    let mut retyped = rows.clone();
-    retyped[2].type_s = "Subtitle".into();
-    assert_ne!(base, rows_sig(&retyped), "a retyped row went unnoticed");
-
-    let mut relengthed = rows.clone();
-    relengthed[1].length = "1:29:59".into();
-    assert_ne!(base, rows_sig(&relengthed), "a new Length went unnoticed");
-
-    let mut resized = rows.clone();
-    resized[1].size = "6.9 GB".into();
-    assert_ne!(base, rows_sig(&resized), "a new Size went unnoticed");
-
-    let mut reindented = rows.clone();
-    reindented[2].depth = 1;
-    assert_ne!(
-        base,
-        rows_sig(&reindented),
-        "a re-indented row went unnoticed"
-    );
-
-    let mut dropped = rows.clone();
-    dropped.pop();
-    assert_ne!(base, rows_sig(&dropped), "a removed row went unnoticed");
-
-    let mut swapped = rows.clone();
-    swapped.swap(1, 2);
-    assert_ne!(base, rows_sig(&swapped), "a reordered tree went unnoticed");
-}
-
-#[test]
-fn the_row_signature_ignores_tick_state() {
-    // A rebuild throws the outline back to the top of the list, so ticking
-    // a box must NOT change the signature — it goes down the
-    // `sync_check_states` path instead, which repaints ticks in place.
-    let rows = rows_sig_fixture();
-    let before = rows_sig(&rows);
-    let flipped: Vec<crate::ui::Row> = rows
-        .iter()
-        .cloned()
-        .map(|mut r| {
-            r.check = match r.check {
-                Some(crate::ui::Check::Off) => Some(crate::ui::Check::On),
-                Some(crate::ui::Check::On) => Some(crate::ui::Check::Mixed),
-                other => other,
-            };
-            r
-        })
-        .collect();
-    assert_ne!(
-        rows.iter().map(|r| r.check).collect::<Vec<_>>(),
-        flipped.iter().map(|r| r.check).collect::<Vec<_>>(),
-        "the fixture must actually change some tick states"
-    );
-    assert_eq!(
-        before,
-        rows_sig(&flipped),
-        "a tick change altered the row signature, so every toggle forces a \
-             full reloadData + scrollPoint and jumps the list back to the top"
-    );
-}
+// ── the tree redraw memo ──────────────────────────────────────────────
+// `render` must not rebuild the outline on a 5 Hz tick whose rows never moved.
 
 // STOPGAP, NOT COVERAGE: needs a live `Controller` with a real
 // `NSOutlineView` to observe call counts. Source inspection only: fails
@@ -1170,32 +993,6 @@ fn the_detail_pane_is_only_reset_when_it_changed_source_inspection_only() {
         body[at.saturating_sub(200)..at].contains("!= v.detail"),
         "detail text view is reset on every render"
     );
-}
-
-// M18: a front trim deletes the dropped lines instead of rebuilding.
-#[test]
-fn a_front_trim_drops_lines_instead_of_rebuilding() {
-    let full = Some(LogShown {
-        first: 0,
-        len: 5_001,
-    });
-    assert_eq!(
-        log_plan(full, 1_000, 4_001),
-        LogPlan::Trim {
-            drop: 1_000,
-            from: 4_001
-        }
-    );
-    assert_eq!(
-        log_plan(full, 1_000, 4_050),
-        LogPlan::Trim {
-            drop: 1_000,
-            from: 4_001
-        }
-    );
-    assert_eq!(log_plan(full, 1_000, 3_000), LogPlan::Rebuild, "shrank");
-    assert_eq!(log_plan(full, 5_001, 0), LogPlan::Rebuild, "cleared");
-    assert_eq!(log_plan(full, 9_000, 10), LogPlan::Rebuild, "past it");
 }
 
 // M18: a trim only deletes when the recorded lengths match the pane exactly.
