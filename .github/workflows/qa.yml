@@ -418,7 +418,8 @@ jobs:
           set -euo pipefail
           # Downloaded, not mounted as in the disc legs: a machine with this much disk has no /dev/fuse.
           jq -e '.inputs.externals.fixtures | select(all(.[]; has("error") | not))' media-plan/evidence.json > all.json
-          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest all.json --dest isos
+          # Each worker holds a whole part in memory, 128 MiB of the UHD image: the default 96 need 12 GB.
+          "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest all.json --dest isos --workers 16
           ls -l isos; df -h / | tail -1
       - name: Record the 1.8.4 reference under the current harness
         env:
