@@ -11,7 +11,7 @@ use super::{
 };
 use std::sync::Arc;
 
-// ── The recovery job's `raw` flag ── `multipass_rip` refuses a real
+// ── The recovery job's `raw` flag ── The engine refuses a real
 // sweep-plus-patch plan with `raw = false`; `ui::raw_applies` forces
 // false for any title output, so SHIPPED DEFAULTS couldn't rip at all.
 
@@ -58,7 +58,7 @@ fn the_private_disc_seams_still_go_through_their_guards() {
     assert!(
         recover.contains("recovery_raw(req.multipass, want_iso, req.raw)"),
         "the recovery job must take its raw flag from recovery_raw; \
-             passing req.raw straight through is what multipass_rip refuses"
+             passing req.raw straight through is what the engine refuses"
     );
 
     // 0. An image source for an ISO/folder output is checked before the scan.

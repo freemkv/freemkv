@@ -2844,7 +2844,7 @@ pub struct RipRequest {
     pub decrypt_threads: usize,
     /// True when true-multipass recovery is requested for a disc source
     /// (`rip_mode == "Multi-pass"` and `max_passes > 0`). A disc rip then
-    /// recovers to a staged ISO via `fe::multipass_rip` before muxing; a
+    /// recovers to a staged ISO before muxing; a
     /// "Whole disc → ISO image" output always recovers to an ISO regardless.
     pub multipass: bool,
     /// Max patch passes for multipass recovery (the `max_passes` setting).
@@ -3617,7 +3617,7 @@ fn run_blocking(req: &RipRequest, sink: &UiSink, state: &Arc<RunState>) -> Resul
         OutKind::IsoImage => {
             // Decrypt an image without the disc: `iso://In.iso iso://Out.iso`.
             // Single-pass, always: multipass is a DRIVE strategy for re-reading
-            // bad sectors, and `recover_to_iso` refuses it without `raw` set.
+            // bad sectors, and the engine refuses it without `raw` set.
             let dest =
                 std::path::Path::new(&req.dest_dir).join(format!("{}.iso", sanitize_label(&label)));
             // Never write over the source. Uses the SHARED guard, not a local
@@ -4687,7 +4687,7 @@ fn run_disc_scanning(
     }
 
     // True-multipass recovery, or a whole-disc ISO image: recover to a staged
-    // ISO via fe::multipass_rip. It's ENCRYPTED (can't attribute sectors to a
+    // ISO first. It's ENCRYPTED (can't attribute sectors to a
     // title), so the mux runs the ordinary iso:// path with the same keys.
     let want_iso = matches!(kind, OutKind::IsoImage);
     if recovery_plan(kind, req.multipass) != DiscPlan::PerTitle {
