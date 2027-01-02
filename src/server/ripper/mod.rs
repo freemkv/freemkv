@@ -64,7 +64,7 @@ pub(crate) struct ScannedTitles {
 static SCANNED: Mutex<Vec<Arc<ScannedTitles>>> = Mutex::new(Vec::new());
 const SCANNED_KEEP: usize = 8;
 
-fn remember_titles(job: &str, titles: &[DiscTitle]) {
+pub(crate) fn remember_titles(job: &str, titles: &[DiscTitle]) {
     remember_in(&mut locked(&SCANNED), job, titles);
 }
 
@@ -81,11 +81,6 @@ fn remember_in(scanned: &mut Vec<Arc<ScannedTitles>>, job: &str, titles: &[DiscT
 /// The titles `job` was last scanned with, if this process scanned it.
 pub(crate) fn scanned_titles(job: &str) -> Option<Arc<ScannedTitles>> {
     (locked(&SCANNED).iter()).find(|s| s.job == job).cloned()
-}
-
-#[cfg(test)]
-pub(crate) fn remember_titles_for_test(job: &str, titles: &[DiscTitle]) {
-    remember_titles(job, titles);
 }
 
 // The live row's job dir, for a correction to `expected_job`: refused when the disc changed,
@@ -1119,21 +1114,6 @@ struct InsertTick {
     latch: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AutoResumeAction {
-    Fresh,
-    Sweep,
-    Remux,
-}
-
-fn auto_resume_action(resumable: Option<Resumable>) -> AutoResumeAction {
-    match resumable {
-        Some(Resumable::Sweep) => AutoResumeAction::Sweep,
-        Some(Resumable::Remux) => AutoResumeAction::Remux,
-        None => AutoResumeAction::Fresh,
-    }
-}
-
 // Whether `mode` is a disc insertion's (the on-insert setting), not the operator's.
 fn insert_mode(mode: ResumeMode) -> bool {
     matches!(mode, ResumeMode::Fresh | ResumeMode::Prefer)
@@ -1347,6 +1327,19 @@ fn poll_list_drives() -> Vec<libfreemkv::DriveInfo> {
     libfreemkv::list_drives()
 }
 
+// One drive of an enumeration, in the log.
+fn log_drive(d: &libfreemkv::DriveInfo, event: &str) {
+    tracing::info!(
+        device = %device_key(&d.path),
+        path = %d.path,
+        drive = %crate::strings::drive_list_line(d),
+        vendor = %d.vendor,
+        model = %d.model,
+        firmware = %d.firmware,
+        "{event}"
+    );
+}
+
 // One presence probe of the drive at `path`, and whether it reported a medium change.
 fn poll_presence(path: &str) -> libfreemkv::Result<(DiscPresence, bool)> {
     #[cfg(test)]
@@ -1405,15 +1398,7 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
     let initial_drives = poll_list_drives();
     let mut drive_paths: Vec<String> = initial_drives.iter().map(|d| d.path.clone()).collect();
     for d in &initial_drives {
-        tracing::info!(
-            device = %device_key(&d.path),
-            path = %d.path,
-            drive = %crate::strings::drive_list_line(d),
-            vendor = %d.vendor,
-            model = %d.model,
-            firmware = %d.firmware,
-            "drive enumerated"
-        );
+        log_drive(d, "drive enumerated");
     }
     let mut last_rescan = Instant::now();
 
@@ -1421,14 +1406,12 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
     // Drives whose tray has been looked at: a disc found at the first look was there before.
     let mut looked_at: HashSet<String> = HashSet::new();
     let mut probe_fail = ProbeFailTracker::default();
-    let mut device_first_seen: std::collections::HashMap<String, Instant> =
-        std::collections::HashMap::new();
+    let mut device_first_seen = std::collections::HashMap::new();
     let initial_seen = Instant::now()
         .checked_sub(Duration::from_secs(60))
         .unwrap_or_else(Instant::now);
-    for d in &initial_drives {
-        let key = device_key(&d.path);
-        device_first_seen.insert(key, initial_seen);
+    for path in &drive_paths {
+        device_first_seen.insert(device_key(path), initial_seen);
     }
 
     tracing::info!(
@@ -1450,17 +1433,10 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
             // Added: in fresh but not in drive_paths.
             for d in &fresh {
                 if !drive_paths.contains(&d.path) {
-                    let key = device_key(&d.path);
-                    device_first_seen.entry(key).or_insert(Instant::now());
-                    tracing::info!(
-                        device = %device_key(&d.path),
-                        path = %d.path,
-                        drive = %crate::strings::drive_list_line(d),
-                        vendor = %d.vendor,
-                        model = %d.model,
-                        firmware = %d.firmware,
-                        "drive enumerated (hot-plug)"
-                    );
+                    device_first_seen
+                        .entry(device_key(&d.path))
+                        .or_insert_with(Instant::now);
+                    log_drive(d, "drive enumerated (hot-plug)");
                 }
             }
             // Removed: in drive_paths but not in fresh_paths. A busy drive's
@@ -1672,27 +1648,19 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
                     // Auto-rip may either force a fresh sweep or prefer
                     // resumable staging state, as selected in settings.
                     let auto_mode = auto_insert_rip_mode(&on_insert);
-                    let cfg_for_thread = cfg.clone();
-                    let dev_path_for_thread = dev_path.clone();
                     if let Err(e) = spawn_rip_thread(&device, "rip", move || {
                         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             scan_disc_for(&cfg, &device_for_thread, &dev_path, true);
                             if let Some(mode) = auto_mode {
                                 let cancelled = device_halt(&device_for_thread)
-                                    .map(|h| h.is_cancelled())
-                                    .unwrap_or(false);
+                                    .is_some_and(|h| h.is_cancelled());
                                 // A failed scan has said why; a second one would only repeat it.
                                 if !cancelled
                                     && session_is_scanned(&device_for_thread)
                                     && !(resident
                                         && finished_disc_stands_down(&cfg, &device_for_thread))
                                 {
-                                    handle_rip_request(
-                                        &cfg_for_thread,
-                                        &device_for_thread,
-                                        &dev_path_for_thread,
-                                        mode,
-                                    );
+                                    handle_rip_request(&cfg, &device_for_thread, &dev_path, mode);
                                 }
                             }
                             unregister_halt(&device_for_thread);
@@ -1983,8 +1951,7 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
         });
     let display_name = tmdb
         .as_ref()
-        .map(|m| m.title.clone())
-        .unwrap_or_else(|| id_name.clone());
+        .map_or_else(|| id_name.clone(), |m| m.title.clone());
     let saved_revision = saved_state.as_ref().map_or(0, |s| s.metadata_revision);
     let saved_pick = saved_state.as_ref().and_then(|s| s.title_pick.clone());
     let saved_user_metadata = saved_state.and_then(|s| s.user_metadata);
@@ -2142,9 +2109,10 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
     // rip; `failure_reason` overrides the normal idle status when present.
     let staging_disc = cfg_read.staging_device_dir(&job_id);
     let failure_reason = staging::read_failed_reason(Path::new(&staging_disc));
-    let (status_str, last_error_str, failure_field) = match failure_reason.as_ref() {
-        Some(r) => ("failed".to_string(), r.clone(), Some(r.clone())),
-        None => ("idle".to_string(), String::new(), None),
+    let status = if failure_reason.is_some() {
+        "failed"
+    } else {
+        "idle"
     };
 
     // Does this disc have resumable partial staging? Drives the dashboard's
@@ -2161,25 +2129,17 @@ fn scan_disc_for(cfg: &Arc<RwLock<Config>>, device: &str, device_path: &str, ins
             disc_identity: identity,
             disc_format,
             bus_encryption: bus_encryption.to_string(),
-            tmdb_title: tmdb.as_ref().map(|t| t.title.clone()).unwrap_or_default(),
-            tmdb_year: tmdb.as_ref().map(|t| t.year).unwrap_or(0),
-            tmdb_media_type: tmdb.as_ref().map(|t| t.media_type),
-            tmdb_poster: tmdb
-                .as_ref()
-                .map(|t| t.poster_url.clone())
-                .unwrap_or_default(),
-            tmdb_overview: tmdb
-                .as_ref()
-                .map(|t| t.overview.clone())
-                .unwrap_or_default(),
             duration,
             codecs,
-            last_error: identity_warning.unwrap_or(last_error_str),
-            failure_reason: failure_field,
+            last_error: identity_warning
+                .or_else(|| failure_reason.clone())
+                .unwrap_or_default(),
+            failure_reason,
             key_status,
             resumable,
-            ..RipState::new(device, &status_str)
-        },
+            ..RipState::new(device, status)
+        }
+        .with_tmdb(tmdb.as_ref()),
     );
 }
 
@@ -2192,44 +2152,31 @@ fn scan_staging_job(
     fingerprinted: Result<String, String>,
     insert: bool,
 ) -> Option<(String, String, Option<String>)> {
-    let staging_problem = || crate::server::config::staging_root_ready(cfg_read).err();
+    // A staging folder that cannot be used is named, not a generic listing error.
+    let held = || rip_held_for_staging(device, cfg_read, !insert);
     match fingerprinted {
-        Ok(identity) => {
-            match jobs::locate(Path::new(&cfg_read.staging_dir), &identity) {
-                Ok(job) => Some((identity, job, None)),
-                Err(e) => {
-                    // A staging folder that cannot be used is named, not a generic listing error.
-                    if let Some(problem) = staging_problem() {
-                        hold_for_staging(
-                            device,
-                            &problem,
-                            crate::server::util::epoch_secs(),
-                            insert,
-                        );
-                        return None;
-                    }
+        Ok(identity) => match jobs::locate(Path::new(&cfg_read.staging_dir), &identity) {
+            Ok(job) => Some((identity, job, None)),
+            Err(e) => {
+                if !held() {
                     show_error(device, e);
-                    None
                 }
+                None
             }
-        }
-        Err(e) => {
-            if let Some(problem) = staging_problem() {
-                hold_for_staging(device, &problem, crate::server::util::epoch_secs(), insert);
-                return None;
+        },
+        Err(_) if held() => None,
+        Err(e) => match jobs::fresh_unverified_job(cfg_read) {
+            Ok(job) => {
+                let warning = format!(
+                    "Disc identity could not be verified ({e}); starting an isolated fresh capture. No existing staging job will be reused."
+                );
+                Some((String::new(), job, Some(warning)))
             }
-            let job = match jobs::fresh_unverified_job(cfg_read) {
-                Ok(job) => job,
-                Err(alloc) => {
-                    show_error(device, alloc);
-                    return None;
-                }
-            };
-            let warning = format!(
-                "Disc identity could not be verified ({e}); starting an isolated fresh capture. No existing staging job will be reused."
-            );
-            Some((String::new(), job, Some(warning)))
-        }
+            Err(alloc) => {
+                show_error(device, alloc);
+                None
+            }
+        },
     }
 }
 
@@ -2283,10 +2230,7 @@ pub fn handle_rip_request(
             "Skipping redundant scan — disc already identified since insertion.",
         );
     }
-    let cancelled = device_halt(device)
-        .map(|h| h.is_cancelled())
-        .unwrap_or(false);
-    if cancelled {
+    if device_halt(device).is_some_and(|h| h.is_cancelled()) {
         return;
     }
     // A failed scan left no identity, so every staging guard would pass blind; its error
@@ -2365,12 +2309,12 @@ fn dispatch_rip_request(
             if staging_hold_stands_down(cfg, device, GuardFor::Insert) {
                 return;
             }
-            match auto_resume_action(resumable_for_device(cfg, device)) {
-                AutoResumeAction::Sweep => {
+            match resumable_for_device(cfg, device) {
+                Some(Resumable::Sweep) => {
                     device_log(device, "Auto-resume: continuing partial sweep from mapfile");
                     rip_disc(cfg, device, device_path, true);
                 }
-                AutoResumeAction::Remux => {
+                Some(Resumable::Remux) => {
                     if let Some(class) = find_resumable_for_disc(cfg, device) {
                         device_log(device, "Auto-resume: re-muxing existing ISO");
                         resume::resume_remux(cfg, device, class);
@@ -2379,7 +2323,7 @@ fn dispatch_rip_request(
                         auto_rip_fresh(cfg, device, device_path);
                     }
                 }
-                AutoResumeAction::Fresh => auto_rip_fresh(cfg, device, device_path),
+                None => auto_rip_fresh(cfg, device, device_path),
             }
         }
         ResumeMode::Wipe => {
@@ -2742,20 +2686,14 @@ fn staging_hold_lifted(device: &str, cfg: &Config, now: u64) -> bool {
     ready
 }
 
-// List the immediate-child basenames of the staging root with the same NFS cold-cache
-// discipline as staging::snapshot_staging_disc; retries read_dir on error and unions results.
-#[cfg(test)]
-fn list_staging_basenames(staging_dir: &Path) -> Option<Vec<String>> {
-    read_staging_listing(staging_dir).map(|listing| listing.names)
-}
-
 // A staging root's listing; `complete` is false when every pass hit an entry error.
 pub(super) struct StagingListing {
     pub(super) names: Vec<String>,
     pub(super) complete: bool,
 }
 
-// `list_staging_basenames` with whether the union is complete (None: never opened).
+// The child names of the staging root, read as `staging::snapshot_staging_disc` reads a dir on a
+// cold NFS cache: retried, and the names of all passes together. `None`: it never opened.
 pub(super) fn read_staging_listing(staging_dir: &Path) -> Option<StagingListing> {
     let mut saw_read_ok = false;
     // Insertion-ordered union of every basename observed across passes; the
@@ -2834,8 +2772,7 @@ fn disc_owned_by_worker(cfg: &Arc<RwLock<Config>>, device: &str) -> bool {
 fn staging_disc_owned_by_worker(staging_root: &Path, job: &str) -> bool {
     // NFS-resilient snapshot, not bare stats: a cold-cache miss of the marker
     // would let auto-rip O_TRUNC the ISO the worker is reading.
-    staging::snapshot_staging_disc(&staging_root.join(job))
-        .is_some_and(|snap| (snap.has_ripped && !snap.needs_disc) || snap.has_muxing)
+    staging::snapshot_staging_disc(&staging_root.join(job)).is_some_and(|snap| snap.worker_owned())
 }
 
 // Is this staging dir blocked from drive-resume (Remux) by an owner, held, or terminal marker?
@@ -2844,11 +2781,7 @@ fn resumable_dir_blocked(snap: &staging::StagingSnapshot) -> bool {
     // `completed` also blocks: with `keep_iso = true` the ISO survives past
     // completion, so a manual Require on a just-finished dir could otherwise
     // pass this gate and delete_partial_output would destroy the delivered MKV.
-    (snap.has_ripped && !snap.needs_disc)
-        || snap.has_muxing
-        || snap.has_review
-        || snap.has_failed
-        || snap.completed
+    snap.worker_owned() || snap.has_review || snap.has_failed || snap.completed
 }
 
 // The scanned disc's own staging job, if it is Remux-eligible: the `ResumeClass::Remux`
@@ -2917,13 +2850,9 @@ fn resumable_for_job(cfg: &Config, job: &str) -> Option<Resumable> {
         return Some(Resumable::Sweep);
     }
     if let Some(snap) = staging::snapshot_staging_disc(&path) {
-        // Terminal, held or finished (the mover may be copying it): not
-        // resumable, the operator must Wipe. Mirrors resumable_dir_blocked.
-        if snap.has_failed || snap.has_review || snap.completed || snap.has_done {
-            return None;
-        }
-        // Owned by the mux worker: a resume would race the worker's reads.
-        if (snap.has_ripped && !snap.needs_disc) || snap.has_muxing {
+        // Terminal, held or finished (the mover may be copying it, or the mux worker
+        // reading it): not resumable, the operator must Wipe.
+        if resumable_dir_blocked(&snap) || snap.has_done {
             return None;
         }
     }
@@ -3097,19 +3026,16 @@ fn rip_disc_inner(
 
     // The scan's staging job: every step below works in exactly this dir.
     // One lock for both, so a rescan can't pair this job with another disc's identity.
-    let (job_id, verified_identity) = match scan_ids(device) {
-        Some((job, identity)) => (Ok(job), identity),
-        None => (
-            Err("The disc is not identified yet; rescan it and retry".to_string()),
-            String::new(),
-        ),
+    let Some((job_id, verified_identity)) = scan_ids(device) else {
+        show_error(
+            device,
+            "The disc is not identified yet; rescan it and retry",
+        );
+        return;
     };
-    let job_path = job_id
-        .clone()
-        .and_then(|job| jobs::path(Path::new(&cfg_read.staging_dir), &job));
-    let (job_id, job_path) = match (job_id, job_path) {
-        (Ok(job), Ok(path)) => (job, path),
-        (Err(e), _) | (_, Err(e)) => {
+    let job_path = match jobs::path(Path::new(&cfg_read.staging_dir), &job_id) {
+        Ok(path) => path,
+        Err(e) => {
             show_error(device, e);
             return;
         }
@@ -3300,7 +3226,7 @@ fn rip_disc_inner(
         })
     };
     let saved_state = match started {
-        Ok(st) => Some(st),
+        Ok(st) => st,
         Err(e) => {
             show_error(device, format!("Cannot begin capture: {e}"));
             return;
@@ -3311,30 +3237,29 @@ fn rip_disc_inner(
     let _sweeping_guard = SweepingGuard {
         staging: job_path.clone(),
     };
-    let card_revision = saved_state.as_ref().map_or(0, |s| s.metadata_revision);
-    let overridden = saved_state
-        .as_ref()
-        .is_some_and(|s| s.user_metadata.is_some());
-    let operator_media = (saved_state.as_ref())
-        .and_then(|s| s.user_metadata.as_ref())
+    let card_revision = saved_state.metadata_revision;
+    let overridden = saved_state.user_metadata.is_some();
+    let operator_media = (saved_state.user_metadata.as_ref())
         .map(|m| m.as_media())
         .unwrap_or_default();
-    let saved_pick = saved_state.as_ref().and_then(|s| s.title_pick.clone());
-    let saved_metadata = saved_state.and_then(jobs::metadata_from_state);
+    let saved_pick = saved_state.title_pick.clone();
+    let saved_metadata = jobs::metadata_from_state(saved_state);
     // Saved metadata is a correction or an earlier confident match; else this scan's lookup.
     let tmdb_confident =
         saved_metadata.is_some() || jobs::lookup_confident(&disc_name, session.tmdb.as_ref());
-    let tmdb_owned = saved_metadata.or_else(|| session.tmdb.clone());
-    let tmdb = &tmdb_owned;
-    let tmdb_title = tmdb.as_ref().map(|t| t.title.clone()).unwrap_or_default();
-    let tmdb_year = tmdb.as_ref().map(|t| t.year).unwrap_or(0);
-    let tmdb_poster = tmdb
+    let tmdb = saved_metadata.or_else(|| session.tmdb.clone());
+    // `tmdb_id` 0 is no match. It goes with the hand-off, so the mover can enrich by it later.
+    let (tmdb_title, tmdb_year, tmdb_poster, tmdb_overview, tmdb_id) = tmdb
         .as_ref()
-        .map(|t| t.poster_url.clone())
-        .unwrap_or_default();
-    let tmdb_overview = tmdb
-        .as_ref()
-        .map(|t| t.overview.clone())
+        .map(|t| {
+            (
+                t.title.clone(),
+                t.year,
+                t.poster_url.clone(),
+                t.overview.clone(),
+                t.tmdb_id,
+            )
+        })
         .unwrap_or_default();
     // No TMDB result routes as a movie.
     let tmdb_media_type = tmdb.as_ref().map(|t| t.media_type).unwrap_or_default();
@@ -3351,10 +3276,6 @@ fn rip_disc_inner(
     );
     remember_titles(&job_id, &disc.titles);
     let episode_start = request.media.episode_start;
-    // TMDB numeric id (0 = no match). Persisted in the hand-off marker so a
-    // consumer can enrich metadata by id later; the mover reads it back.
-    let tmdb_id = tmdb.as_ref().map(|t| t.tmdb_id).unwrap_or(0);
-
     let display_name = if tmdb_title.is_empty() {
         disc_name.clone()
     } else {
@@ -3572,6 +3493,7 @@ fn rip_disc_inner(
     let format = disc.content_format;
 
     let output_format = cfg_read.output_format.clone();
+    let multipass = uses_multipass(cfg_read.max_retries);
 
     // ISO output needs whole-disc-scoped abort accounting, but single-pass
     // streams only the selected title and never produces a whole-disc ISO.
@@ -3596,14 +3518,15 @@ fn rip_disc_inner(
         return;
     }
     let staging = cfg_read.staging_device_dir(&job_id);
+    let staging_path = Path::new(&staging);
     // Under an unmounted share the dir would be made on the container's own disk.
     if rip_held_for_staging(device, &cfg_read, operator) {
         return;
     }
-    let made = if crate::server::health::share_unmounted(Path::new(&staging)) {
+    let made = if crate::server::health::share_unmounted(staging_path) {
         Err(std::io::Error::other("its network share is not mounted"))
     } else {
-        create_job_dir(Path::new(&staging))
+        create_job_dir(staging_path)
     };
     if let Err(e) = made {
         // Bail loudly instead of pressing on: a missing staging dir
@@ -3628,7 +3551,7 @@ fn rip_disc_inner(
         "{}.iso",
         crate::server::util::sanitize_path_compact(&display_name)
     );
-    let existing_capture = resume::find_iso_and_mapfile(Path::new(&staging));
+    let existing_capture = resume::find_iso_and_mapfile(staging_path);
     let (iso_path_str, mapfile_path_str) = existing_capture
         .map(|(iso, map)| {
             (
@@ -3640,7 +3563,9 @@ fn rip_disc_inner(
             let iso = format!("{staging}/{iso_filename}");
             (iso.clone(), format!("{iso}.mapfile"))
         });
-    let iso_filename = Path::new(&iso_path_str)
+    let iso_path = Path::new(&iso_path_str);
+    let mapfile_path = Path::new(&mapfile_path_str);
+    let iso_filename = iso_path
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
@@ -3658,7 +3583,7 @@ fn rip_disc_inner(
     let mut superseded = Vec::new();
     // One Sweeping write governs the sweep+patch window (begin_capture already
     // stamped the identity); without it a crash mid-sweep leaves the dir ungoverned.
-    if let Err(e) = staging::start_sweep(Path::new(&staging), |s| {
+    if let Err(e) = staging::start_sweep(staging_path, |s| {
         staging::stamp_capture_label(s, &disc_name);
         s.output_format = Some(output_format.clone());
         superseded = staging::stamp_capture_plan(s, capture_plan.as_ref().map(|p| &p.outputs));
@@ -3666,7 +3591,7 @@ fn rip_disc_inner(
         stamp_title(s);
         s.tmdb_confident = tmdb_confident;
         s.max_retries = cfg_read.max_retries;
-        if uses_multipass(cfg_read.max_retries) {
+        if multipass {
             s.iso_path = iso_path_str.clone();
             s.mapfile_path = mapfile_path_str.clone();
         }
@@ -3679,7 +3604,7 @@ fn rip_disc_inner(
             &job_id,
             (&disc.titles, &disc_name, request.pick.as_deref()),
             &filename,
-            Path::new(&mapfile_path_str),
+            mapfile_path,
             outputs,
             card_plan::Correction {
                 cfg: cfg_read.clone(),
@@ -3696,12 +3621,12 @@ fn rip_disc_inner(
         Some(Ok(plan)) => plan.iter().map(|o| o.filename.clone()).collect(),
         _ => vec![filename.clone()],
     };
-    let map_leaf = Path::new(&mapfile_path_str)
+    let map_leaf = mapfile_path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let sources = [iso_filename.as_str(), map_leaf.as_str()];
-    for stale in staging::superseded_partials(Path::new(&staging), &superseded, &keep, &sources) {
+    for stale in staging::superseded_partials(staging_path, &superseded, &keep, &sources) {
         if let Err(e) = std::fs::remove_file(&stale) {
             device_log(
                 device,
@@ -3718,7 +3643,7 @@ fn rip_disc_inner(
         &format!("Ripping {} to {}", display_name, delivered_file),
     );
     // A single-pass rip logs the server plan with the title it muxes; multipass logs below.
-    if !uses_multipass(cfg_read.max_retries) {
+    if !multipass {
         device_log(
             device,
             &crate::plan_core::plan_line(&single_pass_plan(
@@ -3782,9 +3707,6 @@ fn rip_disc_inner(
     // Re-read under a poison-recovering lock, like every other cfg read in this file.
     let transport_recovery_delay_secs = config::read(cfg).transport_recovery_delay_secs;
 
-    // The user-stop halt — the existing flag; the passes observe it through the engine.
-    let user_halt = halt.clone();
-
     // Multi-pass (max_retries > 0) goes through an ISO intermediate before
     // mux; single-pass streams disc→MKV directly. Lifted out of the
     // multipass branch so the outer-scope mux loop can reference it.
@@ -3814,7 +3736,7 @@ fn rip_disc_inner(
         // Pure side-effect routing (unit-tested via `fmts_gate_plan`): CaptureOnly sets
         // the deferred-mux flag; Skip quarantines the staging dir. Driving both from the
         // plan keeps the gate's behavior mutation-verifiable.
-        let plan = fmts_gate_plan(gate, Path::new(&iso_path_str).exists());
+        let plan = fmts_gate_plan(gate, iso_path.exists());
         defer_forensic_mux = plan.defer_forensic_mux;
         match gate {
             FmtsGate::Proceed => {
@@ -3827,10 +3749,7 @@ fn rip_disc_inner(
                 // `defer_forensic_mux` is now set, so the mux-skip below (or
                 // resume_remux's re-defer) arranges the deferral this log
                 // promises — previously a no-op that muxed base-only garbage.
-                device_log(
-                    device,
-                    fmts_capture_only_log(uses_multipass(cfg_read.max_retries)),
-                );
+                device_log(device, fmts_capture_only_log(multipass));
             }
             FmtsGate::Skip => {
                 device_log(
@@ -3842,10 +3761,9 @@ fn rip_disc_inner(
                 // `.failed` + clear restart count) instead of leaving an
                 // orphaned dir. Driven by plan.quarantine (unit-tested).
                 if plan.quarantine {
-                    let staging_disc_path = Path::new(&staging);
                     quarantine_or_log(
                         device,
-                        staging_disc_path,
+                        staging_path,
                         "FMTS forensic keys missing — not ripping.",
                     );
                 }
@@ -3856,12 +3774,11 @@ fn rip_disc_inner(
     }
 
     // An ISO deliverable is decrypted in place by the passes, like the CLI's and GUI's.
-    let iso_decrypts = output_is_iso_image(&cfg_read.output_format);
+    let iso_output = output_is_iso_image(&cfg_read.output_format);
     // The bytes the sweep reads (its staged scope, else the whole disc): the total-progress
     // scale the mux phase continues on.
     let mut bytes_swept_total = disc.capacity_bytes;
-    let mux_source = if uses_multipass(cfg_read.max_retries) {
-        let iso_path = Path::new(&iso_path_str);
+    let mux_source = if multipass {
         let bytes_total_disc = (session.drive.read_capacity().unwrap_or(0) as u64) * 2048;
 
         // An MKV rip that discards its ISO after the mux sweeps only what the mux reads; an
@@ -3921,7 +3838,7 @@ fn rip_disc_inner(
         }
         if bytes_total_disc > 0 && !skip_diskcheck {
             let remaining_iso_bytes = if resume_sweep {
-                resume_remaining_iso_bytes(Path::new(&mapfile_path_str), iso_path, bytes_total_disc)
+                resume_remaining_iso_bytes(mapfile_path, iso_path, bytes_total_disc)
             } else {
                 None
             };
@@ -3967,15 +3884,14 @@ fn rip_disc_inner(
         // The engine's recovery over the held drive (shared with the CLI and app); `passes`
         // re-opens the drive and spin-cycles it. An ISO output decrypts; a staged image stays
         // raw for the mux, the rip's set stamping its identity.
-        let mapfile_path = PathBuf::from(&mapfile_path_str);
         let pass_sink = passes::ServerPassSink::new(
             &pass_ctx,
             &title_for_progress,
             bps_progress,
             total_passes,
-            output_is_iso_image(&cfg_read.output_format),
-            &mapfile_path,
-            user_halt.clone(),
+            iso_output,
+            mapfile_path,
+            halt.clone(),
         );
         let scan_opts = || scan_opts_for(&cfg_read);
         let setup =
@@ -3985,7 +3901,6 @@ fn rip_disc_inner(
             device_path,
             session: &mut session,
             halt: halt.clone(),
-            user_halt: user_halt.clone(),
             delay_secs: transport_recovery_delay_secs,
             attempt: 0,
             gave_up: false,
@@ -4001,7 +3916,7 @@ fn rip_disc_inner(
                 &request,
                 main_idx,
             )),
-            raw: !iso_decrypts,
+            raw: !iso_output,
             multipass: true,
             ..Plan::default()
         };
@@ -4017,7 +3932,7 @@ fn rip_disc_inner(
             passes: Some(freemkv_engine::MultipassOpts {
                 max_passes: u32::from(cfg_read.max_retries),
                 abort_on_lost_secs: cfg_read.abort_on_lost_secs,
-                is_iso_output: output_is_iso_image(&cfg_read.output_format),
+                is_iso_output: iso_output,
                 max_sweep_attempts: passes::MAX_PASS1_ATTEMPTS,
                 resume_sweep: Some(resume_sweep),
                 on_patch_failure: freemkv_engine::OnPatchFailure::Finish,
@@ -4112,7 +4027,7 @@ fn rip_disc_inner(
 
         // End-of-recovery promotion (multi-pass only) ran in the engine; a user STOP skips it
         // so un-retried ranges stay resumable.
-        if result.halted || user_halt.load(Ordering::Relaxed) {
+        if result.halted || halt.load(Ordering::Relaxed) {
             device_log(
                 device,
                 "Rip stopped by user — preserving partial sweep for resume.",
@@ -4120,90 +4035,82 @@ fn rip_disc_inner(
             return;
         }
 
-        if uses_multipass(cfg_read.max_retries) {
-            // The engine's one loss verdict.
-            main_lost_ms = result.main_lost_ms;
-            blank = blank_packs(Path::new(&mapfile_path_str));
-            update_state_with(device, |s| {
-                s.errors = s.errors.saturating_add(blank.sectors);
-                s.notice.clone_from(&blank.notice);
-            });
+        // The engine's one loss verdict.
+        main_lost_ms = result.main_lost_ms;
+        blank = blank_packs(mapfile_path);
+        update_state_with(device, |s| {
+            s.errors = s.errors.saturating_add(blank.sectors);
+            s.notice.clone_from(&blank.notice);
+        });
 
-            // ISO output is whole-disc and must be byte-complete: the per-title
-            // tolerance is ignored (forced to 0). MKV/M2TS use the configured value.
-            let effective_abort =
-                effective_abort_secs(&cfg_read.output_format, cfg_read.abort_on_lost_secs);
-            if result.aborted_for_loss {
-                let reason = format!(
-                    "aborted: {}",
-                    sweep_loss_text(
-                        output_is_iso_image(&cfg_read.output_format),
-                        result.lost_bytes,
-                        main_lost_ms,
-                        effective_abort,
-                    )
-                );
-                device_log(
-                    device,
-                    &format!(
-                        "STRATEGY_FAILURE: abort_check FAILED — {reason}. {}",
-                        blank.notice
-                    ),
-                );
-
-                device_log(
-                    device,
-                    &if output_is_iso_image(&cfg_read.output_format) {
-                        "RECOVERY_GUIDANCE: ISO output is a whole-disc image and requires 100% — abort_on_lost_secs does not apply (it is a MUXED-output setting, ignored for ISO). The loss is unrecoverable media: clean or replace the disc, or choose MKV output to tolerate non-title damage.".to_string()
-                    } else if effective_abort == 0 {
-                        "RECOVERY_GUIDANCE: abort_on_lost_secs=0 requires a perfect rip — ANY unrecoverable loss in the main movie aborts here. To let a rip complete despite some loss, RAISE abort_on_lost_secs to the number of seconds of main-movie loss you can tolerate (e.g. 5 or 30).".to_string()
-                    } else {
-                        format!(
-                            "RECOVERY_GUIDANCE: abort_on_lost_secs={}s limit exceeded — raise abort_on_lost_secs further or accept the loss after disc recovery.",
-                            effective_abort
-                        )
-                    },
-                );
-                let notice = iso_names_notice(device, names.as_ref());
-                update_state_with(device, |s| {
-                    s.status = "error".to_string();
-                    // Surface the Accept-damage off-ramp: the complete ISO is on
-                    // disk as a resumable `.aborted-loss`, so the operator can
-                    // deliver it as-is instead of re-ripping.
-                    s.loss_aborted = true;
-                    if s.last_error.is_empty() {
-                        s.last_error = reason.clone();
-                    }
-                    if !notice.is_empty() {
-                        s.last_error = format!("{} {notice}", s.last_error);
-                    }
-                });
-                // Record the abort as RESUMABLE `.aborted-loss`, not `.failed`:
-                // deterministic media damage a plain re-rip won't fix.
-                record_rip_loss_abort(device, Path::new(&staging), &reason);
-                return; // Skip mux entirely
-            }
+        // ISO output is whole-disc and must be byte-complete: the per-title
+        // tolerance is ignored (forced to 0). MKV/M2TS use the configured value.
+        let effective_abort =
+            effective_abort_secs(&cfg_read.output_format, cfg_read.abort_on_lost_secs);
+        if result.aborted_for_loss {
+            let reason = format!(
+                "aborted: {}",
+                sweep_loss_text(iso_output, result.lost_bytes, main_lost_ms, effective_abort,)
+            );
+            device_log(
+                device,
+                &format!(
+                    "STRATEGY_FAILURE: abort_check FAILED — {reason}. {}",
+                    blank.notice
+                ),
+            );
 
             device_log(
                 device,
-                &recovery_line(
-                    result.complete,
-                    main_lost_ms,
-                    effective_abort,
-                    &blank.notice,
-                ),
+                &if iso_output {
+                    "RECOVERY_GUIDANCE: ISO output is a whole-disc image and requires 100% — abort_on_lost_secs does not apply (it is a MUXED-output setting, ignored for ISO). The loss is unrecoverable media: clean or replace the disc, or choose MKV output to tolerate non-title damage.".to_string()
+                } else if effective_abort == 0 {
+                    "RECOVERY_GUIDANCE: abort_on_lost_secs=0 requires a perfect rip — ANY unrecoverable loss in the main movie aborts here. To let a rip complete despite some loss, RAISE abort_on_lost_secs to the number of seconds of main-movie loss you can tolerate (e.g. 5 or 30).".to_string()
+                } else {
+                    format!(
+                        "RECOVERY_GUIDANCE: abort_on_lost_secs={}s limit exceeded — raise abort_on_lost_secs further or accept the loss after disc recovery.",
+                        effective_abort
+                    )
+                },
             );
+            let notice = iso_names_notice(device, names.as_ref());
+            update_state_with(device, |s| {
+                s.status = "error".to_string();
+                // Surface the Accept-damage off-ramp: the complete ISO is on
+                // disk as a resumable `.aborted-loss`, so the operator can
+                // deliver it as-is instead of re-ripping.
+                s.loss_aborted = true;
+                if s.last_error.is_empty() {
+                    s.last_error = reason.clone();
+                }
+                if !notice.is_empty() {
+                    s.last_error = format!("{} {notice}", s.last_error);
+                }
+            });
+            // Record the abort as RESUMABLE `.aborted-loss`, not `.failed`:
+            // deterministic media damage a plain re-rip won't fix.
+            record_rip_loss_abort(device, staging_path, &reason);
+            return; // Skip mux entirely
         }
 
+        device_log(
+            device,
+            &recovery_line(
+                result.complete,
+                main_lost_ms,
+                effective_abort,
+                &blank.notice,
+            ),
+        );
+
         // Mux gating: skip mux + return cleanly if user pressed stop.
-        if user_halt.load(Ordering::Relaxed) {
+        if halt.load(Ordering::Relaxed) {
             device_log(device, "Rip cancelled — skipping mux.");
             return;
         }
         // Passes are bounded only by stall watchdogs (per-pass cap removed).
         // ISO output: skip the title mux, hand over `<name>.iso` directly.
-        if output_is_iso_image(&cfg_read.output_format) {
-            let iso_path = Path::new(&iso_path_str);
+        if iso_output {
             // Durability gate mirroring the MKV path: a crash must not leave a
             // `.done` pointing at a page-cache-only ISO. If fsync fails, withhold
             // the markers and preserve staging for retry.
@@ -4216,7 +4123,6 @@ fn rip_disc_inner(
                 );
                 return;
             }
-            let staging_path = Path::new(&staging);
             // Confident match → `state: Done`; otherwise `state: Review`. One
             // `state.json` transition carries mover metadata + the ISO output,
             // plus TV metadata so the mover can fold it under `Show (Year)/Season NN/`.
@@ -4312,7 +4218,7 @@ fn rip_disc_inner(
             Err(error) => {
                 hold_failed_plan(
                     device,
-                    Path::new(&staging),
+                    staging_path,
                     (&iso_path_str, &mapfile_path_str),
                     rip_keys.as_ref().ok(),
                     &error,
@@ -4321,11 +4227,10 @@ fn rip_disc_inner(
             }
         };
         // The names may have taken a while to fetch again.
-        if user_halt.load(Ordering::Relaxed) {
+        if halt.load(Ordering::Relaxed) {
             device_log(device, "Rip cancelled — skipping mux.");
             return;
         }
-        let staging_path = Path::new(&staging);
         let inline_fallback = inline_mux_delivers(&plan);
         let handed = hand_off_or_keep(device, inline_fallback, || {
             hand_off_to_mux_worker(staging_path, &marker, rip_keys.as_ref().ok(), |s| {
@@ -4381,7 +4286,7 @@ fn rip_disc_inner(
         // builds the snapshot from the mapfile (autorip never parses it).
         let mux_state = Mutex::new(PassProgressState::new());
         if let Some(snap) = freemkv_engine::progress_snapshot_from_mapfile(
-            Path::new(&mapfile_path_str),
+            mapfile_path,
             Some(&title_for_progress),
             libfreemkv::progress::PassKind::Mux,
             pass_ctx.bytes_total_disc,
@@ -4408,7 +4313,7 @@ fn rip_disc_inner(
     // normally already returned via `.ripped`; single-pass has no ISO to defer to.
     if keys_missing || defer_forensic_mux {
         let msg = &keyless_msg;
-        if uses_multipass(cfg_read.max_retries) {
+        if multipass {
             let (log_line, state_err) = if defer_forensic_mux {
                 (
                     format!(
@@ -4459,7 +4364,7 @@ fn rip_disc_inner(
     }
 
     // Debug log reader type for mux - confirms ISO vs drive source
-    tracing::debug!(target: "mux", " mux using reader: {}", if uses_multipass(cfg_read.max_retries) { "ISO file (multipass)" } else { "physical drive" });
+    tracing::debug!(target: "mux", " mux using reader: {}", if multipass { "ISO file (multipass)" } else { "physical drive" });
 
     // DiscStream gets the per-device `Halt` at construction; Stop interrupts `fill_extents` at
     // the next retry boundary (dense bad-sector regions).
@@ -4493,7 +4398,6 @@ fn rip_disc_inner(
         MuxSource::StagedImage => {
             // Multipass: mux the staged ISO through the engine, keyed with what the
             // drive already resolved (FMTS forensic keys included) — no second lookup.
-            let iso_path = Path::new(&iso_path_str);
             let staged_keys = match &rip_keys {
                 Ok(set) => crate::server::keysource::StagedKeys::Rip(set.clone()),
                 Err(_) => crate::server::keysource::StagedKeys::Resolve {
@@ -4551,8 +4455,7 @@ fn rip_disc_inner(
                     device_log(device, &msg);
                     // Cannot open the ISO for mux — this repeats every startup, so
                     // quarantine with `.failed` and let restart classify it terminal.
-                    let staging_disc_path = Path::new(&staging);
-                    quarantine_or_log(device, staging_disc_path, &msg);
+                    quarantine_or_log(device, staging_path, &msg);
                     update_state(
                         device,
                         RipState {
@@ -4620,7 +4523,7 @@ fn rip_disc_inner(
                 "Mux setup failed — the disc's title or stream layout could not be prepared for muxing. The source may be damaged or use an unsupported format ({e})."
             );
             device_log(device, &msg);
-            quarantine_or_log(device, Path::new(&staging), &msg);
+            quarantine_or_log(device, staging_path, &msg);
             update_state_with(device, |s| {
                 s.status = "failed".to_string();
                 s.last_error = msg.clone();
@@ -4638,26 +4541,23 @@ fn rip_disc_inner(
         mux_outcome.finalize_error.as_deref(),
     );
     unregister_halt(device);
-    if let HeaderPhase::ResumableStop | HeaderPhase::Failed(_) = header_phase {
-        if let HeaderPhase::Failed(reason) = header_phase {
+    match header_phase {
+        HeaderPhase::Produced => {}
+        HeaderPhase::ResumableStop => return,
+        HeaderPhase::Failed(reason) => {
             device_log(device, &format!("Mux failed: {reason}"));
-            let staging_disc_path = Path::new(&staging);
-            quarantine_or_log(
-                device,
-                staging_disc_path,
-                &format!("mux header phase failed: {reason}"),
-            );
-            let failure_reason = Some(format!("mux header phase failed: {reason}"));
+            let msg = format!("mux header phase failed: {reason}");
+            quarantine_or_log(device, staging_path, &msg);
             update_state(
                 device,
                 RipState {
-                    last_error: failure_reason.clone().unwrap_or_default(),
-                    failure_reason,
+                    last_error: msg.clone(),
+                    failure_reason: Some(msg),
                     ..card.row("failed")
                 },
             );
+            return;
         }
-        return;
     }
 
     let completed = mux_outcome.completed;
@@ -4667,11 +4567,11 @@ fn rip_disc_inner(
     // 0.20.8 fix #1: if `MuxSink::close` failed in `output.finish()`, the MKV
     // is structurally invalid (unseekable). Quarantine with `.failed`; skipped
     // for halt/timeout/panic, which the existing "stopped" retry path handles.
-    let finalize_error = mux_outcome.finalize_error.clone();
+    let finalize_error = mux_outcome.finalize_error.as_deref();
     // A hard producer read error is distinct from a user halt: both yield
     // `completed=false` with no `finalize_error`, but only halt falls through
     // to silent "stopped → idle" — a read failure must surface as an error.
-    let read_error = mux_outcome.read_error.clone();
+    let read_error = mux_outcome.read_error.as_deref();
     // Undelivered streams are NOT re-reported here: `map_iso_mux_outcome`
     // already logs `undelivered_streams_note` into this same log, so a summary
     // copy would be a second, differently-worded line for one event.
@@ -4686,9 +4586,7 @@ fn rip_disc_inner(
     // In multipass mode the `input.errors` counter above counts ISO→MKV demux
     // skips (usually zero — ISO reads don't fail). The real bad-sector count
     // lives in the mapfile sidecar. Prefer that when present.
-    if uses_multipass(cfg_read.max_retries)
-        && let Ok(map) = Mapfile::load(Path::new(&mapfile_path_str))
-    {
+    if multipass && let Ok(map) = Mapfile::load(mapfile_path) {
         let stats = map.stats();
         // Only Unreadable counts as "lost" — NonTried/NonTrimmed/NonScraped at
         // the end means the rip was interrupted, not those bytes damaged.
@@ -4713,7 +4611,7 @@ fn rip_disc_inner(
                 speed
             ),
         );
-    } else if let Some(reason) = finalize_error.as_ref() {
+    } else if let Some(reason) = finalize_error {
         device_log(device, &format!("Mux failed: {reason}"));
     }
 
@@ -4735,113 +4633,51 @@ fn rip_disc_inner(
     // ── Mux-time loss gate (a loss is a loss) ─────────────────────────────
     // Catches mux-time (decrypt/codec) loss the pre-mux gate can't see. Over
     // threshold → RESUMABLE `.aborted-loss`. ISO is exempt; only fires on mux-caused loss.
-    {
-        let effective_abort =
-            effective_abort_secs(&cfg_read.output_format, cfg_read.abort_on_lost_secs);
-        let read_lost_secs = main_lost_ms / MILLIS_PER_SEC;
-        let total_lost_secs = read_lost_secs + demux_lost_secs;
-        if mux_loss_aborts(
-            completed,
-            output_is_iso_image(&cfg_read.output_format),
-            total_lost_secs,
-            demux_lost_secs,
-            effective_abort,
-        ) {
-            let reason = format!(
-                "aborted: {} lost at mux, decrypt/codec ({})",
-                fmt_loss(total_lost_secs * MILLIS_PER_SEC),
-                fmt_threshold(effective_abort)
-            );
-            device_log(device, &format!("{reason}. A loss is a loss."));
-            let staging_path = Path::new(&staging);
-            staging::mutate_state_if_present(staging_path, stamp_handoff);
-            record_rip_loss_abort(device, staging_path, &reason);
-            update_state_with(device, |s| {
-                s.status = "error".to_string();
-                s.loss_aborted = true;
-                if s.last_error.is_empty() {
-                    s.last_error = reason;
-                }
-            });
-            return;
-        }
-    }
-
-    // Write the staging markers (.done/.completed/.failed) the mover and resume
-    // detector depend on. (The per-rip history record removed in 0.30.1 — see web.rs.)
-    {
-        if completed {
-            // Durability gate: fsync the finished MKV/M2TS before any success marker,
-            // since mux finish()'s bounded fsync returns Ok even on timeout/halt.
-            // Skipped for network:// output; on failure, withhold markers and retry.
-            let is_network = staging::is_network_output(&output_format, &cfg_read.network_target);
-            if !staging::durability_gate_passes(is_network, || {
-                staging::fsync_output_file(Path::new(&output_path))
-            }) {
-                fail_keeping_cause(
-                    device,
-                    "Durability gate failed: could not fsync mux output to stable storage; \
-                     withholding .done/.completed and preserving staging for retry",
-                    "mux output not durable (fsync failed); rip preserved for retry",
-                );
-                return;
+    let effective_abort =
+        effective_abort_secs(&cfg_read.output_format, cfg_read.abort_on_lost_secs);
+    let read_lost_secs = main_lost_ms / MILLIS_PER_SEC;
+    let total_lost_secs = read_lost_secs + demux_lost_secs;
+    if mux_loss_aborts(
+        completed,
+        iso_output,
+        total_lost_secs,
+        demux_lost_secs,
+        effective_abort,
+    ) {
+        let reason = format!(
+            "aborted: {} lost at mux, decrypt/codec ({})",
+            fmt_loss(total_lost_secs * MILLIS_PER_SEC),
+            fmt_threshold(effective_abort)
+        );
+        device_log(device, &format!("{reason}. A loss is a loss."));
+        staging::mutate_state_if_present(staging_path, stamp_handoff);
+        record_rip_loss_abort(device, staging_path, &reason);
+        update_state_with(device, |s| {
+            s.status = "error".to_string();
+            s.loss_aborted = true;
+            if s.last_error.is_empty() {
+                s.last_error = reason;
             }
-            // Confident match → hand straight to the mover (.done). Otherwise HOLD
-            // for review (.review) rather than auto-file under a guessed name; a
-            // would-overwrite collision is still caught later by the mover's own guard.
-            let marker_name = staging::handoff_label(title_confident);
-            // One durable `state.json` transition: the staging-dir fsync is the
-            // crash barrier, so a crash can't leave a dir without a hand-off.
-            // Carries mover metadata + season/tmdb_id/disc.
-            let staging_disc_path = Path::new(&staging);
-            if let Err(e) = staging::mark_handoff(staging_disc_path, title_confident, stamp_handoff)
-            {
-                // The MKV is staged, but the mover keys off this marker — without
-                // it the file sits forever with no signal. Surface staged-but-unqueued.
-                fail_keeping_cause(
-                    device,
-                    &format!(
-                        "{marker_name} marker write failed ({e}); MKV is staged but the mover cannot pick it up"
-                    ),
-                    &format!("MKV staged but {marker_name} marker write failed: {e}"),
-                );
-                // The hand-off marker never landed. Do NOT proceed to `.completed`:
-                // that would look terminal-complete with no mover signal and no
-                // resume re-run. Return early so a later attempt re-writes it.
-                return;
-            }
-            if !title_confident {
-                device_log(
-                    device,
-                    &format!(
-                        "Held for review: uncertain title match for \"{}\" — confirm/correct in the UI",
-                        display_name
-                    ),
-                );
-            }
-            // `write_completed_marker` does NOT downgrade the `Done`/`Review`
-            // state (resume's "finished" check covers both); it just releases the lock.
-            staging::write_completed_marker(staging_disc_path);
-            staging::clear_restart_count(staging_disc_path);
-        } else if let Some(reason) = finalize_error.as_ref() {
-            // 0.20.8 fix #1: `output.finish()` errored, so the MKV's Cues/
-            // segment-size header wasn't written — unseekable/invalid. Quarantine
-            // with `.failed` so mover skips it and resume treats it as terminal-failed.
-            let staging_disc_path = Path::new(&staging);
-            quarantine_or_log(
-                device,
-                staging_disc_path,
-                &format!("mux finalize failed: {reason}"),
-            );
-        }
+        });
+        return;
     }
 
     if !completed {
+        if let Some(reason) = finalize_error {
+            // 0.20.8 fix #1: `output.finish()` errored, so the MKV's Cues/
+            // segment-size header wasn't written — unseekable/invalid. Quarantine
+            // with `.failed` so mover skips it and resume treats it as terminal-failed.
+            quarantine_or_log(
+                device,
+                staging_path,
+                &format!("mux finalize failed: {reason}"),
+            );
+        }
         // 0.20.8 fix #1: a finalize error means the MKV is broken. Log +
         // surface `status="failed"` so the tile flips red with the reason;
         // otherwise fall through to "stopped → idle" (halt/write error/wedge).
         let (log_prefix, ui_status, ui_failure_reason) =
-            incomplete_mux_status(finalize_error.as_deref(), read_error.as_deref());
+            incomplete_mux_status(finalize_error, read_error);
         device_log(
             device,
             &format!(
@@ -4870,11 +4706,62 @@ fn rip_disc_inner(
         return;
     }
 
+    // Durability gate: fsync the finished MKV/M2TS before any success marker,
+    // since mux finish()'s bounded fsync returns Ok even on timeout/halt.
+    // Skipped for network:// output; on failure, withhold markers and retry.
+    let is_network = staging::is_network_output(&output_format, &cfg_read.network_target);
+    if !staging::durability_gate_passes(is_network, || {
+        staging::fsync_output_file(Path::new(&output_path))
+    }) {
+        fail_keeping_cause(
+            device,
+            "Durability gate failed: could not fsync mux output to stable storage; \
+                     withholding .done/.completed and preserving staging for retry",
+            "mux output not durable (fsync failed); rip preserved for retry",
+        );
+        return;
+    }
+    // Confident match → hand straight to the mover (.done). Otherwise HOLD
+    // for review (.review) rather than auto-file under a guessed name; a
+    // would-overwrite collision is still caught later by the mover's own guard.
+    let marker_name = staging::handoff_label(title_confident);
+    // One durable `state.json` transition: the staging-dir fsync is the
+    // crash barrier, so a crash can't leave a dir without a hand-off.
+    // Carries mover metadata + season/tmdb_id/disc.
+    if let Err(e) = staging::mark_handoff(staging_path, title_confident, stamp_handoff) {
+        // The MKV is staged, but the mover keys off this marker — without
+        // it the file sits forever with no signal. Surface staged-but-unqueued.
+        fail_keeping_cause(
+            device,
+            &format!(
+                "{marker_name} marker write failed ({e}); MKV is staged but the mover cannot pick it up"
+            ),
+            &format!("MKV staged but {marker_name} marker write failed: {e}"),
+        );
+        // The hand-off marker never landed. Do NOT proceed to `.completed`:
+        // that would look terminal-complete with no mover signal and no
+        // resume re-run. Return early so a later attempt re-writes it.
+        return;
+    }
+    if !title_confident {
+        device_log(
+            device,
+            &format!(
+                "Held for review: uncertain title match for \"{}\" — confirm/correct in the UI",
+                display_name
+            ),
+        );
+    }
+    // `write_completed_marker` does NOT downgrade the `Done`/`Review`
+    // state (resume's "finished" check covers both); it just releases the lock.
+    staging::write_completed_marker(staging_path);
+    staging::clear_restart_count(staging_path);
+
     // Done figures fold in demux-time loss like single-pass/resume do, so
     // identical rips match. Single-pass already equals demux/errors as-is;
     // multi-pass overwrote both with sweep-mapfile values, so add the demux figures.
     let (done_errors, done_lost_secs, done_demux_extra_ms) = done_headline(
-        uses_multipass(cfg_read.max_retries),
+        multipass,
         (final_errors, final_lost_secs),
         main_lost_ms,
         (mux_outcome.errors, demux_lost_secs),
@@ -4909,7 +4796,7 @@ fn rip_disc_inner(
             // mapfile, so the all-zero snapshot would starve classify_damage's
             // ms-branch; derive from `final_lost_secs` instead. Multipass keeps the real one.
             total_lost_ms: done_card_lost_ms(
-                uses_multipass(cfg_read.max_retries),
+                multipass,
                 final_lost_secs,
                 sweep_damage_snapshot.total_lost_ms,
                 done_demux_extra_ms,
@@ -4918,7 +4805,7 @@ fn rip_disc_inner(
             // when the demux skipped in-title sectors; `final_lost_secs` already
             // holds that loss, so mirror the `total_lost_ms` branch above.
             main_lost_ms: done_card_lost_ms(
-                uses_multipass(cfg_read.max_retries),
+                multipass,
                 final_lost_secs,
                 sweep_damage_snapshot.main_lost_ms,
                 done_demux_extra_ms,
@@ -4936,8 +4823,8 @@ fn rip_disc_inner(
     // keep_iso=false reclaim can't diverge between the two completion routes.
     prune_intermediate_iso(
         device,
-        Path::new(&iso_path_str),
-        Path::new(&mapfile_path_str),
+        iso_path,
+        mapfile_path,
         cfg_read.max_retries,
         retain_intermediate_iso(cfg_read.keep_iso, &cfg_read.output_format),
     );
@@ -5420,14 +5307,6 @@ fn record_rip_loss_abort(device: &str, staging_disc_path: &Path, reason: &str) {
         reason,
         "the loss-abort marker could not be written to state.json (staging mount full / unwritable) — free space or fix permissions on the staging share",
     );
-}
-
-/// The legacy hand-off marker name (`.done`/`.review`). The completion paths now
-/// transition `state.json` via [`staging::mark_handoff`] / [`staging::handoff_label`];
-/// this is retained only for the tests that pin the `.done`/`.review` vocabulary.
-#[cfg(test)]
-fn handoff_marker_name(title_confident: bool) -> &'static str {
-    if title_confident { ".done" } else { ".review" }
 }
 
 // A capture's titles under `planner::resolve_titles`: whole-disc ISO commits to none, a single

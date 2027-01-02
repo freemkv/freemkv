@@ -6,8 +6,8 @@ use super::{
     bad_sector_statuses, blank_packs, disk_space_preflight_message, disk_space_required_bytes,
     end_of_recovery_promotion, fmts_gate_decision, fmts_gate_plan, format_lib_error,
     format_pass_error, header_phase_disposition, incomplete_mux_status, is_fmts_key_missing_error,
-    is_safe_staging_segment, iso_names_notice, list_staging_basenames, patch_made_progress,
-    patch_pass_decision, plan_passes, pre_pass_converged, prune_intermediate_iso, recovery_line,
+    is_safe_staging_segment, iso_names_notice, patch_made_progress, patch_pass_decision,
+    plan_passes, pre_pass_converged, prune_intermediate_iso, read_staging_listing, recovery_line,
     register_halt, resumable_dir_blocked, resumable_for_job, resume_remaining_iso_bytes,
     scope_bad_bytes, scope_converged, skip_diskcheck_value, staging_disc_owned_by_worker,
     staging_free_bytes, sweep_loss_text,
@@ -2809,8 +2809,12 @@ fn handoff_update_state_carries_damage_fields() {
         .remove(device);
 }
 
+fn list_staging_basenames(dir: &std::path::Path) -> Option<Vec<String>> {
+    read_staging_listing(dir).map(|listing| listing.names)
+}
+
 // Regression guard for the `entries.flatten()` silent-drop bug: staging-root
-// walks now route through `list_staging_basenames`, which lists every child
+// walks now route through `read_staging_listing`, which lists every child
 // and retries/surfaces per-DirEntry NFS errors instead of silently undercounting.
 #[test]
 fn list_staging_basenames_returns_all_children() {
@@ -2839,21 +2843,6 @@ fn list_staging_basenames_missing_dir_is_none() {
     let tmp = tempfile::TempDir::new().unwrap();
     let missing = tmp.path().join("does-not-exist");
     assert_eq!(list_staging_basenames(&missing), None);
-}
-
-// Regression for the largest-count-vs-union bug: a clean pass returns the
-// UNION of every basename seen, never duplicating one. Real FS can't inject
-// the per-DirEntry errors for cross-pass union, so this pins the wiring.
-#[test]
-fn list_staging_basenames_union_does_not_duplicate() {
-    let tmp = tempfile::TempDir::new().unwrap();
-    std::fs::create_dir(tmp.path().join("Wraithline")).unwrap();
-    std::fs::create_dir(tmp.path().join("Wraithline_Part_Two")).unwrap();
-
-    let got = list_staging_basenames(tmp.path()).expect("dir exists");
-    assert_eq!(got.len(), 2, "each child appears exactly once: {got:?}");
-    assert!(got.contains(&"Wraithline".to_string()));
-    assert!(got.contains(&"Wraithline_Part_Two".to_string()));
 }
 
 // Regression: `resumable_for_job` finds the job's partial sweep, and not one mid-reset.
@@ -3362,7 +3351,7 @@ fn loss_aborts_zero_threshold_is_byte_exact() {
 }
 
 // Auto-file (.done) vs hold-for-review (.review): `title_is_confident`
-// + `handoff_marker_name` pin auto-vs-manual for both completion routes.
+// + `handoff_label` pin auto-vs-manual for both completion routes.
 // The three ways a rip earns `.done`, and the one way it doesn't.
 #[test]
 fn title_confidence_is_key_absent_or_overridden_or_exact_match() {

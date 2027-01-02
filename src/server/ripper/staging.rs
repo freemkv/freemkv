@@ -1881,6 +1881,11 @@ pub struct StagingSnapshot {
 }
 
 impl StagingSnapshot {
+    /// Whether the mux worker reads this job's image, or will. One waiting for its disc is not.
+    pub fn worker_owned(&self) -> bool {
+        (self.has_ripped && !self.needs_disc) || self.has_muxing
+    }
+
     /// True iff there's any sign of an interrupted rip — at least one
     /// of ISO / mapfile / partial MKV is present. Used by the resume
     /// gate to distinguish "completely empty dir, nothing to do" from
