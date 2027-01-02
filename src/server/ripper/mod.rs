@@ -1704,11 +1704,11 @@ pub fn drive_poll_loop(cfg: &Arc<RwLock<Config>>) {
 
         // SHUTDOWN-responsive sleep — break early on signal so SIGTERM
         // doesn't have to wait the full 5 s tick to take effect.
-        for _ in 0..(POLL_INTERVAL_SECS * 10) {
+        for _ in 0..POLL_INTERVAL_SECS {
             if SHUTDOWN.load(Ordering::Relaxed) {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_secs(1));
         }
     }
 

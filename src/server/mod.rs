@@ -21,7 +21,7 @@ pub(crate) fn sleep_unless_shutdown(total: std::time::Duration) -> bool {
         if left.is_zero() {
             return false;
         }
-        std::thread::sleep(left.min(std::time::Duration::from_millis(200)));
+        std::thread::sleep(left.min(std::time::Duration::from_secs(1)));
     }
     true
 }
