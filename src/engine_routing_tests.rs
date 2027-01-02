@@ -552,7 +552,13 @@ fn shared_pid_disc() -> crate::engine::Scanned {
 #[test]
 fn a_title_the_user_emptied_rips_no_streams_at_all() {
     let sc = shared_pid_disc();
-    let t = crate::ui::Tree::from_scan(&sc, "All titles", 0.0, &crate::ui::LangPrefs::default());
+    let t = crate::ui::Tree::from_scan(
+        &sc,
+        "All titles",
+        0.0,
+        &crate::ui::LangPrefs::default(),
+        None,
+    );
     // The user clears every stream row under title 1 and touches nothing
     // under title 0.
     let rows: Vec<usize> = t

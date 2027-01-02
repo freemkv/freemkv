@@ -129,6 +129,16 @@ fn chosen_language<'a>(saved: &'a str, launch: Option<&'a str>) -> &'a str {
     }
 }
 
+/// Development-only environment lookup. In a release build this always fails, so the shipped
+/// app has no environment switches at all.
+pub fn dev_env(key: &str) -> Result<String, std::env::VarError> {
+    if cfg!(debug_assertions) {
+        std::env::var(key)
+    } else {
+        Err(std::env::VarError::NotPresent)
+    }
+}
+
 /// Can a window be drawn? Only Linux asks: over SSH neither variable is set (or one is empty),
 /// and a bare launch must print usage rather than fail inside GTK. `get` is `std::env::var_os`.
 pub fn display_present(get: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> bool {

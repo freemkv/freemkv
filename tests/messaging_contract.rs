@@ -391,13 +391,9 @@ fn en_json_has_no_string_for_a_code_libfreemkv_does_not_declare() {
     );
 }
 
-// Codes libfreemkv adds before this fixture can name them (the fixture compiles against
-// libfreemkv dev). MPG-F1 empties it: MPG-L0 declares E9074 and the fixture now
-// enumerates `Error::MpgNoVideoTrack` (mpg-output-design v5 §8).
-// AacsDriveIncompatible (E7042) lands in libfreemkv first; the sibling resolves to dev, so
-// this app cannot reference the variant until libfreemkv dev carries it. Pending until then,
-// after which it moves into `all_error_variants()` in src/test_support.rs.
-const PENDING_VARIANTS: &[&str] = &["E_AACS_DRIVE_INCOMPATIBLE"];
+// The `E_*` constants of codes libfreemkv adds before this fixture can name their variant (it
+// compiles against libfreemkv dev). Empty once the variant is in `all_error_variants()`.
+const PENDING_VARIANTS: &[&str] = &[];
 
 // Every code libfreemkv can put inside an `Error` must appear in `all_error_variants()`, and
 // vice versa. A forgotten variant is INVISIBLE to every other assertion here.

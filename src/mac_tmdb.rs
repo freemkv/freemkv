@@ -133,18 +133,7 @@ impl SearchWindow {
         let labels = crate::ui::tmdb_labels();
         let list_h = RESULT_ROW_H * SEARCH_RESULTS as f64;
         let (w, h) = (660.0, list_h + 122.0);
-        let win: Retained<NSWindow> = unsafe {
-            NSWindow::initWithContentRect_styleMask_backing_defer(
-                NSWindow::alloc(mtm),
-                r(0.0, 0.0, w, h),
-                NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-                NSBackingStoreType::Buffered,
-                false,
-            )
-        };
-        win.setTitle(&NSString::from_str(&labels.title));
-        // See build_prefs: the Retained here owns the window's lifetime.
-        unsafe { win.setReleasedWhenClosed(false) };
+        let win = dialog_window(mtm, w, h, &labels.title);
         let page = { NSView::initWithFrame(NSView::alloc(mtm), r(0.0, 0.0, w, h)) };
 
         let field = {

@@ -148,6 +148,7 @@ fn no_painted_cell_carries_an_unsafe_display_char() {
         "All titles",
         0.0,
         &crate::ui::LangPrefs::default(),
+        None,
     );
     let rows = app.view().title_rows;
     assert!(
@@ -185,8 +186,13 @@ fn chapters_hang_under_their_titles_in_the_built_tree() {
     disc.titles.extend([short, long]);
     let sc = scanned_from_disc(&disc, "none".into());
     let mut app = crate::ui::App::new();
-    app.tree =
-        crate::ui::Tree::from_scan(&sc, "All titles", 30.0, &crate::ui::LangPrefs::default());
+    app.tree = crate::ui::Tree::from_scan(
+        &sc,
+        "All titles",
+        30.0,
+        &crate::ui::LangPrefs::default(),
+        None,
+    );
 
     let arena = &app.tree.arena;
     let parent = |i: usize| arena.iter().position(|n| n.children.contains(&i));

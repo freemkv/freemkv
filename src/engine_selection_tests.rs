@@ -23,7 +23,7 @@ fn the_gui_ticks_the_cut_in_the_wanted_language() {
             audio,
             ..Default::default()
         };
-        let ticked = Tree::from_scan_as(&scan, "Automatic", 0.0, &prefs, Some(MediaKind::Movie))
+        let ticked = Tree::from_scan(&scan, "Automatic", 0.0, &prefs, Some(MediaKind::Movie))
             .ticked_titles();
         assert_eq!(ticked, expected, "{language:?} {:?}", prefs.audio);
     }
@@ -35,7 +35,7 @@ fn the_gui_ticks_the_cut_in_the_wanted_language() {
         ..Default::default()
     };
     let ticked =
-        Tree::from_scan_as(&scan, "Automatic", 0.0, &prefs, Some(MediaKind::Movie)).ticked_titles();
+        Tree::from_scan(&scan, "Automatic", 0.0, &prefs, Some(MediaKind::Movie)).ticked_titles();
     assert_eq!(ticked, vec![0]);
 }
 
@@ -124,7 +124,7 @@ fn authored_order_survives_canonical_duration_sort_in_cli_and_gui() {
             Ok(expected.clone())
         );
         // A TV disc under Automatic runs the proven roster in its authored order.
-        let tree = Tree::from_scan_as(&scan, "Automatic", 0.0, &prefs, Some(MediaKind::Tv));
+        let tree = Tree::from_scan(&scan, "Automatic", 0.0, &prefs, Some(MediaKind::Tv));
         assert!(tree.review.is_none());
         assert_eq!(tree.ticked_titles(), expected);
         assert_eq!(
@@ -198,14 +198,14 @@ fn gui_modes_match_the_disc_model_with_language_alternates_and_authored_episodes
         ] {
             assert_eq!(model.select(&selection, &audio, None), Ok(expected.clone()));
             assert_eq!(
-                Tree::from_scan_as(&scan, mode, 0.0, &prefs, kind).ticked_titles(),
+                Tree::from_scan(&scan, mode, 0.0, &prefs, kind).ticked_titles(),
                 expected,
                 "{mode}, {kind:?}, {languages}"
             );
         }
         assert_eq!(
             model.main_or_episodes(&audio, None),
-            Ok(Tree::from_scan(&scan, "Automatic", 0.0, &prefs).ticked_titles())
+            Ok(Tree::from_scan(&scan, "Automatic", 0.0, &prefs, None).ticked_titles())
         );
     }
 }
@@ -221,10 +221,10 @@ fn visibility_never_promotes_an_unrelated_movie_in_the_preferred_language() {
     let prefs = LangPrefs::parse("deu", "", "");
     let movie = Some(MediaKind::Movie);
     assert_eq!(
-        Tree::from_scan_as(&scan, "Automatic", 0.0, &prefs, movie).ticked_titles(),
+        Tree::from_scan(&scan, "Automatic", 0.0, &prefs, movie).ticked_titles(),
         vec![0]
     );
-    let filtered = Tree::from_scan_as(&scan, "Automatic", 300.0, &prefs, movie);
+    let filtered = Tree::from_scan(&scan, "Automatic", 300.0, &prefs, movie);
     assert_eq!(filtered.title_count(), 1);
     assert!(filtered.ticked_titles().is_empty());
     let row = filtered
@@ -261,7 +261,7 @@ fn unknown_or_partial_episode_evidence_leaves_candidates_for_explicit_selection(
         assert_eq!(review.candidates, vec![0, 1]);
         // A TV disc under Automatic holds for review: the engine may suggest (and tick) a
         // set, but the operator's ticks are the confirmation and stay theirs to change.
-        let tree = Tree::from_scan_as(
+        let tree = Tree::from_scan(
             &scan,
             "Automatic",
             0.0,
@@ -280,7 +280,7 @@ fn unknown_or_partial_episode_evidence_leaves_candidates_for_explicit_selection(
         assert_eq!(tree.ticked_titles().contains(&1), !had, "partial={partial}");
         // An unknown Kind's main-film-or-episodes guess ticks nothing on partial evidence.
         if partial {
-            let unknown = Tree::from_scan(&scan, "Automatic", 0.0, &LangPrefs::default());
+            let unknown = Tree::from_scan(&scan, "Automatic", 0.0, &LangPrefs::default(), None);
             assert!(unknown.review.is_some());
             assert!(unknown.ticked_titles().is_empty());
         }
@@ -299,11 +299,11 @@ fn visible_episode_subset_keeps_canonical_indices_and_longest_ties_match_engine(
     let scan = scanned_from_disc(&disc, "none".into());
     let prefs = LangPrefs::parse("deu", "", "");
     assert_eq!(
-        Tree::from_scan_as(&scan, "Automatic", 300.0, &prefs, Some(MediaKind::Tv)).ticked_titles(),
+        Tree::from_scan(&scan, "Automatic", 300.0, &prefs, Some(MediaKind::Tv)).ticked_titles(),
         vec![1, 2]
     );
     assert_eq!(
-        Tree::from_scan(&scan, "Longest title", 300.0, &prefs).ticked_titles(),
+        Tree::from_scan(&scan, "Longest title", 300.0, &prefs, None).ticked_titles(),
         vec![1]
     );
     assert_eq!(

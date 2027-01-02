@@ -284,13 +284,13 @@ fn the_app_group_carries_about_settings_and_quit_for_the_mac_menu() {
 /// one command that must always work — is never behind a menu action at all.
 #[test]
 fn every_layout_row_has_a_linux_action_with_the_cores_running_rule() {
-    use freemkv::linux_glue::{ACTIONS, action_name_for, gating_cmd, is_standard_text_action};
+    use freemkv::linux_glue::{ACTIONS, action_name_for, gating_cmd};
     use freemkv::ui::blocked_while_running;
 
     for group in menu_layout(false) {
         for entry in group.entries {
             let MenuEntry::Item(mi) = entry else { continue };
-            if is_standard_text_action(&mi.action) {
+            if gating_cmd(&mi.action).is_none() {
                 continue;
             }
             assert!(
