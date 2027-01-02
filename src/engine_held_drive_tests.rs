@@ -363,7 +363,7 @@ impl ScsiTransport for Media {
         _: DataDirection,
         data: &mut [u8],
         _: u32,
-    ) -> libfreemkv::Result<ScsiResult> {
+    ) -> libfreemkv::scsi::Result<ScsiResult> {
         data.fill(0);
         if cdb[0] == 0x4A && data.len() >= 8 {
             data[1] = 6;

@@ -585,7 +585,7 @@ fn a_drive_back_without_its_firmware_unlock_or_its_disc_is_not_read_on() {
                 let serving = |image| FakeTransport::new().0.with_image(image);
                 let first = lost_mid_feature(serving(fx.img.image.clone()), fx);
                 let (mut first, _) = crate::ku_fixture::held_drive(first, true);
-                first.init().unwrap();
+                libfreemkv::init_drive(&mut first).unwrap();
                 let image = match same_disc {
                     true => fx.img.image.clone(),
                     false => crate::ku_fixture::other_bd_image(),

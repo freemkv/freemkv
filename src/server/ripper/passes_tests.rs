@@ -521,7 +521,7 @@ fn a_drive_that_left_the_bus_is_set_up_again_before_the_next_patch_pass_reads_it
         let mut session = session_on(serving(image.clone()), "/nonexistent/first-path");
         let (drive, returns) = crate::ku_fixture::held_drive(serving(image), true);
         session.drive = drive;
-        session.drive.init().unwrap();
+        libfreemkv::init_drive(&mut session.drive).unwrap();
         assert!(session.drive.unlocked_by().is_some(), "{name}");
         // A plain disc's drive may leave the bus between two passes, where no pass notes it.
         let lost = Arc::new(AtomicBool::new(bus_encrypted));

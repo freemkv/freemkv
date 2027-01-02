@@ -652,6 +652,12 @@ pub(super) fn drop_session(device: &str) {
     locked(&SESSIONS).remove(device);
 }
 
+/// The answer of a drive, its error as the one type the rest of the server knows.
+pub(super) fn lib_result<T>(answer: libfreemkv::scsi::Result<T>) -> libfreemkv::Result<T> {
+    let value = answer?;
+    Ok(value)
+}
+
 /// After a USB re-enumeration (bridge crash) the drive may have another device path. Probe
 /// the original and then the other drives of the machine that no worker holds, for the one
 /// that still has the disc. Returns its path.
@@ -672,7 +678,7 @@ pub(super) fn rediscover_drive(device: &str, original_path: &str, halt: &Halt) -
         original_path,
         &others,
         expected_volume_id(device).as_deref(),
-        |p| libfreemkv::disc_presence(std::path::Path::new(p)),
+        |p| lib_result(libfreemkv::disc_presence(std::path::Path::new(p))),
         probe_volume_id,
         || sleep_unless_halted(halt, SETTLE_PAUSE),
     )
@@ -816,7 +822,7 @@ fn probe_volume_id(path: &str) -> Option<String> {
     // folding it in would change rediscovery's short-circuit semantics.
     let mut drive = freemkv_engine::drive::open(std::path::Path::new(path)).ok()?;
     drive.wait_ready().ok()?;
-    drive.init().ok()?;
+    libfreemkv::init_drive(&mut drive).ok()?;
     let id = libfreemkv::Disc::identify(&mut drive).ok()?;
     drive.close();
     let vid = id.volume_id.trim();

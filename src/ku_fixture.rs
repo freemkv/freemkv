@@ -290,7 +290,7 @@ impl libfreemkv::scsi::ScsiTransport for HeldDrive {
         &mut self,
         _timeout_ms: u32,
         _halt: Option<&libfreemkv::Halt>,
-    ) -> libfreemkv::Result<()> {
+    ) -> libfreemkv::scsi::Result<()> {
         let Some(back) = self.returns.lock().unwrap().take() else {
             return Ok(());
         };
@@ -298,7 +298,7 @@ impl libfreemkv::scsi::ScsiTransport for HeldDrive {
         if let Some(disc) = back.disc {
             self.serves = disc;
         }
-        Err(libfreemkv::Error::ScsiError {
+        Err(libfreemkv::scsi::Error::ScsiError {
             opcode: 0,
             status: 2,
             sense: Some(libfreemkv::scsi::ScsiSense {
@@ -315,7 +315,7 @@ impl libfreemkv::scsi::ScsiTransport for HeldDrive {
         direction: libfreemkv::scsi::DataDirection,
         data: &mut [u8],
         timeout_ms: u32,
-    ) -> libfreemkv::Result<libfreemkv::scsi::ScsiResult> {
+    ) -> libfreemkv::scsi::Result<libfreemkv::scsi::ScsiResult> {
         let answer = self.serves.execute(cdb, direction, data, timeout_ms)?;
         if self.unlocked && cdb.starts_with(&[0x3C, 0x0E, 0xC0, 0xDE]) {
             let identity = b"freemkv 0.9.2\xFF\xFF\x01\x01\xFF\xFF";
