@@ -28,10 +28,8 @@ commit that `dev` does not have.
   users. The release publishes them on the website.
 - The same version in every repository's `Cargo.toml`. It may still be the last
   one: the release sets the new version, the dependency tags and the lock files.
-- CI green on `dev` in every repository, and here also the package builds: `Release`,
-  `Debian package`, `AppImage`, `RPM package`, `Arch Linux package` and `Windows app`.
-  They run on `dev` only. `promote.yml` does not wait for the first three, but the
-  release refuses without them.
+- Every change went in through a pull request that was green when it was ready. `dev` itself
+  runs only the guards.
 
 ## 2. Promote `dev` to `qa`
 
@@ -42,16 +40,15 @@ gh workflow run promote.yml --repo freemkv/freemkv --ref dev -f dry_run=false   
 
 `--ref dev` uses the workflow as it is on `dev`; without it GitHub runs the copy on
 `main`, which is the last release's. The workflow checks every repository first and
-moves none if one is not ready. A push that changed only documentation has no CI run of
-its own; the last commit that CI ran on counts then. Afterwards it starts `qa`
-again where a dependency has moved.
+moves none if one has a red check. Afterwards it starts CI and `qa` again where a
+dependency has moved.
 
 ## 3. Sign off on `qa`
 
-A push to `qa` starts [`qa.yml`](.github/workflows/qa.yml),
-[`hash-matrix.yml`](.github/workflows/hash-matrix.yml) and the Snap and Flatpak
-builds. `qa.yml` stays red until there is evidence from full-size discs for this
-code. If that is why it is red, and everything else is green, on `dev` too, sign off:
+A push to `qa` starts everything: CI, every package build,
+[`hash-matrix.yml`](.github/workflows/hash-matrix.yml) and
+[`qa.yml`](.github/workflows/qa.yml). `qa.yml` stays red until there is evidence from full-size discs for this
+code. If that is why it is red, and everything else is green, sign off:
 
 ```bash
 gh workflow run qa.yml --repo freemkv/freemkv --ref qa -f sign_off=true

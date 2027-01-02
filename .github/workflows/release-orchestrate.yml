@@ -192,8 +192,8 @@ jobs:
             st=0; sha=$(ref_sha "$r" qa) || st=$?
             [ "$st" -ne 2 ] || { ref_err "$r" qa; fail=1; continue; }
             [ -n "$sha" ] || { echo "::error::$r has no qa branch"; fail=1; continue; }
-            # A release that stopped partway left this repo at its bump commit, which has no builds of
-            # its own (CI runs on dev, and dev moves last). Once tagged, its candidate has passed the gate
+            # A release that stopped partway left this repo at its bump commit, whose runs
+            # test nothing (a version bump skips every job). Once tagged, its candidate has passed the gate
             # below, so only branch coherence and the media evidence are checked again. Not tagged yet, the
             # candidate goes through the whole gate as it did the first time.
             cand=$sha; point=1
@@ -207,8 +207,8 @@ jobs:
                 *) echo "::error::$r: cannot read tag v$VERSION or its commit"; fail=1; continue ;;
               esac
             fi
-            # qa and dev runs of the candidate gate: CI and the builds run on dev, which qa
-            # fast-forwards to, and qa adds qa.yml (main's scheduled runs never gate). Only the
+            # CI, the builds and qa.yml run on qa. Runs started by hand on dev, which qa fast-forwards
+            # to, gate too (main's scheduled runs never do). Only the
             # newest run of each workflow counts: a superseded or re-dispatched run must not gate.
             # A docs-only push runs none of them, and a dispatch on it runs only one: so each
             # required workflow is looked up on its own, at the last commit it ran on, and the

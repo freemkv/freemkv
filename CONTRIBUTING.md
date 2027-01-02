@@ -53,7 +53,7 @@ rip in progress and each result. The tour lives in `src/linux/gate_tour.rs` and 
 capture it can't take becomes a `GATE NOTE` line in that run's `gate.txt`, and the build
 still passes.
 
-On every push to `dev` (or a manual run of CI), the `ui-gallery` job publishes the captures
+On every push to `qa` (or a manual run of CI), the `ui-gallery` job publishes the captures
 to the `ui-screenshots` branch as `<platform>/<lang>-<scale>/<name>.png`. It compares each
 one with the approved set in `baseline/` and writes the gallery:
 
