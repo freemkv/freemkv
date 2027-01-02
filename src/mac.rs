@@ -28,6 +28,8 @@ use objc2_user_notifications::{
     UNUserNotificationCenter, UNUserNotificationCenterDelegate,
 };
 
+use crate::app_entry::dev_env;
+
 #[path = "mac_tmdb.rs"]
 mod tmdb;
 use tmdb::MATCH_H;
@@ -72,16 +74,6 @@ const CANCEL_Y: f64 = 10.0;
 /// Result page height — fixed so its contents never drift off-screen.
 const RESULT_H: f64 = 200.0;
 const LOG_H_PROG: f64 = 470.0;
-
-/// Development-only environment lookup. In a release build this always fails,
-/// so the shipped app has no environment switches at all.
-fn dev_env(key: &str) -> Result<String, std::env::VarError> {
-    if cfg!(debug_assertions) {
-        std::env::var(key)
-    } else {
-        Err(std::env::VarError::NotPresent)
-    }
-}
 
 // AppKit animates a bar's fill, so a reset to 0 for the next title would sweep back from
 // full; toggling indeterminate drops the old fill at once. Rises still animate as before.
@@ -556,16 +548,7 @@ impl TitlesSource {
 
     /// Take the freshly-decided rows from the core and rebuild the outline.
     fn apply(&self, rows: &[crate::ui::Row]) {
-        // The depth → parent walk is the same decision on both shells, so it
-        // comes from the core rather than being re-derived here.
-        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
-        let mut roots = Vec::new();
-        for (i, parent) in crate::ui::row_parents(rows).into_iter().enumerate() {
-            match parent {
-                Some(p) => kids[p].push(i),
-                None => roots.push(i),
-            }
-        }
+        let (roots, kids) = crate::ui::tree_shape(rows);
         *self.ivars().rows.borrow_mut() = rows.to_vec();
         *self.ivars().kids.borrow_mut() = kids;
         *self.ivars().roots.borrow_mut() = roots;
@@ -2610,21 +2593,14 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     // content), and the widgets below are PUSHED, not assigned like other
     // ivars — else the list would keep growing with detached old views.
     c.ivars().bar2_row.borrow_mut().clear();
-    let content = window.contentView().unwrap();
     // NSView draws nothing by default, so give the content an explicit
     // backdrop — otherwise cacheDisplayInRect yields a transparent plate.
-    let backdrop = { NSBox::initWithFrame(NSBox::alloc(mtm), r(0.0, 0.0, W, H)) };
-    {
-        backdrop.setBoxType(NSBoxType::Custom);
-        backdrop.setTransparent(true);
-        backdrop.setFillColor(&NSColor::windowBackgroundColor());
-        backdrop.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
-        content.addSubview(&backdrop);
-        backdrop.setAutoresizingMask(
-            objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
-                | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
-        );
-    }
+    let backdrop = plate(mtm, window, W, H);
+    backdrop.setAutoresizingMask(
+        objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
+            | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    let content = window.contentView().unwrap();
 
     // No toolbar: on macOS the menu bar is global and already carries
     // every command, so a duplicate button strip is pure chrome.
@@ -3278,7 +3254,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     *c.ivars().out_field.borrow_mut() = Some(fld);
     c.fill_output_list();
     *c.ivars().log.borrow_mut() = Some(tv);
-    *c.ivars().backdrop.borrow_mut() = Some(backdrop.clone());
+    *c.ivars().backdrop.borrow_mut() = Some(backdrop);
     *c.ivars().tree_scroll.borrow_mut() = Some(scroll.clone());
     *c.ivars().src.borrow_mut() = Some(src.clone());
     *c.ivars().grp_out.borrow_mut() = Some(of.clone());
@@ -3845,18 +3821,9 @@ impl Rows {
     // `read_prefs_form` and the populate loop use, so a row missing from it is write-only.
     fn field(&mut self, mtm: MainThreadMarker, key: &str, s: &str, val: &str, w: f64) {
         self.label(mtm, s);
-        let f = {
-            NSTextField::initWithFrame(
-                NSTextField::alloc(mtm),
-                r(self.gutter, self.y - 2.0, w, 22.0),
-            )
-        };
-        {
-            f.setStringValue(&NSString::from_str(val));
-            f.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-            self.view.addSubview(&f);
-        }
-        self.fields.push((key.to_string(), f));
+        let frame = r(self.gutter, self.y - 2.0, w, 22.0);
+        let f = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
+        self.add_field(key, val, f);
         self.advance(30.0);
     }
 
@@ -3864,23 +3831,21 @@ impl Rows {
     // `NSSecureTextField` masks its contents, unlike the plain `NSTextField` this used to be.
     fn field_secure(&mut self, mtm: MainThreadMarker, key: &str, s: &str, val: &str, w: f64) {
         self.label(mtm, s);
-        let f = {
-            NSSecureTextField::initWithFrame(
-                NSSecureTextField::alloc(mtm),
-                r(self.gutter, self.y - 2.0, w, 22.0),
-            )
-        };
-        {
-            f.setStringValue(&NSString::from_str(val));
-            f.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-            self.view.addSubview(&f);
-        }
+        let frame = r(self.gutter, self.y - 2.0, w, 22.0);
+        let f = NSSecureTextField::initWithFrame(NSSecureTextField::alloc(mtm), frame);
         // NSSecureTextField IS-A NSTextField at the Objective-C level, so this
         // upcast is sound; it lets the secure field share `self.fields`'s
         // storage type with every ordinary text row.
         let f: Retained<NSTextField> = unsafe { Retained::cast_unchecked(f) };
-        self.fields.push((key.to_string(), f));
+        self.add_field(key, val, f);
         self.advance(30.0);
+    }
+
+    fn add_field(&mut self, key: &str, val: &str, f: Retained<NSTextField>) {
+        f.setStringValue(&NSString::from_str(val));
+        f.setFont(Some(&NSFont::systemFontOfSize(12.0)));
+        self.view.addSubview(&f);
+        self.fields.push((key.to_string(), f));
     }
 
     fn path(
@@ -3893,26 +3858,17 @@ impl Rows {
         c: &Controller,
     ) {
         self.label(mtm, s);
-        let f = {
-            NSTextField::initWithFrame(
-                NSTextField::alloc(mtm),
-                r(self.gutter, self.y - 2.0, w - 40.0, 22.0),
-            )
-        };
-        {
-            f.setStringValue(&NSString::from_str(val));
-            f.setFont(Some(&NSFont::systemFontOfSize(12.0)));
-            // A long path wraps and the field grows beneath its label (see
-            // `fit_wrapping_field`) rather than showing only its start.
-            f.setUsesSingleLineMode(false);
-            f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
-            if let Some(cell) = f.cell() {
-                cell.setWraps(true);
-                cell.setScrollable(false);
-            }
-            self.view.addSubview(&f);
+        let frame = r(self.gutter, self.y - 2.0, w - 40.0, 22.0);
+        let f = NSTextField::initWithFrame(NSTextField::alloc(mtm), frame);
+        // A long path wraps and the field grows beneath its label (see
+        // `fit_wrapping_field`) rather than showing only its start.
+        f.setUsesSingleLineMode(false);
+        f.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByWordWrapping);
+        if let Some(cell) = f.cell() {
+            cell.setWraps(true);
+            cell.setScrollable(false);
         }
-        self.fields.push((key.to_string(), f));
+        self.add_field(key, val, f);
         // The browse "…" opens a picker that fills THIS field: dest_dir picks a
         // folder, keydb_path picks a file.
         debug_assert!(PATH_KEYS.contains(&key));
@@ -4014,15 +3970,9 @@ fn fill_prefs(
     }
 }
 
-fn build_prefs(
-    mtm: MainThreadMarker,
-    c: &Controller,
-    st: &crate::settings::Settings,
-) -> Retained<NSWindow> {
-    // Wide enough that the widest label ("Keep encrypted (raw passthrough) :",
-    // "Minimum title length (seconds) :") — and its longer translations — fits
-    // the label gutter without clipping, while the controls still have room.
-    let (w, h) = (640.0, 600.0);
+/// A titled window with a close button, `w` × `h` points inside. The `Retained` returned owns its
+/// lifetime: AppKit's default, released when closed, would leave it dangling on reopen.
+fn dialog_window(mtm: MainThreadMarker, w: f64, h: f64, title: &str) -> Retained<NSWindow> {
     let win: Retained<NSWindow> = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
@@ -4032,22 +3982,33 @@ fn build_prefs(
             false,
         )
     };
-    win.setTitle(&NSString::from_str(&crate::strings::get(
-        "gui.win.settings",
-    )));
-    // NSWindow defaults to releasedWhenClosed=YES: `close()` would deallocate
-    // it while `win_prefs` still holds a Retained ref, a use-after-free on
-    // reopen. Keep it alive and let the Retained own the lifetime.
+    win.setTitle(&NSString::from_str(title));
     unsafe { win.setReleasedWhenClosed(false) };
-    let content = win.contentView().unwrap();
-    let bd = { NSBox::initWithFrame(NSBox::alloc(mtm), r(0.0, 0.0, w, h)) };
-    {
-        bd.setBoxType(NSBoxType::Custom);
-        bd.setTransparent(true);
-        bd.setFillColor(&NSColor::windowBackgroundColor());
-        bd.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
-        content.addSubview(&bd);
-    }
+    win
+}
+
+/// The window-coloured box behind a window's controls.
+fn plate(mtm: MainThreadMarker, win: &NSWindow, w: f64, h: f64) -> Retained<NSBox> {
+    let bd = NSBox::initWithFrame(NSBox::alloc(mtm), r(0.0, 0.0, w, h));
+    bd.setBoxType(NSBoxType::Custom);
+    bd.setTransparent(true);
+    bd.setFillColor(&NSColor::windowBackgroundColor());
+    bd.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+    win.contentView().unwrap().addSubview(&bd);
+    bd
+}
+
+fn build_prefs(
+    mtm: MainThreadMarker,
+    c: &Controller,
+    st: &crate::settings::Settings,
+) -> Retained<NSWindow> {
+    // Wide enough that the widest label ("Keep encrypted (raw passthrough) :",
+    // "Minimum title length (seconds) :") — and its longer translations — fits
+    // the label gutter without clipping, while the controls still have room.
+    let (w, h) = (640.0, 600.0);
+    let win = dialog_window(mtm, w, h, &crate::strings::get("gui.win.settings"));
+    let bd = plate(mtm, &win, w, h);
 
     let tabs = {
         objc2_app_kit::NSTabView::initWithFrame(
@@ -4426,30 +4387,8 @@ fn build_prefs(
 
 fn build_about(mtm: MainThreadMarker, c: &Controller) -> Retained<NSWindow> {
     let (w, h) = (400.0, 290.0);
-    let win: Retained<NSWindow> = unsafe {
-        NSWindow::initWithContentRect_styleMask_backing_defer(
-            NSWindow::alloc(mtm),
-            r(0.0, 0.0, w, h),
-            NSWindowStyleMask::Titled | NSWindowStyleMask::Closable,
-            NSBackingStoreType::Buffered,
-            false,
-        )
-    };
-    win.setTitle(&NSString::from_str(&crate::strings::get(
-        "gui.menu.app_about",
-    )));
-    // See build_prefs: keep the window alive across close/reopen (the Retained
-    // in win_about owns the lifetime), else reopen is a use-after-free.
-    unsafe { win.setReleasedWhenClosed(false) };
-    let content = win.contentView().unwrap();
-    let bd = { NSBox::initWithFrame(NSBox::alloc(mtm), r(0.0, 0.0, w, h)) };
-    {
-        bd.setBoxType(NSBoxType::Custom);
-        bd.setTransparent(true);
-        bd.setFillColor(&NSColor::windowBackgroundColor());
-        bd.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
-        content.addSubview(&bd);
-    }
+    let win = dialog_window(mtm, w, h, &crate::strings::get("gui.menu.app_about"));
+    let bd = plate(mtm, &win, w, h);
     let title = text(mtm, "freemkv", r(0.0, h - 56.0, w, 26.0), false, false);
     {
         title.setAlignment(NSTextAlignment::Center);

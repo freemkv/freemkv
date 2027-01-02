@@ -169,7 +169,7 @@ fn init_logging(args: &[String]) -> Vec<PendingDiag> {
             3 => "debug",
             _ => "trace",
         };
-        EnvFilter::new(format!("error,freemkv={level},libfreemkv={level}"))
+        EnvFilter::new(freemkv::app_entry::log_filter(level))
     };
 
     // File-only sink. NEVER stdout/stderr — the terminal is Channel 1 and must

@@ -47,11 +47,15 @@ fn the_shortcuts_window_lists_every_accelerator() {
             let (Some(_), Some(a)) = (glue::action_name_for(&mi.action), mi.accel) else {
                 continue;
             };
-            let accel = xml_escape(&glue::accel_string(&a));
-            assert!(ui.contains(&accel), "{} ({accel}) missing", mi.label);
+            let accel = glib::markup_escape_text(&glue::accel_string(&a));
+            assert!(
+                ui.contains(accel.as_str()),
+                "{} ({accel}) missing",
+                mi.label
+            );
         }
     }
-    assert!(ui.contains(&xml_escape(SHORTCUTS_ACCEL)));
+    assert!(ui.contains(glib::markup_escape_text(SHORTCUTS_ACCEL).as_str()));
 }
 
 // GTK's own keysym table (no display needed), not a character-class guess.

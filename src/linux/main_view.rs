@@ -17,8 +17,8 @@ use super::Shell;
 use super::chooser::{self, Choice};
 use super::pick_bar::{DetailsBar, PickBar};
 use super::tree::TitleTree;
-use crate::linux_glue::{self as glue, LogDelta, LogMemo};
-use crate::ui::{Cmd, Effect, LogKind, LogLine, View};
+use crate::linux_glue as glue;
+use crate::ui::{Cmd, Effect, LogKind, LogLine, LogPlan, LogShown, View, log_plan};
 
 use std::rc::Rc;
 
@@ -29,7 +29,7 @@ pub(super) struct Memo {
     formats: String,
     /// The free-space line last shown.
     hint_shown: Option<String>,
-    log: LogMemo,
+    log: Option<LogShown>,
     home: Option<(Vec<crate::ui::HomeDrive>, String, String)>,
     /// Whether the log was last laid out to take the spare height (`glue::log_fills`).
     log_fills: Option<bool>,
@@ -651,27 +651,26 @@ impl MainView {
     // Append while `log_first` holds, rebuild when a trim or clear moved it,
     // and keep the newest line in view either way.
     fn render_log(&self, log: &[LogLine], log_first: u64, memo: &mut Memo) {
-        let now = LogMemo {
-            first: log_first,
-            len: log.len(),
-        };
         // Rebuilding/relocalizing the GTK buffer can empty it without changing
-        // the model memo. Repaint then, even when the normal delta is Same.
+        // the model memo. Repaint then, even when the plan is Keep.
         let buffer_empty = self.log_view.buffer().char_count() == 0;
-        let delta = if buffer_empty && !log.is_empty() {
-            LogDelta::Rewrite
+        let plan = if buffer_empty && !log.is_empty() {
+            LogPlan::Rebuild
         } else {
-            glue::log_delta(&memo.log, &now)
+            log_plan(memo.log, log_first, log.len())
         };
-        match delta {
-            LogDelta::Same => return,
-            LogDelta::Append(from) => self.append_log(&log[from..]),
-            LogDelta::Rewrite => {
+        match plan {
+            LogPlan::Keep => return,
+            LogPlan::Append(from) => self.append_log(&log[from..]),
+            LogPlan::Rebuild | LogPlan::Trim { .. } => {
                 self.log_view.buffer().set_text("");
                 self.append_log(log);
             }
         }
-        memo.log = now;
+        memo.log = Some(LogShown {
+            first: log_first,
+            len: log.len(),
+        });
         self.log_view.queue_draw();
         if log.len() <= 1 {
             self.log_scroll.vadjustment().set_value(0.0);

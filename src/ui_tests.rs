@@ -124,38 +124,6 @@ fn switching_to_auto_asks_the_system_for_its_locale() {
 }
 
 #[test]
-fn titles_are_numbered_as_dash_t_numbers_them() {
-    let title = |ti: usize| Row {
-        index: ti,
-        depth: 1,
-        type_s: "Title".into(),
-        desc: format!("{}  —  19 chapters", crate::engine::title_item(ti)),
-        length: String::new(),
-        size: String::new(),
-        lang: String::new(),
-        item: crate::engine::title_item(ti),
-        format: String::new(),
-        notes: String::new(),
-        check: Some(Check::Off),
-        check_enabled: true,
-    };
-    assert!(titles_numbered(&[title(0), title(1), title(2)]));
-    assert!(
-        titles_numbered(&[title(0), title(3)]),
-        "a hidden title leaves a gap"
-    );
-    assert!(titles_numbered(&[]));
-    assert!(!titles_numbered(&[title(1), title(0)]), "out of order");
-    assert!(!titles_numbered(&[title(0), title(0)]), "a repeated number");
-    let mut old = title(0);
-    old.item = "1. 00800.mpls".into();
-    assert!(!titles_numbered(&[old]), "the removed playlist naming");
-    let mut desc = title(0);
-    desc.desc = "00800.mpls".into();
-    assert!(!titles_numbered(&[desc]));
-}
-
-#[test]
 fn the_row_signature_sees_every_painted_cell_but_not_ticks() {
     let base = vec![Row {
         index: 1,
@@ -192,6 +160,49 @@ fn the_row_signature_sees_every_painted_cell_but_not_ticks() {
         assert_ne!(rows_sig(&base), rows_sig(&b), "change #{i} went unnoticed");
     }
     assert_ne!(rows_sig(&base), rows_sig(&[]));
+    let mut two = [base[0].clone(), base[0].clone()];
+    two[1].index = 2;
+    let in_order = rows_sig(&two);
+    two.swap(0, 1);
+    assert_ne!(in_order, rows_sig(&two), "a reordered tree went unnoticed");
+}
+
+#[test]
+fn a_grown_log_appends_only_its_new_lines() {
+    let shown = |first, len| Some(LogShown { first, len });
+    assert_eq!(log_plan(shown(0, 2), 0, 4), LogPlan::Append(2));
+    assert_eq!(log_plan(shown(0, 2), 0, 2), LogPlan::Keep);
+    assert_eq!(log_plan(shown(7, 0), 7, 3), LogPlan::Append(0));
+    assert_eq!(log_plan(shown(7, 0), 7, 0), LogPlan::Keep);
+}
+
+#[test]
+fn a_cleared_shrunk_or_unknown_log_pane_is_rebuilt() {
+    let full = Some(LogShown {
+        first: 0,
+        len: 5_001,
+    });
+    assert_eq!(log_plan(None, 0, 3), LogPlan::Rebuild, "unknown pane");
+    assert_eq!(log_plan(full, 0, 3), LogPlan::Rebuild, "same front, fewer");
+    assert_eq!(log_plan(full, 1_000, 3_000), LogPlan::Rebuild, "shrank");
+    assert_eq!(log_plan(full, 5_001, 0), LogPlan::Rebuild, "cleared");
+    assert_eq!(log_plan(full, 5_001, 2), LogPlan::Rebuild, "refilled");
+    assert_eq!(log_plan(full, 9_000, 10), LogPlan::Rebuild, "past it");
+}
+
+#[test]
+fn a_front_trim_drops_the_head_and_appends_the_tail() {
+    let full = Some(LogShown {
+        first: 0,
+        len: 5_001,
+    });
+    let trim = LogPlan::Trim {
+        drop: 1_000,
+        from: 4_001,
+    };
+    for len in [4_001, 4_050, 5_200] {
+        assert_eq!(log_plan(full, 1_000, len), trim, "{len} lines");
+    }
 }
 
 // G5 (design §6): one table maps container extensions to schemes; every derived list
@@ -467,7 +478,7 @@ fn the_selection_bar_picks_episodes_and_the_film_in_the_chosen_languages() {
     };
     use freemkv_engine::metadata::MediaKind;
     let ticked = |mode: &str, kind: Option<MediaKind>, p: &LangPrefs| {
-        Tree::from_scan_as(&sc, mode, 0.0, p, kind).ticked_titles()
+        Tree::from_scan(&sc, mode, 0.0, p, kind).ticked_titles()
     };
     let (movie, tv) = (Some(MediaKind::Movie), Some(MediaKind::Tv));
     // Automatic with the Kind unknown: the proven episodes.
@@ -548,10 +559,10 @@ fn a_legacy_or_unknown_title_mode_migrates_to_automatic() {
     let prefs = LangPrefs::default();
     use freemkv_engine::metadata::MediaKind;
     for kind in [None, Some(MediaKind::Movie), Some(MediaKind::Tv)] {
-        let want = Tree::from_scan_as(&sc, AUTOMATIC, 0.0, &prefs, kind).ticked_titles();
+        let want = Tree::from_scan(&sc, AUTOMATIC, 0.0, &prefs, kind).ticked_titles();
         for legacy in ["Main film / episodes", "Main film only", "Episodes"] {
             assert_eq!(
-                Tree::from_scan_as(&sc, legacy, 0.0, &prefs, kind).ticked_titles(),
+                Tree::from_scan(&sc, legacy, 0.0, &prefs, kind).ticked_titles(),
                 want,
                 "{legacy} {kind:?}"
             );
@@ -630,7 +641,7 @@ fn subtitles_none_and_forced_only_untick_regular_subtitles() {
             ..Default::default()
         };
         let movie = Some(freemkv_engine::metadata::MediaKind::Movie);
-        ticked_pids(&Tree::from_scan_as(&sc, AUTOMATIC, 0.0, &p, movie), 0)
+        ticked_pids(&Tree::from_scan(&sc, AUTOMATIC, 0.0, &p, movie), 0)
     };
     // Audio 0x80, regular 0x20 and 0x40, forced 0x60.
     assert_eq!(pids(false, false), vec![0x80, 0x20, 0x40, 0x60], "All");
@@ -740,7 +751,7 @@ fn the_subtitle_choices_step_through_their_states() {
 #[test]
 fn a_hand_tick_takes_the_preferred_tracks_and_a_second_one_all() {
     let prefs = LangPrefs::parse("", "fra", "fra");
-    let tree = Tree::from_scan_as(&pick_disc(), "No titles", 0.0, &prefs, None);
+    let tree = Tree::from_scan(&pick_disc(), "No titles", 0.0, &prefs, None);
     let title = tree.arena.iter().position(|n| n.type_s == "Title").unwrap();
     for want in [vec![0x80, 0x40], vec![0x80, 0x20, 0x40, 0x60], vec![]] {
         tree.toggle(title);
@@ -2380,7 +2391,13 @@ fn open_is_refused_while_a_rip_runs() {
 fn a_failed_open_leaves_no_source_to_start() {
     let mut app = App::new();
     app.source = "/m/a.iso".into();
-    app.tree = Tree::from_scan(&probe_scan(), "All titles", 0.0, &LangPrefs::default());
+    app.tree = Tree::from_scan(
+        &probe_scan(),
+        "All titles",
+        0.0,
+        &LangPrefs::default(),
+        None,
+    );
     app.apply_scan("/m/bad.iso", Err("unreadable".into()), false);
     assert_eq!(app.page, Page::Empty);
     assert!(app.source.is_empty());
@@ -2406,7 +2423,7 @@ fn app_with_titles(codecs: &[&str]) -> App {
     sc.video_codecs = codecs.iter().map(|c| c.to_string()).collect();
     let mut app = App::new();
     app.video_codecs = sc.video_codecs.clone();
-    app.tree = Tree::from_scan(&sc, "All titles", 0.0, &LangPrefs::default());
+    app.tree = Tree::from_scan(&sc, "All titles", 0.0, &LangPrefs::default(), None);
     app.format = "Selected titles → MP4".to_string();
     app
 }
@@ -2641,6 +2658,7 @@ fn an_empty_scan_yields_an_empty_tree() {
         AUTOMATIC,
         0.0,
         &LangPrefs::default(),
+        None,
     );
     assert!(t.roots.is_empty());
     assert!(t.arena.is_empty());
@@ -3644,10 +3662,10 @@ fn the_title_mode_is_remembered_as_the_default_selection() {
 #[test]
 fn presentation_language_all_and_none_are_not_languages() {
     for bad in ["all", "none", "None", " ALL ", "und", "MUL", "zxx", "mis"] {
-        assert!(!valid_presentation_language(bad), "{bad}");
+        assert!(!crate::strings::is_presentation_language(bad), "{bad}");
     }
     for ok in ["", "  ", "de", "fra", "German"] {
-        assert!(valid_presentation_language(ok), "{ok}");
+        assert!(crate::strings::is_presentation_language(ok), "{ok}");
     }
 }
 
@@ -5389,10 +5407,10 @@ fn a_disc_that_is_not_tv_keeps_todays_selection() {
     // pick is checked against the engine below.
     let movie = Some(freemkv_engine::metadata::MediaKind::Movie);
     for mode in PICK_TITLES {
-        let tree = Tree::from_scan_as(&sc, mode, 120.0, &prefs, movie);
+        let tree = Tree::from_scan(&sc, mode, 120.0, &prefs, movie);
         assert_eq!(
             tree.ticked_titles(),
-            Tree::from_scan(&sc, mode, 120.0, &prefs).ticked_titles(),
+            Tree::from_scan(&sc, mode, 120.0, &prefs, None).ticked_titles(),
             "{mode}"
         );
     }
@@ -5400,7 +5418,7 @@ fn a_disc_that_is_not_tv_keeps_todays_selection() {
         .selection_model
         .main_or_episodes(&freemkv_engine::StreamFilter::All, None)
         .unwrap();
-    let tree = Tree::from_scan_as(&sc, AUTOMATIC, 120.0, &prefs, None);
+    let tree = Tree::from_scan(&sc, AUTOMATIC, 120.0, &prefs, None);
     assert_eq!(tree.ticked_titles(), main);
     assert!(tree.review.is_none());
     assert!(title_notes(&opened(sc), 1).is_empty());

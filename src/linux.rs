@@ -23,6 +23,7 @@ use gtk4::{gdk, gio, glib};
 use libadwaita as adw;
 use libadwaita::prelude::*;
 
+use crate::app_entry::dev_env;
 use crate::linux_glue as glue;
 use crate::ui::{App, Cmd, Effect, LogKind, MenuAction, MenuEntry, MenuGroupId};
 
@@ -157,15 +158,6 @@ fn build_ui(gapp: &adw::Application) {
                 None => me.apply(|a| a.discover_home()),
             }
         });
-    }
-}
-
-/// Development-only environment lookup; a release build has no switches.
-fn dev_env(key: &str) -> Result<String, std::env::VarError> {
-    if cfg!(debug_assertions) {
-        std::env::var(key)
-    } else {
-        Err(std::env::VarError::NotPresent)
     }
 }
 
@@ -803,15 +795,6 @@ fn build_menu_model(log_hidden: bool) -> gio::Menu {
     menu
 }
 
-// Text for GtkBuilder XML: the five predefined entities.
-fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
-}
-
 /// The Keyboard Shortcuts window as GtkBuilder XML, built from the same layout as the
 /// menu: one group per menu group, one row per accelerator, so the two cannot drift.
 fn shortcuts_ui() -> String {
@@ -822,13 +805,13 @@ fn shortcuts_ui() -> String {
         }
         groups.push_str(&format!(
             "<child><object class=\"GtkShortcutsGroup\"><property name=\"title\">{}</property>",
-            xml_escape(title)
+            glib::markup_escape_text(title)
         ));
         for (label, accel) in rows {
             groups.push_str(&format!(
                 "<child><object class=\"GtkShortcutsShortcut\"><property name=\"title\">{}</property><property name=\"accelerator\">{}</property></object></child>",
-                xml_escape(label),
-                xml_escape(accel)
+                glib::markup_escape_text(label),
+                glib::markup_escape_text(accel)
             ));
         }
         groups.push_str("</object></child>");

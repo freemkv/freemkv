@@ -129,6 +129,16 @@ fn chosen_language<'a>(saved: &'a str, launch: Option<&'a str>) -> &'a str {
     }
 }
 
+/// Development-only environment lookup. In a release build this always fails, so the shipped
+/// app has no environment switches at all.
+pub fn dev_env(key: &str) -> Result<String, std::env::VarError> {
+    if cfg!(debug_assertions) {
+        std::env::var(key)
+    } else {
+        Err(std::env::VarError::NotPresent)
+    }
+}
+
 /// Can a window be drawn? Only Linux asks: over SSH neither variable is set (or one is empty),
 /// and a bare launch must print usage rather than fail inside GTK. `get` is `std::env::var_os`.
 pub fn display_present(get: impl Fn(&'static str) -> Option<std::ffi::OsString>) -> bool {
@@ -324,13 +334,22 @@ pub fn set_gui_log_level(log_level: &str) -> bool {
     apply_gui_log_level(log_level, "log detail changed")
 }
 
+/// The diagnostic log's filter at `level`, for the CLI and the app: freemkv, its library and the
+/// crates of that library, which log under their own names.
+pub fn log_filter(level: &str) -> String {
+    let names = ["freemkv", "libfreemkv", "udf", "titles", "css", "aacs"];
+    names.iter().fold("error".to_string(), |filter, name| {
+        format!("{filter},{name}={level}")
+    })
+}
+
 fn apply_gui_log_level(log_level: &str, what: &str) -> bool {
     let Some(filter) = GUI_LOG_FILTER.get() else {
         return false;
     };
     let level = file_log_level(log_level).filter(|_| ensure_gui_log_file());
     let directives = match level {
-        Some(level) => format!("error,freemkv={level},libfreemkv={level}"),
+        Some(level) => log_filter(level),
         None => "off".to_string(),
     };
     if filter

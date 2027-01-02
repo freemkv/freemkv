@@ -156,20 +156,8 @@ fn home_page(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>, done: Box<dyn
                 let scroll = main.log_scroll.vadjustment().value();
                 let (w, h) = (main.log_view.width(), main.log_view.height());
                 let mapped = main.log_view.is_mapped();
-                let inked = capture(main.log_view.upcast_ref()).is_some_and(|(cw, ch, px)| {
-                    has_ink(
-                        &px,
-                        cw,
-                        ch,
-                        false,
-                        Region {
-                            x: 0,
-                            y: 0,
-                            w: cw,
-                            h: ch,
-                        },
-                    )
-                });
+                let inked = capture(main.log_view.upcast_ref())
+                    .is_some_and(|(cw, ch, px)| has_ink(&px, cw, ch, false, Region::whole(cw, ch)));
                 let ok = text.as_str() == want_ready
                     && scroll == 0.0
                     && mapped
@@ -231,7 +219,7 @@ fn run(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>) {
 
 // Assert what GTK and the app actually applied, not just the driver's folder name.
 fn environment(shell: &Shell, g: &mut Gate) {
-    if let Ok(language) = super::dev_env("FMKV_GATE_LANGUAGE") {
+    if let Ok(language) = crate::app_entry::dev_env("FMKV_GATE_LANGUAGE") {
         // Arabic is deliberately a fallback/RTL case: no Arabic catalog ships yet.
         let catalog = crate::strings::bundled_locale_json(&language)
             .or_else(|| crate::strings::bundled_locale_json("en"))
@@ -254,7 +242,7 @@ fn environment(shell: &Shell, g: &mut Gate) {
             format!("requested RTL={expected_rtl}, GTK RTL={actual_rtl}"),
         );
     }
-    if let Ok(scale) = super::dev_env("FMKV_GATE_SCALE") {
+    if let Ok(scale) = crate::app_entry::dev_env("FMKV_GATE_SCALE") {
         let actual = shell.window.scale_factor();
         g.check(
             "gate-applied-scale",
@@ -726,25 +714,7 @@ pub(super) fn finish(dir: &str, g: &Gate) {
 fn titles(shell: &Rc<Shell>, dir: &str, g: &mut Gate) {
     let v = shell.app.borrow().view();
     let titles: Vec<_> = v.title_rows.iter().filter(|r| r.depth == 1).collect();
-    g.check(
-        "fixture-opens",
-        v.page == Page::Titles && titles.len() >= 2,
-        format!("page {:?}, {} titles", v.page, titles.len()),
-    );
-    g.check(
-        "titles-carry-length-and-size",
-        !titles.is_empty()
-            && titles
-                .iter()
-                .all(|r| !r.length.is_empty() && !r.size.is_empty()),
-        format!(
-            "{:?}",
-            titles
-                .iter()
-                .map(|r| (&r.length, &r.size))
-                .collect::<Vec<_>>()
-        ),
-    );
+    g.check_titles(&v);
 
     let win: gtk::Widget = shell.window.clone().upcast();
     let labels = labels_under(&win);
@@ -902,15 +872,27 @@ fn when_drawn(tries: u8, then: Box<dyn FnOnce()>) {
 
 fn drawn(w: &gtk::Widget) -> bool {
     let snap = gtk::Snapshot::new();
-    gtk::WidgetPaintable::new(Some(w)).snapshot(&snap, f64::from(w.width()), f64::from(w.height()));
+    draw(w, &snap);
     snap.to_node().is_some()
 }
 
-// A render of `w` as GTK draws it.
-fn texture(w: &gtk::Widget) -> Option<gdk::Texture> {
-    let paintable = gtk::WidgetPaintable::new(Some(w));
+fn draw(w: &gtk::Widget, snap: &gtk::Snapshot) {
+    let (width, height) = (f64::from(w.width()), f64::from(w.height()));
+    gtk::WidgetPaintable::new(Some(w)).snapshot(snap, width, height);
+}
+
+// A render of `w` as GTK draws it, with `pop`'s own surface over it where it is on screen.
+fn texture(w: &gtk::Widget, pop: Option<&gtk::Popover>) -> Option<gdk::Texture> {
     let snap = gtk::Snapshot::new();
-    paintable.snapshot(&snap, f64::from(w.width()), f64::from(w.height()));
+    draw(w, &snap);
+    if let Some(pop) = pop
+        && let Some((x, y)) = popover_origin(pop, w)
+    {
+        snap.save();
+        snap.translate(&gtk::graphene::Point::new(x, y));
+        draw(pop.upcast_ref(), &snap);
+        snap.restore();
+    }
     let node = snap.to_node()?;
     // The widget's own box, so pixel (0, 0) is its top-left whatever the node's bounds.
     let area = gtk::graphene::Rect::new(0.0, 0.0, w.width() as f32, w.height() as f32);
@@ -919,7 +901,7 @@ fn texture(w: &gtk::Widget) -> Option<gdk::Texture> {
 
 // `(width, height, 32-bit rows top-down)` of `w`'s render.
 pub(super) fn capture(w: &gtk::Widget) -> Option<(i32, i32, Vec<u8>)> {
-    let t = texture(w)?;
+    let t = texture(w, None)?;
     let (cw, ch) = (t.width(), t.height());
     let mut px = vec![0u8; cw as usize * ch as usize * 4];
     t.download(&mut px, cw as usize * 4);
@@ -932,35 +914,12 @@ pub(super) fn save(w: &gtk::Widget, path: &str, g: &mut Gate) {
 
 /// Write `w`'s render to `path`; whether it was written.
 pub(super) fn save_png(w: &gtk::Widget, path: &str) -> bool {
-    texture(w).is_some_and(|t| t.save_to_png(path).is_ok())
-}
-
-// A render of `root` with `pop`'s own surface drawn over it where it is on screen.
-fn texture_with(root: &gtk::Widget, pop: &gtk::Popover) -> Option<gdk::Texture> {
-    let snap = gtk::Snapshot::new();
-    gtk::WidgetPaintable::new(Some(root)).snapshot(
-        &snap,
-        f64::from(root.width()),
-        f64::from(root.height()),
-    );
-    if let Some((x, y)) = popover_origin(pop, root) {
-        snap.save();
-        snap.translate(&gtk::graphene::Point::new(x, y));
-        gtk::WidgetPaintable::new(Some(pop)).snapshot(
-            &snap,
-            f64::from(pop.width()),
-            f64::from(pop.height()),
-        );
-        snap.restore();
-    }
-    let node = snap.to_node()?;
-    let area = gtk::graphene::Rect::new(0.0, 0.0, root.width() as f32, root.height() as f32);
-    Some(root.native()?.renderer()?.render_texture(node, Some(&area)))
+    texture(w, None).is_some_and(|t| t.save_to_png(path).is_ok())
 }
 
 /// Write the window with the popover showing to `path`; whether it was written.
 fn save_png_with(root: &gtk::Widget, pop: &gtk::Popover, path: &str) -> bool {
-    texture_with(root, pop).is_some_and(|t| t.save_to_png(path).is_ok())
+    texture(root, Some(pop)).is_some_and(|t| t.save_to_png(path).is_ok())
 }
 
 /// Whether `button` sits inside a scrolled list of the page (not the status page's own
