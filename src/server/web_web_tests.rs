@@ -4797,7 +4797,7 @@ pub(crate) mod http {
             ..Default::default()
         }));
         let titles = crate::server::titles::tests::play_all_disc();
-        ripper::remember_titles_for_test(device, &titles);
+        ripper::remember_titles(device, &titles);
         let mut row = ripper::RipState {
             disc_present: true,
             disc_name: "Show".into(),
@@ -5091,7 +5091,7 @@ pub(crate) mod http {
         };
         ripper::update_state(device, row(""));
         // A scan remembered without a job never answers for an unidentified disc.
-        ripper::remember_titles_for_test("", &crate::server::titles::tests::play_all_disc());
+        ripper::remember_titles("", &crate::server::titles::tests::play_all_disc());
         let (status, reply) = roundtrip(&cfg, "GET", &format!("/api/titles/{device}"), None, &[]);
         assert_eq!(status, 409, "not identified: {reply}");
         assert!(reply.contains("not known yet"), "{reply}");

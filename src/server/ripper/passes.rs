@@ -25,9 +25,8 @@ pub(super) struct ServerPassHost<'a> {
     pub(super) device: &'a str,
     pub(super) device_path: &'a str,
     pub(super) session: &'a mut DriveSession,
-    /// The device's halt flag (the drive's), which ends a recovery wait.
+    /// The device's halt flag (the drive's), which ends a wait and the passes.
     pub(super) halt: Arc<AtomicBool>,
-    pub(super) user_halt: Arc<AtomicBool>,
     pub(super) delay_secs: u64,
     /// Pass 1's attempt count so far (set on a transport fault).
     pub(super) attempt: u32,
@@ -191,7 +190,7 @@ impl freemkv_engine::PassHost for ServerPassHost<'_> {
             );
             // Short idle in 1 s slices so a user halt stays responsive.
             for _ in 0..15 {
-                if self.user_halt.load(Ordering::Relaxed) {
+                if self.halt.load(Ordering::Relaxed) {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_secs(1));
@@ -289,7 +288,7 @@ impl ServerPassHost<'_> {
     // patch pass or since. It is then set up again, on the handle that followed it.
     fn set_up_if_lost(&mut self, pass: u32) {
         let lost = self.setup.lost.swap(false, Ordering::Relaxed);
-        let halt = libfreemkv::Halt::from_arc(self.user_halt.clone());
+        let halt = libfreemkv::Halt::from_arc(self.halt.clone());
         if halt.is_cancelled() {
             return; // The engine ends the pass before it reads.
         }
@@ -328,6 +327,16 @@ impl ServerPassHost<'_> {
         };
     }
 
+    // A Stop ended the recovery: `recover`'s answer then.
+    fn stopped_recovering(&mut self) -> bool {
+        device_log(
+            self.device,
+            "Pass 1 cancelled (halt) during transport-failure recovery",
+        );
+        self.halted = true;
+        false
+    }
+
     // Drop the stale drive, wait for the USB re-enumeration, re-open the drive at its
     // original path or a shifted sg number. `false` when it cannot be brought back.
     fn recover(&mut self, attempt: u32) -> bool {
@@ -357,12 +366,7 @@ impl ServerPassHost<'_> {
             None
         };
         if recovery_halt.is_cancelled() {
-            device_log(
-                self.device,
-                "Pass 1 cancelled (halt) during transport-failure recovery",
-            );
-            self.halted = true;
-            return false;
+            return self.stopped_recovering();
         }
         let Some(p) = new_path.as_deref() else {
             device_log(
@@ -394,9 +398,9 @@ impl ServerPassHost<'_> {
 
         // Retry Drive::open with exponential backoff (firmware may not be ready yet; a
         // same-sg re-enumeration leaves it just as cold as a shifted one).
-        let mut drive = match open_drive_with_backoff(self.device, attempt, p, self.delay_secs) {
-            Some(d) => d,
-            None => return false,
+        let Some(mut drive) = open_drive_with_backoff(self.device, attempt, p, self.delay_secs)
+        else {
+            return false;
         };
 
         if let Err(e) = drive.wait_ready() {
@@ -462,12 +466,7 @@ impl ServerPassHost<'_> {
             match self.setup.rescan(&mut drive, &recovery_halt) {
                 Rescan::Ready => {}
                 Rescan::Stopped => {
-                    device_log(
-                        self.device,
-                        "Pass 1 cancelled (halt) during transport-failure recovery",
-                    );
-                    self.halted = true;
-                    return false;
+                    return self.stopped_recovering();
                 }
                 Rescan::Refused(why) => {
                     device_log(
