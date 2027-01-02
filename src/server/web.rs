@@ -1306,19 +1306,10 @@ fn clamp_chars(s: &str, max: usize) -> String {
     }
 }
 
-// The three "could not find out" failure strings, as opposed to "this URL is not allowed"; kept
-// as constants so is_transient_resolve_error can classify without duplicated literals.
-pub(crate) const RESOLVE_TIMEOUT_MSG: &str = "DNS resolution timed out";
-pub(crate) const RESOLVE_FAILED_PREFIX: &str = "could not resolve host: ";
-pub(crate) const RESOLVE_NO_ADDRS_MSG: &str = "host did not resolve to any address";
-
-// True when the error means the host could not be looked up right now (DNS blip), not a
-// permanent verdict on the URL — a resolver blip is not evidence the remote service is down.
-pub(crate) fn is_transient_resolve_error(msg: &str) -> bool {
-    msg == RESOLVE_TIMEOUT_MSG
-        || msg == RESOLVE_NO_ADDRS_MSG
-        || msg.starts_with(RESOLVE_FAILED_PREFIX)
-}
+// The three "could not find out" failure strings, as opposed to "this URL is not allowed".
+const RESOLVE_TIMEOUT_MSG: &str = "DNS resolution timed out";
+const RESOLVE_FAILED_PREFIX: &str = "could not resolve host: ";
+const RESOLVE_NO_ADDRS_MSG: &str = "host did not resolve to any address";
 
 // Resolve host:port with a bounded deadline: ToSocketAddrs blocks and can hang for the OS
 // resolver timeout, freezing the calling handler thread. Runs on a spawned thread, joined with
@@ -2064,16 +2055,21 @@ fn natural_key(name: &str) -> (&str, u64, &str) {
     (head, num.parse().unwrap_or(0), name)
 }
 
-// POST /api/system/keyserver-test: ask the keyserver whether it answers.
+// POST /api/system/keyserver-test: ask the keyserver whether its address and password are good.
 fn handle_keyserver_test(cfg: &RwLock<Config>) -> Answer {
     let c = config_of(cfg);
     if c.keyserver_url.trim().is_empty() {
         return Err(bad("no keyserver URL is set"));
     }
-    let r = crate::server::keysource::probe_online_reachability(&c);
-    let reachable = matches!(r, crate::server::keysource::ServiceReachability::Answered);
+    use crate::server::keysource::{ServiceReachability, probe_online_reachability};
+    let r = probe_online_reachability(&c);
+    let result = match r {
+        ServiceReachability::NoKey => "the password or the address may be wrong (HTTP 404)".into(),
+        r => format!("{r:?}"),
+    };
     // The test ran either way: `reachable` is its answer, not a request error.
-    answer(serde_json::json!({"reachable": reachable, "result": format!("{r:?}")}))
+    let reachable = r == ServiceReachability::Answered;
+    answer(serde_json::json!({"reachable": reachable, "result": result}))
 }
 
 // Cap per file in the log bundle, so a runaway log cannot exhaust memory.

@@ -1581,8 +1581,7 @@ fn key_service_transient_status_mapping() {
     // Everything the service DID answer is not an outage.
     for answered in [
         ServiceReachability::Answered,
-        ServiceReachability::NoKeyForDisc,
-        ServiceReachability::NotLicensed,
+        ServiceReachability::NoKey,
         ServiceReachability::Unexpected(400),
         ServiceReachability::NotAsked,
     ] {
@@ -1593,28 +1592,21 @@ fn key_service_transient_status_mapping() {
     }
 }
 
-// The bug: a 422 was reported with the "service could not be reached, wait
+// The bug: a no-key was reported with the "service could not be reached, wait
 // and retry" wording. Each terminal verdict must say what happened, whether
 // retrying helps, and carry its HTTP status — and none may claim an outage.
 #[test]
 fn terminal_key_service_verdicts_never_claim_an_outage() {
     use crate::server::keysource::ServiceReachability;
 
-    let no_key = super::key_service_no_key_reason(ServiceReachability::NoKeyForDisc)
-        .expect("422 is a definitive answer with its own wording");
+    // A 404 is "no", for the disc or for the token: both are named, neither is promised.
+    let no_key = super::key_service_no_key_reason(ServiceReachability::NoKey)
+        .expect("404 has its own wording");
     assert!(
-        no_key.contains("answered") && no_key.contains("has no key for this disc"),
-        "a 422 must say the service ANSWERED and has no key: {no_key}"
+        no_key.contains("no key for this disc") && no_key.contains("Keyserver API Secret"),
+        "{no_key}"
     );
-    assert!(
-        no_key.contains("will not change the result"),
-        "a 422 must tell the operator retrying is pointless: {no_key}"
-    );
-    assert!(
-        no_key.contains("capture without keys"),
-        "a 422 must offer a next step: {no_key}"
-    );
-    assert!(no_key.contains("422"), "the status is needed for support");
+    assert!(no_key.contains("404"), "the status is needed for support");
     // The exact harm being fixed — none of the outage wording may appear.
     for banned in [
         "could not be reached",
@@ -1629,22 +1621,6 @@ fn terminal_key_service_verdicts_never_claim_an_outage() {
         );
     }
 
-    // 404 is a licence/config wall, not the 422 no-key and not an outage.
-    let unlicensed = super::key_service_no_key_reason(ServiceReachability::NotLicensed)
-        .expect("404 has its own wording");
-    assert!(
-        unlicensed.contains("404") && unlicensed.contains("Settings"),
-        "a 404 must quote its status and point at the config: {unlicensed}"
-    );
-    // Its contract: no key for this disc, or a token it does not take. Neither is promised.
-    assert!(
-        unlicensed.contains("no key for this disc")
-            && unlicensed.contains("Keyserver API Secret")
-            && !unlicensed.contains("never looked"),
-        "{unlicensed}"
-    );
-    assert_ne!(unlicensed, no_key, "404 and 422 must not share a message");
-
     // An unrecognised status says so plainly, and quotes the status.
     let odd = super::key_service_no_key_reason(ServiceReachability::Unexpected(418))
         .expect("an unexpected status still gets a message");
@@ -1653,7 +1629,6 @@ fn terminal_key_service_verdicts_never_claim_an_outage() {
         "an unexpected status must be reported plainly, with the status: {odd}"
     );
     assert_ne!(odd, no_key);
-    assert_ne!(odd, unlicensed);
 
     // Never-asked (bad/blocked URL) is a standing misconfiguration.
     let not_asked = super::key_service_no_key_reason(ServiceReachability::NotAsked)
@@ -1678,15 +1653,15 @@ fn terminal_key_service_verdicts_never_claim_an_outage() {
     }
 }
 
-// a reused (scanned) session must hand rip_disc the scan's real /decode
-// verdict; dropping it re-fires the empty probe, which reads a 422 as Answered.
+// a reused (scanned) session must hand rip_disc the scan's own verdict; dropping it makes the
+// classifier probe, which says nothing about the disc.
 #[test]
 fn rip_seed_verdict_carries_the_scan_verdict_for_a_reused_session() {
     use crate::server::keysource::ServiceReachability as R;
     assert_eq!(
-        super::rip_seed_verdict(None, Some(R::NoKeyForDisc)),
-        Some(R::NoKeyForDisc),
-        "reused session: the scan's 422 must reach the rip classifier"
+        super::rip_seed_verdict(None, Some(R::NoKey)),
+        Some(R::NoKey),
+        "reused session: the scan's 404 must reach the rip classifier"
     );
     assert_eq!(
         super::rip_seed_verdict(Some(R::Unreachable), None),
@@ -1696,7 +1671,7 @@ fn rip_seed_verdict_carries_the_scan_verdict_for_a_reused_session() {
 }
 
 // the deferred/resume path must report the resume decode's verdict, not a
-// probe's. A cleartext keyserver_url makes the probe say NotAsked, so a 422 is visible.
+// probe's. A cleartext keyserver_url makes the probe say NotAsked, so a 404 is visible.
 #[test]
 fn deferred_keyless_texts_use_the_decode_verdict() {
     use crate::server::keysource::ServiceReachability as R;
@@ -1706,10 +1681,10 @@ fn deferred_keyless_texts_use_the_decode_verdict() {
         ..Default::default()
     };
     let disc = encrypted_keyless_disc();
-    let (_, msg) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKeyForDisc), false);
+    let (_, msg) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKey), false);
     assert!(
-        msg.contains("HTTP 422") && msg.contains("has no key for this disc"),
-        "the resume decode's 422 must be reported: {msg}"
+        msg.contains("HTTP 404") && msg.contains("has no key for this disc"),
+        "the resume decode's 404 must be reported: {msg}"
     );
     let (_, down) = super::deferred_keyless_texts(&cfg, &disc, Some(R::Unreachable), false);
     assert!(down.contains("could not connect"), "{down}");
@@ -1774,14 +1749,13 @@ fn unauthorized_decode_verdict_names_the_credentials() {
 // last_error must not double the "No keys — " prefix.
 #[test]
 fn keyless_not_ripping_error_has_one_prefix() {
-    let reason = super::key_service_no_key_reason(
-        crate::server::keysource::ServiceReachability::NoKeyForDisc,
-    )
-    .expect("422 reason");
+    let reason =
+        super::key_service_no_key_reason(crate::server::keysource::ServiceReachability::NoKey)
+            .expect("404 reason");
     let err = super::keyless_not_ripping_error(&format!("No keys — {reason}"));
     assert_eq!(err.matches("No keys").count(), 1, "doubled prefix: {err}");
     assert!(err.starts_with("No keys — not ripping"), "{err}");
-    assert!(err.contains("HTTP 422"), "{err}");
+    assert!(err.contains("HTTP 404"), "{err}");
     // A disc-error fallback message (no prefix) is kept whole.
     let fb = super::keyless_not_ripping_error("Error: E7000 No keys are available.");
     assert!(fb.ends_with("Error: E7000 No keys are available."), "{fb}");
@@ -1795,7 +1769,7 @@ fn config_class_seed_verdicts_reresolve_once() {
     for v in [
         R::Unauthorized(401),
         R::NotAsked,
-        R::NotLicensed,
+        R::NoKey,
         R::Unexpected(400),
     ] {
         assert!(super::seed_needs_reresolve(None, Some(v)), "{v:?}");
@@ -1803,7 +1777,6 @@ fn config_class_seed_verdicts_reresolve_once() {
         assert!(!super::seed_needs_reresolve(Some(v), None), "fresh {v:?}");
     }
     for v in [
-        R::NoKeyForDisc,
         R::Answered,
         R::Unreachable,
         R::ServerError(503),
@@ -1865,17 +1838,7 @@ fn deferred_keyless_texts_match_the_verdict() {
         ..Default::default()
     };
     let disc = encrypted_keyless_disc();
-    // 422 on the resume path: the ISO is already captured and a key may appear
-    // later, so no capture advice, no "fix the cause", and the auto-mux tail.
-    let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(R::NoKeyForDisc), false);
-    for t in [&log, &state] {
-        assert_eq!(t.to_lowercase().matches("no keys").count(), 1, "{t}");
-        assert!(!t.contains("capture without keys"), "{t}");
-        assert!(!t.contains("fixed"), "{t}");
-        assert!(t.contains("HTTP 422"), "{t}");
-    }
-    assert!(log.contains("will mux automatically"), "{log}");
-    for v in [R::Unauthorized(403), R::NotLicensed] {
+    for v in [R::Unauthorized(403), R::NoKey] {
         let (log, state) = super::deferred_keyless_texts(&cfg, &disc, Some(v), false);
         for t in [&log, &state] {
             assert_eq!(t.to_lowercase().matches("no keys").count(), 1, "{v:?}: {t}");
@@ -1902,19 +1865,13 @@ fn key_readiness_reports_the_key_service_verdict() {
     // reached") on a disc the service definitively answered about.
     disc.aacs_error = Some(libfreemkv::Error::KeyServiceUnavailable);
 
-    let tile = super::key_readiness(
-        &disc,
-        false,
-        None,
-        false,
-        Some(ServiceReachability::NoKeyForDisc),
-    );
+    let tile = super::key_readiness(&disc, false, None, false, Some(ServiceReachability::NoKey));
     assert!(
         tile.starts_with("Missing keys — "),
         "a definitive no-key is still missing keys: {tile}"
     );
     assert!(
-        tile.contains("422") && tile.contains("has no key for this disc"),
+        tile.contains("404") && tile.contains("has no key for this disc"),
         "the tile must report what the service said: {tile}"
     );
     assert!(
@@ -1940,13 +1897,7 @@ fn key_readiness_reports_the_key_service_verdict() {
 
     // capture-without-keys still overrides every verdict.
     assert_eq!(
-        super::key_readiness(
-            &disc,
-            false,
-            None,
-            true,
-            Some(ServiceReachability::NoKeyForDisc)
-        ),
+        super::key_readiness(&disc, false, None, true, Some(ServiceReachability::NoKey)),
         "Capture without keys — no decryption"
     );
 }

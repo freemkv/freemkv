@@ -458,7 +458,7 @@ pub(super) struct DriveSession {
     pub(super) tmdb: Option<crate::server::tmdb::TmdbResult>,
     pub(super) device_path: String,
     /// scan_disc's final key-service verdict for a still-keyless disc, so rip_disc
-    /// classifies from the real `/decode` answer instead of re-probing.
+    /// classifies from the key request's own outcome instead of re-probing.
     pub(super) key_verdict: Option<crate::server::keysource::ServiceReachability>,
     /// The rip's key set, resolved once right after the scan (KU §2.1); memory only.
     pub(super) keys: Option<libfreemkv::keys::KeyRing>,

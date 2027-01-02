@@ -603,33 +603,17 @@ const KEY_SERVICE_QUOTA_STATUS: &str = "Key service busy — the online key serv
     refusing requests for now because too many have been sent. It has not looked at this \
     disc yet. Waiting and trying again should work. (service replied HTTP 429)";
 
-/// `key_status` / `last_error` text for HTTP 422: the service WAS reached, is
-/// licensed, and definitively resolved no key for this disc after exhausting
-/// every candidate source. Retrying cannot change the answer — saying "the
-/// service was down, wait a few minutes" here sends the operator into an
-/// endless retry on a disc that will never resolve.
-const KEY_SERVICE_NO_KEY_REASON: &str = "the online key service answered and has no key \
-    for this disc. It searched every source it has before answering, so trying again \
-    will not change the result. To keep a copy anyway, turn on \"capture without keys\" \
-    to save the disc as an encrypted image; otherwise try a different key source. \
-    (service replied HTTP 422)";
-
-/// Resume-path text for HTTP 422: the ISO is already captured, so no capture advice.
-const KEY_SERVICE_NO_KEY_DEFERRED: &str = "The online key service answered and has no key \
-    for this disc yet; the ISO is kept for when one becomes available, e.g. through a key \
-    database update. (service replied HTTP 422)";
-
-/// `key_status` / `last_error` text for HTTP 404: the service's contract gives a disc it has
-/// no key for and an access token it does not accept the same reply, so name both.
-const KEY_SERVICE_UNLICENSED_REASON: &str = "the online key service has no key for this disc, \
+/// `key_status` / `last_error` text for HTTP 404: the protocol gives a disc without a key
+/// and an access token that is not accepted the same reply, so name both.
+const KEY_SERVICE_NO_KEY_REASON: &str = "the online key service has no key for this disc, \
     or did not accept the access token configured for it: it sends the same reply for both. \
     Check the Keyserver URL and Keyserver API Secret in Settings; if they are right, try a \
     different key source. (service replied HTTP 404)";
 
 /// `key_status` / `last_error` text for a key service we never asked, because
-/// the configured URL is unusable (empty, wrong scheme, SSRF-blocked).
+/// the configured URL or token is unusable (an empty URL, a wrong scheme, a space in the token).
 const KEY_SERVICE_NOT_ASKED_REASON: &str = "the online key service was never contacted \
-    because the address configured for it cannot be used. Fix the key-service address in \
+    because the address or the access token configured for it cannot be used. Fix them in \
     Settings. (no request was sent)";
 
 /// Reason text for HTTP 401 / 403: the service rejected the configured credentials.
@@ -681,7 +665,7 @@ fn key_service_backoff(attempt: u32) -> std::time::Duration {
 /// Map a TRANSIENT reachability verdict — one where the service never gave a
 /// verdict about this disc — to its own standalone operator-facing status line.
 /// `None` for every verdict that IS an answer about this disc (including the
-/// definitive 422 no-key): those are not outages and must not borrow outage
+/// 404 no-key): those are not outages and must not borrow outage
 /// wording. See [`key_service_no_key_reason`] for their text.
 fn key_service_transient_status(
     reach: crate::server::keysource::ServiceReachability,
@@ -692,8 +676,7 @@ fn key_service_transient_status(
         ServiceReachability::ServerError(code) => Some(key_service_server_error_status(code)),
         ServiceReachability::RateLimited => Some(KEY_SERVICE_QUOTA_STATUS.to_string()),
         ServiceReachability::Answered
-        | ServiceReachability::NoKeyForDisc
-        | ServiceReachability::NotLicensed
+        | ServiceReachability::NoKey
         | ServiceReachability::Unauthorized(_)
         | ServiceReachability::Unexpected(_)
         | ServiceReachability::NotAsked => None,
@@ -709,8 +692,7 @@ fn key_service_no_key_reason(
 ) -> Option<String> {
     use crate::server::keysource::ServiceReachability;
     match reach {
-        ServiceReachability::NoKeyForDisc => Some(KEY_SERVICE_NO_KEY_REASON.to_string()),
-        ServiceReachability::NotLicensed => Some(KEY_SERVICE_UNLICENSED_REASON.to_string()),
+        ServiceReachability::NoKey => Some(KEY_SERVICE_NO_KEY_REASON.to_string()),
         ServiceReachability::Unauthorized(code) => Some(key_service_unauthorized_reason(code)),
         ServiceReachability::Unexpected(code) => Some(key_service_unexpected_reason(code)),
         ServiceReachability::NotAsked => Some(KEY_SERVICE_NOT_ASKED_REASON.to_string()),
@@ -849,16 +831,13 @@ fn retry_keys_with(
     KeyResult,
     Option<crate::server::keysource::ServiceReachability>,
 ) {
-    // Classify from the REAL decode's HTTP outcome — no second empty probe (its
-    // 0-byte POST to the POST-only `/decode` logged a spurious `404` after every
-    // real no-key). Probe only when the decode made no HTTP answer (`None`).
+    // Classify from the key request's own outcome; probe only when it has none (`None`).
     let Some(reach) = refusal_verdict(device, &refused, decode_reach, probe) else {
         return (Err(refused), None);
     };
     if !reach.is_transient() {
-        // The service ANSWERED about this disc (or could never be asked). No
-        // retry — a 422 "no key for this disc" took the server ~30s of
-        // exhausting every candidate source; repeating it changes nothing.
+        // The service ANSWERED about this disc (or could never be asked): asking again
+        // changes nothing.
         log_terminal_key_verdict(reach);
         return (Err(refused), Some(reach));
     }
@@ -910,8 +889,9 @@ fn retry_keys_with(
         };
         if !last_reach.is_transient() {
             let line = match last_reach {
-                crate::server::keysource::ServiceReachability::NoKeyForDisc => {
-                    "Key service answered but has no key — genuine missing key for this disc."
+                crate::server::keysource::ServiceReachability::NoKey => {
+                    "Key service is reachable again and has no key for this disc, or did not \
+                     accept the access token — not retrying."
                 }
                 _ => "Key service is reachable again but gave no key — not retrying.",
             };
@@ -958,7 +938,7 @@ fn seed_needs_reresolve(
     fresh_decode.is_none()
         && matches!(
             banked,
-            Some(R::Unauthorized(_) | R::NotAsked | R::NotLicensed | R::Unexpected(_))
+            Some(R::Unauthorized(_) | R::NotAsked | R::NoKey | R::Unexpected(_))
         )
 }
 
@@ -6168,24 +6148,15 @@ pub(crate) fn deferred_keyless_texts(
     let reach = crate::server::keysource::uses_online(cfg).then(|| {
         decode_reach.unwrap_or_else(|| crate::server::keysource::probe_online_reachability(cfg))
     });
-    // A 422 here is not terminal: the ISO is kept, and a later key-DB update may bring the key.
-    let terminal = reach
-        .filter(|r| *r != crate::server::keysource::ServiceReachability::NoKeyForDisc)
-        .and_then(key_service_no_key_reason);
-    if let Some(reason) = terminal {
+    if let Some(reason) = reach.and_then(key_service_no_key_reason) {
         return (
             format!("{LEAD}: {reason}\n{}", deferred_until_fixed(queued)),
             format!("{LEAD}: {reason}"),
         );
     }
-    let msg = match reach {
-        Some(crate::server::keysource::ServiceReachability::NoKeyForDisc) => {
-            KEY_SERVICE_NO_KEY_DEFERRED.to_string()
-        }
-        r => r
-            .and_then(key_service_transient_status)
-            .unwrap_or_else(|| keyless_failure_message(disc)),
-    };
+    let msg = reach
+        .and_then(key_service_transient_status)
+        .unwrap_or_else(|| keyless_failure_message(disc));
     (
         format!(
             "{msg}\n{LEAD}. Staging preserved; will mux automatically once keys are available."

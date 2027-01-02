@@ -2110,29 +2110,6 @@ fn refresh_keydb_ureq_error_does_not_embed_url() {
     );
 }
 
-// is_transient_resolve_error must say NO to every permanent verdict
-// validate_fetch_url can reach without a network round-trip — its
-// consumer turns `true` into "the key service is down" and parks a disc.
-#[test]
-fn a_rejected_url_is_never_classified_as_a_failed_lookup() {
-    for url in [
-        "",
-        "ftp://example.com/keys",
-        "http://",
-        // Literal, so no DNS is involved — the guard rejects the address.
-        "http://0.0.0.0:8080/keys",
-        "http://240.0.0.1/latest/meta-data",
-    ] {
-        let err =
-            validate_fetch_url(url).expect_err("this URL must be rejected outright, not accepted");
-        assert!(
-            !is_transient_resolve_error(&err),
-            "{url:?} is a permanent verdict on the URL, but its error \
-                 {err:?} classifies as a failed lookup"
-        );
-    }
-}
-
 #[test]
 fn validate_network_target_matches_library_rule() {
     // LAN, loopback, link-local, ULA and CGNAT are valid network:// peers.

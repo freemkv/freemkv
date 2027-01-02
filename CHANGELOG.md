@@ -13,6 +13,8 @@
 
 - **Host certificates come from the same key sources as the keys, in the same order.** With only the online key service chosen, the certificates of a keydb on the disk are no longer used; choose "Local keydb, then online" in the app, or give `--keydb` together with `--key-url`, to use both. The server uses the one key source picked in its settings. (CLI, app, server)
 - **Whether the disc requires bus encryption is shown** in `freemkv info`, the app's disc information and log, the server's dashboard and log, and the disc structure report, as "Bus Encryption Required": Yes, No, or Unknown when the disc's certificate cannot be read. (CLI, app, server)
+- **An online key service must speak version 1 of the key service protocol** ([PROTOCOL.md](https://github.com/freemkv/freemkv-keysources/blob/main/PROTOCOL.md)). Its address is the base address of the service; a saved one that ends in `/decode` works on without a change. The service can give Unit Keys only, and the title of the disc is no longer sent to it; VUKs in a keydb still work. (CLI, app, server)
+- **"Test the keyserver"** asks the service whether it accepts the address and the password. Any answer at all counted as good. (server only: the app has its own test)
 
 ### Fixed
 

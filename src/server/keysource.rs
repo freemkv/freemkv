@@ -609,39 +609,33 @@ pub(crate) fn online_url_unusable(cfg: &Config) -> bool {
 /// *no*" are DIFFERENT OUTCOMES and must never share a message: only
 /// [`Unreachable`](Self::Unreachable) / [`ServerError`](Self::ServerError) /
 /// [`RateLimited`](Self::RateLimited) are worth retrying, and only
-/// [`NoKeyForDisc`](Self::NoKeyForDisc) means the disc will never resolve from this service.
+/// [`NoKey`](Self::NoKey) is an answer about the disc.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServiceReachability {
-    /// The service answered normally (2xx / 3xx) and simply held no key — or
-    /// the verdict came from the bounded reachability probe, which proves the
-    /// service is up but says NOTHING about this particular disc. Either way
+    /// The service answered a key request with an empty list, or the connection test, which
+    /// proves the address and the token but says NOTHING about this particular disc. Either way
     /// the ordinary "no key source has a key for this disc" text applies.
     Answered,
     /// Transport failure — connection refused, DNS failure, timeout, TLS error.
     /// Nothing answered, so nothing is known about this disc. Retryable.
     Unreachable,
-    /// HTTP 5xx, 408 or 425 — the service was reached but failed on its own side, so it
+    /// HTTP 5xx — the service was reached but failed on its own side, so it
     /// never got as far as an answer about this disc. Retryable.
     ServerError(u16),
     /// HTTP 429 — reached, but refusing requests for now (rate limit / quota).
     /// It said nothing about this disc. Retryable, after a wait.
     RateLimited,
-    /// HTTP 422 — reached, licensed, and it DEFINITIVELY resolved no key for
-    /// this disc (it exhausted every candidate source before answering).
-    /// Terminal: retrying cannot change the answer.
-    NoKeyForDisc,
-    /// HTTP 404 — the service has no key for this disc, or did not accept the
-    /// access token: its contract gives both this status. Terminal until the
-    /// token or URL is fixed; retrying unchanged cannot help.
-    NotLicensed,
+    /// HTTP 404 — "no": the service has no key for this disc, or did not accept the access
+    /// token, and does not say which. Terminal: retrying unchanged cannot help.
+    NoKey,
     /// HTTP 401 / 403 — the service rejected the configured credentials, so it
     /// never looked for a key. Terminal until the access token is fixed.
     Unauthorized(u16),
     /// Some other non-2xx status we have no specific meaning for. Terminal as
     /// far as automatic retry goes — report the status rather than guess.
     Unexpected(u16),
-    /// The configured key-service URL could not be used at all (empty, wrong
-    /// scheme, or an unreachable address), so the service was never asked.
+    /// The configured key-service URL (empty, wrong scheme, an invalid address) or token could
+    /// not be used at all, so the service was never asked.
     /// A standing misconfiguration, not an outage — terminal.
     NotAsked,
 }
@@ -649,7 +643,7 @@ pub enum ServiceReachability {
 impl ServiceReachability {
     /// True for the retryable verdicts — the ones where the service never
     /// delivered a verdict about this disc and a later attempt genuinely may.
-    /// A definitive no-key ([`NoKeyForDisc`](Self::NoKeyForDisc)) is NOT
+    /// A definitive no-key ([`NoKey`](Self::NoKey)) is NOT
     /// transient: retrying it is pointless work.
     pub fn is_transient(self) -> bool {
         matches!(
@@ -669,8 +663,7 @@ impl ServiceReachability {
             | ServiceReachability::Unauthorized(code)
             | ServiceReachability::Unexpected(code) => Some(code),
             ServiceReachability::RateLimited => Some(429),
-            ServiceReachability::NoKeyForDisc => Some(422),
-            ServiceReachability::NotLicensed => Some(404),
+            ServiceReachability::NoKey => Some(404),
             ServiceReachability::Answered
             | ServiceReachability::Unreachable
             | ServiceReachability::NotAsked => None,
@@ -678,119 +671,33 @@ impl ServiceReachability {
     }
 }
 
-/// The observable result of a single reachability probe, decoupled from the
-/// HTTP client so the [`classify_reachability`] mapping can be unit-tested
-/// against mocked outcomes (502/timeout → down, 429 → quota, 404/422 → no-key).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProbeOutcome {
-    /// The server returned an HTTP response with this status code.
-    Status(u16),
-    /// No HTTP response at all — connection refused, timed out, DNS/TLS error.
-    Transport,
-}
-
-/// Map a **probe** outcome to a [`ServiceReachability`] verdict — transport →
-/// [`Unreachable`](ServiceReachability::Unreachable), 5xx →
-/// [`ServerError`](ServiceReachability::ServerError), 429 →
-/// [`RateLimited`](ServiceReachability::RateLimited), anything else →
-/// [`Answered`](ServiceReachability::Answered). DELIBERATELY coarser than the decode-side
-/// mapping: the probe carries no disc, so it can never yield a per-disc verdict.
-pub fn classify_reachability(outcome: ProbeOutcome) -> ServiceReachability {
-    match outcome {
-        ProbeOutcome::Transport => ServiceReachability::Unreachable,
-        ProbeOutcome::Status(429) => ServiceReachability::RateLimited,
-        ProbeOutcome::Status(code) if (500..=599).contains(&code) => {
-            ServiceReachability::ServerError(code)
-        }
-        ProbeOutcome::Status(_) => ServiceReachability::Answered,
-    }
-}
-
-// keysources' per-host DNS-cap refusal (GuardFail::Unreachable). Its other lookup failures share
-// web's RESOLVE_* texts. Follow-up: keysources should export the typed transient/permanent kind.
-const KEYSOURCES_DNS_CAP_MSG: &str = "too many concurrent DNS resolutions in flight for this host";
-
-// True when a keyserver-URL validation error (keysources' or web's) is a failed lookup, not a
-// permanent verdict on the URL.
-fn url_error_is_transient(err: &str) -> bool {
-    crate::server::web::is_transient_resolve_error(err) || err == KEYSOURCES_DNS_CAP_MSG
-}
-
-// What a URL we could not even validate says about the key SERVICE: a permanent verdict (bad
-// scheme/host/SSRF) means it was never asked, a failed DNS lookup means it was unreachable.
-fn reachability_for_unprobeable_url(err: &str) -> ServiceReachability {
-    if url_error_is_transient(err) {
-        ServiceReachability::Unreachable
-    } else {
-        ServiceReachability::NotAsked
-    }
-}
-
-/// Read timeout for the reachability probe. Short and bounded — we only need to
-/// learn *whether* the service answers, not to complete a key exchange.
-const PROBE_TIMEOUT_SECS: u64 = 8;
-
-/// ONE bounded reachability probe against `keyserver_url`, classified. A cheap
-/// `POST` (empty body) with short timeouts and autorip's usual SSRF-pinning; any
-/// HTTP answer proves the service is UP, only transport / 5xx / 429 are transient.
-/// POST (not GET) is load-bearing: the key service is POST-only, so a GET
-/// transport-fails (status `000`) and is misread as "DOWN", firing the pointless
-/// 3x outage-retry on every definitive 4xx. A POST gets a real status → answered
-/// → `Answered`. Empty/SSRF-blocked URLs report [`ServiceReachability::NotAsked`];
-/// see `reachability_for_unprobeable_url`.
+/// One connection test of the key service, classified: it proves the address and the token, and
+/// sends nothing about a disc.
 pub fn probe_online_reachability(cfg: &Config) -> ServiceReachability {
-    let url = cfg.keyserver_url.trim();
-    if url.is_empty() {
-        return ServiceReachability::NotAsked;
+    use freemkv_keysources::{KeyserverAnswer, OnlineSource};
+    use libfreemkv::Error;
+    let source = OnlineSource::new(&cfg.keyserver_url, &cfg.keyserver_secret);
+    match source.test_connection() {
+        Ok(KeyserverAnswer::TokenAccepted) => ServiceReachability::Answered,
+        Err(Error::KeyServiceUrlInvalid | Error::KeyServiceTokenInvalid) => {
+            ServiceReachability::NotAsked
+        }
+        // By the HTTP status, when there was one. A 200 here is some other web site.
+        _ => match take_online_decode_reachability() {
+            Some(ServiceReachability::Answered) => ServiceReachability::Unexpected(200),
+            r => r.unwrap_or(ServiceReachability::Unreachable),
+        },
     }
-    // SSRF gate: the SAME validator the engine gates the online source on,
-    // so the probe and the key-resolve path can never disagree about whether a
-    // URL is allowed. (The classifier lives once, in the keysources crate.)
-    if let Err(e) = freemkv_keysources::validate_keyserver_url(url) {
-        return reachability_for_unprobeable_url(&e);
-    }
-    // Pin DNS for the probe POST itself (anti-rebind between validate and
-    // connect); `validate_fetch_url` re-resolves and returns the addresses to
-    // pin the guarded agent to.
-    let pinned = match crate::server::web::validate_fetch_url(url) {
-        Ok(addrs) => addrs,
-        Err(e) => return reachability_for_unprobeable_url(&e),
-    };
-    // Same pinned-resolver hardening as every operator-URL fetch in autorip
-    // (`guarded_agent` owns it). This probe keeps its own short idle bound —
-    // a longer shared default would defeat the point of this call site.
-    let agent = crate::server::web::guarded_agent_with_timeouts(
-        pinned,
-        std::time::Duration::from_secs(4),
-        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
-        std::time::Duration::from_secs(PROBE_TIMEOUT_SECS),
-    );
-    let outcome = match agent.post(url).send_empty() {
-        Ok(resp) => ProbeOutcome::Status(resp.status().as_u16()),
-        Err(ureq::Error::StatusCode(code)) => ProbeOutcome::Status(code),
-        // ureq 3 fans v2's `Transport` out across `Io`, `Timeout`, `Tls`,
-        // `HostNotFound` and more (enum is non_exhaustive). All mean the
-        // same thing to this probe: the service never answered.
-        Err(_) => ProbeOutcome::Transport,
-    };
-    classify_reachability(outcome)
 }
 
-/// The reachability verdict from the most recent online `/decode` POST on THIS
-/// thread — the REAL decode's HTTP outcome — or `None` when no decode reached
-/// the network since the last read (online source not attempted, or a path that
-/// never POSTed). The redundant-probe eliminator: the ripper classifies
-/// genuine-no-key vs transient from THIS verdict instead of a second empty POST
-/// to the POST-only `/decode` (which logged a spurious `404` after every real
-/// no-key). Reading CONSUMES the value; the call site probes only on `None`.
-/// See `reachability_from_decode` for the mapping.
+/// The verdict of the most recent request to the key service on THIS thread, or `None` when
+/// nothing was sent since the last read. The ripper tells a genuine no-key from an outage by it,
+/// without a second request. Reading CONSUMES the value.
 pub fn take_online_decode_reachability() -> Option<ServiceReachability> {
     freemkv_keysources::take_last_decode_reachability().map(reachability_from_decode)
 }
 
-/// Map a keysources [`DecodeReachability`](freemkv_keysources::DecodeReachability) — the real
-/// `/decode` POST, which DID carry this disc — to a per-disc [`ServiceReachability`]. Unlike
-/// [`classify_reachability`], a 422 here is a DEFINITIVE no-key for this disc, not an outage.
+// What the outcome of a request to the key service says about it and the disc.
 fn reachability_from_decode(
     outcome: freemkv_keysources::DecodeReachability,
 ) -> ServiceReachability {
@@ -798,11 +705,10 @@ fn reachability_from_decode(
     match outcome {
         D::Transport => ServiceReachability::Unreachable,
         D::Status(429) => ServiceReachability::RateLimited,
-        D::Status(422) => ServiceReachability::NoKeyForDisc,
-        D::Status(404) => ServiceReachability::NotLicensed,
+        D::Status(404) => ServiceReachability::NoKey,
         D::Status(code @ (401 | 403)) => ServiceReachability::Unauthorized(code),
-        D::Status(code @ (408 | 425 | 500..=599)) => ServiceReachability::ServerError(code),
-        D::Status(code) if (200..=299).contains(&code) => ServiceReachability::Answered,
+        D::Status(code @ 500..=599) => ServiceReachability::ServerError(code),
+        D::Status(200) => ServiceReachability::Answered,
         D::Status(code) => ServiceReachability::Unexpected(code),
     }
 }
