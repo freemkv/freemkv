@@ -271,13 +271,7 @@ pub(super) fn start(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>) {
     }
 
     // ── a rip in progress ──
-    for (name, rip, log) in [
-        ("rip-single", Rip::Single, true),
-        ("rip-multi", Rip::Multi, true),
-        ("rip-multi-reading", Rip::Reading, true),
-        ("rip-multi-log-hidden", Rip::Multi, false),
-        ("rip-stopping", Rip::Stopping, true),
-    ] {
+    for (name, rip, log) in fx::RIPS {
         shots.push_back(shot(
             name,
             move |s| {
@@ -302,12 +296,7 @@ pub(super) fn start(shell: &Rc<Shell>, dir: String, g: Rc<RefCell<Gate>>) {
     ));
 
     // ── the result page; the toast last, as it outlives its capture ──
-    for (name, outcome, log) in [
-        ("result-finished", RunOutcome::Completed, true),
-        ("result-finished-log-hidden", RunOutcome::Completed, false),
-        ("result-cancelled", RunOutcome::Cancelled, true),
-        ("result-failed", RunOutcome::Failed, true),
-    ] {
+    for (name, outcome, log) in fx::RESULTS {
         shots.push_back(shot(
             name,
             move |s| {

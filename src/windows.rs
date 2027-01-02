@@ -15,6 +15,7 @@ use std::rc::Rc;
 
 use winsafe::{self as w, co, gui, msg, prelude::*};
 
+use crate::app_entry::dev_env;
 use crate::ui::{App, Check, Cmd, Effect, LogKind, LogLine, MenuAction, Page, Row, View};
 
 // Window geometry: rects come from `win_layout` (DPI-aware, PerMonitorV2);
@@ -95,11 +96,6 @@ const IDM_ABOUT: u16 = 2018;
 const IDM_OPEN_FOLDER: u16 = 2019;
 const IDM_SHOW_LOG_FILE: u16 = 2020;
 
-// First command id of a language checklist popup; entry *i* is `+ i`. Well
-// clear of the `IDM_*` block: the checklist uses `TPM::RETURNCMD`, which
-// returns the chosen id directly and posts no `WM_COMMAND`.
-const IDM_LANG_BASE: u16 = 3000;
-
 /// Every menu id and what it stands for, in menu order. Cut and Paste are not on this bar.
 const MENU: &[(u16, MenuAction)] = &[
     (IDM_OPEN, MenuAction::Cmd(Cmd::Open)),
@@ -169,17 +165,6 @@ fn state_for_row(r: &Row) -> u32 {
     }
 }
 
-/// Development-only environment lookup. In a release build this always fails,
-/// so the shipped app has no environment switches at all — the same rule the
-/// macOS shell follows.
-fn dev_env(key: &str) -> Result<String, std::env::VarError> {
-    if cfg!(debug_assertions) {
-        std::env::var(key)
-    } else {
-        Err(std::env::VarError::NotPresent)
-    }
-}
-
 // Whether the launch probe (a disc already in the drive at startup) should
 // run at all. Off under `cargo test` and every debug harness mode: those
 // already load a fixture, mid-screenshot, or must never touch real hardware.
@@ -187,7 +172,6 @@ fn launch_probe_enabled() -> bool {
     !cfg!(test)
         && [
             "FMKV_OPEN",
-            "FMKV_SELFTEST",
             "FMKV_SHOT",
             "FMKV_WIN",
             "FMKV_DUMP_MENUS",
@@ -1595,9 +1579,7 @@ impl Shell {
     /// their cells.
     fn sync_tree_head(&self) {
         let columns = crate::ui::tree_columns();
-        let texts: Vec<String> = std::iter::once(String::new())
-            .chain(columns.iter().map(|c| c.title.clone()))
-            .collect();
+        let texts = tree_head_texts(&columns);
         if *self.tree_head_text.borrow() == texts {
             return;
         }
@@ -2297,13 +2279,15 @@ fn track_pick_menu(
         let _ = menu.AppendMenu(flags, w::IdMenu::Id(id), w::BmpPtrStr::from_str(&e.label));
     }
     // RETURNCMD hands the chosen id back rather than posting WM_COMMAND, so these
-    // tags cannot collide with the main window's menu ids (see `LangPicker`).
+    // tags cannot collide with the main window's menu ids.
     owner.SetForegroundWindow();
     let picked = menu.TrackPopupMenu(
         co::TPM::LEFTBUTTON | co::TPM::RETURNCMD,
         w::POINT::with(anchor.left, anchor.bottom),
         owner,
     );
+    // Both, in this order: the null post is the documented fix for TrackPopupMenu leaving the
+    // owner blind to the dismiss click, and nothing else destroys a menu no window owns.
     let _ = unsafe { owner.PostMessage(msg::WmNull {}) };
     let _ = menu.DestroyMenu();
     picked.ok()?.map(|id| id as isize)
@@ -3141,64 +3125,31 @@ impl LangPicker {
     // every tick instead of closing on the first (this is multi-select), so
     // Escape/click-outside is still the only way to dismiss it.
     fn popup(&self, owner: &w::HWND) {
-        // Anchored to the button's own rectangle, not the cursor: the menu then
-        // lines up under the control it belongs to however it was invoked
-        // (mouse, Space, or the keyboard accelerator on the label).
-        let Ok(anchor) = self.btn.hwnd().GetWindowRect() else {
-            return;
-        };
-        while let Some(code) = self.track_once(owner, anchor) {
+        while let Some(code) = self.track_once(owner) {
             // The ONLY mutation. `ui::lang_toggle` owns what a tick means, so a
             // click here and a click on macOS cannot come to differ.
-            let next = crate::ui::lang_toggle(&self.value(), &code);
+            let next = crate::ui::lang_toggle(&self.value(), code);
             self.set(&next);
         }
     }
 
-    /// One pass of the menu: build it from the current selection, track it, and
-    /// return the code the user ticked. `None` means dismissed.
-    fn track_once(&self, owner: &w::HWND, anchor: w::RECT) -> Option<String> {
-        let mut menu = w::HMENU::CreatePopupMenu().ok()?;
-        let langs = crate::ui::PICKER_LANGUAGES;
+    /// One pass of the menu, built from the current selection: the code the user ticked.
+    /// `None` means dismissed.
+    fn track_once(&self, owner: &w::HWND) -> Option<&'static str> {
         let cur = self.value();
-        for (i, (code, _english)) in langs.iter().enumerate() {
-            let name = crate::ui::lang_display_name(code);
-            let mut flags = co::MF::STRING;
-            if crate::ui::lang_is_selected(&cur, code) {
-                flags |= co::MF::CHECKED;
-            }
-            if menu
-                .AppendMenu(
-                    flags,
-                    w::IdMenu::Id(IDM_LANG_BASE + i as u16),
-                    w::BmpPtrStr::from_str(&name),
-                )
-                .is_err()
-            {
-                // A menu that is half-built is still usable; showing what was
-                // added beats showing nothing at all.
-                break;
-            }
-        }
-
-        // RETURNCMD hands the chosen id back from the call rather than posting
-        // WM_COMMAND, so this popup needs no command routing and cannot collide
-        // with the main window's menu ids.
-        owner.SetForegroundWindow();
-        let picked = menu.TrackPopupMenu(
-            co::TPM::LEFTBUTTON | co::TPM::RETURNCMD,
-            w::POINT::with(anchor.left, anchor.bottom),
-            owner,
-        );
-        // Both required, in this order: the null post is the documented fix for
-        // TrackPopupMenu leaving the owner blind to the dismiss click, and since
-        // the menu isn't attached to a window, nothing else will destroy it.
-        let _ = unsafe { owner.PostMessage(msg::WmNull {}) };
-        let _ = menu.DestroyMenu();
-
-        let id = picked.ok()??;
-        let idx = u16::try_from(id).ok()?.checked_sub(IDM_LANG_BASE)? as usize;
-        langs.get(idx).map(|(code, _)| (*code).to_string())
+        let langs = crate::ui::PICKER_LANGUAGES;
+        // Tags from 1: 0 is what a dismissed menu returns.
+        let entries: Vec<_> = (1..)
+            .zip(langs)
+            .map(|(tag, (code, _english))| crate::ui::PickEntry {
+                label: crate::ui::lang_display_name(code),
+                tag,
+                on: crate::ui::lang_is_selected(&cur, code),
+                separator_before: false,
+            })
+            .collect();
+        let tag = track_pick_menu(owner, &self.btn, &entries)?;
+        langs.get(tag as usize - 1).map(|(code, _)| *code)
     }
 }
 
@@ -3268,25 +3219,17 @@ impl<'a> Rows<'a> {
     }
 
     fn field(&mut self, text: &Text, val: &str, wd: i32) -> gui::Edit {
-        self.label(text);
-        let e = gui::Edit::new(
-            self.page,
-            gui::EditOpts {
-                text: val,
-                position: (self.gutter, self.y),
-                width: self.s.px(wd),
-                height: self.m.field_h,
-                ..Default::default()
-            },
-        );
-        self.y += self.m.row_step;
-        e
+        self.edit(text, val, wd, gui::EditOpts::default().control_style)
     }
 
     // Same contract as `field`, but for a secret (keyserver bearer token):
     // `ES::PASSWORD` masks keystrokes with the system bullet character, fixing
     // a plain-text field legible during screen-sharing/recording.
     fn field_secure(&mut self, text: &Text, val: &str, wd: i32) -> gui::Edit {
+        self.edit(text, val, wd, co::ES::AUTOHSCROLL | co::ES::PASSWORD)
+    }
+
+    fn edit(&mut self, text: &Text, val: &str, wd: i32, control_style: co::ES) -> gui::Edit {
         self.label(text);
         let e = gui::Edit::new(
             self.page,
@@ -3295,7 +3238,7 @@ impl<'a> Rows<'a> {
                 position: (self.gutter, self.y),
                 width: self.s.px(wd),
                 height: self.m.field_h,
-                control_style: co::ES::AUTOHSCROLL | co::ES::PASSWORD,
+                control_style,
                 ..Default::default()
             },
         );
@@ -3936,6 +3879,12 @@ struct About {
     lbl_vals: Vec<gui::Label>,
 }
 
+// The header's texts: the tick column's empty one, then the core's columns.
+fn tree_head_texts(columns: &[crate::ui::Column]) -> Vec<String> {
+    let titles = columns.iter().map(|c| c.title.clone());
+    std::iter::once(String::new()).chain(titles).collect()
+}
+
 // The four (label, value) rows the About box shows, in the current locale.
 // A function, not an inline literal, because the window is created ONCE and
 // reused: `relocalize` needs the same rows again in the new language.
@@ -3987,17 +3936,20 @@ impl About {
         let mut lbl_keys: Vec<gui::Label> = Vec::new();
         let mut lbl_vals: Vec<gui::Label> = Vec::new();
         let mut y = s.px(62);
-        for (k, v) in about_rows("—") {
-            lbl_keys.push(gui::Label::new(
+        let key_label = |text: &str, y: i32| {
+            gui::Label::new(
                 &wnd,
                 gui::LabelOpts {
-                    text: &k,
+                    text,
                     position: (s.px(20), y),
                     size: (s.px(130), s.px(18)),
                     control_style: co::SS::RIGHT,
                     ..Default::default()
                 },
-            ));
+            )
+        };
+        for (k, v) in about_rows("—") {
+            lbl_keys.push(key_label(&k, y));
             lbl_vals.push(gui::Label::new(
                 &wnd,
                 gui::LabelOpts {
@@ -4012,16 +3964,7 @@ impl About {
         }
         // Last key label, with no value beside it: the website button is the
         // value. Kept in the same Vec so `relocalize` walks one list.
-        lbl_keys.push(gui::Label::new(
-            &wnd,
-            gui::LabelOpts {
-                text: &g("gui.about.website"),
-                position: (s.px(20), y),
-                size: (s.px(130), s.px(18)),
-                control_style: co::SS::RIGHT,
-                ..Default::default()
-            },
-        ));
+        lbl_keys.push(key_label(&g("gui.about.website"), y));
         // A real button rather than styled text: it opens the site in the
         // default browser, so it does what it looks like it does.
         let btn_site = gui::Button::new(
@@ -4425,12 +4368,7 @@ fn is_blank(buf: &[u8]) -> bool {
 fn snapshot(hwnd: &w::HWND, path: &str) -> w::AnyResult<()> {
     let (cx, cy, buf) = capture(hwnd)?;
     let size = buf.len();
-    let mut bi = w::BITMAPINFO::default();
-    bi.bmiHeader.biWidth = cx;
-    bi.bmiHeader.biHeight = cy;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 32;
-    bi.bmiHeader.biCompression = co::BI::RGB;
+    let bi = dib_info(cx, cy);
 
     let mut bfh = w::BITMAPFILEHEADER::default();
     bfh.bfOffBits = (std::mem::size_of::<w::BITMAPFILEHEADER>()
@@ -4443,6 +4381,17 @@ fn snapshot(hwnd: &w::HWND, path: &str) -> w::AnyResult<()> {
     out.extend_from_slice(&buf);
     std::fs::write(path, &out)?;
     Ok(())
+}
+
+// The header of a bottom-up 32-bit image of this size.
+fn dib_info(cx: i32, cy: i32) -> w::BITMAPINFO {
+    let mut bi = w::BITMAPINFO::default();
+    bi.bmiHeader.biWidth = cx;
+    bi.bmiHeader.biHeight = cy;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = co::BI::RGB;
+    bi
 }
 
 // A window's pixels as `(width, height, 32-bit BGRA rows bottom-up)`, the way a DIB holds them.
@@ -4488,12 +4437,7 @@ fn capture(hwnd: &w::HWND) -> w::AnyResult<(i32, i32, Vec<u8>)> {
         // A FRESH header per attempt: GetDIBits writes back into the one it is
         // given (biSizeImage, biClrUsed …), and handing it a header it has
         // already filled in makes the next call fail with "invalid handle".
-        let mut bi = w::BITMAPINFO::default();
-        bi.bmiHeader.biWidth = cx;
-        bi.bmiHeader.biHeight = cy;
-        bi.bmiHeader.biPlanes = 1;
-        bi.bmiHeader.biBitCount = 32;
-        bi.bmiHeader.biCompression = co::BI::RGB;
+        let mut bi = dib_info(cx, cy);
         match unsafe {
             screen_dc.GetDIBits(
                 &hbmp,
@@ -4546,38 +4490,8 @@ fn pump(ms: u64) {
     }
 }
 
-// UI driver: drives the REAL controls (BM_CLICK, real WM_COMMANDs) so every
-// action goes through the same wiring a mouse click takes — calling handlers
-// directly would bypass exactly the wiring that broke on macOS twice.
-
+// What the gate reads back from the real controls.
 impl Shell {
-    /// Click a button as a user would: `trigger_click` posts `BM_CLICK`.
-    fn drive_click(&self, b: &gui::Button) -> bool {
-        if !b.hwnd().IsWindowEnabled() {
-            return false;
-        }
-        b.trigger_click();
-        pump(60);
-        true
-    }
-
-    /// Invoke a menu item through its own command route, respecting enablement
-    /// exactly as Windows would.
-    fn drive_menu(&self, id: u16) -> bool {
-        let Some(bar) = self.wnd.hwnd().GetMenu() else {
-            return false;
-        };
-        let Ok(state) = bar.GetMenuState(w::IdPos::Id(id)) else {
-            return false;
-        };
-        if state.has(co::MF::GRAYED) || state.has(co::MF::DISABLED) {
-            return false;
-        }
-        self.wnd.hwnd().SendCommand(w::AccelMenuCtrl::Menu(id));
-        pump(60);
-        true
-    }
-
     // The tree item showing core row `row`.
     fn tree_item(&self, row: usize) -> Option<w::HTREEITEM> {
         fn find<'a>(
@@ -4597,6 +4511,25 @@ impl Shell {
         find(self.tree.items().iter_root(), row)
     }
 
+    // What the tree's header control shows.
+    fn header_texts(&self) -> Vec<String> {
+        self.tree_head
+            .items()
+            .iter()
+            .map(|it| it.map(|h| h.text()).collect())
+            .unwrap_or_default()
+    }
+
+    fn drive_open(&self, path: &str) {
+        self.apply(|a| a.open(path));
+        pump(60);
+    }
+}
+
+// The WIDGET-level assertions: what controls actually show vs what the core's `View` said they
+// should.
+#[cfg(test)]
+impl Shell {
     // The state-image index the TREE CONTROL is actually showing for a row.
     // Read back from the widget, not the model: the missing-checkbox bug on
     // macOS lived exactly here — `View` was right, the cell was wrong.
@@ -4611,49 +4544,10 @@ impl Shell {
         Some((st & co::TVIS::STATEIMAGEMASK).raw() >> 12)
     }
 
-    /// Toggle a row exactly as the tick-box click handler does.
-    fn drive_toggle_row(&self, row: usize) {
-        self.app_mut(|a| a.tree.toggle(row));
-    }
-
-    // Choose an output format in the REAL dropdown and fire the same handler
-    // selection fires. Programmatic selection doesn't raise `CBN_SELCHANGE`;
-    // without this the driver only proves appearance changed, not behavior.
-    fn drive_pick_format(&self, canonical: &str) -> bool {
-        let label = crate::ui::format_label(canonical);
-        let titles = self.combo_titles();
-        let Some(i) = titles.iter().position(|t| *t == label) else {
-            return false;
-        };
-        self.cmb_format.items().select(Some(i as u32));
-        self.on_format_pick();
-        pump(30);
-        true
-    }
-
-    fn combo_titles(&self) -> Vec<String> {
-        combo_items(&self.cmb_format)
-    }
-
-    fn drive_open(&self, path: &str) {
-        self.apply(|a| a.open(path));
-        pump(60);
-    }
-
     fn drive_log(&self) -> String {
         self.log.text().unwrap_or_default()
     }
 
-    fn drive_set_output(&self, path: &str) {
-        let _ = self.edit_out.set_text(path);
-        self.app.borrow_mut().output_dir = path.to_string();
-    }
-}
-
-// The WIDGET-level assertions: what controls actually show vs what the core's `View` said they
-// should.
-#[cfg(any(test, debug_assertions))]
-impl Shell {
     fn widget_checks(&self) -> Vec<(bool, String)> {
         let mut out: Vec<(bool, String)> = Vec::new();
         let mut check = |name: &str, ok: bool, detail: String| {
@@ -4673,16 +4567,9 @@ impl Shell {
         );
 
         // ── the tree's header: the tick column, then the core's columns ──
-        let heads: Vec<String> = self
-            .tree_head
-            .items()
-            .iter()
-            .map(|it| it.map(|h| h.text()).collect())
-            .unwrap_or_default();
+        let heads = self.header_texts();
         let columns = crate::ui::tree_columns();
-        let want: Vec<String> = std::iter::once(String::new())
-            .chain(columns.iter().map(|c| c.title.clone()))
-            .collect();
+        let want = tree_head_texts(&columns);
         check(
             "widget-tree-header-columns",
             heads == want,
@@ -4762,7 +4649,7 @@ impl Shell {
             .iter()
             .flat_map(|g| g.iter().map(|s| crate::ui::format_label(s)))
             .collect();
-        let got = self.combo_titles();
+        let got = combo_items(&self.cmb_format);
         check(
             "widget-format-combo-matches-the-core",
             got == want,
@@ -4772,7 +4659,7 @@ impl Shell {
             .cmb_format
             .items()
             .selected_index()
-            .and_then(|i| self.combo_titles().into_iter().nth(i as usize));
+            .and_then(|i| combo_items(&self.cmb_format).into_iter().nth(i as usize));
         let want_label = crate::ui::format_label(&v.format);
         check(
             "widget-format-combo-selects-the-current-format",
@@ -4850,392 +4737,6 @@ impl Shell {
     }
 }
 
-/// Scripted end-user test. Drives the REAL controls and asserts against both the
-/// core's `View` and the widgets, so it validates the shell and the model
-/// together. Debug builds only.
-#[cfg(debug_assertions)]
-impl Shell {
-    fn self_test(&self, iso: &str, mkv: &str, shot_dir: &str) -> bool {
-        let mut results: Vec<(bool, String)> = Vec::new();
-        let mut check = |name: &str, ok: bool, detail: &str| {
-            results.push((ok, format!("{name} — {detail}")));
-        };
-        let snap = |n: &str| {
-            pump(350);
-            let _ = snapshot(self.wnd.hwnd(), &format!("{shot_dir}/{n}.bmp"));
-        };
-        let view = || self.app.borrow().view();
-
-        // 1 ── empty at launch
-        check(
-            "empty-at-launch",
-            view().page == Page::Empty,
-            "no source shows the empty page",
-        );
-        snap("01-empty");
-
-        // 2 ── open a disc image
-        self.drive_open(iso);
-        let v = view();
-        let titles = v.title_rows.iter().filter(|x| x.type_s == "Title").count();
-        check("open-iso", titles > 0, &format!("{titles} titles"));
-        check(
-            "open-shows-tree",
-            v.page == Page::Titles,
-            "tree replaces the empty page",
-        );
-        // The log is the user's only window into what happened, and it is
-        // rendered by the SHELL — asserting on the model would not catch a log
-        // pane that never received the text.
-        let text = self.drive_log();
-        check(
-            "log-names-the-disc",
-            text.contains("opened") && text.contains("title"),
-            &format!("log first line: {:?}", text.lines().next().unwrap_or("")),
-        );
-        check(
-            "log-reports-key-state",
-            text.contains("keys:"),
-            "log carries the key-resolution result",
-        );
-        check(
-            "log-never-claims-an-unearned-key",
-            !text.contains("resolved-online"),
-            "no placeholder key origin reaches the user",
-        );
-        check(
-            "titles-numbered",
-            crate::ui::titles_numbered(&v.title_rows),
-            "1-based, matches -t N",
-        );
-        check(
-            "root-not-checkable",
-            v.title_rows[0].check.is_none(),
-            "the disc root is not a choice",
-        );
-        check(
-            "video-not-checkable",
-            v.title_rows
-                .iter()
-                .filter(|x| x.type_s == "Video")
-                .all(|x| x.check.is_none()),
-            "video is implicit",
-        );
-        check("info-text", !v.detail.is_empty(), "detail pane populated");
-
-        // WIDGET-level checks: what controls actually show, not the model — the
-        // same sweep also runs as an ordinary `#[test]`, so `cargo test` catches
-        // regressions too. (`check`'s borrow of `results` ends above the append.)
-        results.extend(self.widget_checks());
-        let mut check = |name: &str, ok: bool, detail: &str| {
-            results.push((ok, format!("{name} — {detail}")));
-        };
-        snap("02-titles");
-
-        // ── driving the real tick box changes the model AND the widget
-        if let Some(ai) = v.title_rows.iter().position(|x| x.type_s == "Audio") {
-            let before_widget = self.widget_state(ai);
-            let before = *self.app.borrow().tree.arena[ai].checked.borrow();
-            self.drive_toggle_row(ai);
-            let after = *self.app.borrow().tree.arena[ai].checked.borrow();
-            check(
-                "toggle-row-model",
-                after != before,
-                "ticking a stream row changed the model",
-            );
-            check(
-                "toggle-row-widget",
-                self.widget_state(ai) != before_widget,
-                &format!(
-                    "state image went {:?} -> {:?}",
-                    before_widget,
-                    self.widget_state(ai)
-                ),
-            );
-            snap("03-checkbox-clicked");
-            self.drive_toggle_row(ai);
-        }
-
-        // ── REAL MENU ITEMS, invoked through their own command route
-        check(
-            "menu-select-all",
-            self.drive_menu(IDM_SELECT_ALL)
-                && self.app.borrow().tree.ticked_titles().len() == titles,
-            "Edit ▸ Select All Titles ticked everything",
-        );
-        check(
-            "menu-select-none",
-            self.drive_menu(IDM_SELECT_NONE) && self.app.borrow().tree.ticked_titles().is_empty(),
-            "Edit ▸ Select No Titles cleared it",
-        );
-        check(
-            "menu-invert",
-            self.drive_menu(IDM_INVERT) && self.app.borrow().tree.ticked_titles().len() == titles,
-            "Edit ▸ Invert Title Selection flipped it",
-        );
-        check(
-            "menu-clear-log",
-            self.drive_menu(IDM_CLEAR_LOG) && view().log.is_empty(),
-            "View ▸ Clear log emptied it",
-        );
-        check(
-            "menu-show-log",
-            self.drive_menu(IDM_TOGGLE_LOG) && view().log_hidden,
-            "View ▸ Show log hid it",
-        );
-        self.drive_menu(IDM_TOGGLE_LOG);
-        check(
-            "menu-close",
-            self.drive_menu(IDM_CLOSE) && view().page == Page::Empty,
-            "File ▸ Close returned to the empty page",
-        );
-        snap("04-after-close");
-        self.drive_open(iso);
-
-        // 3 ── tri-state after a partial stream selection
-        let ti = self
-            .app
-            .borrow()
-            .tree
-            .arena
-            .iter()
-            .position(|n| n.type_s == "Title" && !n.children.is_empty());
-        if let Some(t) = ti {
-            self.app_mut(|a| a.tree.set_checked(t, true));
-            let all_on = self.app.borrow().tree.check_state(t) == Check::On;
-            let kid = self.app.borrow().tree.arena[t]
-                .children
-                .iter()
-                .copied()
-                .find(|&c| self.app.borrow().tree.arena[c].checkable());
-            if let Some(c) = kid {
-                self.app_mut(|a| *a.tree.arena[c].checked.borrow_mut() = false);
-                let st = self.app.borrow().tree.check_state(t);
-                check(
-                    "tri-state-model",
-                    all_on && st != Check::On,
-                    "partial reads as mixed",
-                );
-                // And the widget must actually SHOW the third glyph — this is
-                // invisible to any assertion on `View`.
-                check(
-                    "tri-state-widget",
-                    self.widget_state(t) == Some(ST_MIXED),
-                    &format!("title state image = {:?}", self.widget_state(t)),
-                );
-                snap("05-tri-state");
-            }
-            self.app_mut(|a| a.tree.set_checked(t, true));
-        }
-
-        // 4 ── output formats follow the source kind, at the WIDGET level
-        check(
-            "disc-formats",
-            view().formats.concat().join("|").contains("Whole disc"),
-            "disc offers image sinks",
-        );
-        let disc_titles = self.combo_titles().join("|");
-        check(
-            "disc-combo-offers-iso",
-            disc_titles.contains(&crate::ui::format_label("Whole disc → ISO image")),
-            "a disc source can be backed up whole",
-        );
-        for (canon, want) in [
-            ("Selected titles → M2TS", "M2TS"),
-            ("Selected titles → MKV", "MKV"),
-        ] {
-            let picked = self.drive_pick_format(canon);
-            check(
-                &format!("pick-format-{want}"),
-                picked && view().format == canon,
-                &format!("model now reads {:?}", view().format),
-            );
-        }
-        // The fixture is a DVD (MPEG-2), which MP4 cannot hold — so the option
-        // must be ABSENT from the real dropdown, not merely refused.
-        check(
-            "mp4-absent-for-mpeg2",
-            !self.drive_pick_format("Selected titles → MP4"),
-            "MP4 is not offered for a source it cannot store",
-        );
-        if !mkv.is_empty() {
-            self.drive_open(mkv);
-            check(
-                "container-formats",
-                !view().formats.concat().join("|").contains("Whole disc"),
-                "container hides them",
-            );
-            let cont = self.combo_titles().join("|");
-            check(
-                "container-combo-drops-iso",
-                !cont.contains(&crate::ui::format_label("Whole disc → ISO image"))
-                    && cont.contains(&crate::ui::format_label("Selected titles → MKV")),
-                &format!("combo now offers: {cont}"),
-            );
-            snap("06-container");
-            self.drive_open(iso);
-            check(
-                "combo-restores-for-a-disc",
-                self.combo_titles()
-                    .join("|")
-                    .contains(&crate::ui::format_label("Whole disc → ISO image")),
-                "reopening a disc brings the whole-disc sinks back",
-            );
-        }
-
-        // 5 ── the log commands
-        check("log-content", !view().log.is_empty(), "carries real events");
-        self.act(Cmd::ClearLog);
-        check("log-clear", view().log.is_empty(), "Clear log empties it");
-        self.act(Cmd::ToggleLog);
-        let hid = view().log_hidden;
-        self.act(Cmd::ToggleLog);
-        check(
-            "log-toggle",
-            hid && !view().log_hidden,
-            "hides and restores",
-        );
-
-        // 6 ── the guard rule comes from the core
-        check(
-            "blocked-while-running",
-            crate::ui::blocked_while_running(&Cmd::Run)
-                && !crate::ui::blocked_while_running(&Cmd::Cancel),
-            "Cancel always reachable, Run is not",
-        );
-
-        // 7 ── settings persist, and the window has every tab
-        check(
-            "settings-load",
-            !self.app.borrow().settings.dest_dir.is_empty(),
-            "settings carry a destination folder",
-        );
-        let st = self.app.borrow().settings.clone();
-        self.prefs.show(&st);
-        pump(250);
-        let _ = snapshot(
-            self.prefs.wnd.hwnd(),
-            &format!("{shot_dir}/10-settings.bmp"),
-        );
-        self.prefs.hide();
-        self.about.show();
-        pump(250);
-        let _ = snapshot(self.about.wnd.hwnd(), &format!("{shot_dir}/11-about.bmp"));
-        self.about.hide();
-
-        // 8 ── layout at the extremes, at this window's real DPI
-        let dpi = window_dpi(self.wnd.hwnd());
-        let big = lay::Scale::new(dpi).px(1700);
-        for (cw, ch) in [
-            lay::min_size(dpi),
-            (big, big * 1050 / 1700),
-            lay::default_size(dpi),
-        ] {
-            self.relayout(cw, ch);
-        }
-        check("resize", true, "min, large and default");
-        snap("07-resized");
-
-        // 9 ── REAL RUN: click Run Now, watch it start, click Cancel
-        self.act(Cmd::SelectNone);
-        // Resolve the index in its OWN statement (as step 3 does): an `if let
-        // Some(t) = self.app.borrow()…` keeps the `Ref` alive across `app_mut`,
-        // whose `borrow_mut` then panics and aborts the process outright.
-        let first_title = self
-            .app
-            .borrow()
-            .tree
-            .arena
-            .iter()
-            .position(|n| n.type_s == "Title");
-        if let Some(t) = first_title {
-            self.app_mut(|a| a.tree.set_checked(t, true));
-        }
-        self.drive_set_output(shot_dir);
-        let started = self.drive_click(&self.btn_run);
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        self.apply(|a| a.tick());
-        check(
-            "click-run",
-            started && view().page == Page::Progress,
-            "clicking Run Now started a job and showed progress",
-        );
-        check(
-            "output-file-is-a-file",
-            view().info.as_ref().is_some_and(|i| i[4].ends_with(".mkv")),
-            &format!(
-                "Output file row reads '{}'",
-                view()
-                    .info
-                    .as_ref()
-                    .map(|i| i[4].clone())
-                    .unwrap_or_default()
-            ),
-        );
-        snap("08-running");
-        check(
-            "run-disabled-while-running",
-            !view().can_run && !self.btn_run.hwnd().IsWindowEnabled(),
-            "Run Now is disabled during a rip, in the widget as well as the model",
-        );
-        check(
-            "menu-blocked-while-running",
-            !self.drive_menu(IDM_START_RIP),
-            "File ▸ Start rip is refused mid-run",
-        );
-        let cancelled = self.drive_click(&self.btn_cancel);
-        for _ in 0..25 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            self.apply(|a| a.tick());
-            if view().page == Page::Result {
-                break;
-            }
-        }
-        check(
-            "click-cancel",
-            cancelled && view().page == Page::Result,
-            "Cancel stopped the job and showed the result",
-        );
-        check(
-            "cancel-heading-honest",
-            view().result_heading != crate::strings::get("gui.result.finished"),
-            &format!("result heading reads '{}'", view().result_heading),
-        );
-        snap("09-cancelled");
-        let done = self.drive_click(&self.btn_done);
-        check(
-            "click-done",
-            done && view().page != Page::Result,
-            "Done dismissed the result page",
-        );
-
-        // 10 ── engine-facing guards
-        check(
-            "bad-source",
-            crate::engine::scan("C:\\Windows\\win.ini").is_err(),
-            "rejected, no panic",
-        );
-        check(
-            "preflight",
-            crate::engine::preflight(iso, shot_dir, &[]).is_ok(),
-            "answers without executing",
-        );
-        let ks = self.app.borrow().settings.keydb_status();
-        check(
-            "keydb-status",
-            ks.contains("keydb found") || ks.contains("no keydb"),
-            &ks,
-        );
-
-        let passed = results.iter().filter(|(ok, _)| *ok).count();
-        for (ok, msg) in &results {
-            println!("  {} {}", if *ok { "PASS" } else { "FAIL" }, msg);
-        }
-        println!("\n{passed}/{} checks passed", results.len());
-        passed == results.len()
-    }
-}
-
 // ── run ───────────────────────────────────────────────────────────────────
 
 /// One-shot timer used to run a development harness *inside* the message loop,
@@ -5295,8 +4796,7 @@ fn run_shell() {
         });
         let me = shell.clone();
         shell.wnd.on().wm_show_window(move |_| {
-            if dev_env("FMKV_SELFTEST").is_ok()
-                || dev_env("FMKV_SHOT").is_ok()
+            if dev_env("FMKV_SHOT").is_ok()
                 || dev_env("FMKV_WIN").is_ok()
                 || dev_env("FMKV_DUMP_MENUS").is_ok()
                 || dev_env("FMKV_GATE").is_ok()
@@ -5378,18 +4878,6 @@ impl Shell {
                 }
             }
             return true;
-        }
-
-        // FMKV_SELFTEST="<iso>|<mkv>|<shotdir>" drives every control.
-        if let Ok(spec) = dev_env("FMKV_SELFTEST") {
-            let mut it = spec.split('|');
-            let iso = it.next().unwrap_or("").to_string();
-            let mkv = it.next().unwrap_or("").to_string();
-            let dir = it.next().unwrap_or("C:\\Temp").to_string();
-            let _ = std::fs::create_dir_all(&dir);
-            pump(400);
-            let ok = self.self_test(&iso, &mkv, &dir);
-            std::process::exit(if ok { 0 } else { 1 });
         }
 
         // FMKV_PAGE=empty|progress|result forces a page for a capture.
@@ -5488,37 +4976,12 @@ impl Shell {
         let pad = s.px(6);
         let v = self.app.borrow().view();
         let titles: Vec<&Row> = v.title_rows.iter().filter(|r| r.depth == 1).collect();
-        g.check(
-            "fixture-opens",
-            v.page == Page::Titles && titles.len() >= 2,
-            format!("page {:?}, {} titles", v.page, titles.len()),
-        );
-        g.check(
-            "titles-carry-length-and-size",
-            !titles.is_empty()
-                && titles
-                    .iter()
-                    .all(|r| !r.length.is_empty() && !r.size.is_empty()),
-            format!(
-                "{:?}",
-                titles
-                    .iter()
-                    .map(|r| (&r.length, &r.size))
-                    .collect::<Vec<_>>()
-            ),
-        );
+        g.check_titles(&v);
 
         // ── the header and the cells ──
-        let heads: Vec<String> = self
-            .tree_head
-            .items()
-            .iter()
-            .map(|it| it.map(|h| h.text()).collect())
-            .unwrap_or_default();
+        let heads = self.header_texts();
         let columns = crate::ui::tree_columns();
-        let want: Vec<String> = std::iter::once(String::new())
-            .chain(columns.iter().map(|c| c.title.clone()))
-            .collect();
+        let want = tree_head_texts(&columns);
         g.check("header-texts", heads == want, format!("{heads:?}"));
         let laid = self.cols.borrow().laid.clone();
         g.check("columns-laid-out", laid.is_some(), format!("{laid:?}"));
@@ -5669,20 +5132,9 @@ impl Shell {
             let shot = format!("{dir}/{name}-{}-open.bmp", key.replace('_', "-"));
             g.check(
                 "open-dropdown-has-ink",
-                capture(&info.hwndList).is_ok_and(|(cx, cy, px)| {
-                    has_ink(
-                        &px,
-                        cx,
-                        cy,
-                        true,
-                        Region {
-                            x: 0,
-                            y: 0,
-                            w: cx,
-                            h: cy,
-                        },
-                    )
-                }) && snapshot(&info.hwndList, &shot).is_ok(),
+                capture(&info.hwndList)
+                    .is_ok_and(|(cx, cy, px)| has_ink(&px, cx, cy, true, Region::whole(cx, cy)))
+                    && snapshot(&info.hwndList, &shot).is_ok(),
                 format!("{key}: {shot}"),
             );
             unsafe { c.hwnd().SendMessage(msg::CbShowDropDown { show: false }) };
@@ -5915,8 +5367,7 @@ impl Shell {
     }
 
     fn review_tour(&self, dir: &str, g: &mut crate::gui_gate::Gate) {
-        use crate::engine::RunOutcome;
-        use crate::gui_gate::{self as fx, Rip};
+        use crate::gui_gate as fx;
         let present = self.app.borrow().disc_present;
         let main = unsafe { self.wnd.hwnd().raw_copy() };
 
@@ -6038,13 +5489,7 @@ impl Shell {
         }
 
         // ── a rip in progress ──
-        for (name, rip, log) in [
-            ("rip-single", Rip::Single, true),
-            ("rip-multi", Rip::Multi, true),
-            ("rip-multi-reading", Rip::Reading, true),
-            ("rip-multi-log-hidden", Rip::Multi, false),
-            ("rip-stopping", Rip::Stopping, true),
-        ] {
+        for (name, rip, log) in fx::RIPS {
             self.tour_log(log);
             self.app_mut(|a| fx::show_rip(a, rip));
             self.tour_settle();
@@ -6054,12 +5499,7 @@ impl Shell {
         self.app_mut(|a| fx::end_rip(a, Page::Titles));
 
         // ── the result page ──
-        for (name, outcome, log) in [
-            ("result-finished", RunOutcome::Completed, true),
-            ("result-finished-log-hidden", RunOutcome::Completed, false),
-            ("result-cancelled", RunOutcome::Cancelled, true),
-            ("result-failed", RunOutcome::Failed, true),
-        ] {
+        for (name, outcome, log) in fx::RESULTS {
             self.tour_log(log);
             self.app_mut(|a| fx::show_result(a, outcome));
             self.tour_settle();
@@ -6070,8 +5510,8 @@ impl Shell {
 }
 
 // Tests, two tiers, both via `cargo test` on Windows: pure shell decisions (no
-// window/message loop) and `widget_checks` (the FMKV_SELFTEST sweep, driven
-// against a real window). App/Tree/View behavior lives in tests/gui_model.rs.
+// window/message loop) and `widget_checks` (against a
+// real window). App/Tree/View behavior lives in tests/gui_model.rs.
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]

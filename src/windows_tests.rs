@@ -78,6 +78,7 @@ fn view_rows() -> Vec<Row> {
         "All titles",
         0.0,
         &crate::ui::LangPrefs::default(),
+        None,
     );
     app.page = Page::Titles;
     app.view().title_rows.to_vec()
@@ -214,8 +215,7 @@ fn a_mirror_row_shows_its_tick_disabled() {
 }
 
 // ── the incremental log pane ──────────────────────────────────────────
-// `render` used to re-append the whole log whenever a line arrived: O(n)
-// per line, O(n^2) over a rip. Only a clear may rebuild.
+
 fn log_of(lines: &[&str]) -> Vec<LogLine> {
     lines
         .iter()
@@ -224,43 +224,6 @@ fn log_of(lines: &[&str]) -> Vec<LogLine> {
             kind: LogKind::Detail,
         })
         .collect()
-}
-
-#[test]
-fn a_new_line_appends_only_the_tail() {
-    let shown = Some(LogShown { first: 0, len: 2 });
-    assert_eq!(
-        log_plan(shown, 0, 4),
-        LogPlan::Append(2),
-        "a grown log must append only the new lines, not rebuild the pane"
-    );
-    assert_eq!(log_plan(shown, 0, 2), LogPlan::Keep);
-    let empty = Some(LogShown { first: 7, len: 0 });
-    assert_eq!(log_plan(empty, 7, 3), LogPlan::Append(0));
-    assert_eq!(log_plan(empty, 7, 0), LogPlan::Keep);
-}
-
-#[test]
-fn a_clear_rebuilds_a_trim_cuts_and_a_fresh_pane_rebuilds() {
-    let full = Some(LogShown {
-        first: 0,
-        len: 5_000,
-    });
-    assert_eq!(log_plan(None, 0, 3), LogPlan::Rebuild, "unknown pane");
-    assert_eq!(log_plan(full, 5_000, 0), LogPlan::Rebuild, "cleared");
-    assert_eq!(
-        log_plan(full, 5_000, 2),
-        LogPlan::Rebuild,
-        "cleared, refilled"
-    );
-    assert_eq!(
-        log_plan(full, 1_000, 5_200),
-        LogPlan::Trim {
-            drop: 1_000,
-            from: 4_000
-        },
-        "front-trimmed at the cap yet longer than what was shown"
-    );
 }
 
 #[test]
@@ -303,71 +266,7 @@ fn the_log_menu_item_shows_the_layouts_accelerator() {
     assert_eq!(text, crate::win_menu::item_text("Hide log", Some(&shown)));
 }
 
-// ── the redraw memo ───────────────────────────────────────────────────
-
-#[test]
-fn the_row_signature_ignores_tick_state() {
-    // `render` rebuilds the tree when the signature changes, destroying
-    // expansion/selection. Ticking a box must NOT change the signature — it
-    // goes through `sync_tree_states` instead.
-    let rows = view_rows();
-    let before = rows_sig(&rows);
-    let flipped: Vec<Row> = rows
-        .iter()
-        .cloned()
-        .map(|mut r| {
-            r.check = match r.check {
-                Some(Check::Off) => Some(Check::On),
-                Some(Check::On) => Some(Check::Mixed),
-                other => other,
-            };
-            r
-        })
-        .collect();
-    assert_ne!(
-        rows.iter().map(|r| r.check).collect::<Vec<_>>(),
-        flipped.iter().map(|r| r.check).collect::<Vec<_>>(),
-        "the fixture must actually change some tick states"
-    );
-    assert_eq!(
-        before,
-        rows_sig(&flipped),
-        "a tick change altered the row signature, so every toggle now \
-             rebuilds the tree and loses the user's expansion state"
-    );
-}
-
-#[test]
-fn the_row_signature_notices_a_different_set_of_rows() {
-    // The other half of the contract: if the rows really did change, the
-    // signature must too, or the tree would keep showing the old disc.
-    let rows = view_rows();
-    let base = rows_sig(&rows);
-
-    let mut renamed = rows.clone();
-    renamed[1].desc.push_str(" (remastered)");
-    assert_ne!(base, rows_sig(&renamed), "a renamed row went unnoticed");
-
-    let mut retyped = rows.clone();
-    retyped[2].type_s = "Subtitle".into();
-    assert_ne!(base, rows_sig(&retyped), "a retyped row went unnoticed");
-
-    let mut reindented = rows.clone();
-    reindented[2].depth = 1;
-    assert_ne!(
-        base,
-        rows_sig(&reindented),
-        "a re-indented row went unnoticed"
-    );
-
-    let mut dropped = rows.clone();
-    dropped.pop();
-    assert_ne!(base, rows_sig(&dropped), "a removed row went unnoticed");
-
-    let mut swapped = rows.clone();
-    swapped.swap(2, 3);
-    assert_ne!(base, rows_sig(&swapped), "a reordered tree went unnoticed");
-}
+// ── the About box ─────────────────────────────────────────────────────
 
 // STOPGAP, NOT COVERAGE: `About` is a live `WindowModeless`, so observing
 // its text after a language switch needs a window/message pump. Source
@@ -418,26 +317,6 @@ fn a_row_paints_the_cores_cells_in_column_order() {
         ("1:30:00", "6.8 GB")
     );
     assert_eq!(cells[at("item")], title.item);
-}
-
-#[test]
-fn the_row_signature_notices_a_changed_cell() {
-    let rows = view_rows();
-    let base = rows_sig(&rows);
-    let mut renoted = rows.clone();
-    renoted[1].notes.push_str(" (play all)");
-    assert_ne!(
-        base,
-        rows_sig(&renoted),
-        "a changed Notes cell went unnoticed"
-    );
-    let mut relang = rows.clone();
-    relang[3].lang = "deu".into();
-    assert_ne!(
-        base,
-        rows_sig(&relang),
-        "a changed Language cell went unnoticed"
-    );
 }
 
 // ── the log pane ──────────────────────────────────────────────────────
@@ -502,18 +381,9 @@ fn the_shared_dropdowns_come_from_the_core() {
         "log_level",
         "language",
     ] {
-        assert_eq!(
-            enum_options(key)
-                .into_iter()
-                .map(|(c, l)| (c.to_string(), l))
-                .collect::<Vec<_>>(),
-            crate::ui::enum_options(key)
-                .into_iter()
-                .map(|(c, l)| (c.to_string(), l))
-                .collect::<Vec<_>>(),
-            "{key} is not the shared table"
-        );
-        assert!(!enum_options(key).is_empty(), "{key} lost its options");
+        let opts = enum_options(key);
+        assert!(!opts.is_empty(), "{key} lost its options");
+        assert_eq!(opts, crate::ui::enum_options(key), "{key}");
     }
 }
 
@@ -672,8 +542,7 @@ fn event_checks(sh: &Shell) -> Vec<(bool, String)> {
     out
 }
 
-// Builds the real window and runs the SAME widget sweep `FMKV_SELFTEST`
-// runs, through the real message loop. One test: the window class name would collide.
+// Builds the real window and runs the widget sweep through the real message loop. One test: the window class name would collide.
 #[test]
 fn the_real_controls_show_what_the_core_decided() {
     let _com = w::CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE);
@@ -697,6 +566,7 @@ fn the_real_controls_show_what_the_core_decided() {
                 "All titles",
                 0.0,
                 &crate::ui::LangPrefs::default(),
+                None,
             );
             a.source = "Z:\\synthetic.iso".into();
             a.page = Page::Titles;

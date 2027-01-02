@@ -8,10 +8,9 @@
 //!
 //! What lives here is shell *glue*, not product behaviour: which `gio` action
 //! name a `MenuAction` rides on, how a shared `Accel` is spelled for GTK, which
-//! stack page a `Page` is, whether a log redraw can append instead of rewrite.
-//! Anything that decides what the product DOES stays in `ui.rs`.
+//! stack page a `Page` is. Anything that decides what the product DOES stays in `ui.rs`.
 
-use crate::ui::{Accel, Cmd, MenuAction, Page, Row};
+use crate::ui::{Accel, Cmd, MenuAction, Page};
 
 /// Every `gio` action the hamburger menu and the accelerators ride on, with
 /// the `MenuAction` it performs. One table so the action map, the menu model
@@ -59,20 +58,8 @@ pub fn launch_args(argv0: String, source: Option<&str>) -> Vec<String> {
     std::iter::once(argv0).chain(source).collect()
 }
 
-/// Cut/Copy/Paste/Select-All-text get no hamburger row on Linux: GTK text
-/// widgets carry their own context menu and standard key bindings.
-pub fn is_standard_text_action(a: &MenuAction) -> bool {
-    matches!(
-        a,
-        MenuAction::StandardCut
-            | MenuAction::StandardCopy
-            | MenuAction::StandardPaste
-            | MenuAction::StandardSelectAllText
-    )
-}
-
-/// The `gio` action name a menu row triggers; `None` for the standard text
-/// commands and for the `Cmd`s that are window controls, not menu rows.
+/// The `gio` action name a menu row triggers. `None` for the `Cmd`s that are window controls and
+/// for the standard text commands, which GTK's text widgets offer in their own context menu.
 pub fn action_name_for(a: &MenuAction) -> Option<&'static str> {
     ACTIONS.iter().find(|(_, m)| m == a).map(|(n, _)| *n)
 }
@@ -132,62 +119,14 @@ pub fn log_fills(p: Page) -> bool {
     matches!(p, Page::Progress | Page::Result)
 }
 
-/// Root rows and each row's children, from the core's parent walk — the
-/// shape a `GtkTreeListModel` is built from.
-pub fn tree_shape(rows: &[Row]) -> (Vec<usize>, Vec<Vec<usize>>) {
-    let mut kids = vec![Vec::new(); rows.len()];
-    let mut roots = Vec::new();
-    for (i, parent) in crate::ui::row_parents(rows).into_iter().enumerate() {
-        match parent {
-            Some(p) => kids[p].push(i),
-            None => roots.push(i),
-        }
-    }
-    (roots, kids)
-}
-
 /// Row identity, excluding tick state: the core's, shared by every shell.
 pub use crate::ui::rows_sig;
-
-/// What the log pane last showed: the core's sequence number of its first
-/// line (`View::log_first`) and how many lines it had.
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LogMemo {
-    pub first: u64,
-    pub len: usize,
-}
-
-/// How to bring the log pane from `prev` to `now`.
-#[derive(Debug, PartialEq, Eq)]
-pub enum LogDelta {
-    Same,
-    /// Append `log[from..]`; everything before it is already on screen.
-    Append(usize),
-    Rewrite,
-}
-
-/// The cheapest correct redraw, keyed on the core's `log_first`: unchanged
-/// means the screen is still a prefix, so only new lines are inserted; a
-/// front-trim or a clear moves it and the pane is rebuilt.
-pub fn log_delta(prev: &LogMemo, now: &LogMemo) -> LogDelta {
-    if now.first != prev.first || now.len < prev.len {
-        LogDelta::Rewrite
-    } else if now.len == prev.len {
-        LogDelta::Same
-    } else {
-        LogDelta::Append(prev.len)
-    }
-}
 
 /// A catalog label shaped for a form row. The desktop catalogs end row labels
 /// with " :" (a right-aligned label column); a libadwaita row title is a
 /// heading, where the trailing colon reads as a typo.
 pub fn row_title(label: &str) -> String {
-    label
-        .trim_end()
-        .trim_end_matches([':', '：'])
-        .trim_end_matches(|c: char| c.is_whitespace())
-        .to_string()
+    crate::ui::without_colon(label).to_string()
 }
 
 /// The Settings "container" dropdown: every format a disc can produce, flat,
