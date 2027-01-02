@@ -23,7 +23,11 @@ fn stale_settings_temps_are_removed_at_load() {
     let fresh = file("gui-settings.json.tmp.222", false);
     let settings = file("gui-settings.json", true);
     let other = file("other.json.tmp.111", true);
-    remove_stale_temps(dir.path(), std::time::Duration::from_secs(3600));
+    remove_stale_temps(
+        dir.path(),
+        std::time::Duration::from_secs(3600),
+        is_save_temp,
+    );
     assert!(!stale.exists());
     assert!(fresh.exists() && settings.exists() && other.exists());
 }

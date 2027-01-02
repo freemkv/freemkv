@@ -1,7 +1,4 @@
-use super::{
-    CliMuxEvents, fmt_damage_time, fmt_eta, fmt_speed, print_excluded, print_stream_info,
-    render_resolution_trace,
-};
+use super::{CliMuxEvents, fmt_damage_time, fmt_eta, fmt_speed, print_excluded, print_stream_info};
 use crate::output::{Output, capture};
 
 fn loud() -> Output {
@@ -246,52 +243,4 @@ fn on_write_progress_is_silent_when_quiet() {
         printed.is_empty(),
         "quiet suppresses progress, got:\n{printed}"
     );
-}
-
-#[test]
-fn render_resolution_trace_maps_unlock_and_key_steps() {
-    use libfreemkv::aacs::trace::{
-        KeyNode, KeyOutcome, KeyStep, ResolutionTrace, UnlockOutcome, UnlockStep,
-    };
-    let mut trace = ResolutionTrace::new();
-    trace.unlock.push(UnlockStep {
-        who: "firmware".into(),
-        outcome: UnlockOutcome::Unlocked,
-    });
-    trace.unlock.push(UnlockStep {
-        who: "host-cert".into(),
-        outcome: UnlockOutcome::NoUsableHostCert { mkb: Some(64) },
-    });
-    trace.keys.push(KeyStep {
-        who: "keydb".into(),
-        path: vec![
-            KeyNode::MatchedDisc,
-            KeyNode::FoundVuk,
-            KeyNode::DerivedUnitKeys,
-        ],
-        outcome: KeyOutcome::Resolved,
-        matched_entry: None,
-        store_entries: None,
-    });
-    trace.keys.push(KeyStep {
-        who: "online".into(),
-        path: vec![KeyNode::NoEntry],
-        outcome: KeyOutcome::NoKey,
-        matched_entry: None,
-        store_entries: None,
-    });
-
-    let lines = render_resolution_trace(&trace);
-    assert_eq!(
-        lines,
-        vec![
-            "unlock: firmware > UNLOCKED".to_string(),
-            "unlock: host-cert > no usable host cert (MKBv64)".to_string(),
-            "key: keydb > matched disc > found VUK > derived unit keys > RESOLVED".to_string(),
-            "key: online > no entry > NO KEY".to_string(),
-        ]
-    );
-
-    // An empty trace renders nothing.
-    assert!(render_resolution_trace(&ResolutionTrace::new()).is_empty());
 }

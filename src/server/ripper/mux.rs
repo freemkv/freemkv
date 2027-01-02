@@ -473,12 +473,7 @@ fn fmt_eta(secs: u64) -> String {
     if secs > 359_999 {
         return String::new();
     }
-    let (h, m, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
-    if h > 0 {
-        format!("{h}:{m:02}:{s:02}")
-    } else {
-        format!("{m}:{s:02}")
-    }
+    crate::ui::fmt_hms(secs)
 }
 
 // The 60 s device-log progress line (a separate cadence from the 1 s `update_state`).

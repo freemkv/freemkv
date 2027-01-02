@@ -2,9 +2,7 @@
 //! the desktop app and the server each build the engine's `Plan` directly, taking its keys
 //! from [`key_params`](crate::plan_core::key_params), so which key sources a request asks is written once.
 //!
-//! Every front end also renders the plan it runs through its own exhaustive destructure of
-//! `Plan` (no `..`): a field added to the engine's `Plan` fails to compile until the CLI,
-//! the app and the server each handle it.
+//! Every front end also logs the plan it runs through [`plan_line`](crate::plan_core::plan_line).
 
 use freemkv_engine::KeyParamsData;
 
@@ -132,6 +130,37 @@ pub fn cli_plan(
         keys: key_params(&cli_key_settings(keys, default_keydb)),
         force,
     }
+}
+
+/// The log line for the plan a run carries out. Exhaustive on purpose (anti-drift §2): a field
+/// added to the engine's `Plan` fails to compile here until the front ends handle it.
+pub fn plan_line(p: &freemkv_engine::Plan) -> String {
+    let freemkv_engine::Plan {
+        source,
+        dest,
+        titles,
+        streams,
+        raw,
+        multipass,
+        keys,
+        force,
+    } = p;
+    let KeyParamsData {
+        keydb_path,
+        key_url,
+        key_auth,
+        online_only,
+        // Not read by the engine: the sources above give the certificates too.
+        cert_keydb: _,
+    } = keys;
+    format!(
+        "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
+         force={force} keydb={} online={} auth={} online_only={online_only}",
+        streams.is_all(),
+        keydb_path.is_some(),
+        key_url.is_some(),
+        key_auth.is_some(),
+    )
 }
 
 #[cfg(test)]

@@ -24,6 +24,14 @@ pub fn epoch_secs() -> u64 {
         .as_secs()
 }
 
+/// Nanoseconds since the epoch, for an id no other call gets.
+pub(crate) fn epoch_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
 /// `m`'s guard. A panic under an earlier guard does not take the value from later readers.
 pub(crate) fn locked<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -125,7 +133,7 @@ pub fn pinned_mtime(t: std::time::SystemTime) -> std::time::SystemTime {
 }
 
 /// What a journal proves about a file it wrote: its size and the modification time
-/// pinned before close (see [`pin_mtime`]); a rename-path stamp is the source's
+/// pinned before close (see [`pinned_mtime`]); a rename-path stamp is the source's
 /// own unpinned time. Never a device or inode: SMB mounts
 /// number devices per mount and derive inodes from names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -181,6 +189,7 @@ impl Stamp {
 
 /// Set the file's modification time to [`pinned_mtime`] of its own, before the
 /// writer closes it, so a deferred SMB close cannot restamp it.
+#[cfg(test)]
 pub fn pin_mtime(path: &std::path::Path) -> std::io::Result<()> {
     let file = std::fs::File::options().write(true).open(path)?;
     let modified = file.metadata()?.modified()?;

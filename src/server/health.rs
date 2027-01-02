@@ -1361,10 +1361,7 @@ fn probe_write_with(
             NOT_A_FOLDER,
         ));
     }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let nanos = crate::server::util::epoch_nanos();
     let probe = dir.join(format!(".freemkv-probe-{}-{nanos}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)

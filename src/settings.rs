@@ -228,18 +228,18 @@ fn settings_path() -> PathBuf {
     support_dir().join("gui-settings.json")
 }
 
-// Remove `save`'s temp files (`gui-settings.json.tmp.<pid>`) older than `max_age` from
-// `dir`: a process killed mid-save leaves one, with the key-service token in it.
-fn remove_stale_temps(dir: &std::path::Path, max_age: std::time::Duration) {
+/// Remove the files in `dir` older than `max_age` whose name is a settings save's temp file:
+/// a process killed mid-save leaves one, with the key-service token in it.
+pub(crate) fn remove_stale_temps(
+    dir: &std::path::Path,
+    max_age: std::time::Duration,
+    is_temp: impl Fn(&str) -> bool,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("gui-settings.json.tmp."))
-            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()));
+        let ours = entry.file_name().to_str().is_some_and(&is_temp);
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
@@ -250,6 +250,12 @@ fn remove_stale_temps(dir: &std::path::Path, max_age: std::time::Duration) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
+}
+
+// The temp files of `save`: `gui-settings.json.tmp.<pid>`.
+fn is_save_temp(name: &str) -> bool {
+    name.strip_prefix("gui-settings.json.tmp.")
+        .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
 }
 
 // Create with mode 0600 up front so the `keyserver_token` secret is never
@@ -467,7 +473,11 @@ impl Settings {
     /// is configured FROM the settings, so it is necessarily installed after
     /// this call and the warning emitted here reaches no log file.
     pub fn load_reporting() -> (Self, LoadOutcome) {
-        remove_stale_temps(&support_dir(), std::time::Duration::from_secs(3600));
+        remove_stale_temps(
+            &support_dir(),
+            std::time::Duration::from_secs(3600),
+            is_save_temp,
+        );
         let (mut s, outcome) = Self::load_from(&settings_path());
         s.normalize();
         (s, outcome)

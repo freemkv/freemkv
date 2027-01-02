@@ -646,36 +646,23 @@ pub fn apply_decrypt_threads(n: usize) {
     libfreemkv::decrypt::set_decrypt_threads(n);
 }
 
-// Remove `save`'s temp files (`settings.json.tmp.<pid>.<n>`) older than `max_age` next to
-// `settings`: a process killed mid-save leaves one, with the key-service token in it.
-fn remove_stale_temps(settings: &std::path::Path, max_age: std::time::Duration) {
+// Remove `save`'s temp files (`settings.json.tmp.<pid>.<n>`) older than an hour next to
+// `settings`.
+fn remove_stale_temps(settings: &std::path::Path) {
     let (Some(dir), Some(leaf)) = (
         settings.parent(),
         settings.file_name().and_then(|n| n.to_str()),
     ) else {
         return;
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
     let number = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let ours = name
-            .to_str()
-            .and_then(|n| n.strip_prefix(leaf)?.strip_prefix(".tmp."))
+    let is_temp = |name: &str| {
+        name.strip_prefix(leaf)
+            .and_then(|n| n.strip_prefix(".tmp."))
             .and_then(|n| n.split_once('.'))
-            .is_some_and(|(pid, count)| number(pid) && number(count));
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > max_age);
-        if ours && old {
-            let _ = std::fs::remove_file(entry.path());
-        }
-    }
+            .is_some_and(|(pid, count)| number(pid) && number(count))
+    };
+    crate::settings::remove_stale_temps(dir, std::time::Duration::from_secs(3600), is_temp);
 }
 
 // Per settings file that could not be used at start: what to tell the operator, and whether
@@ -695,10 +682,7 @@ pub(crate) fn load_problem(cfg: &Config) -> Option<String> {
 
 fn load_saved(mut cfg: Config) -> Config {
     let path = cfg.settings_file();
-    remove_stale_temps(
-        std::path::Path::new(&path),
-        std::time::Duration::from_secs(3600),
-    );
+    remove_stale_temps(std::path::Path::new(&path));
     let read = match std::fs::read(&path) {
         // First start.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return cfg,

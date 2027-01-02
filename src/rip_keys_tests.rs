@@ -171,7 +171,9 @@ fn only_e7034_needs_the_disc() {
 // A source that failed has no path. It must not read as "has no key for this disc".
 #[test]
 fn a_failed_key_source_reads_as_no_answer() {
-    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome, KeyStep, ResolutionTrace};
+    use libfreemkv::aacs::trace::{
+        KeyNode, KeyOutcome, KeyStep, ResolutionTrace, UnlockOutcome, UnlockStep,
+    };
     let step = |who: &str, path| KeyStep {
         who: who.into(),
         path,
@@ -180,7 +182,10 @@ fn a_failed_key_source_reads_as_no_answer() {
         store_entries: None,
     };
     let trace = ResolutionTrace {
-        unlock: Vec::new(),
+        unlock: vec![UnlockStep {
+            who: "host-cert".into(),
+            outcome: UnlockOutcome::NoUsableHostCert { mkb: Some(64) },
+        }],
         keys: vec![
             step("keydb", vec![KeyNode::NoEntry]),
             step("online", Vec::new()),
@@ -188,6 +193,10 @@ fn a_failed_key_source_reads_as_no_answer() {
     };
     assert_eq!(
         super::render_trace(&trace),
-        ["key: keydb > no entry > NO KEY", "key: online > NO ANSWER"]
+        [
+            "unlock: host-cert > no usable host cert (MKBv64)",
+            "key: keydb > no entry > NO KEY",
+            "key: online > NO ANSWER",
+        ]
     );
 }

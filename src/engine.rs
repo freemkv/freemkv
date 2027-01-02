@@ -1605,37 +1605,6 @@ fn source_url(source: &str) -> String {
     }
 }
 
-/// The app's line for the plan it runs, in the run log. Exhaustive on purpose (anti-drift
-/// §2): a field added to the engine's `Plan` fails to compile here until the app handles it.
-pub fn plan_line(p: &freemkv_engine::Plan) -> String {
-    let freemkv_engine::Plan {
-        source,
-        dest,
-        titles,
-        streams,
-        raw,
-        multipass,
-        keys,
-        force,
-    } = p;
-    let freemkv_engine::KeyParamsData {
-        keydb_path,
-        key_url,
-        key_auth,
-        online_only,
-        // Not read by the engine: the sources above give the certificates too.
-        cert_keydb: _,
-    } = keys;
-    format!(
-        "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
-         force={force} keydb={} online={} auth={} online_only={online_only}",
-        streams.is_all(),
-        keydb_path.is_some(),
-        key_url.is_some(),
-        key_auth.is_some(),
-    )
-}
-
 /// The key sources a rip asks, from the user's settings (the same ones the ISO path uses).
 fn key_factory(keys: &KeyConfig) -> libfreemkv::KeySourceFactory {
     crate::rip_keys::sources(&key_params(keys))
@@ -2973,7 +2942,7 @@ fn start_rip_with(
         let sink = UiSink(state.clone());
         // The plan this run carries out, in the run log.
         let plan = gui_plan(&req, &plan_dest(&req));
-        state.say(plan_line(&plan));
+        state.say(crate::plan_core::plan_line(&plan));
         let res = run(&req, &sink, &state);
         let cancelled = state.cancel.load(Ordering::Relaxed);
         if let (Err(e), false) = (&res, cancelled) {

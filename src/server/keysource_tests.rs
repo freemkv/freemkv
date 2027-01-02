@@ -272,9 +272,16 @@ fn cert_sources(opts: &libfreemkv::ScanOptions) -> Vec<(&'static str, usize)> {
         .collect()
 }
 
+fn keydb_at(path: &Path) -> Config {
+    Config {
+        keydb_path: Some(path.to_string_lossy().into_owned()),
+        ..Config::default()
+    }
+}
+
 // A keydb with a host cert gives it to the AACS handshake through the scan's key sources.
 #[test]
-fn drive_scan_opts_for_keydb_offers_its_host_certs() {
+fn drive_scan_opts_offers_the_keydbs_host_certs() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("keydb.cfg");
     // A single AACS 1.0 host-cert row: 20-byte priv key + 92-byte cert,
@@ -287,7 +294,7 @@ fn drive_scan_opts_for_keydb_offers_its_host_certs() {
     );
     std::fs::write(&path, line).unwrap();
 
-    let opts = drive_scan_opts_for_keydb(&path);
+    let opts = drive_scan_opts(&keydb_at(&path));
     assert_eq!(cert_sources(&opts), [("keydb", 1)]);
 }
 
@@ -305,7 +312,7 @@ fn a_drive_scan_asks_the_key_source_picked_in_settings() {
             keyserver_url: "https://8.8.8.8/decode".into(),
             ..Config::default()
         };
-        let labels = |sources: &[Box<dyn KeySource>]| -> Vec<&'static str> {
+        let labels = |sources: &[Box<dyn freemkv_keysources::KeySource>]| -> Vec<&'static str> {
             sources.iter().map(|s| s.label()).collect()
         };
         assert_eq!(labels(&drive_scan_opts(&cfg).key_sources), [want]);
@@ -315,20 +322,20 @@ fn a_drive_scan_asks_the_key_source_picked_in_settings() {
 
 /// A keydb with NO host certs (or no keydb at all) offers none, and is no error.
 #[test]
-fn drive_scan_opts_for_keydb_offers_nothing_without_host_certs() {
+fn drive_scan_opts_offers_nothing_without_host_certs() {
     let tmp = tempfile::tempdir().unwrap();
     // A keydb with disc entries but no `| HC |` row.
     let path = tmp.path().join("keydb.cfg");
     std::fs::write(&path, b"0xDEADBEEFDEADBEEFDEADBEEFDEADBEEF = Test\n").unwrap();
     assert_eq!(
-        cert_sources(&drive_scan_opts_for_keydb(&path)),
+        cert_sources(&drive_scan_opts(&keydb_at(&path))),
         [("keydb", 0)]
     );
 
     // No keydb file at all — same expectation.
     let missing = tmp.path().join("does-not-exist.cfg");
     assert_eq!(
-        cert_sources(&drive_scan_opts_for_keydb(&missing)),
+        cert_sources(&drive_scan_opts(&keydb_at(&missing))),
         [("keydb", 0)]
     );
 }
@@ -367,6 +374,11 @@ fn keyless_encrypted_disc_with_aacs() -> libfreemkv::Disc {
 }
 
 // --- the key chain (engine, local-first) ----------------------------------
+
+// The sources a rip under `cfg` asks.
+fn build_sources(cfg: &Config) -> Vec<Box<dyn freemkv_keysources::KeySource>> {
+    freemkv_engine::key_sources(&key_params(cfg))
+}
 
 // No URL: "local" is the keydb; "online" has nothing to ask until a URL is set.
 #[test]
