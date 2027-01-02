@@ -1603,7 +1603,7 @@ fn terminal_key_service_verdicts_never_claim_an_outage() {
     let no_key = super::key_service_no_key_reason(ServiceReachability::Unauthorized(404))
         .expect("404 has its own wording");
     assert!(
-        no_key.contains("gives no keys at all") && no_key.contains("Keyserver API Secret"),
+        no_key.contains("gives keys to nobody") && no_key.contains("Keyserver API Secret"),
         "{no_key}"
     );
     assert!(!no_key.contains("has no key for this disc"), "{no_key}");

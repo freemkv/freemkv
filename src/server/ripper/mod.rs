@@ -606,7 +606,7 @@ const KEY_SERVICE_NOT_ASKED_REASON: &str = "the online key service was never con
 fn key_service_unauthorized_reason(code: u16) -> String {
     if code == 404 {
         return "the online key service does not accept the access token configured for it, or \
-            gives no keys at all, so it never looked for a key for this disc. Check the \
+            gives keys to nobody, so it never looked for a key for this disc. Check the \
             Keyserver URL and Keyserver API Secret in Settings; if they are right, use a \
             different key source. (service replied HTTP 404)"
             .to_string();
