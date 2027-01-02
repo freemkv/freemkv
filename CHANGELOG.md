@@ -21,11 +21,11 @@
 ### Removed
 
 - **LibreDrive is no longer used.** freemkv does not load MakeMKV's microcode into drives any more. Affected are LG, ASUS and HP Blu-ray drives with a MediaTek chip that run the maker's own firmware: 206 firmware versions from 2012 to 2021 were known. (CLI, app, server)
-  - DVDs still work on these drives.
-  - Blu-rays still work. A disc whose key needs the Volume ID now needs a host certificate, from the keydb or the online key service.
-  - A UHD with bus encryption is refused, unless the drive gives its bus key to a host certificate. Error E7016 says that this drive cannot read the disc.
-  - Drives with freemkv firmware and Pioneer drives with a Renesas chip are unlocked as before.
-  - `freemkv info disc:// --share` shows "Unknown" as platform and profile of these drives.
+  - DVDs still work on these drives. (CLI, app, server)
+  - Blu-rays still work. A disc whose key needs the Volume ID now needs a host certificate, from the keydb or the online key service. (CLI, app, server)
+  - A UHD with bus encryption is refused, unless the drive gives its bus key to a host certificate. Error E7016 says that this drive cannot read the disc. (CLI, app, server)
+  - Drives with freemkv firmware and Pioneer drives with a Renesas chip are unlocked as before. (CLI, app, server)
+  - `freemkv info disc:// --share` shows "Unknown" as platform and profile of these drives. (CLI only: the app and the server do not show a drive's platform)
 
 ### Fixed
 
