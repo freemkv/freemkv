@@ -374,7 +374,7 @@ jobs:
   record-epoch:
     needs: [plan-media]
     if: ${{ inputs.record_epoch }}
-    runs-on: ${{ fromJSON('["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=55G"]') }}
+    runs-on: ${{ fromJSON('["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
     timeout-minutes: 600
     permissions:
       contents: read
@@ -387,7 +387,7 @@ jobs:
       - name: Tools
         run: |
           set -euo pipefail
-          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh 55 "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
+          RUNNER_TRACKING_ID='' setsid bash freemkv/.github/scripts/disk-watch.sh 200 "$RUNNER_TEMP/peak" >"$RUNNER_TEMP/disk.log" 2>&1 </dev/null &
           echo $! >"$RUNNER_TEMP/disk-watch.pid"
           bash freemkv/.github/scripts/install-linux-deps.sh ffmpeg python3 python3-venv libbluray-bin build-essential musl-tools
           ffprobe -version | head -1
