@@ -2311,7 +2311,7 @@ fn the_keydb_update_handler_masks_its_ureq_error() {
         .expect("refresh_keydb definition present");
     let end = start
         + src[start..]
-            .find("\n    let body = crate::keydb_fetch::read_capped")
+            .find("\n    let body =")
             .expect("the fetch section still ends here");
     let body = &src[start..end];
     assert!(
