@@ -721,7 +721,7 @@ fn files_mode_2a_line(captured: bool) -> String {
     }
 }
 
-// POST a drive-profile issue to `freemkv/bdemu` via the GitHub Issues API.
+// POST a drive-profile issue to `SUBMIT_REPO` via the GitHub Issues API.
 // Returns the `html_url` on success, `None` on any failure (caller falls
 // back to the manual print path). Uses `curl` to avoid an HTTP stack dep.
 fn submit_issue(token: &str, title: &str, body: &str, payload_file: &Path) -> Option<String> {
@@ -803,7 +803,7 @@ pub(crate) const GITHUB_BODY_MAX_CHARS: usize = 65_536;
 pub(crate) const BODY_INLINE_BUDGET_CHARS: usize = GITHUB_BODY_MAX_CHARS - 1_536;
 
 /// The repository `--share` files drive-profile issues against.
-const SUBMIT_REPO: &str = "freemkv/bdemu";
+const SUBMIT_REPO: &str = "freemkv/freemkv";
 
 /// Connect timeout for the auto-submit POST, in seconds. A DNS black hole or a
 /// dropped SYN must not park the CLI at the end of a capture the user has

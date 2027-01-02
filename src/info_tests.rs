@@ -267,7 +267,7 @@ fn the_auto_submit_post_is_bounded_in_time_and_size() {
     // Still the same request it always was.
     assert!(args.contains(&"POST".to_string()), "{args:?}");
     assert!(
-        args.contains(&"https://api.github.com/repos/freemkv/bdemu/issues".to_string()),
+        args.contains(&"https://api.github.com/repos/freemkv/freemkv/issues".to_string()),
         "{args:?}"
     );
     // The bearer token must NOT be in the argv (visible in `ps`): it goes to

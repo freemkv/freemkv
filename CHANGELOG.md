@@ -20,6 +20,7 @@
 - **"Test the keyserver"** asks the service whether it accepts the address and the password. Any answer at all counted as good. (server only: the app has its own test)
 - Internal: the tests take the engine's single recovery rules from its test interface, so that the engine can stop exporting them. Nothing changes in a rip. (CLI, app, server)
 - **Debug log: lines about a disc's file system, titles and encryption are marked `udf`, `titles`, `css` or `aacs`** instead of `freemkv`. `--log-level`, Log detail in the app and the server's Debug logging show them as before. A filter of your own, in `RUST_LOG` or `AUTORIP_LOG_LEVEL`, must name them to show them. (CLI, app, server)
+- **Drive and disc reports from `freemkv info --share`** now go to [freemkv/freemkv](https://github.com/freemkv/freemkv/issues), the repository of freemkv itself. (CLI only: the app and the server have no such report)
 
 ### Fixed
 
