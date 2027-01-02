@@ -30,7 +30,7 @@ fn log_prune_tick_rotates_an_oversized_system_log() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
-// Log retention has to see ROLLED files: versions before 1.8.16
+// Log retention has to see ROLLED files: versions before 1.9.0
 // wrote `autorip.log.YYYY-MM-DD`, whose `Path::extension()`
 // is the date, so an `extension() == "log"` check would skip every rolled file.
 

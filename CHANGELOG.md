@@ -1,6 +1,6 @@
 # Changelog
 
-## [1.8.16] — UNRELEASED
+## [1.9.0] — UNRELEASED
 
 ### Added
 
