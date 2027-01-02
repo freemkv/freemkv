@@ -60,6 +60,8 @@ freemkv update-keys --url <keydb-url>
 
 Without `--keydb PATH`, `update-keys` also writes next to the program. Where you cannot write there (a `.deb`, the snap, a macOS app bundle), give `--keydb PATH` to `update-keys` and to every rip. The app reads the path shown in **Settings** instead: by default `keydb.cfg` in `~/Library/Application Support/freemkv` (macOS), `%APPDATA%\freemkv` (Windows) or `$XDG_DATA_HOME/freemkv` (Linux).
 
+An online key service (`--key-url`, or the one set in Settings) is asked for a disc whose keys your keydb does not have. freemkv sends it what it asks for: samples of the encrypted content, the disc's key files, the Volume ID, and the BD+ files of the disc (`BDSVM/*.svm`, unchanged). The BD+ files can be more than 100 MB. They are sent once per disc, in the background, also when the service has no key for it.
+
 If freemkv cannot unlock a drive's firmware, an AACS disc in it also needs a host certificate. It comes from the same place as the keys: the keydb, the online key service, or both in that order.
 
 ### 3. Rip

@@ -34,11 +34,15 @@ behind each claim:
   - **Keydb download:** from the address you give, when you ask for it. The
     server also repeats it once a day. The file is verified before it is saved.
   - **Key service** (`--key-url`, or the service set in Settings): used when a
-    disc needs a key. It is sent the disc's key files, samples of its
-    encrypted content and, when it is known, its Volume ID, with your token if
-    you set one. When the drive needs a host certificate and the keydb, if
-    it is used, has none that works, the service is asked for one with the
-    token alone. Only `https://` addresses are accepted.
+    disc needs a key. It is told which disc it is and is sent what it asks for:
+    samples of the encrypted content, the disc's key files, its Volume ID when
+    that is known, and the files of its BD+ copy protection (`BDSVM/*.svm`,
+    unchanged, which can be more than 100 MB). Your token goes with it if you
+    set one. The BD+ files are sent in the background, also when the service
+    has no key for the disc. Nothing is sent when your keydb has the keys. When
+    the drive needs a host certificate and the keydb, if it is used, has none
+    that works, the service is asked for one with the token alone. Only
+    `https://` addresses are accepted.
   - **TMDB:** only with an API key set. The disc label or the name you typed
     goes to `api.themoviedb.org` with that key, and posters come from
     `image.tmdb.org`. The app looks a disc up by itself when it opens, unless
