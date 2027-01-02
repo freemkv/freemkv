@@ -236,14 +236,20 @@ pub fn best_effort_note(status: &KeySetStatus) -> Option<String> {
 /// The walk as log lines, one per unlocker and key source: why a key is missing. English lives
 /// here in the app layer; the library trace is typed enums only.
 pub fn render_trace(trace: &Trace) -> Vec<String> {
-    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome as KO, UnlockOutcome};
+    let mut lines = unlock_lines(trace);
+    lines.extend(trace.keys.iter().map(|s| format!("key: {}", key_walk(s))));
+    lines
+}
+
+/// The unlockers' half of [`render_trace`]. `who` is the unlocker's own name, printed verbatim.
+pub fn unlock_lines(trace: &Trace) -> Vec<String> {
+    use libfreemkv::aacs::trace::UnlockOutcome;
 
     let mkb = |m: Option<u32>| match m {
         Some(n) => format!(" (MKBv{n})"),
         None => String::new(),
     };
-    let mut lines = Vec::new();
-    for step in &trace.unlock {
+    let line = |step: &libfreemkv::aacs::trace::UnlockStep| {
         let outcome = match step.outcome {
             UnlockOutcome::Unlocked => "UNLOCKED".to_string(),
             UnlockOutcome::FirmwareNotUnlockable => "firmware not unlockable".to_string(),
@@ -252,36 +258,40 @@ pub fn render_trace(trace: &Trace) -> Vec<String> {
             UnlockOutcome::HandshakeRejected => "handshake rejected".to_string(),
             UnlockOutcome::VidUnavailable => "Volume ID unavailable".to_string(),
         };
-        lines.push(format!("unlock: {} > {outcome}", step.who));
-    }
-    for step in &trace.keys {
-        let nodes = step.path.iter().map(|n| match n {
-            KeyNode::MatchedDisc => "matched disc",
-            KeyNode::NoEntry => "no entry",
-            KeyNode::NoDerivableKey => "no derivable key",
-            KeyNode::FoundUnitKeys => "found unit keys",
-            KeyNode::FoundVuk => "found VUK",
-            KeyNode::FoundMediaKey => "found media key",
-            KeyNode::NeedVid => "need VID",
-            KeyNode::VidFromUnlock => "VID from drive",
-            KeyNode::VidFromKeydb => "VID from keydb",
-            KeyNode::NoVid => "no VID",
-            KeyNode::DerivedVuk => "derived VUK",
-            KeyNode::DerivedUnitKeys => "derived unit keys",
-        });
-        let outcome = match step.outcome {
-            KO::Resolved => "RESOLVED",
-            KO::MissingVid => "MISSING VID",
-            // A source that failed, or was stopped, has no path: it said nothing of the disc.
-            KO::NoKey if step.path.is_empty() => "NO ANSWER",
-            KO::NoKey => "NO KEY",
-        };
-        let mut parts = vec![step.who.clone()];
-        parts.extend(nodes.map(str::to_string));
-        parts.push(outcome.to_string());
-        lines.push(format!("key: {}", parts.join(" > ")));
-    }
-    lines
+        format!("unlock: {} > {outcome}", step.who)
+    };
+    trace.unlock.iter().map(line).collect()
+}
+
+/// One key source's walk: `who > node > … > OUTCOME`.
+pub fn key_walk(step: &libfreemkv::aacs::trace::KeyStep) -> String {
+    use libfreemkv::aacs::trace::{KeyNode, KeyOutcome as KO};
+
+    let nodes = step.path.iter().map(|n| match n {
+        KeyNode::MatchedDisc => "matched disc",
+        KeyNode::NoEntry => "no entry",
+        KeyNode::NoDerivableKey => "no derivable key",
+        KeyNode::FoundUnitKeys => "found unit keys",
+        KeyNode::FoundVuk => "found VUK",
+        KeyNode::FoundMediaKey => "found media key",
+        KeyNode::NeedVid => "need VID",
+        KeyNode::VidFromUnlock => "VID from drive",
+        KeyNode::VidFromKeydb => "VID from keydb",
+        KeyNode::NoVid => "no VID",
+        KeyNode::DerivedVuk => "derived VUK",
+        KeyNode::DerivedUnitKeys => "derived unit keys",
+    });
+    let outcome = match step.outcome {
+        KO::Resolved => "RESOLVED",
+        KO::MissingVid => "MISSING VID",
+        // A source that failed, or was stopped, has no path: it said nothing of the disc.
+        KO::NoKey if step.path.is_empty() => "NO ANSWER",
+        KO::NoKey => "NO KEY",
+    };
+    let mut parts = vec![step.who.clone()];
+    parts.extend(nodes.map(str::to_string));
+    parts.push(outcome.to_string());
+    parts.join(" > ")
 }
 
 #[cfg(test)]

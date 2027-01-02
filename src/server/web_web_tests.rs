@@ -176,6 +176,7 @@ fn every_imported_module_is_embedded() {
 }
 
 use super::*;
+use crate::keydb_fetch::tests::keydb_stub;
 
 // handle_accept_loss refuses (409) while the mux worker owns the
 // dir (.muxing), else a lock-free state.json write could clobber the
@@ -1084,34 +1085,6 @@ fn device_status(device: &str) -> Option<String> {
         .get(device)
         .map(|s| s.status.clone())
 }
-
-#[test]
-fn keydb_body_under_cap_is_accepted() {
-    let body = vec![b'x'; 100];
-    let out = read_capped_keydb_body(&body[..], 10 * 1024 * 1024).unwrap();
-    assert_eq!(out, body);
-}
-
-#[test]
-fn keydb_body_exactly_at_cap_is_accepted() {
-    // The cap is inclusive: a body of exactly max_bytes must pass (no
-    // false-positive on a legitimately cap-sized keydb).
-    let cap: u64 = 4096;
-    let body = vec![b'x'; cap as usize];
-    let out = read_capped_keydb_body(&body[..], cap).unwrap();
-    assert_eq!(out.len() as u64, cap);
-}
-
-#[test]
-fn keydb_body_over_cap_is_rejected() {
-    // Regression (finding 2): a body one byte past the cap must be
-    // detected as TooLarge, not silently truncated to the cap.
-    let cap: u64 = 4096;
-    let body = vec![b'x'; cap as usize + 1];
-    let err = read_capped_keydb_body(&body[..], cap).unwrap_err();
-    assert_eq!(err, KeydbReadError::TooLarge);
-}
-
 #[test]
 fn device_name_accepts_cross_os_keys() {
     // Linux sg, macOS disk, Windows CdRom — the basenames list_drives yields.
@@ -2019,35 +1992,21 @@ fn the_keydb_fetch_rejects_invalid_address_and_scheme_before_connecting() {
 #[test]
 fn a_slow_but_progressing_keydb_body_is_not_killed_by_the_header_deadline() {
     use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
 
-    let listener =
-        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind stub listener");
-    let pinned = listener.local_addr().expect("stub listener address");
-
-    let server = std::thread::spawn(move || {
-        let (mut sock, _peer) = listener.accept().expect("accept failed");
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            match sock.read(&mut byte) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => head.push(byte[0]),
+    let (pinned, server) = keydb_stub(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n",
+        // Sixty bytes, 100 ms apart: ~6 s of body, with no single gap anywhere near the idle
+        // bound. The TOTAL is what matters — see the timeout comment below.
+        |sock| {
+            for _ in 0..60 {
+                if sock.write_all(b"k").is_err() {
+                    return;
+                }
+                let _ = sock.flush();
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-        }
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 60\r\n\r\n");
-        let _ = sock.flush();
-        // Sixty bytes, 100 ms apart: ~6 s of body, with no single gap
-        // anywhere near the idle bound. The TOTAL is what matters — see
-        // the timeout comment below.
-        for _ in 0..60 {
-            if sock.write_all(b"k").is_err() {
-                return;
-            }
-            let _ = sock.flush();
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-    });
+        },
+    );
 
     // 100ms per-gap vs a 3s idle bound (30x headroom, so a scheduling stall can't
     // spuriously trip it), and ~6s total body vs that 3s bound (2x, so a TOTAL
@@ -2085,90 +2044,19 @@ fn a_slow_but_progressing_keydb_body_is_not_killed_by_the_header_deadline() {
     );
 }
 
-// The other half: a peer sending headers then NOTHING must be cut off by the rolling idle
-// bound, not held for the whole total budget — the protection ureq 2's timeout_read gave.
-#[test]
-fn a_stalled_body_is_cut_off_by_the_idle_bound_not_the_total_budget() {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-
-    let listener =
-        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind stub listener");
-    let pinned = listener.local_addr().expect("stub listener address");
-
-    let server = std::thread::spawn(move || {
-        let (mut sock, _peer) = listener.accept().expect("accept failed");
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            match sock.read(&mut byte) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => head.push(byte[0]),
-            }
-        }
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n");
-        let _ = sock.flush();
-        // Promise a megabyte and send none of it — hold the socket by
-        // BLOCKING ON A READ, not sleeping, so the read returns the moment
-        // the client drops the connection instead of outliving the test.
-        let mut sink = [0u8; 1];
-        let _ = sock.read(&mut sink);
-    });
-
-    let idle = std::time::Duration::from_secs(1);
-    let agent = guarded_agent_with_timeouts(
-        vec![pinned],
-        std::time::Duration::from_secs(5),
-        // A total budget far larger than the idle bound, so only the idle
-        // bound can be what ends this.
-        std::time::Duration::from_secs(120),
-        idle,
-    );
-    let started = std::time::Instant::now();
-    let resp = agent
-        .get("http://keydb-mirror.test/keydb.zip")
-        .call()
-        .expect("headers must arrive");
-    let mut body = Vec::new();
-    let read = resp.into_body().into_reader().read_to_end(&mut body);
-    let elapsed = started.elapsed();
-
-    assert!(read.is_err(), "a stalled body must not read as success");
-    assert!(
-        elapsed < std::time::Duration::from_secs(20),
-        "a stalled peer was held for {elapsed:?} — the idle bound did not fire, \
-             so the total budget is the only thing ending this"
-    );
-    // Joinable because the stub ends on client disconnect; `drop` on a
-    // JoinHandle only detaches, it does not stop the thread.
-    let _ = server.join();
-}
-
 // The real /api/update-keydb call path sets a request-level ceiling (timeout_global);
 // a peer that sends headers then stalls must still be cut off by the idle bound.
 #[test]
 fn keydb_update_stalled_body_is_cut_off_by_idle_bound_under_a_global_ceiling() {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
+    use std::io::Read as _;
 
-    let listener =
-        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind stub listener");
-    let pinned = listener.local_addr().expect("stub listener address");
-    let server = std::thread::spawn(move || {
-        let (mut sock, _peer) = listener.accept().expect("accept failed");
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            match sock.read(&mut byte) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => head.push(byte[0]),
-            }
-        }
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n");
-        let _ = sock.flush();
-        let mut sink = [0u8; 1];
-        let _ = sock.read(&mut sink);
-    });
+    // Promise a megabyte, send none; end when the client drops.
+    let (pinned, server) = keydb_stub(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\n\r\n",
+        |sock| {
+            let _ = sock.read(&mut [0u8; 1]);
+        },
+    );
 
     // Same 3:1 ceiling:idle ratio as production (60s:20s), scaled down.
     let idle = std::time::Duration::from_secs(1);
@@ -2190,92 +2078,6 @@ fn keydb_update_stalled_body_is_cut_off_by_idle_bound_under_a_global_ceiling() {
     assert!(
         elapsed < std::time::Duration::from_secs(5),
         "stalled keydb update held for {elapsed:?}: the global ceiling, not the idle bound, ended it"
-    );
-}
-
-// ureq 3 takes a proxy from the environment by default. Checked in a child so no test
-// mutates the env.
-#[test]
-fn the_guarded_agent_never_uses_an_environment_proxy() {
-    const CHILD: &str = "FMKV_GUARDED_PROXY_CHILD";
-    const NAME: &str = "server::web::web_tests::the_guarded_agent_never_uses_an_environment_proxy";
-    if std::env::var_os(CHILD).is_some() {
-        let s = std::time::Duration::from_secs(1);
-        let agent = guarded_agent_with_timeouts(Vec::new(), s, s, s);
-        assert!(
-            agent.config().proxy().is_none(),
-            "the pinned agent picked up a proxy from the environment"
-        );
-        return;
-    }
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([NAME, "--exact", "--test-threads=1"])
-        .env(CHILD, "1")
-        .env("ALL_PROXY", "http://proxy.example:3128")
-        .env("HTTPS_PROXY", "http://proxy.example:3128")
-        .env("HTTP_PROXY", "http://proxy.example:3128")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out.status.success() && stdout.contains("1 passed"),
-        "child run failed:\n{stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
-
-// The rejection tests above never connect, so they'd still pass if the
-// agent silently ignored pinned addresses and re-resolved via live DNS.
-// This pins a loopback listener and requests an unresolvable `.test` host.
-#[test]
-fn guarded_agent_connects_to_the_pinned_address_not_dns() {
-    use std::io::{Read as _, Write as _};
-    use std::net::TcpListener;
-    use std::sync::mpsc;
-
-    let listener =
-        TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).expect("bind stub listener");
-    let pinned = listener.local_addr().expect("stub listener address");
-    let (tx, rx) = mpsc::channel();
-
-    let server = std::thread::spawn(move || {
-        let (mut sock, _peer) = listener.accept().expect("stub listener accept failed");
-        let _ = tx.send(());
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            match sock.read(&mut byte) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => head.push(byte[0]),
-            }
-        }
-        let _ =
-            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nhi");
-        let _ = sock.flush();
-        head
-    });
-
-    let sent = guarded_agent_with_timeouts(
-        vec![pinned],
-        std::time::Duration::from_secs(5),
-        std::time::Duration::from_secs(30),
-        STALL_TIMEOUT,
-    )
-    .get("http://keydb-mirror.test/keydb.zip")
-    .call();
-
-    rx.recv_timeout(std::time::Duration::from_secs(10)).expect(
-        "guarded_agent never connected to the pinned address — the custom \
-             resolver is not being consulted, so a DNS rebind between \
-             validate_fetch_url and the fetch can still redirect the request",
-    );
-    let resp = sent.expect("the pinned round-trip must complete");
-    assert_eq!(resp.status(), 200, "the stub server's reply must come back");
-    let head = server.join().expect("stub server panicked");
-    let head = String::from_utf8_lossy(&head);
-    assert!(
-        head.contains("keydb-mirror.test"),
-        "the pinned agent must still address the original host; got: {head}"
     );
 }
 
@@ -2447,32 +2249,6 @@ fn a_bodyless_request_is_admitted_while_the_body_cap_is_full() {
     assert_eq!(C.load(Ordering::SeqCst), 0, "every slot released");
 }
 
-// ── Two guards nothing exercised: the pin caps at ureq's fixed 16-slot
-// array. A 17th address is an out-of-bounds panic in a resolver that
-// runs on every request; validate_fetch_url applies no count limit.
-#[test]
-fn the_pinned_address_list_cannot_overrun_ureqs_fixed_array() {
-    let many: Vec<SocketAddr> = (0..MAX_PINNED_ADDRS + 1)
-        .map(|i| SocketAddr::from(([203, 0, 113, 1], 1000 + i as u16)))
-        .collect();
-    assert_eq!(
-        pinned_addrs(&many).len(),
-        MAX_PINNED_ADDRS,
-        "more addresses than ureq's array holds must be truncated"
-    );
-    // An ordinary answer is passed through untouched.
-    let few: Vec<SocketAddr> = many.iter().copied().take(3).collect();
-    assert_eq!(pinned_addrs(&few), few);
-}
-
-/// An EMPTY pin must not resolve to anything: the resolver turns that into
-/// `HostNotFound` rather than letting the agent fall back to live DNS,
-/// which would reopen the rebinding hole the pin exists to close.
-#[test]
-fn an_empty_pin_yields_no_addresses() {
-    assert!(pinned_addrs(&[]).is_empty());
-}
-
 // ureq_error_kind is the single chokepoint keeping token-bearing URLs out
 // of log sites reaching unauthenticated /api/debug + /api/system. Covers
 // every variant, including the non_exhaustive catch-all where BadUri lands.
@@ -2535,7 +2311,7 @@ fn the_keydb_update_handler_masks_its_ureq_error() {
         .expect("refresh_keydb definition present");
     let end = start
         + src[start..]
-            .find("\n    let body = web::read_capped_keydb_body")
+            .find("\n    let body = crate::keydb_fetch::read_capped")
             .expect("the fetch section still ends here");
     let body = &src[start..end];
     assert!(

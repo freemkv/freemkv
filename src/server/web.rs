@@ -62,13 +62,8 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
 ];
 
 // This process image's id for the UI: a restart (exec keeps the pid) gets a new one.
-static BOOT_ID: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or_default()
-        .to_string()
-});
+static BOOT_ID: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| crate::server::util::epoch_nanos().to_string());
 
 // The app's own paths: each serves the shell, which routes client-side.
 const PAGES: &[&str] = &[
@@ -1455,164 +1450,18 @@ pub(crate) fn validate_network_target(target: &str) -> Result<(), String> {
     resolve_reachable(host, port, "stream").map(|_| ())
 }
 
-// Cap on pinned addresses: ureq's fixed 16-slot ResolvedSocketAddrs panics (out-of-bounds) on a
-// 17th push, so cap to the first 16 validate_fetch_url already vetted.
-const MAX_PINNED_ADDRS: usize = 16;
-
-// The addresses a resolve may actually hand back, capped at MAX_PINNED_ADDRS. Separated from
-// the Resolver impl so the cap is testable — ureq's resolver types aren't nameable outside the
-// crate.
-fn pinned_addrs(addrs: &[SocketAddr]) -> Vec<SocketAddr> {
-    addrs.iter().copied().take(MAX_PINNED_ADDRS).collect()
-}
-
-// Pinned-address resolver behind guarded_agent_with_timeouts. Must be wired via
-// Agent::with_parts — Agent::new_with_config compiles but silently uses the default
-// (re-resolving) resolver.
-#[derive(Debug)]
-struct PinnedResolver(Vec<SocketAddr>);
-
-impl ureq::unversioned::resolver::Resolver for PinnedResolver {
-    fn resolve(
-        &self,
-        _uri: &ureq::http::Uri,
-        _config: &ureq::config::Config,
-        _timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
-        let addrs = pinned_addrs(&self.0);
-        if addrs.is_empty() {
-            return Err(ureq::Error::HostNotFound);
-        }
-        let mut out = self.empty();
-        for addr in addrs {
-            out.push(addr);
-        }
-        Ok(out)
-    }
-}
-
+pub(crate) use crate::keydb_fetch::STALL_TIMEOUT;
 pub(crate) use freemkv_engine::metadata::transport_error_kind as ureq_error_kind;
 
-// Rolling stall detector (re-armed on every read that returns bytes): no progress for this long
-// means the peer is dead. Replaces the ureq 2 timeout_read knob the 2→3 migration dropped.
-pub(crate) const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
-
-// Chained after DefaultConnector to re-arm a ROLLING per-read idle bound on every body read,
-// restoring the stall detection ureq 3.4.1 removed (#1194).
-#[derive(Debug)]
-struct IdleReCapConnector {
-    idle: std::time::Duration,
-}
-
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
-    for IdleReCapConnector
-{
-    type Out = IdleReCapTransport<In>;
-
-    fn connect(
-        &self,
-        _details: &ureq::unversioned::transport::ConnectionDetails,
-        chained: Option<In>,
-    ) -> Result<Option<Self::Out>, ureq::Error> {
-        Ok(chained.map(|inner| IdleReCapTransport {
-            inner,
-            idle: self.idle,
-        }))
-    }
-}
-
-#[derive(Debug)]
-struct IdleReCapTransport<In> {
-    inner: In,
-    idle: std::time::Duration,
-}
-
-impl<In> IdleReCapTransport<In> {
-    // Cap body reads at the idle bound. Global/PerCall mask the phase (ureq reports the earliest
-    // deadline), so they are capped too: any caller setting timeout_global/timeout_per_call on a
-    // guarded agent also gets its header wait clamped to idle. min keeps the tighter bound.
-    fn cap(
-        &self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> ureq::unversioned::transport::NextTimeout {
-        use ureq::unversioned::transport::time::Duration as UreqDuration;
-        if !matches!(
-            timeout.reason,
-            ureq::Timeout::RecvBody | ureq::Timeout::Global | ureq::Timeout::PerCall
-        ) {
-            return timeout;
-        }
-        let idle = UreqDuration::from_millis(self.idle.as_millis() as u64);
-        let after = if timeout.after < idle {
-            timeout.after
-        } else {
-            idle
-        };
-        ureq::unversioned::transport::NextTimeout { after, ..timeout }
-    }
-}
-
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
-    for IdleReCapTransport<In>
-{
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
-        self.inner.buffers()
-    }
-
-    fn transmit_output(
-        &mut self,
-        amount: usize,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<(), ureq::Error> {
-        self.inner.transmit_output(amount, timeout)
-    }
-
-    fn await_input(
-        &mut self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> Result<bool, ureq::Error> {
-        let capped = self.cap(timeout);
-        self.inner.await_input(capped)
-    }
-
-    fn is_open(&mut self) -> bool {
-        self.inner.is_open()
-    }
-
-    fn is_tls(&self) -> bool {
-        self.inner.is_tls()
-    }
-}
-
-// Build the ONE DNS-pinned, redirect-blocking ureq agent, with caller-chosen
-// connect/response/idle timeouts (ureq sets no defaults, so an unresponsive peer would
-// otherwise block the thread forever).
+// The DNS-pinned, redirect-blocking agent for an operator's URL, with caller-chosen timeouts.
+// `response` bounds header arrival and the TOTAL body transfer; `idle` is the rolling stall bound.
 pub(crate) fn guarded_agent_with_timeouts(
     pinned: Vec<SocketAddr>,
     connect: std::time::Duration,
     response: std::time::Duration,
     idle: std::time::Duration,
 ) -> ureq::Agent {
-    // response bounds header arrival and (as timeout_recv_body) the TOTAL body transfer; idle
-    // is the rolling stall bound, layered on by IdleReCapConnector since ureq 3 dropped it.
-    let config = ureq::config::Config::builder()
-        .max_redirects(0)
-        .timeout_connect(Some(connect))
-        .timeout_recv_response(Some(response))
-        .timeout_recv_body(Some(response))
-        // Never the env proxy: PinnedResolver would answer the proxy's lookup with the pinned
-        // address, and a real proxy re-resolves the host, bypassing the guard.
-        .proxy(None)
-        .build();
-    // `with_parts`, never `new_with_config` — see [`PinnedResolver`].
-    // DefaultConnector opens the (TLS) socket; IdleReCapConnector wraps its
-    // transport to re-arm the rolling idle bound on every body read.
-    use ureq::unversioned::transport::Connector as _;
-    ureq::Agent::with_parts(
-        config,
-        ureq::unversioned::transport::DefaultConnector::new().chain(IdleReCapConnector { idle }),
-        PinnedResolver(pinned),
-    )
+    crate::keydb_fetch::pinned_agent(pinned, connect, response, Some(response), idle)
 }
 
 // Agent for webhook delivery: a plain outbound POST with the standard resolver, deliberately
@@ -3295,36 +3144,8 @@ mod route_coverage_tests;
 #[path = "web_route_coverage2_tests.rs"]
 mod route_coverage2_tests;
 
-/// Cap for the KEYDB download (`keysource::refresh_keydb`), read with `read_capped_keydb_body` so overflow is detected
-/// rather than silently truncating at the cap.
+/// Cap for the KEYDB download (`keysource::refresh_keydb`); a longer body is refused, never cut.
 pub(crate) const KEYDB_MAX_BYTES: u64 = 100 * 1024 * 1024;
-
-/// Why a capped keydb body read failed.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum KeydbReadError {
-    /// The underlying reader errored.
-    Io,
-    /// The body exceeded the byte cap (oversized plain-text keydb).
-    TooLarge,
-}
-
-// Read a keydb body, rejecting anything over max_bytes. Read::take(max)
-// would silently truncate an oversized body into a half-valid file; reading
-// one byte past the cap instead makes an oversized body detectable.
-pub(crate) fn read_capped_keydb_body<R: std::io::Read>(
-    reader: R,
-    max_bytes: u64,
-) -> std::result::Result<Vec<u8>, KeydbReadError> {
-    let mut buf = Vec::new();
-    reader
-        .take(max_bytes + 1)
-        .read_to_end(&mut buf)
-        .map_err(|_| KeydbReadError::Io)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(KeydbReadError::TooLarge);
-    }
-    Ok(buf)
-}
 
 // 413 body for an oversized plain-text keydb; the limit shown is the enforced cap.
 fn keydb_too_large_body() -> String {

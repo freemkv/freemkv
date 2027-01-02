@@ -756,7 +756,8 @@ fn the_single_pass_plan_line_names_the_muxed_title() {
         max_retries: 0,
         ..Default::default()
     };
-    let line = plan_line(&single_pass_plan(&cfg, "/dev/sr0", "mkv:///s/Show.mkv", 2));
+    let line =
+        crate::plan_core::plan_line(&single_pass_plan(&cfg, "/dev/sr0", "mkv:///s/Show.mkv", 2));
     assert!(line.contains("Titles([2])"), "{line}");
 }
 

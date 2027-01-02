@@ -468,37 +468,6 @@ fn single_pass_plan(
     }
 }
 
-/// The server's log line for the plan a rip runs. Exhaustive on purpose (anti-drift §2): a
-/// field added to the engine's `Plan` fails to compile here until the server handles it.
-pub fn plan_line(p: &freemkv_engine::Plan) -> String {
-    let freemkv_engine::Plan {
-        source,
-        dest,
-        titles,
-        streams,
-        raw,
-        multipass,
-        keys,
-        force,
-    } = p;
-    let freemkv_engine::KeyParamsData {
-        keydb_path,
-        key_url,
-        key_auth,
-        online_only,
-        // Not read by the engine: the sources above give the certificates too.
-        cert_keydb: _,
-    } = keys;
-    format!(
-        "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
-         force={force} keydb={} online={} auth={} online_only={online_only}",
-        streams.is_all(),
-        keydb_path.is_some(),
-        key_url.is_some(),
-        key_auth.is_some(),
-    )
-}
-
 // Whether the rip can decrypt what it produces: no scope needs no key; otherwise the set's
 // status (CSS and clear discs as the library reads them).
 fn rip_keyed(
@@ -3867,7 +3836,7 @@ fn rip_disc_inner(
     if !uses_multipass(cfg_read.max_retries) {
         crate::server::log::device_log(
             device,
-            &plan_line(&single_pass_plan(
+            &crate::plan_core::plan_line(&single_pass_plan(
                 &cfg_read,
                 device_path,
                 &dest_url,
@@ -4159,7 +4128,7 @@ fn rip_disc_inner(
             multipass: true,
             ..freemkv_engine::Plan::default()
         };
-        crate::server::log::device_log(device, &plan_line(&plan));
+        crate::server::log::device_log(device, &crate::plan_core::plan_line(&plan));
         let with = freemkv_engine::RunWith {
             keys: rip_keys.as_ref().ok().cloned(),
             held: Some(freemkv_engine::Held::Host {

@@ -1507,13 +1507,11 @@ fn key_source_factory(keys: &KeyConfig, out: &Output) -> libfreemkv::KeySourceFa
 /// layer; the library trace is typed enums only.
 fn emit_resolution_trace(out: &Output, trace: &libfreemkv::aacs::trace::ResolutionTrace) {
     if !out.is_quiet() {
-        for line in render_resolution_trace(trace) {
+        for line in crate::rip_keys::render_trace(trace) {
             eprintln!("{line}");
         }
     }
 }
-
-use crate::rip_keys::render_trace as render_resolution_trace;
 
 /// `-t all` could not list the disc's titles, so nothing was ripped.
 fn disc_scan_all_titles_failed() -> String {
@@ -1953,37 +1951,6 @@ pub(crate) fn cli_plan(
     crate::plan_core::cli_plan(source, dest, keys, &default_keydb(keys), flags)
 }
 
-// The CLI's rendering of the plan it runs (`--log-level 2`). Exhaustive on purpose (anti-drift
-// §2): a field added to the engine's `Plan` fails to compile here until the CLI handles it.
-fn plan_line(p: &freemkv_engine::Plan) -> String {
-    let freemkv_engine::Plan {
-        source,
-        dest,
-        titles,
-        streams,
-        raw,
-        multipass,
-        keys,
-        force,
-    } = p;
-    let freemkv_engine::KeyParamsData {
-        keydb_path,
-        key_url,
-        key_auth,
-        online_only,
-        // Not read by the engine: the sources above give the certificates too.
-        cert_keydb: _,
-    } = keys;
-    format!(
-        "plan: {source} -> {dest} titles={titles:?} streams_all={} raw={raw} multipass={multipass} \
-         force={force} keydb={} online={} auth={} online_only={online_only}",
-        streams.is_all(),
-        keydb_path.is_some(),
-        key_url.is_some(),
-        key_auth.is_some(),
-    )
-}
-
 // Renders a whole-disc run: the drive, the key walk, the disc label and output, the pass
 // progress line. `halt` (the process Ctrl-C token) stops it.
 struct WholeDiscSink<'a> {
@@ -2104,7 +2071,10 @@ pub(crate) fn whole_disc(
         out.raw(Always, &strings::get("error.dest_is_source"));
         return 1;
     }
-    out.raw(crate::output::Level::Verbose, &plan_line(plan));
+    out.raw(
+        crate::output::Level::Verbose,
+        &crate::plan_core::plan_line(plan),
+    );
     let sink = WholeDiscSink {
         out,
         halt,

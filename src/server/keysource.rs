@@ -1,6 +1,6 @@
 //! Where AACS keys come from.
 //!
-//! libfreemkv does no key lookup — its `KeySource`s resolve a disc's terminal
+//! libfreemkv does no key lookup — its key sources resolve a disc's terminal
 //! Unit Keys, driving the library's boil-down crypto. The sources are the
 //! engine's key parameters ([`key_params`]): the one the operator picked in
 //! settings — the local keydb, or the online key service — and only that one.
@@ -11,13 +11,13 @@
 
 use std::path::{Path, PathBuf};
 
-use freemkv_keysources::{KeySource, KeydbSource};
+use freemkv_keysources::KeydbSource;
 use libfreemkv::aacs::trace::ResolutionTrace;
 
 use crate::server::config::Config;
 
 // The keyserver URL's rule is keysources' own: https, and an address a request can go to. A rip
-// and `build_sources` apply it with no DNS lookup (`key_url_rejection`); only the settings save
+// applies it with no DNS lookup (`key_url_rejection`); only the settings save
 // and the probe also look the host up (`validate_keyserver_url`), the probe with pinned DNS.
 
 /// The configured keydb path, or the service's standard default location.
@@ -203,11 +203,12 @@ pub fn refresh_keydb(
         hops += 1;
         url = next;
     };
-    let body = web::read_capped_keydb_body(resp.into_body().into_reader(), web::KEYDB_MAX_BYTES)
-        .map_err(|e| match e {
-            web::KeydbReadError::Io => KeydbError::Read,
-            web::KeydbReadError::TooLarge => KeydbError::TooLarge,
-        })?;
+    let body =
+        crate::keydb_fetch::read_capped(resp.into_body().into_reader(), web::KEYDB_MAX_BYTES)
+            .map_err(|e| match e {
+                crate::keydb_fetch::CapError::Io => KeydbError::Read,
+                crate::keydb_fetch::CapError::TooLarge => KeydbError::TooLarge,
+            })?;
     save_keydb(cfg, &body).map_err(KeydbError::Save)
 }
 
@@ -228,21 +229,8 @@ pub fn keyserver_url_startup_warning(cfg: &Config) -> Option<String> {
 /// in settings also gives the host certificate for a drive that needs one (an unlocked drive
 /// does not). It is asked during the scan, under the scan's Stop; nothing is read here.
 pub fn drive_scan_opts(cfg: &Config) -> libfreemkv::ScanOptions {
-    scan_opts_from(crate::plan_core::key_params(&key_settings(cfg)).sources())
-}
-
-/// [`drive_scan_opts`] with the keydb at `keydb` as the one source.
-pub fn drive_scan_opts_for_keydb(keydb: &Path) -> libfreemkv::ScanOptions {
-    let params = freemkv_engine::KeyParams {
-        keydb_path: Some(keydb.to_string_lossy().into_owned()),
-        ..Default::default()
-    };
-    scan_opts_from(freemkv_engine::key_sources(&params))
-}
-
-fn scan_opts_from(key_sources: Vec<Box<dyn KeySource>>) -> libfreemkv::ScanOptions {
     libfreemkv::ScanOptions {
-        key_sources,
+        key_sources: crate::plan_core::key_params(&key_settings(cfg)).sources(),
         ..Default::default()
     }
 }
@@ -292,34 +280,6 @@ fn snapshot(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> crate::engine::Key
         local_only: !online,
     };
     crate::engine::KeySnapshot::within(&keys, crate::engine::LOOK_WAIT, halt)
-}
-
-/// The ordered key sources for `cfg` (see [`key_params`]). A keydb that does
-/// not exist yet and no usable online URL leaves every disc at NO KEY, so that
-/// case is logged loudly (issue #46).
-pub fn build_sources(cfg: &Config) -> Vec<Box<dyn KeySource>> {
-    sources_under(cfg, None)
-}
-
-// `build_sources`; a Stop ends the look for the keydb.
-fn sources_under(cfg: &Config, halt: Option<&libfreemkv::Halt>) -> Vec<Box<dyn KeySource>> {
-    let params = key_params(cfg);
-    let sources = freemkv_engine::key_sources(&params);
-    if params.online_only {
-        if sources.is_empty() {
-            tracing::warn!(
-                phase = "key_resolve",
-                "online key source selected but no usable https:// keyserver URL is set — every disc will report NO KEY until one is"
-            );
-        }
-    } else if no_keydb(&keydb_path(cfg), halt) {
-        tracing::warn!(
-            phase = "key_resolve",
-            keydb_path = %keydb_path(cfg).display(),
-            "local key source selected but NO keydb.cfg at the resolved path — every disc will report NO KEY until a keydb exists here; set 'KEYDB.cfg Location' or place the file at this path"
-        );
-    }
-    sources
 }
 
 /// Resolve a live drive's key set for `scope`, once, right after its scan (KU §2.1): every
@@ -455,9 +415,23 @@ impl libfreemkv::SectorSource for CachedReads<'_> {
 }
 
 // A keydb that does not exist and no usable online URL leave every disc at NO KEY: say so
-// loudly (issue #46).
+// loudly (issue #46). A Stop ends the look for the keydb.
 fn warn_if_no_key_source(cfg: &Config, halt: Option<&libfreemkv::Halt>) {
-    let _ = sources_under(cfg, halt);
+    let params = key_params(cfg);
+    if params.online_only {
+        if freemkv_engine::key_sources(&params).is_empty() {
+            tracing::warn!(
+                phase = "key_resolve",
+                "online key source selected but no usable https:// keyserver URL is set — every disc will report NO KEY until one is"
+            );
+        }
+    } else if no_keydb(&keydb_path(cfg), halt) {
+        tracing::warn!(
+            phase = "key_resolve",
+            keydb_path = %keydb_path(cfg).display(),
+            "local key source selected but NO keydb.cfg at the resolved path — every disc will report NO KEY until a keydb exists here; set 'KEYDB.cfg Location' or place the file at this path"
+        );
+    }
 }
 
 // Whether there is no keydb at `path`. A mount that does not answer has not said so.
@@ -737,7 +711,7 @@ pub fn classify_reachability(outcome: ProbeOutcome) -> ServiceReachability {
 const KEYSOURCES_DNS_CAP_MSG: &str = "too many concurrent DNS resolutions in flight for this host";
 
 // True when a keyserver-URL validation error (keysources' or web's) is a failed lookup, not a
-// permanent verdict on the URL. The ONE classifier for both `build_sources` and the probe.
+// permanent verdict on the URL.
 fn url_error_is_transient(err: &str) -> bool {
     crate::server::web::is_transient_resolve_error(err) || err == KEYSOURCES_DNS_CAP_MSG
 }
@@ -769,7 +743,7 @@ pub fn probe_online_reachability(cfg: &Config) -> ServiceReachability {
     if url.is_empty() {
         return ServiceReachability::NotAsked;
     }
-    // SSRF gate: the SAME validator `build_sources` gates the online source on,
+    // SSRF gate: the SAME validator the engine gates the online source on,
     // so the probe and the key-resolve path can never disagree about whether a
     // URL is allowed. (The classifier lives once, in the keysources crate.)
     if let Err(e) = freemkv_keysources::validate_keyserver_url(url) {
@@ -833,41 +807,12 @@ fn reachability_from_decode(
     }
 }
 
-/// Render a [`ResolutionTrace`] into human-readable `who > node > … > OUTCOME`
-/// lines — one per unlocker and per key source consulted. The library trace is
-/// English-free typed enums; ALL English mapping lives here in the app layer.
-/// Shown on both success and failure so the operator always sees the walk.
-///
-/// `disc_hash` is the identifier being looked up, woven into a true-miss verdict
-/// so the line is self-diagnosing (issue #46).
+/// [`render_trace`](crate::rip_keys::render_trace) for the operator, each key step an actionable
+/// verdict naming `disc_hash`, the identifier looked up (issue #46).
 pub fn render_resolution_trace(trace: &ResolutionTrace, disc_hash: &str) -> Vec<String> {
-    use libfreemkv::aacs::trace::UnlockOutcome;
-
-    let mkb = |m: Option<u32>| match m {
-        Some(n) => format!(" (MKBv{n})"),
-        None => String::new(),
-    };
-    let mut lines = Vec::new();
-
-    for step in &trace.unlock {
-        // `who` is the unlocker's own name() — printed verbatim (no enum to map).
-        let outcome = match step.outcome {
-            UnlockOutcome::Unlocked => "UNLOCKED".to_string(),
-            UnlockOutcome::FirmwareNotUnlockable => "firmware not unlockable".to_string(),
-            UnlockOutcome::NoUsableHostCert { mkb: m } => {
-                format!("no usable host cert{}", mkb(m))
-            }
-            UnlockOutcome::CertRevoked { mkb: m } => format!("host cert revoked{}", mkb(m)),
-            UnlockOutcome::HandshakeRejected => "handshake rejected".to_string(),
-            UnlockOutcome::VidUnavailable => "Volume ID unavailable".to_string(),
-        };
-        lines.push(format!("unlock: {} > {outcome}", step.who));
-    }
-
-    for step in &trace.keys {
-        lines.push(format!("key: {}", render_key_step(step, disc_hash)));
-    }
-
+    let mut lines = crate::rip_keys::unlock_lines(trace);
+    let keys = trace.keys.iter();
+    lines.extend(keys.map(|step| format!("key: {}", render_key_step(step, disc_hash))));
     lines
 }
 
@@ -916,35 +861,7 @@ fn render_key_step(step: &libfreemkv::aacs::trace::KeyStep, disc_hash: &str) -> 
     }
 
     // GENERIC: the typed-node walk (success paths, source failures, etc.).
-    let nodes: Vec<&str> = step
-        .path
-        .iter()
-        .map(|n| match n {
-            KeyNode::MatchedDisc => "matched disc",
-            KeyNode::NoEntry => "no entry",
-            KeyNode::NoDerivableKey => "no derivable key",
-            KeyNode::FoundUnitKeys => "found unit keys",
-            KeyNode::FoundVuk => "found VUK",
-            KeyNode::FoundMediaKey => "found media key",
-            KeyNode::NeedVid => "need VID",
-            KeyNode::VidFromUnlock => "VID from drive",
-            KeyNode::VidFromKeydb => "VID from keydb",
-            KeyNode::NoVid => "no VID",
-            KeyNode::DerivedVuk => "derived VUK",
-            KeyNode::DerivedUnitKeys => "derived unit keys",
-        })
-        .collect();
-    let outcome = match step.outcome {
-        KO::Resolved => "RESOLVED",
-        KO::MissingVid => "MISSING VID",
-        // A source that failed, or was stopped, has no path: it said nothing of the disc.
-        KO::NoKey if step.path.is_empty() => "NO ANSWER",
-        KO::NoKey => "NO KEY",
-    };
-    let mut parts = vec![who.clone()];
-    parts.extend(nodes.into_iter().map(str::to_string));
-    parts.push(outcome.to_string());
-    parts.join(" > ")
+    crate::rip_keys::key_walk(step)
 }
 
 #[cfg(test)]

@@ -9,6 +9,7 @@
 //! [`pending`], [`orphans`], [`discard`], [`expired`] and [`over_budget`] keep the staging
 //! folder bounded.
 
+use crate::server::util::epoch_secs;
 use freemkv_engine::{Event, Level, Progress, Sink};
 use libfreemkv::Halt;
 use libfreemkv::halt::{Liveness, Stall, StallTimer, WAIT_SLICE};
@@ -262,15 +263,9 @@ struct FormatOnly {
     format: u32,
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 impl Sidecar {
     fn failed(&mut self, phase: &str, cause: &io::Error) {
-        self.last_attempt_at = now_secs();
+        self.last_attempt_at = epoch_secs();
         self.failed_phase = phase.to_string();
         self.error = cause.to_string();
         self.error_code = libfreemkv::error_code(cause);
@@ -1103,7 +1098,7 @@ fn write_sidecar(path: &Path, record: &Sidecar) -> io::Result<()> {
 
 fn record_of(f: &Finished<'_>, want: Expect, phase: &str, cause: &io::Error) -> Sidecar {
     let iso = std::fs::metadata(f.iso).ok();
-    let now = now_secs();
+    let now = epoch_secs();
     let mut record = Sidecar {
         format: SIDECAR_FORMAT,
         target: f.target.to_path_buf(),

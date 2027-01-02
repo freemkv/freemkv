@@ -111,13 +111,7 @@ fn allowed(method: &Method, target: &str) -> bool {
                 )))
 }
 fn new_id() -> String {
-    format!(
-        "p{:x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    )
+    format!("p{:x}", crate::server::util::epoch_nanos())
 }
 // Tells this server from another for as long as it runs. Not stored: a copied /config would make
 // two servers one.

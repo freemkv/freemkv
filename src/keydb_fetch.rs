@@ -16,8 +16,10 @@ use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::time::Duration;
 use ureq::config::Config;
 use ureq::http::Uri;
-use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport, time,
+};
 
 /// Connect timeout — a dead mirror must fail fast, not hang the CLI.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,7 +30,7 @@ const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// Rolling idle/stall bound on body reads, re-armed per read by
 /// [`IdleReCapConnector`] since ureq 3 exposes no such knob. A genuine stall
 /// trips it; a slow-but-progressing body does not.
-const STALL_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Bounded DNS resolution so a wedged resolver can't hang the CLI.
 const DNS_TIMEOUT: Duration = Duration::from_secs(10);
@@ -183,7 +185,7 @@ fn cap_error(e: &CapError, url: &str) -> Error {
 
 // Why a capped read did not produce a body — the two outcomes [`cap_error`] tells apart.
 #[derive(Debug)]
-enum CapError {
+pub(crate) enum CapError {
     /// The body ran past the cap. A statement about the response.
     TooLarge,
     /// The socket failed part-way. A statement about the network.
@@ -192,7 +194,10 @@ enum CapError {
 
 // Read at most `cap` bytes, rejecting anything larger. Split out of [`fetch`] so the cap is
 // directly testable without real network I/O.
-fn read_capped(r: impl std::io::Read, cap: u64) -> std::result::Result<Vec<u8>, CapError> {
+pub(crate) fn read_capped(
+    r: impl std::io::Read,
+    cap: u64,
+) -> std::result::Result<Vec<u8>, CapError> {
     let mut buf = Vec::new();
     // One byte past the cap, so an over-cap body is DETECTABLE rather than
     // silently truncated to exactly the limit.
@@ -293,11 +298,17 @@ fn authority_of(rest: &str) -> &str {
     authority.rsplit('@').next().unwrap_or(authority)
 }
 
-// `ResolvedSocketAddrs` is a fixed 16-slot array; keep only the first 16.
+// ureq's `ResolvedSocketAddrs` is a fixed 16-slot array, and a 17th push panics.
 const MAX_PINNED_ADDRS: usize = 16;
 
-// The pinned-address resolver behind [`hardened_agent`], mirroring the one in
+// The addresses a pinned resolve answers with: the vetted ones, capped to ureq's array.
+fn pinned_addrs(addrs: &[SocketAddr]) -> &[SocketAddr] {
+    &addrs[..addrs.len().min(MAX_PINNED_ADDRS)]
+}
+
+// The pinned-address resolver behind [`pinned_agent`], mirroring the one in
 // `freemkv-keysources::online`. Must be wired via `Agent::with_parts`, never `new_with_config`
+// (which compiles but silently uses the default, re-resolving resolver).
 #[derive(Debug)]
 struct PinnedResolver(Vec<SocketAddr>);
 
@@ -311,7 +322,7 @@ impl Resolver for PinnedResolver {
         // NOT this module's `Result` alias (which is libfreemkv's, and fixes
         // the error type) — the trait's signature is the std two-parameter one.
         let mut out = self.empty();
-        for addr in self.0.iter().take(MAX_PINNED_ADDRS) {
+        for addr in pinned_addrs(&self.0) {
             out.push(*addr);
         }
         if out.is_empty() {
@@ -325,11 +336,16 @@ impl Resolver for PinnedResolver {
 // The update check is GUI-only; the CLI binary builds this module without it.
 #[allow(dead_code)]
 pub(crate) fn idle_agent(config: Config, idle: Duration) -> ureq::Agent {
-    use ureq::unversioned::transport::Connector as _;
+    agent_with(config, idle, DefaultResolver::default())
+}
+
+// `with_parts`, never `new_with_config` (see [`PinnedResolver`]). DefaultConnector opens the
+// (TLS) socket; IdleReCapConnector wraps its transport.
+fn agent_with(config: Config, idle: Duration, resolver: impl Resolver) -> ureq::Agent {
     ureq::Agent::with_parts(
         config,
         DefaultConnector::new().chain(IdleReCapConnector { idle }),
-        ureq::unversioned::resolver::DefaultResolver::default(),
+        resolver,
     )
 }
 
@@ -340,14 +356,12 @@ struct IdleReCapConnector {
     idle: Duration,
 }
 
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Connector<In>
-    for IdleReCapConnector
-{
+impl<In: Transport> Connector<In> for IdleReCapConnector {
     type Out = IdleReCapTransport<In>;
 
     fn connect(
         &self,
-        _details: &ureq::unversioned::transport::ConnectionDetails,
+        _details: &ConnectionDetails,
         chained: Option<In>,
     ) -> std::result::Result<Option<Self::Out>, ureq::Error> {
         Ok(chained.map(|inner| IdleReCapTransport {
@@ -364,49 +378,38 @@ struct IdleReCapTransport<In> {
 }
 
 impl<In> IdleReCapTransport<In> {
-    // Cap BODY reads, and any wait ureq leaves unbounded (with no body total the body
-    // phase reports `NotHappening`), at the idle bound; connect and headers keep ureq's own.
-    fn cap(
-        &self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> ureq::unversioned::transport::NextTimeout {
-        use ureq::unversioned::transport::time::Duration as UreqDuration;
-        if timeout.reason != ureq::Timeout::RecvBody && !timeout.after.is_not_happening() {
+    // Cap body reads, and any wait ureq leaves unbounded (`NotHappening`: no body total), at the
+    // idle bound; connect and headers keep ureq's own. `Global` and `PerCall` mask the phase
+    // (ureq reports the earliest deadline), so under such a ceiling every wait is capped.
+    fn cap(&self, mut timeout: NextTimeout) -> NextTimeout {
+        use ureq::Timeout::{Global, PerCall, RecvBody};
+        if timeout.after.is_not_happening() {
+            timeout.reason = RecvBody;
+        } else if !matches!(timeout.reason, RecvBody | Global | PerCall) {
             return timeout;
         }
-        let idle = UreqDuration::from_millis(self.idle.as_millis() as u64);
-        let after = if timeout.after < idle {
-            timeout.after
-        } else {
-            idle
-        };
-        ureq::unversioned::transport::NextTimeout {
-            after,
-            reason: ureq::Timeout::RecvBody,
-            ..timeout
+        let idle = time::Duration::from_millis(self.idle.as_millis() as u64);
+        if idle < timeout.after {
+            timeout.after = idle;
         }
+        timeout
     }
 }
 
-impl<In: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
-    for IdleReCapTransport<In>
-{
-    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+impl<In: Transport> Transport for IdleReCapTransport<In> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
         self.inner.buffers()
     }
 
     fn transmit_output(
         &mut self,
         amount: usize,
-        timeout: ureq::unversioned::transport::NextTimeout,
+        timeout: NextTimeout,
     ) -> std::result::Result<(), ureq::Error> {
         self.inner.transmit_output(amount, timeout)
     }
 
-    fn await_input(
-        &mut self,
-        timeout: ureq::unversioned::transport::NextTimeout,
-    ) -> std::result::Result<bool, ureq::Error> {
+    fn await_input(&mut self, timeout: NextTimeout) -> std::result::Result<bool, ureq::Error> {
         let capped = self.cap(timeout);
         self.inner.await_input(capped)
     }
@@ -437,24 +440,29 @@ fn hardened_agent_with_timeouts(
 ) -> ureq::Agent {
     // Stop design v5 §2.7 (T20): "keep each no-answer bound and each rolling idle bound,
     // and **drop every total**". The body is bounded by `idle` and the byte cap only.
+    pinned_agent(pinned, connect, response, None, idle)
+}
+
+/// The DNS-pinned, redirect-blocking agent behind every guarded fetch, the server's too.
+/// `response` bounds header arrival, `body` the whole transfer (if it has a total), `idle` each
+/// wait for more of it. ureq sets no defaults, so an unresponsive peer would block forever.
+pub(crate) fn pinned_agent(
+    pinned: Vec<SocketAddr>,
+    connect: Duration,
+    response: Duration,
+    body: Option<Duration>,
+    idle: Duration,
+) -> ureq::Agent {
     let config = Config::builder()
         .max_redirects(0)
         .timeout_connect(Some(connect))
         .timeout_recv_response(Some(response))
-        .timeout_recv_body(None)
-        // Never the env proxy: PinnedResolver would answer the proxy's lookup with the keydb
-        // server's address, and a real proxy re-resolves the host, bypassing the guard.
+        .timeout_recv_body(body)
+        // Never the env proxy: PinnedResolver would answer the proxy's lookup with the pinned
+        // address, and a real proxy re-resolves the host, bypassing the guard.
         .proxy(None)
         .build();
-    // `with_parts`, never `new_with_config` — see [`PinnedResolver`].
-    // DefaultConnector opens the (TLS) socket; IdleReCapConnector wraps its
-    // transport to re-arm the rolling idle bound on every body read.
-    use ureq::unversioned::transport::Connector as _;
-    ureq::Agent::with_parts(
-        config,
-        DefaultConnector::new().chain(IdleReCapConnector { idle }),
-        PinnedResolver(pinned),
-    )
+    agent_with(config, idle, PinnedResolver(pinned))
 }
 
 /// Resolve `url`'s host and refuse unreachable addresses (LAN is allowed). Returns the pinned socket addresses on success, or why it refused.
@@ -551,7 +559,7 @@ fn resolve_and_guard(url: &str) -> std::result::Result<Vec<SocketAddr>, Refusal>
 
 #[cfg(test)]
 #[path = "keydb_fetch_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 #[cfg(test)]
 #[path = "keydb_fetch_dns_tests.rs"]

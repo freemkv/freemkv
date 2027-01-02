@@ -17,7 +17,7 @@ fn keydb_agent_has_no_total_body_budget() {
 }
 
 // A stub keydb server: read the request head, answer `head`, then run `body`.
-fn keydb_stub(
+pub(crate) fn keydb_stub(
     head: &'static [u8],
     body: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
 ) -> (SocketAddr, std::thread::JoinHandle<()>) {
@@ -662,4 +662,19 @@ fn the_download_cap_is_the_size_a_save_accepts() {
     assert!(matches!(at_the_cap, libfreemkv::Error::KeydbParse));
     let over_it = keydb.save(&body).unwrap_err();
     assert!(matches!(over_it, libfreemkv::Error::KeydbInvalid));
+}
+
+#[test]
+fn the_pinned_address_list_cannot_overrun_ureqs_fixed_array() {
+    let many: Vec<SocketAddr> = (0..MAX_PINNED_ADDRS + 1)
+        .map(|i| SocketAddr::from(([203, 0, 113, 1], 1000 + i as u16)))
+        .collect();
+    assert_eq!(
+        pinned_addrs(&many),
+        &many[..MAX_PINNED_ADDRS],
+        "more addresses than ureq's array holds must be truncated"
+    );
+    // An ordinary answer, and an empty one, are passed through untouched.
+    assert_eq!(pinned_addrs(&many[..3]), &many[..3]);
+    assert!(pinned_addrs(&[]).is_empty());
 }
