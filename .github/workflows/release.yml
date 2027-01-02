@@ -12,12 +12,12 @@ on:
       # which would have this workflow build and PUBLISH a GitHub release for
       # every candidate, including the red ones.
       - '!v*-rc*'
-    # Rehearsal: every push to dev and qa builds every leg below that no other
+    # Rehearsal: every push to qa builds every leg below that no other
     # workflow on that branch already builds (the macOS app, all seven CLI
-    # binaries) and publishes, signs and tags nothing. dev shows a break first;
-    # release-orchestrate gates on the qa run, so a target that cannot build
+    # binaries) and publishes, signs and tags nothing.
+    # release-orchestrate gates on that run, so a target that cannot build
     # stops the release before any tag is public.
-    branches: [dev]
+    branches: [qa]
   # Backfill: build ONLY the targets added after a release (the legs marked
   # `backfill`, plus the multi-arch server image) from that tag's source, with
   # this workflow's packaging, and add them to its existing GitHub release. The
@@ -128,7 +128,7 @@ jobs:
 
   # Parallel tripwire, exactly as the CLI does it: fails the run, but `build`
   # does NOT `needs:` it, so packaging starts as soon as `verify` passes. The
-  # tag decision was already gated by CI (ci.yml on dev, then a green qa.yml) on the same exact Rust.
+  # tag decision was already gated by CI (ci.yml and qa.yml on qa) on the same exact Rust.
   test:
     needs: verify
     if: github.ref_type == 'tag'
@@ -690,7 +690,7 @@ jobs:
   # A failure leaves the release without this file and stops nothing else: no job needs it.
   freebsd-cli:
     needs: verify
-    # freebsd.yml runs on every dev push itself.
+    # freebsd.yml runs on every qa push itself.
     if: github.ref_type == 'tag'
     permissions:
       contents: write

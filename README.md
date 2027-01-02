@@ -5,7 +5,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![CI](https://github.com/freemkv/freemkv/actions/workflows/ci.yml/badge.svg)](https://github.com/freemkv/freemkv/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/freemkv/freemkv?label=latest&color=brightgreen)](https://github.com/freemkv/freemkv/releases/latest)
-[![codecov](https://codecov.io/gh/freemkv/freemkv/branch/dev/graph/badge.svg)](https://codecov.io/gh/freemkv/freemkv)
+[![codecov](https://codecov.io/gh/freemkv/freemkv/branch/qa/graph/badge.svg)](https://codecov.io/gh/freemkv/freemkv)
 [![OpenSSF Best Practices](https://www.bestpractices.dev/projects/14740/badge)](https://www.bestpractices.dev/projects/14740)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/freemkv/freemkv/badge)](https://scorecard.dev/viewer/?uri=github.com/freemkv/freemkv)
 [![REUSE status](https://api.reuse.software/badge/github.com/freemkv/freemkv)](https://api.reuse.software/info/github.com/freemkv/freemkv)

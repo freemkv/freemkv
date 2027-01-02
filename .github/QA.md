@@ -2,24 +2,25 @@
 
 `dev` → **`qa`** → `main`. Every public freemkv repo follows this.
 
-`dev` is for committing often. `ci.yml` runs every check but full-disc media on
-every push — fmt, clippy and unit tests on three platforms, release-profile
-tests, CLI integration, the GUI gate, key drift — and the package and release rehearsals
-run beside it, so a mistake surfaces on dev while it is still cheap to fix.
+`dev` takes pull requests. `ci.yml` runs every check but full-disc media on a pull request
+that is ready (fmt, clippy and unit tests on three platforms, release-profile tests, CLI
+integration, the GUI gate, key drift), and only the quick ones on a draft. A push to `dev`
+runs the leak, identity, comment and link guards and nothing else. For a full run there:
+`gh workflow run ci.yml --ref dev`.
 
-`qa` is the release candidate: `promote.yml` moves it to a `dev` whose checks are
-green, so `ci.yml` does not run again there. A push to `qa` runs what `dev` did
-not: `hash-matrix.yml`, the Snap and Flatpak builds, and `qa.yml`, which is
-the full-disc media sign-off and one request to the key server. It reuses green
-evidence for the rip-affecting inputs, or stays pending (red) until the one sign-off per release,
+`qa` is the release candidate: `promote.yml` moves it to `dev`, unless a check there is
+red. A push to `qa` runs everything: `ci.yml`, `hash-matrix.yml`, every package build,
+the release rehearsal, and `qa.yml`, which is the full-disc media sign-off and one request
+to the key server. It reuses green evidence for the rip-affecting inputs, or stays pending
+(red) until the one sign-off per release,
 `gh workflow run qa.yml --ref qa -f sign_off=true`, rips the full discs. A green
 `qa` is the claim "this is production worth".
 
 `main` only ever receives a `qa` that is green: `release-orchestrate.yml` advances
 it to the release commit after the tags. [RELEASE.md](../RELEASE.md) has the steps.
 
-When `qa` fails: fix on `dev`, get `dev` green, promote again. Never patch
-`qa` directly — a fix that never passed the fast gate has skipped a step, and
+When `qa` fails: fix it in a pull request to `dev`, then promote again. Never patch
+`qa` directly: a fix that never passed a pull request has skipped a step, and
 `dev` stops being the branch that reflects what is being released.
 
 ## Release candidates
@@ -62,8 +63,8 @@ disc images in R2, described under "the real-media gate" below.
 
 ## What runs where, and why
 
-"Every push" below is every push to `dev`, except one that changes only documentation
-(the `paths-ignore` lists), and every pull request.
+"Every push" below is every pull request that is ready and every push to `qa`, except one
+that changes only documentation (the `paths-ignore` lists). The guards run on `dev` too.
 
 | check | where | trigger |
 |---|---|---|
@@ -83,13 +84,13 @@ buys nothing on a commit that only touches a comment. It is a release gate.
 ## Why `qa.yml` checks siblings out at `qa`, not `dev`
 
 This is not a monorepo. Every job checks out the sibling repos it needs, and
-`ci.yml` has always taken them from `dev`. For a `qa` run that is wrong: it
+`ci.yml` takes them from `dev` on a pull request. For a `qa` run that is wrong: it
 would validate the release candidate against unreleased dev tips, so a green
 result would describe a combination that is not the one shipping — the exact
 mismatch this branch model exists to prevent.
 
-`qa.yml` pins siblings to `qa`. `ci.yml` runs on `dev` and on pull requests, and
-takes them from `dev` (the `checkout-siblings` action picks the branch).
+On `qa`, every workflow takes its siblings from `qa`; on a pull request and on `dev`, from
+`dev` (the `checkout-siblings` action picks the branch).
 
 **Consequence: the repos must move to `qa` together.** A crate whose siblings
 have not reached `qa` yet cannot resolve them. `promote.yml` moves them all, in
@@ -98,7 +99,7 @@ the order a release tags them: `freemkv-unlock` → `libfreemkv` →
 
 ## Why release-profile tests are a separate gate
 
-The debug suite runs on every dev push. Release is a *different build*:
+The debug suite runs on every push. Release is a *different build*:
 overflow checks are off, `debug_assert!` is compiled out, and inlining changes
 what the optimiser can prove. A test that only passes in debug never guarded
 the binary anyone actually ships.
@@ -185,9 +186,7 @@ refuses the certificate (a revoked one, say) is not covered. Every push to `qa` 
 that `dev` commit.
 
 **The sign-off is asked for.** Nothing touches real media until a person
-dispatches it, and promote only moves qa to dev shas whose `ci.yml` (lint, unit
-and release-profile suites, the Windows build, CLI integration, the GUI gate)
-is green. The legs start after `plan-media` and `build-cli`, on the qa sign-off
+dispatches it. The legs start after `plan-media` and `build-cli`, on the qa sign-off
 dispatch, never on a push. `trial=true` (qa or dev) runs them without recording
 evidence, history or tags, all of them or some:
 `gh workflow run qa.yml --ref dev -f trial=true -f discs='["dvd"]'`. With

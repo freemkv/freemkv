@@ -58,9 +58,8 @@ env:
   # so every run fails on `docker pull` regardless of the commit. Gating on it
   # would block every release on someone else's billing page.
   #
-  # The package builds (Snap, Debian, Flatpak, AppImage) are about eight of the nine
-  # minutes of a dev push and run again on qa, where release-orchestrate does gate on
-  # them. Promote does not wait for them: a broken package is caught on qa, before main.
+  # The package builds run on qa, where release-orchestrate gates on them. One started on dev by
+  # hand does not hold up a promote.
   NON_GATING: '^(Dependabot Updates|codeql|Scorecard|pages-build-deployment|promote|release-orchestrate|Release|Snap|Debian package|Flatpak|AppImage)$|^[a-z_]+ in /.* - Update #[0-9]+$'
 
 jobs:
@@ -219,35 +218,24 @@ jobs:
 
             # Only the newest run of each workflow per branch counts: a superseded or re-dispatched run must not gate.
             runs=$(runs_at "$r" "$dev") || { echo "::error::$r: cannot read the runs of dev ${dev:0:7}"; fail=1; continue; }
-            # A docs-only push runs no CI: the last commit dev's CI ran on gates, if only docs
-            # changed since. Its dev runs only: once promoted it has qa runs too, and those may
-            # wait for the sign-off.
-            st=0; base=$(docs_base "$r" "$dev" '^CI$' '^dev$') || st=$?
-            if [ "$st" -eq 1 ]; then
-              echo "::error::$r: no CI run for dev ${dev:0:7}, and it changes more than docs since the last one"; fail=1; continue
-            elif [ "$st" -ne 0 ]; then
-              echo "::error::$r: cannot read which commit CI last ran on, at or before dev ${dev:0:7}"; fail=1; continue
-            fi
-            if [ "$base" != "$dev" ]; then
-              more=$(runs_at "$r" "$base") || { echo "::error::$r: cannot read the runs of ${base:0:7}"; fail=1; continue; }
-              runs=$(jq -s '.[0] + (.[1] | map(select(.head_branch == "dev")))' <<<"$runs $more")
-              echo "  $r: dev ${dev:0:7} changes only docs since ${base:0:7}; its CI gates"
-            fi
+            # dev runs only the leak, identity, comment and link guards: ci.yml ran on each pull request,
+            # and runs in full on qa, which release-orchestrate requires. A full run started on dev by
+            # hand gates too.
             gating=$(echo "$runs" | jq --arg re "$NON_GATING" \
                        '[.[] | select(.name | test($re) | not)] | group_by([.name, .head_branch]) | map(max_by(.created_at))')
 
             if [ "$(echo "$gating" | jq 'length')" = "0" ]; then
-              echo "::error::$r: no CI run found for dev ${dev:0:7}"; fail=1; continue
+              echo "::error::$r: no guard has run on dev ${dev:0:7}"; fail=1; continue
             fi
             if [ "$(echo "$gating" | jq '[.[] | select(.status != "completed")] | length')" != "0" ]; then
-              echo "::error::$r: CI still running for dev ${dev:0:7}"; fail=1; continue
+              echo "::error::$r: checks still running for dev ${dev:0:7}"; fail=1; continue
             fi
             bad=$(echo "$gating" | jq -r '[.[] | select(.conclusion != "success" and .conclusion != "skipped") | .name] | unique | join(", ")')
             if [ -n "$bad" ]; then
               echo "::error::$r: dev ${dev:0:7} is not green ($bad)"; fail=1; continue
             fi
 
-            echo "  ✓ $r: dev ${dev:0:7} green, ready"
+            echo "  ✓ $r: dev ${dev:0:7} has no red check, ready"
             echo "$r $dev ready" >> /tmp/shas
           done
           # Cross-check the captured versions: every repo must be at the SAME
@@ -304,7 +292,7 @@ jobs:
               gh api -X POST "repos/freemkv/$r/git/refs" -f ref=refs/heads/qa -f sha="$sha" -q .object.sha
             fi
           done < /tmp/shas
-          # Re-run qa where a dependency's qa moved after the repo's own qa and its last run.
+          # Re-run CI and qa where a dependency's qa moved after the repo's own qa and its last run.
           # Derived from state, not from this run's pushes, so a retry after a failed push or
           # dispatch still catches it. REPOS is in dependency order.
           # gh prints error bodies to stdout, so every value is validated; a bad read is a hard
@@ -346,7 +334,7 @@ jobs:
           upstream=""; stale=0
           for r in $REPOS; do
             own=$(moved_at "$r") || unreadable "$r" "its qa head or run history"
-            wfs=qa.yml; [ "$r" != freemkv ] || wfs="qa.yml hash-matrix.yml"
+            wfs="ci.yml qa.yml"; [ "$r" != freemkv ] || wfs="$wfs hash-matrix.yml"
             for wf in $wfs; do
               out=$(last_run "$r" "$wf") || unreadable "$r" "its last $wf run"
               read -r _ last <<<"$out"
