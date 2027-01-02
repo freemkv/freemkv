@@ -1409,10 +1409,15 @@ fn a_stalled_copy_consumes_a_retry_attempt_instead_of_holding() {
         .unwrap_or_else(|e| e.into_inner());
     let (_temp, dir, cfg, manifest) = fixture();
     let key = dir.to_string_lossy().into_owned();
+    let hook_key = key.clone();
     let _hooks = super::super::test_hooks::set(
         _temp.path(),
         Duration::from_millis(40),
-        std::sync::Arc::new(|| std::thread::sleep(Duration::from_millis(250))),
+        // Blocked until the stall has been declared (or 10 s).
+        std::sync::Arc::new(move || {
+            use super::super::test_hooks::{stall_declared, wait_until};
+            wait_until(|| stall_declared(&hook_key));
+        }),
     );
     super::super::check_and_move(&cfg);
     drop(_hooks);
