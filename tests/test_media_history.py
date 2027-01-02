@@ -127,7 +127,7 @@ class ComparisonTests(unittest.TestCase):
             self.assertEqual(len(diff.get('baseline', '')), 64)
             self.assertEqual(len(diff.get('candidate', '')), 64)
         self.assertEqual(set(entry['manifests']),
-                         {'x86_64-unknown-linux-musl', 'x86_64-pc-windows-msvc'})
+                         {'aarch64-unknown-linux-musl', 'x86_64-pc-windows-msvc'})
 
     def test_historical_manifest_requires_exact_pinned_bytes_and_compatible_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -222,7 +222,7 @@ class ComparisonTests(unittest.TestCase):
                                      'policy': {'harness': harness}}})
             spec = {'history': [{'version': '1.8.4', 'revisions': revisions}]}
             history.save(spec_path, spec)
-            for platform, target in (('linux', 'x86_64-unknown-linux-musl'),):
+            for platform, target in (('linux', 'aarch64-unknown-linux-musl'),):
                 report = {'schema': 1, 'run_id': '42', 'run_attempt': '1',
                           'version': '1.8.4', 'target': target,
                           'revisions': revisions, 'suite_exit': 0, 'lock_sha256': 'a' * 64,
