@@ -4649,7 +4649,7 @@ impl Shell {
             .iter()
             .flat_map(|g| g.iter().map(|s| crate::ui::format_label(s)))
             .collect();
-        let got = self.combo_titles();
+        let got = combo_items(&self.cmb_format);
         check(
             "widget-format-combo-matches-the-core",
             got == want,
@@ -4659,7 +4659,7 @@ impl Shell {
             .cmb_format
             .items()
             .selected_index()
-            .and_then(|i| self.combo_titles().into_iter().nth(i as usize));
+            .and_then(|i| combo_items(&self.cmb_format).into_iter().nth(i as usize));
         let want_label = crate::ui::format_label(&v.format);
         check(
             "widget-format-combo-selects-the-current-format",

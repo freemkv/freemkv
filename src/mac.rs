@@ -2595,7 +2595,8 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     c.ivars().bar2_row.borrow_mut().clear();
     // NSView draws nothing by default, so give the content an explicit
     // backdrop — otherwise cacheDisplayInRect yields a transparent plate.
-    plate(mtm, window, W, H).setAutoresizingMask(
+    let backdrop = plate(mtm, window, W, H);
+    backdrop.setAutoresizingMask(
         objc2_app_kit::NSAutoresizingMaskOptions::ViewWidthSizable
             | objc2_app_kit::NSAutoresizingMaskOptions::ViewHeightSizable,
     );
@@ -3253,7 +3254,7 @@ fn build_ui(mtm: MainThreadMarker, window: &NSWindow, c: &Controller) -> Retaine
     *c.ivars().out_field.borrow_mut() = Some(fld);
     c.fill_output_list();
     *c.ivars().log.borrow_mut() = Some(tv);
-    *c.ivars().backdrop.borrow_mut() = Some(backdrop.clone());
+    *c.ivars().backdrop.borrow_mut() = Some(backdrop);
     *c.ivars().tree_scroll.borrow_mut() = Some(scroll.clone());
     *c.ivars().src.borrow_mut() = Some(src.clone());
     *c.ivars().grp_out.borrow_mut() = Some(of.clone());
