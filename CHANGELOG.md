@@ -15,6 +15,7 @@
 - **Whether the disc requires bus encryption is shown** in `freemkv info`, the app's disc information and log, the server's dashboard and log, and the disc structure report, as "Bus Encryption Required": Yes, No, or Unknown when the disc's certificate cannot be read. (CLI, app, server)
 - **An online key service must speak version 1 of the key service protocol** ([PROTOCOL.md](https://github.com/freemkv/freemkv-keysources/blob/main/PROTOCOL.md)). Its address is the base address of the service; a saved one that ends in `/decode` works on without a change. The service can give Unit Keys only, and the title of the disc is no longer sent to it; VUKs in a keydb still work. (CLI, app, server)
 - **"Test the keyserver"** asks the service whether it accepts the address and the password. Any answer at all counted as good. (server only: the app has its own test)
+- Internal: the tests take the engine's single recovery rules from its test interface, so that the engine can stop exporting them. Nothing changes in a rip. (CLI, app, server)
 - **Debug log: lines about a disc's file system, titles and encryption are marked `udf`, `titles`, `css` or `aacs`** instead of `freemkv`. `--log-level`, Log detail in the app and the server's Debug logging show them as before. A filter of your own, in `RUST_LOG` or `AUTORIP_LOG_LEVEL`, must name them to show them. (CLI, app, server)
 
 ### Fixed

@@ -797,7 +797,7 @@ fn char_promotion_finalizes_loss_for_abort_gate() {
     // The range is now terminal Unreadable: the abort gate reads it as lost.
     let unreadable = map.ranges_with(&[freemkv_engine::SectorStatus::Unreadable]);
     assert_eq!(unreadable, vec![(bad_pos, bad_size)]);
-    let lost_bytes = freemkv_engine::abort_lost_bytes(false, &title, &unreadable);
+    let lost_bytes = freemkv_engine::test_api::abort_lost_bytes(false, &title, &unreadable);
     assert_eq!(
         lost_bytes, bad_size,
         "promoted-Unreadable bytes are counted as in-title loss by the abort gate"
@@ -2172,7 +2172,7 @@ fn perfect_in_title_rip_does_not_abort_at_threshold_zero() {
     assert_eq!(in_title_lost_ms, 0.0);
     let abort_threshold_ms = 0.0; // abort_on_lost_secs = 0
     assert!(
-        !freemkv_engine::should_abort_for_loss(in_title_lost_ms, abort_threshold_ms),
+        !freemkv_engine::test_api::should_abort_for_loss(in_title_lost_ms, abort_threshold_ms),
         "a fully-recovered title must NOT abort on out-of-title loss at threshold 0"
     );
 }
@@ -2245,11 +2245,11 @@ fn any_in_title_loss_aborts_at_threshold_zero() {
     // abort_on_lost_secs=0 still means "perfect in-title required":
     // ANY positive in-title loss aborts.
     let abort_threshold_ms = 0.0;
-    assert!(freemkv_engine::should_abort_for_loss(
+    assert!(freemkv_engine::test_api::should_abort_for_loss(
         0.001,
         abort_threshold_ms
     ));
-    assert!(freemkv_engine::should_abort_for_loss(
+    assert!(freemkv_engine::test_api::should_abort_for_loss(
         5_000.0,
         abort_threshold_ms
     ));
@@ -2260,17 +2260,27 @@ fn loss_within_threshold_does_not_abort() {
     // abort_on_lost_secs=30 (30_000 ms): 20s lost is tolerated, 31s
     // aborts.
     let threshold = 30_000.0;
-    assert!(!freemkv_engine::should_abort_for_loss(20_000.0, threshold));
-    assert!(freemkv_engine::should_abort_for_loss(31_000.0, threshold));
+    assert!(!freemkv_engine::test_api::should_abort_for_loss(
+        20_000.0, threshold
+    ));
+    assert!(freemkv_engine::test_api::should_abort_for_loss(
+        31_000.0, threshold
+    ));
 }
 
 #[test]
 fn nan_loss_aborts_only_a_perfect_rip() {
     // An unquantifiable (NaN) loss aborts the byte-exact threshold-0 gate; the
     // seconds gate never stops a rip for a loss it cannot measure.
-    assert!(freemkv_engine::loss_aborts(0, f64::NAN, 0));
-    assert!(!freemkv_engine::should_abort_for_loss(f64::NAN, 0.0));
-    assert!(!freemkv_engine::should_abort_for_loss(f64::NAN, 30_000.0));
+    assert!(freemkv_engine::test_api::loss_aborts(0, f64::NAN, 0));
+    assert!(!freemkv_engine::test_api::should_abort_for_loss(
+        f64::NAN,
+        0.0
+    ));
+    assert!(!freemkv_engine::test_api::should_abort_for_loss(
+        f64::NAN,
+        30_000.0
+    ));
 }
 
 // ── final done-card uses in-title loss (telemetry audit Fix 3) ── The `status=done` update
@@ -2494,7 +2504,7 @@ fn single_pass_any_loss_aborts_at_threshold_zero() {
     let lost = single_pass_lost_secs(10, bps); // 10 skipped sectors
     assert!(lost > 0.0, "skipped sectors must produce positive loss");
     assert!(
-        freemkv_engine::should_abort_for_loss(lost * MILLIS_PER_SEC, threshold_ms),
+        freemkv_engine::test_api::should_abort_for_loss(lost * MILLIS_PER_SEC, threshold_ms),
         "single-pass rip with skipped sectors must abort at threshold 0"
     );
 }
@@ -2508,7 +2518,7 @@ fn single_pass_clean_rip_does_not_abort_at_threshold_zero() {
     let lost = single_pass_lost_secs(0, bps);
     assert_eq!(lost, 0.0);
     assert!(
-        !freemkv_engine::should_abort_for_loss(lost * MILLIS_PER_SEC, threshold_ms),
+        !freemkv_engine::test_api::should_abort_for_loss(lost * MILLIS_PER_SEC, threshold_ms),
         "a clean single-pass rip must NOT abort at threshold 0"
     );
 }
@@ -2522,14 +2532,14 @@ fn single_pass_loss_within_threshold_does_not_abort() {
     // ~1000 skipped sectors ≈ 0.248s lost — well under 30s.
     let small = single_pass_lost_secs(1000, bps);
     assert!(
-        !freemkv_engine::should_abort_for_loss(small * MILLIS_PER_SEC, threshold_ms),
+        !freemkv_engine::test_api::should_abort_for_loss(small * MILLIS_PER_SEC, threshold_ms),
         "single-pass loss under threshold must NOT abort, got {small:.3}s"
     );
     // Enough skips to exceed 30s: 30 * bps / 2048 sectors + slack.
     let big_sectors = (31.0 * bps / 2048.0) as u64;
     let big = single_pass_lost_secs(big_sectors, bps);
     assert!(
-        freemkv_engine::should_abort_for_loss(big * MILLIS_PER_SEC, threshold_ms),
+        freemkv_engine::test_api::should_abort_for_loss(big * MILLIS_PER_SEC, threshold_ms),
         "single-pass loss over threshold must abort, got {big:.3}s"
     );
 }
@@ -3090,7 +3100,7 @@ fn staging_disc_owned_by_worker_detects_ripped_and_muxing() {
 // tolerance-configured rip consults seconds only, and a NaN never aborts there.
 #[test]
 fn unquantifiable_loss_aborts_only_at_threshold_zero() {
-    use freemkv_engine::loss_aborts;
+    use freemkv_engine::test_api::loss_aborts;
     // Zero bitrate → ms is NaN. Real lost bytes, perfect-rip threshold.
     assert!(
         loss_aborts(4096, f64::NAN, 0),
@@ -3171,7 +3181,7 @@ fn effective_abort_secs_forces_iso_to_zero() {
 #[test]
 fn iso_aborts_on_any_loss_despite_configured_tolerance() {
     use super::effective_abort_secs;
-    use freemkv_engine::loss_aborts;
+    use freemkv_engine::test_api::loss_aborts;
     // Bug scenario: a 30s tolerance configured for MKV, then output switched
     // to ISO. The raw config would WRONGLY tolerate a small whole-disc loss…
     let configured = 30u64;
@@ -3195,7 +3205,7 @@ fn iso_aborts_on_any_loss_despite_configured_tolerance() {
 
 #[test]
 fn accept_loss_override_threshold_proceeds_even_for_a_nan_loss() {
-    use freemkv_engine::loss_aborts;
+    use freemkv_engine::test_api::loss_aborts;
     // The `.accept-loss` override raises the effective threshold to u64::MAX.
     // A real, large in-title loss must then PROCEED (deliver despite damage)…
     assert!(
@@ -3320,7 +3330,7 @@ fn an_iso_says_its_loss_in_sectors_of_the_disc() {
 
 #[test]
 fn loss_aborts_zero_threshold_is_byte_exact() {
-    use freemkv_engine::loss_aborts;
+    use freemkv_engine::test_api::loss_aborts;
     // abort_on_lost_secs == 0 → ZERO: any lost byte aborts, regardless of
     // the (bitrate-derived) seconds estimate; exactly zero bytes proceeds.
     assert!(

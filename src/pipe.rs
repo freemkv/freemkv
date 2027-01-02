@@ -25,7 +25,7 @@ use crate::cli_stop::INTERRUPTED;
 struct PipeFail {
     display: String,
     /// How the multi-title loop should classify this failure. The loop feeds it
-    /// to `freemkv_engine::decide_title` — the SINGLE source of the skip / stop
+    /// to `freemkv_engine::run_titles_with` — the SINGLE source of the skip / stop
     /// / fail policy, shared with autorip and the desktop UI. (Replaces the old
     /// `skippable_stub` bool: the engine now also distinguishes a halt and a
     /// disc-level no-key so the loop can full-stop / fail-fast.)
