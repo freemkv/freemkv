@@ -367,19 +367,18 @@ jobs:
 
   # One-off: re-record and publish the pinned 1.8.4 reference epoch under the current
   # harness. Runs the whole suite once (all discs together) against a freshly built 1.8.4,
-  # for the aarch64 REFERENCE_TARGET that media_history.py compares every candidate against
-  # (native on our runners; answers are processor-independent). Dispatch with
+  # for the x86_64 REFERENCE_TARGET that media_history.py compares every candidate against. Dispatch with
   # -f record_epoch=true; the normal candidate jobs stay off (plan.run is false).
   # Emits the new manifest sha256 to pin into tests/media-baseline.json.
   record-epoch:
     needs: [plan-media]
     if: ${{ inputs.record_epoch }}
-    runs-on: ${{ fromJSON('["self-hosted","linux-arm","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
+    runs-on: ${{ fromJSON('["self-hosted","linux-x86","dispatch:ram=8G","dispatch:cpu=4","dispatch:disk=200G"]') }}
     timeout-minutes: 600
     permissions:
       contents: read
     env:
-      TARGET: aarch64-unknown-linux-musl
+      TARGET: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { path: freemkv, persist-credentials: false }
@@ -426,8 +425,15 @@ jobs:
           jq -e '.inputs.externals.fixtures | select(has("error") | not) | with_entries(select(.value.size < 1000000000))' \
             media-plan/evidence.json > small.json
           "$RUNNER_TEMP/venv/bin/python" freemkv/tests/media_fetch.py fetch --bucket "$B" --manifest small.json --dest isos
+          # A store and a log of its own for each disc: open-disc.sh mounts at $RUNNER_TEMP/store.
           for d in dvd bd uhd hddvd; do
-            bash freemkv/.github/scripts/open-disc.sh "$B/$d.iso" "$PWD/isos/disc/$d.iso"
+            own="$RUNNER_TEMP/$d"; mkdir -p "$own"
+            RUNNER_TEMP="$own" bash freemkv/.github/scripts/open-disc.sh "$B/$d.iso" "$PWD/isos/disc/$d.iso" || {
+              rc=$?; echo "::error title=Disc not opened::$d.iso (exit $rc)"
+              cat "$own/open-disc.log" || true
+              ls -l /dev/fuse || true; id; grep Cap /proc/self/status; command -v rclone fusermount3 nbdfuse || true
+              exit "$rc"
+            }
           done
       - name: Record the 1.8.4 reference under the current harness
         env:
@@ -472,8 +478,7 @@ jobs:
         if: always()
         run: |
           pid=$(cat "$RUNNER_TEMP/disk-watch.pid" 2>/dev/null) && kill -- "-$pid" 2>/dev/null || true
-          for d in dvd bd uhd hddvd; do fusermount3 -uz "$PWD/isos/disc/$d.iso" 2>/dev/null || true; done
-          fusermount3 -uz "$RUNNER_TEMP/store" 2>/dev/null || true
+          for d in dvd bd uhd hddvd; do fusermount3 -uz "$PWD/isos/disc/$d.iso" 2>/dev/null || true; fusermount3 -uz "$RUNNER_TEMP/$d/store" 2>/dev/null || true; done
 
   # One leg per disc: an image and its rip together can need 110 GB, more than a
   # machine can lend. The image is read in place over HTTPS, only the rip is on
