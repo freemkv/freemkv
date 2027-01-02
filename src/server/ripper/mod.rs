@@ -1344,7 +1344,8 @@ fn poll_presence(path: &str) -> libfreemkv::Result<(DiscPresence, bool)> {
     if let Some(fake) = locked(&FAKE_POLL).as_ref() {
         return (fake.presence)(path);
     }
-    libfreemkv::disc_presence_probe(Path::new(path)).map(|p| (p.presence, p.medium_changed))
+    let p = libfreemkv::disc_presence_probe(Path::new(path))?;
+    Ok((p.presence, p.medium_changed))
 }
 
 #[cfg(test)]
@@ -3110,7 +3111,7 @@ fn rip_disc_inner(
                 tracing::warn!(device = %device, error = %e, "drive wait_ready failed (continuing)");
             }
             device_log(device, "Initializing...");
-            if let Err(e) = drive.init() {
+            if let Err(e) = libfreemkv::init_drive(&mut drive) {
                 tracing::warn!(device = %device, error = %e, "drive init failed (continuing)");
             }
             // Engage the drive's disc-type read mode before any read. Idempotent.

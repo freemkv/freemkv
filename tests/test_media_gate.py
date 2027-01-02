@@ -270,7 +270,7 @@ class ClassificationTests(unittest.TestCase):
                                           'assets/x', 'Cargo.lock', 'README.md', 'docs/x.md',
                                           'packaging/flatpak/org.freemkv.FreeMKV.metainfo.xml',
                                           '.github/workflows/ci.yml', 'tests/cli_tests.rs')]
-        cases += [('freemkv-i18n', 'src/lib.rs'), ('freemkv-unlock', 'src/lib.rs'), ('bdemu', 'src/main.rs'),
+        cases += [('freemkv-i18n', 'src/lib.rs'), ('freemkv-unlock', 'src/lib.rs'),
                   ('autorip', 'src/main.rs')]
         cases += [('libfreemkv', p) for p in ('tests/t.rs', 'benches/b.rs', 'README.md', 'Cargo.lock',
                                               '.github/workflows/ci.yml', 'LICENSE', 'docs/x.md')]

@@ -577,11 +577,12 @@ fn info_cmd(args: &[String]) {
             let Some(flags) = crate::disc_info::info_flags(&args[1..]) else {
                 return;
             };
-            let (disc, _reader) = scan();
+            let (disc, mut reader) = scan();
+            let facts = flags.verbose.then(|| disc.aacs_facts(reader.as_mut()));
             if !flags.quiet {
                 version_header();
             }
-            crate::disc_info::print_disc_titles(&disc, &flags);
+            crate::disc_info::print_disc_titles(&disc, facts.flatten().as_ref(), &flags);
         }
         u if info_lists_streams(u) => {
             // Same parser as the iso/dir/disc arms: the key flags count, an unknown flag exits 1.

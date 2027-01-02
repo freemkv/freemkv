@@ -4,10 +4,12 @@
 use crate::output::{Level::Normal, Output};
 use crate::strings;
 use crate::unlocker::matched_unlocker;
+use libfreemkv::aacs::MediaSerial;
+use libfreemkv::aacs::cci::{BasicCci, CopyControl};
 use libfreemkv::disc::{BdRegion, DiscRegion};
 use libfreemkv::{
-    AudioStream, Codec, ColorSpace, Disc, HdrFormat, LabelQualifier, ScanOptions, Stream,
-    SubtitleStream, VideoStream,
+    AacsFacts, AudioStream, Codec, ColorSpace, Disc, HdrFormat, LabelQualifier, ScanOptions,
+    Stream, SubtitleStream, VideoStream,
 };
 
 // Strip control/escape chars from untrusted on-disc metadata (title, volume
@@ -304,6 +306,16 @@ pub(crate) fn report_session(
 
         if let Some(ref aacs) = disc.aacs {
             emit_aacs_block(out, aacs, status.as_ref());
+            let facts = disc.aacs_facts(&mut drive).unwrap_or_default();
+            // Last of all reads: its login ends the one that the scan made.
+            let certs = ScanOptions {
+                key_sources: scan_sources(keys, verbose),
+                ..Default::default()
+            };
+            let serial = disc.read_media_serial(&mut drive, &certs);
+            for line in facts_lines(&facts, serial.as_ref()) {
+                out.raw(Normal, &line);
+            }
         } else if let Some(e) = &disc.aacs_error {
             out.raw(Normal, &crate::pipe::fmt_err(e));
         }
@@ -334,7 +346,8 @@ pub(crate) fn unlocker_line(matrix: &[(&'static str, bool)]) -> String {
 /// path produces: duration, size, clip count, and video/audio/subtitle streams.
 ///
 /// `full` shows every title (otherwise the first 5, with a "+N more" footer).
-pub(crate) fn print_disc_titles(disc: &Disc, flags: &InfoFlags) {
+/// `facts` are those of an AACS disc, for `-v`.
+pub(crate) fn print_disc_titles(disc: &Disc, facts: Option<&AacsFacts>, flags: &InfoFlags) {
     let out = Output::new(flags.verbose, flags.quiet);
     let full = flags.full;
     // iso:// is keyless, but format/MKB generation are read at scan time, so state
@@ -344,6 +357,9 @@ pub(crate) fn print_disc_titles(disc: &Disc, flags: &InfoFlags) {
         // The keydb lookup key, read from the image without any key.
         if let Some(aacs) = disc.aacs.as_ref().filter(|a| !a.disc_hash.is_empty()) {
             out.raw(Normal, &format!("Disc hash: {}", aacs.disc_hash));
+        }
+        for line in facts.map(|f| facts_lines(f, None)).unwrap_or_default() {
+            out.raw(Normal, &line);
         }
         out.blank(Normal);
     }
@@ -648,6 +664,88 @@ fn emit_aacs_block(
     if let Some(note) = status.and_then(crate::rip_keys::best_effort_note) {
         out.raw(Normal, &note);
     }
+}
+
+/// What an AACS disc says about itself, one line for each thing it has. The serial number
+/// can identify the user's copy of the disc: it goes to this output and nowhere else.
+fn facts_lines(facts: &AacsFacts, serial: Option<&MediaSerial>) -> Vec<String> {
+    let hex = |bytes: &[u8]| format!("0x{}", hex_bytes(bytes));
+    // CPS units with the same flags share their lines.
+    let mut sets: Vec<(Vec<String>, Vec<String>)> = Vec::new();
+    for (unit, flags) in &facts.copy_flags {
+        let texts = copy_lines(flags.as_ref());
+        match sets.iter_mut().find(|set| set.0 == texts) {
+            Some(set) => set.1.push(unit.to_string()),
+            None => sets.push((texts, vec![unit.to_string()])),
+        }
+    }
+    let differ = sets.len() > 1;
+    let mut lines = Vec::new();
+    for (texts, units) in sets {
+        let units = match differ {
+            true => format!(" [CPS {}]", units.join(", ")),
+            false => String::new(),
+        };
+        lines.extend(texts.iter().map(|text| format!("{text}{units}")));
+    }
+    if let Some(id) = &facts.content_cert_id {
+        lines.push(strings::fmt("disc.aacs_certificate", &[("id", &hex(id))]));
+    }
+    if let Some(hash) = &facts.bdj_root_hash {
+        lines.push(strings::fmt("disc.aacs_bdj_root", &[("hash", &hex(hash))]));
+    }
+    for (key, list) in [
+        ("disc.aacs_revoked_hosts", &facts.revoked_hosts),
+        ("disc.aacs_revoked_drives", &facts.revoked_drives),
+    ] {
+        if let Some(list) = list {
+            let (count, version) = (list.entries.to_string(), list.version.to_string());
+            lines.push(strings::fmt(
+                key,
+                &[("count", &count), ("version", &version)],
+            ));
+        }
+    }
+    if let Some(MediaSerial(serial)) = serial {
+        lines.push(strings::fmt(
+            "disc.aacs_serial",
+            &[("serial", &hex(serial))],
+        ));
+    }
+    lines
+}
+
+/// The copy control flags of one CPS unit; `None` for one whose flags are not known.
+fn copy_lines(flags: Option<&BasicCci>) -> Vec<String> {
+    let Some(flags) = flags else {
+        return vec![strings::get("disc.aacs_copy_unknown")];
+    };
+    let mut lines = vec![strings::get(match flags.copy_control {
+        CopyControl::Free if flags.epn => "disc.aacs_copy_encrypted",
+        CopyControl::Free => "disc.aacs_copy_free",
+        CopyControl::NoMoreCopies => "disc.aacs_copy_no_more",
+        CopyControl::OneGeneration => "disc.aacs_copy_once",
+        CopyControl::Never => "disc.aacs_copy_never",
+    })];
+    if flags.digital_only {
+        lines.push(strings::get("disc.aacs_analog_none"));
+    } else {
+        if flags.image_constraint {
+            lines.push(strings::get("disc.aacs_analog_reduced"));
+        }
+        // 4 and 5 are reserved.
+        if matches!(flags.analog_protection, 1..=3 | 6..=7) {
+            lines.push(strings::get("disc.aacs_analog_protected"));
+        }
+    }
+    if flags.enhanced_titles > 0 {
+        let count = flags.enhanced_titles.to_string();
+        lines.push(strings::fmt(
+            "disc.aacs_server_titles",
+            &[("count", &count)],
+        ));
+    }
+    lines
 }
 
 /// Lower-case hex of a byte slice, no separators (for VID / hash-style fields).

@@ -243,17 +243,17 @@ fn image_info_names_the_disc_hash_of_an_aacs_image() {
     disc.format = DiscFormat::BluRay;
     disc.aacs = Some(libfreemkv::test_util::aacs_state().disc_hash(hash).build());
     let flags = InfoFlags::default();
-    let ((), text) = crate::output::capture(|| print_disc_titles(&disc, &flags));
+    let ((), text) = crate::output::capture(|| print_disc_titles(&disc, None, &flags));
     assert!(text.contains(&format!("Disc hash: {hash}")), "{text}");
     assert!(text.contains("Bus Encryption Required: No"), "{text}");
     // Without a readable certificate the flag is not guessed.
     disc.aacs.as_mut().unwrap().bus_encryption_flag = None;
-    let ((), text) = crate::output::capture(|| print_disc_titles(&disc, &flags));
+    let ((), text) = crate::output::capture(|| print_disc_titles(&disc, None, &flags));
     assert!(text.contains("Bus Encryption Required: Unknown"), "{text}");
     // A CSS or clear image has no such line.
     disc.aacs = None;
     disc.encrypted = false;
-    let ((), text) = crate::output::capture(|| print_disc_titles(&disc, &flags));
+    let ((), text) = crate::output::capture(|| print_disc_titles(&disc, None, &flags));
     assert!(!text.contains("Disc hash"), "{text}");
     assert!(!text.contains("Bus Encryption"), "{text}");
 }
@@ -809,4 +809,126 @@ fn the_aacs_block_never_renders_key_material() {
         emit_aacs_block(&Output::new(true, false), &unread, None);
     });
     assert!(!text.contains("MKB"), "{text}");
+}
+
+use libfreemkv::AacsFacts;
+use libfreemkv::aacs::MediaSerial;
+use libfreemkv::aacs::cci::{BasicCci, CopyControl};
+use libfreemkv::aacs::mkb::RevocationList;
+
+/// Flags of a unit that may be copied freely and has no limit on its output.
+const FREE: BasicCci = BasicCci {
+    copy_control: CopyControl::Free,
+    epn: false,
+    image_constraint: false,
+    digital_only: false,
+    analog_protection: 0,
+    titles: 1,
+    enhanced_titles: 0,
+};
+
+fn copy_report(units: &[Option<BasicCci>]) -> Vec<String> {
+    strings::set_locale("en");
+    let facts = AacsFacts {
+        copy_flags: (1..).zip(units.iter().copied()).collect(),
+        ..Default::default()
+    };
+    facts_lines(&facts, None)
+}
+
+#[test]
+fn the_facts_of_a_disc_are_told_in_plain_words() {
+    strings::set_locale("en");
+    let list = |entries| {
+        let version = 68;
+        Some(RevocationList { version, entries })
+    };
+    let facts = AacsFacts {
+        copy_flags: vec![(
+            1,
+            Some(BasicCci {
+                copy_control: CopyControl::Never,
+                image_constraint: true,
+                analog_protection: 3,
+                enhanced_titles: 2,
+                ..FREE
+            }),
+        )],
+        content_cert_id: Some([0, 1, 2, 3, 4, 0xAB]),
+        bdj_root_hash: Some([0xB7; 20]),
+        revoked_hosts: list(71),
+        revoked_drives: list(0),
+    };
+    let want = [
+        "Copying: never allowed (by the disc's own flag)",
+        "Analog output: reduced picture only",
+        "Analog output: with copy protection",
+        "Titles that need permission from a server: 2",
+        "Content certificate: 0x0001020304ab",
+        "BD-J root certificate hash: 0xb7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7b7",
+        "Revoked host certificates: 71 (list version 68)",
+        "Revoked drives: 0 (list version 68)",
+    ];
+    assert_eq!(facts_lines(&facts, None), want);
+    // The serial number comes last, with its warning.
+    let lines = facts_lines(&facts, Some(&MediaSerial([0x04; 16])));
+    assert_eq!(lines[..want.len()], want);
+    let serial = &lines[want.len()..];
+    assert!(
+        serial.len() == 1
+            && serial[0].contains("0x04040404040404040404040404040404")
+            && serial[0].contains("do not share"),
+        "{serial:?}"
+    );
+    // What the disc does not have is not shown.
+    assert!(facts_lines(&AacsFacts::default(), None).is_empty());
+}
+
+#[test]
+fn each_copy_flag_has_its_words() {
+    use CopyControl::*;
+    for (copy_control, epn, want) in [
+        (Free, false, "allowed"),
+        (Free, true, "allowed if the copy stays encrypted"),
+        (OneGeneration, true, "one generation of copies allowed"),
+        (NoMoreCopies, true, "no more copies allowed"),
+        (Never, true, "never allowed"),
+    ] {
+        let flags = BasicCci {
+            copy_control,
+            epn,
+            ..FREE
+        };
+        let want = format!("Copying: {want} (by the disc's own flag)");
+        assert_eq!(copy_report(&[Some(flags)]), [want]);
+    }
+    let digital = BasicCci {
+        digital_only: true,
+        image_constraint: true,
+        ..FREE
+    };
+    let lines = copy_report(&[Some(digital)]);
+    assert_eq!(lines[1..], ["Analog output: not allowed"]);
+    // The reserved values of the analogue protection say nothing.
+    let reserved = BasicCci {
+        analog_protection: 4,
+        ..FREE
+    };
+    assert_eq!(copy_report(&[Some(reserved)]).len(), 1);
+}
+
+/// Units with the same flags share a line; where they differ, each line names its units.
+#[test]
+fn units_are_named_only_where_their_flags_differ() {
+    let never = BasicCci {
+        copy_control: CopyControl::Never,
+        ..FREE
+    };
+    assert_eq!(copy_report(&[Some(never); 3]).len(), 1);
+    let lines = copy_report(&[Some(never), None, Some(never)]);
+    let want = [
+        "Copying: never allowed (by the disc's own flag) [CPS 1, 3]",
+        "Copying: unknown (the disc's own flag cannot be read) [CPS 2]",
+    ];
+    assert_eq!(lines, want);
 }

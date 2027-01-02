@@ -336,3 +336,23 @@ fn the_capture_api_takes_no_key_set() {
         assert!(!api.contains(banned), "disc_capture API names {banned}");
     }
 }
+
+/// A capture is made to be shared, and the serial number of a pressed disc names one copy of
+/// it: a capture from a drive logs in to nothing and asks for no ID, also when the scan did.
+#[test]
+fn a_capture_from_a_drive_never_asks_for_the_serial_number() {
+    use crate::ku_fixtures::bd_image;
+    let fx = bd_image(&[Some(SECRET_UNIT_KEY)], 1);
+    let (t, fake) = libfreemkv::test_util::FakeTransport::new();
+    let t = t.with_image(fx.img.image.clone());
+    let mut drive = libfreemkv::Drive::from_transport(Box::new(t));
+    let mut disc = scan(&fx.img);
+    disc.aacs.as_mut().expect("an AACS disc").volume_id = SECRET_VID;
+    let dir = tempfile::tempdir().unwrap();
+    assert!(capture(&disc, &mut drive, dir.path(), true).is_ok());
+    let cdbs = fake.cdbs();
+    assert!(cdbs.iter().any(|c| c[0] == 0x28), "it read the disc");
+    // REPORT KEY, SEND KEY and READ DISC STRUCTURE.
+    let aacs = cdbs.iter().filter(|c| matches!(c[0], 0xA3 | 0xA4 | 0xAD));
+    assert_eq!(aacs.count(), 0);
+}

@@ -1,16 +1,16 @@
 name: promote
 
-# dev → qa, for all eight repos, as one action.
+# dev → qa, for every repo of a release, as one action.
 #
 # This replaces `promote.sh`. The script's guarantees are kept exactly; only the
 # place it runs changes, so nobody has to remember to run it from a checkout
-# with all eight repos side by side.
+# with all the repos side by side.
 #
 # WHY LOCKSTEP
 # Every repo's `qa.yml` resolves its SIBLINGS at `qa`. Promote half the set and
 # the qa runs still go green — against a combination of trees that will never
 # be released. That is worse than a red run, because it looks like evidence.
-# So: refuse unless the whole set is ready, then push all eight in dependency
+# So: refuse unless the whole set is ready, then push them all in dependency
 # order, so a dependency is always advanced before the repos that resolve it.
 #
 # WHY THE BOT-WORKFLOW EXCLUSION
@@ -40,12 +40,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Dependency order — freemkv-unlock is the BASE (libfreemkv and bdemu depend
-  # on it), then the libs, then the binaries. Mirrors release.sh's tag cascade
-  # so the two cannot disagree about what "in order" means.
+  # Dependency order — freemkv-unlock is the BASE (libfreemkv depends on it), then
+  # the libs, then the freemkv binary. Mirrors release-orchestrate's tag cascade so
+  # the two cannot disagree about what "in order" means.
   REPOS: >-
     freemkv-unlock libfreemkv freemkv-keysources freemkv-i18n
-    freemkv-engine bdemu freemkv
+    freemkv-engine freemkv
   # Exclude the orchestration/bot workflows from the green-gate: a repo's own
   # promote/release/runner runs (and their dry-runs) must not gate the NEXT
   # promote — otherwise a failed promote dry-run on a dev SHA blocks promotion of
@@ -164,10 +164,10 @@ jobs:
             [ "$st" -ne 2 ] || { ref_err "$r" dev; fail=1; continue; }
             if [ -z "$dev" ]; then echo "::error::$r: no dev branch"; fail=1; continue; fi
 
-            # UNIFIED-VERSION PARITY: all eight ship the SAME version. Capture the
+            # UNIFIED-VERSION PARITY: all repos ship the SAME version. Capture the
             # root Cargo.toml version at dev's SHA now, for every repo (even a
             # red one, so the parity error still names it), and cross-check after
-            # the loop. release-orchestrate re-bumps all eight to its `version`
+            # the loop. release-orchestrate re-bumps them all to its `version`
             # input at release time, so a drift here never reaches a tag — but it
             # makes qa a combination that will never ship (siblings resolve at qa),
             # so a green qa on mixed versions is misleading evidence. Catch it here.
@@ -202,7 +202,7 @@ jobs:
             # main COHERENCE — catch out-of-band commits on main HERE, pre-qa, not
             # at release-time. main is a pure release pointer; it must contain
             # nothing that dev does not (else the release's qa→main advance
-            # diverges AFTER all 8 tags are public — the 1.6.12 failure). If main
+            # diverges AFTER all the tags are public — the 1.6.12 failure). If main
             # carries commits dev lacks (a README web-UI edit, a hand hotfix),
             # refuse and name the reconcile: cherry-pick them into dev, then
             # re-promote, so qa→main stays a clean push.
@@ -243,7 +243,7 @@ jobs:
           # the fix is a one-line bump per outlier, then re-promote.
           distinct=$(awk '{print $2}' /tmp/versions | sort -u | wc -l | tr -d ' ')
           if [ "$distinct" -gt 1 ]; then
-            echo "::error::version drift across the unified set — all eight must match. Bump the outliers to the target version, then re-promote:"
+            echo "::error::version drift across the unified set — all repos must match. Bump the outliers to the target version, then re-promote:"
             sort -k2 /tmp/versions | awk '{printf "    %-20s %s\n", $1, $2}'
             fail=1
           fi

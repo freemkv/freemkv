@@ -5,7 +5,7 @@
 //! `MultipassOpts`. The sink narrates every pass into the device log and the pass tiles,
 //! and measures the loss the abort gate decides on from the promoted mapfile.
 
-use super::session::{self, DriveSession, drop_session, rediscover_drive};
+use super::session::{self, DriveSession, drop_session, lib_result, rediscover_drive};
 use super::state::{
     self, PassContext, PassProgressState, push_pass_state, set_pass_progress, update_state_with,
 };
@@ -180,7 +180,7 @@ impl freemkv_engine::PassHost for ServerPassHost<'_> {
     // in a HARDWARE_ERROR wedge needing a power-cycle. spin_cycle() does that WITHOUT ejecting
     // (slot-loading drive).
     fn before_patch(&mut self, pass: u32) {
-        if let Err(e) = self.session.drive.spin_cycle() {
+        if let Err(e) = lib_result(self.session.drive.spin_cycle()) {
             // spin_cycle's SCSI command failed (dead bus / file-backed resume). Fall back to
             // a short passive idle for SOME recovery time — a bridge transport fault
             // self-recovers in ~15s of idle.
@@ -298,7 +298,7 @@ impl ServerPassHost<'_> {
         let needed = (lost && self.setup.needs_scan)
             || matches!(
                 drive.read(256, 1, &mut [0u8; 2048], false),
-                Err(libfreemkv::Error::DeviceNotFound { .. })
+                Err(libfreemkv::scsi::Error::DeviceNotFound { .. })
             );
         if !needed {
             return;
@@ -308,11 +308,12 @@ impl ServerPassHost<'_> {
             &format!("PASS {pass}: the drive was lost; setting it up again first"),
         );
         drive.attach(&halt);
-        let set_up = match drive.wait_ready().and_then(|()| drive.init()) {
-            Ok(()) => self.setup.rescan(drive, &halt),
-            Err(_) if halt.is_cancelled() => Rescan::Stopped,
-            Err(e) => Rescan::Refused(format!("it could not be set up again (E{})", e.code())),
-        };
+        let set_up =
+            match lib_result(drive.wait_ready()).and_then(|()| libfreemkv::init_drive(drive)) {
+                Ok(()) => self.setup.rescan(drive, &halt),
+                Err(_) if halt.is_cancelled() => Rescan::Stopped,
+                Err(e) => Rescan::Refused(format!("it could not be set up again (E{})", e.code())),
+            };
         self.setup.refused = match set_up {
             Rescan::Ready | Rescan::Stopped => None,
             Rescan::Refused(why) => {
@@ -403,7 +404,7 @@ impl ServerPassHost<'_> {
             return false;
         };
 
-        if let Err(e) = drive.wait_ready() {
+        if let Err(e) = lib_result(drive.wait_ready()) {
             device_log(
                 self.device,
                 &format!(
@@ -431,7 +432,7 @@ impl ServerPassHost<'_> {
             return false;
         }
 
-        if let Err(e) = drive.init() {
+        if let Err(e) = libfreemkv::init_drive(&mut drive) {
             device_log(
                 self.device,
                 &format!(

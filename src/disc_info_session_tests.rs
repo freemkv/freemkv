@@ -51,6 +51,8 @@ fn a_verbose_report_on_an_encrypted_disc_runs_the_key_block() {
     let hash = &fx.disc.aacs.as_ref().unwrap().disc_hash;
     assert!(text.contains(&format!("Disc hash: {hash}")), "{text}");
     assert!(text.contains("Keys: none (0 unit keys)"), "{text}");
+    // The drive gave no Volume ID, so there is no serial number, and no error about it.
+    assert!(!text.contains("Serial number"), "{text}");
     assert!(text.contains("00000.mpls"), "{text}");
     // Without `-v` there is no key block, and `-q` prints nothing at all.
     let out = Output::new(false, false);

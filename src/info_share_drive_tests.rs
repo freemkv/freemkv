@@ -15,7 +15,7 @@ impl ScsiTransport for Scripted {
         _dir: DataDirection,
         data: &mut [u8],
         _timeout_ms: u32,
-    ) -> libfreemkv::error::Result<ScsiResult> {
+    ) -> libfreemkv::scsi::Result<ScsiResult> {
         data.fill(0);
         match cdb[0] {
             0x46 if data.len() >= 24 => {

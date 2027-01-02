@@ -7,7 +7,7 @@ release script: the steps live in [`promote.yml`](.github/workflows/promote.yml)
 
 All crates are released together under one version, in this order:
 `freemkv-unlock`, `libfreemkv`, `freemkv-keysources`, `freemkv-i18n`,
-`freemkv-engine`, `bdemu`, `freemkv`. They depend on each other by git tag;
+`freemkv-engine`, `freemkv`. They depend on each other by git tag;
 nothing is published to crates.io.
 
 | Branch | What it is |

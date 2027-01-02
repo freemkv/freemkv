@@ -95,7 +95,7 @@ On `qa`, every workflow takes its siblings from `qa`; on a pull request and on `
 **Consequence: the repos must move to `qa` together.** A crate whose siblings
 have not reached `qa` yet cannot resolve them. `promote.yml` moves them all, in
 the order a release tags them: `freemkv-unlock` → `libfreemkv` →
-`freemkv-keysources` → `freemkv-i18n` → `freemkv-engine` → `bdemu` → `freemkv`.
+`freemkv-keysources` → `freemkv-i18n` → `freemkv-engine` → `freemkv`.
 
 ## Why release-profile tests are a separate gate
 
