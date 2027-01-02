@@ -1843,6 +1843,8 @@ fn deferred_keyless_texts_match_the_verdict() {
         for t in [&log, &state] {
             assert_eq!(t.to_lowercase().matches("no keys").count(), 1, "{v:?}: {t}");
             assert!(!t.contains("will mux automatically"), "{v:?}: {t}");
+            // The image is there already.
+            assert!(!t.contains("capture without keys"), "{v:?}: {t}");
         }
         assert!(
             state.starts_with("Ripped to ISO — no keys, mux deferred"),
@@ -1874,6 +1876,7 @@ fn key_readiness_reports_the_key_service_verdict() {
         tile.contains("404") && tile.contains("has no key for this disc"),
         "the tile must report what the service said: {tile}"
     );
+    assert!(tile.contains("capture without keys"), "{tile}");
     assert!(
         !tile.contains("could not be reached"),
         "the E7028 outage wording must not survive a definitive answer: {tile}"

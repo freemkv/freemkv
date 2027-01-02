@@ -510,6 +510,9 @@ fn key_readiness(
             return status;
         }
         if let Some(reason) = key_service_no_key_reason(reach) {
+            if reach == crate::server::keysource::ServiceReachability::NoKey {
+                return format!("Missing keys — {reason} {CAPTURE_HINT}");
+            }
             return format!("Missing keys — {reason}");
         }
     }
@@ -947,6 +950,9 @@ fn seed_needs_reresolve(
 fn captures_without_keys(cfg: &Config) -> bool {
     cfg.capture_without_keys && !output_is_iso_image(&cfg.output_format)
 }
+
+// What to do about a disc without keys while `capture_without_keys` is off.
+const CAPTURE_HINT: &str = "Enable \"capture without keys\" to save an ISO for later.";
 
 const ISO_NEEDS_KEYS: &str = "An ISO output cannot be captured without keys: it is decrypted as \
     it is copied. Choose MKV or M2TS output to save the disc for later.";
@@ -3637,9 +3643,12 @@ fn rip_disc_inner(
             );
         } else {
             let mut error = keyless_not_ripping_error(msg);
-            let mut advice = "Enable \"capture without keys\" to save an ISO for later.";
+            let mut advice = CAPTURE_HINT;
             if cfg_read.capture_without_keys {
                 advice = ISO_NEEDS_KEYS;
+            }
+            let no_key = crate::server::keysource::ServiceReachability::NoKey;
+            if cfg_read.capture_without_keys || key_verdict == Some(no_key) {
                 error = format!("{error} {advice}");
             }
             crate::server::log::device_log(

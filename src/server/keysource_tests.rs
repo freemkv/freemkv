@@ -488,6 +488,8 @@ fn the_outcome_of_a_key_request_is_the_verdict() {
         (Status(200), R::Answered, false),
         (Status(404), R::NoKey, false),
         (Status(429), R::RateLimited, true),
+        (Status(408), R::ServerError(408), true),
+        (Status(425), R::ServerError(425), true),
         (Status(500), R::ServerError(500), true),
         (Status(503), R::ServerError(503), true),
         (Transport, R::Unreachable, true),
@@ -495,7 +497,6 @@ fn the_outcome_of_a_key_request_is_the_verdict() {
         (Status(204), R::Unexpected(204), false),
         (Status(302), R::Unexpected(302), false),
         (Status(400), R::Unexpected(400), false),
-        (Status(408), R::Unexpected(408), false),
         (Status(422), R::Unexpected(422), false),
     ] {
         assert_eq!(reachability_from_decode(outcome), verdict);

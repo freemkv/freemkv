@@ -619,7 +619,7 @@ pub enum ServiceReachability {
     /// Transport failure — connection refused, DNS failure, timeout, TLS error.
     /// Nothing answered, so nothing is known about this disc. Retryable.
     Unreachable,
-    /// HTTP 5xx — the service was reached but failed on its own side, so it
+    /// HTTP 5xx, 408 or 425 — the service was reached but failed on its own side, so it
     /// never got as far as an answer about this disc. Retryable.
     ServerError(u16),
     /// HTTP 429 — reached, but refusing requests for now (rate limit / quota).
@@ -707,7 +707,7 @@ fn reachability_from_decode(
         D::Status(429) => ServiceReachability::RateLimited,
         D::Status(404) => ServiceReachability::NoKey,
         D::Status(code @ (401 | 403)) => ServiceReachability::Unauthorized(code),
-        D::Status(code @ 500..=599) => ServiceReachability::ServerError(code),
+        D::Status(code @ (408 | 425 | 500..=599)) => ServiceReachability::ServerError(code),
         D::Status(200) => ServiceReachability::Answered,
         D::Status(code) => ServiceReachability::Unexpected(code),
     }
